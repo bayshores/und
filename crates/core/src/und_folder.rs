@@ -621,29 +621,41 @@ fn refuse_linked_dir(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// `<cache>/und/maps`, created with `0o700` permissions on Unix when
-/// `create` is true. Refuses symlinks at `und` or `maps`.
-fn cache_maps_root(create: bool) -> Result<Option<PathBuf>> {
+/// `<cache>/und/<name>`, created with `0o700` permissions on Unix when
+/// `create` is true. Refuses symlinks at `und` or `<name>`.
+pub(crate) fn cache_subdir(name: &str, create: bool) -> Result<Option<PathBuf>> {
     let Some(base) = cache_base() else {
         return Ok(None);
     };
     let und_dir = base.join("und");
-    let maps_dir = und_dir.join("maps");
+    let sub_dir = und_dir.join(name);
     refuse_linked_dir(&und_dir)?;
-    refuse_linked_dir(&maps_dir)?;
+    refuse_linked_dir(&sub_dir)?;
     if create {
-        std::fs::create_dir_all(&maps_dir)
-            .with_context(|| format!("could not create the folder {}", maps_dir.display()))?;
+        std::fs::create_dir_all(&sub_dir)
+            .with_context(|| format!("could not create the folder {}", sub_dir.display()))?;
         refuse_linked_dir(&und_dir)?;
-        refuse_linked_dir(&maps_dir)?;
+        refuse_linked_dir(&sub_dir)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&maps_dir, std::fs::Permissions::from_mode(0o700))
-                .with_context(|| format!("could not secure the folder {}", maps_dir.display()))?;
+            std::fs::set_permissions(&sub_dir, std::fs::Permissions::from_mode(0o700))
+                .with_context(|| format!("could not secure the folder {}", sub_dir.display()))?;
         }
     }
-    Ok(Some(maps_dir))
+    Ok(Some(sub_dir))
+}
+
+/// `<cache>/und/maps`, created with `0o700` permissions on Unix when
+/// `create` is true. Refuses symlinks at `und` or `maps`.
+fn cache_maps_root(create: bool) -> Result<Option<PathBuf>> {
+    cache_subdir("maps", create)
+}
+
+/// `<cache>/und/mcp-sessions`, created with `0o700` permissions on Unix when
+/// `create` is true. Refuses symlinks at `und` or `mcp-sessions`.
+pub(crate) fn cache_mcp_sessions_root(create: bool) -> Result<Option<PathBuf>> {
+    cache_subdir("mcp-sessions", create)
 }
 
 /// `<cache>/und/maps/<32-hex-hash>/graph.db` for the project in `root`.

@@ -396,14 +396,18 @@ pub fn read_readmes(root: &Path, files: &[&str]) -> BTreeMap<String, String> {
 }
 
 /// The README's first paragraph of plain prose: not a title, a badge, a
-/// picture, a list, a table or code. Links keep their words.
+/// picture, a list, a table or code. Links keep their words, and HTML
+/// wrapper/paragraph tags (like `<div align="center"><p>...</p>`) are
+/// stripped cleanly so HTML-heavy READMEs still yield their real summary.
 pub fn first_paragraph(text: &str) -> Option<String> {
     let mut paragraph: Vec<String> = Vec::new();
     let mut in_code = false;
     let mut in_front_matter = false;
     let mut in_other_section = false;
-    for (number, line) in text.lines().enumerate() {
-        let line = line.trim();
+    let mut in_html_comment = false;
+    let mut skip_html_block: Option<&'static str> = None;
+    for (number, raw_line) in text.lines().enumerate() {
+        let line = raw_line.trim();
         if number == 0 && line == "---" {
             in_front_matter = true;
             continue;
@@ -423,7 +427,32 @@ pub fn first_paragraph(text: &str) -> Option<String> {
             paragraph.clear();
             continue;
         }
-        if !in_code && line.starts_with("##") {
+        if in_code {
+            continue;
+        }
+        if in_html_comment {
+            if line.contains("-->") {
+                in_html_comment = false;
+            }
+            continue;
+        }
+        if let Some(tag) = skip_html_block {
+            if contains_close_tag(line, tag) {
+                skip_html_block = None;
+            }
+            continue;
+        }
+        if line.starts_with("<!--") {
+            if !line.contains("-->") {
+                in_html_comment = true;
+            }
+            if is_prose(&paragraph) {
+                break;
+            }
+            paragraph.clear();
+            continue;
+        }
+        if line.starts_with("##") {
             if is_prose(&paragraph) {
                 break;
             }
@@ -437,11 +466,19 @@ pub fn first_paragraph(text: &str) -> Option<String> {
             }
             continue;
         }
+        if let Some(tag) = starts_skipped_html_block(line) {
+            if is_prose(&paragraph) {
+                break;
+            }
+            paragraph.clear();
+            if !contains_close_tag(line, tag) {
+                skip_html_block = Some(tag);
+            }
+            continue;
+        }
         let is_list_or_table =
             line.starts_with("- ") || line.starts_with("* ") || line.starts_with('|');
-        let skip = in_code
-            || line.starts_with('#')
-            || line.starts_with('<')
+        let skip = line.starts_with('#')
             // A quote at the top is a note, like "Unofficial. Not affiliated
             // with ...", not what the project is.
             || line.starts_with('>')
@@ -457,18 +494,204 @@ pub fn first_paragraph(text: &str) -> Option<String> {
                 break;
             }
             paragraph.clear();
-            if !in_code && in_other_section && is_list_or_table {
+            if in_other_section && is_list_or_table {
                 break;
             }
             continue;
         }
-        paragraph.push(line.to_string());
+        if line.starts_with('<') {
+            let starts_p = starts_open_tag(line, "p");
+            let ends_p = contains_close_tag(line, "p");
+            if starts_p && is_prose(&paragraph) {
+                break;
+            }
+            if starts_p {
+                paragraph.clear();
+            }
+            if !is_link_only_html(line) {
+                let cleaned = plain(line);
+                if !cleaned.is_empty() {
+                    paragraph.push(cleaned);
+                } else if is_prose(&paragraph) {
+                    break;
+                } else if !starts_p {
+                    paragraph.clear();
+                }
+            } else if is_prose(&paragraph) {
+                break;
+            } else {
+                paragraph.clear();
+            }
+            if ends_p {
+                if is_prose(&paragraph) {
+                    break;
+                }
+                paragraph.clear();
+            }
+            continue;
+        }
+        let ends_p = contains_close_tag(line, "p");
+        let cleaned = plain(line);
+        if !cleaned.is_empty() {
+            paragraph.push(cleaned);
+        }
+        if ends_p {
+            if is_prose(&paragraph) {
+                break;
+            }
+            paragraph.clear();
+        }
     }
     if !is_prose(&paragraph) {
         return None;
     }
     let text = plain(&paragraph.join(" "));
     Some(shorten(&text, 600))
+}
+
+/// HTML block elements whose contents should never be mistaken for the
+/// project's introductory paragraph (headings, captions, tables, collapsibles,
+/// quotes, code, nav bars, scripts/styles).
+const SKIP_HTML_BLOCKS: &[&str] = &[
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "sub",
+    "sup",
+    "table",
+    "details",
+    "summary",
+    "blockquote",
+    "pre",
+    "nav",
+    "style",
+    "script",
+    "figure",
+    "figcaption",
+];
+
+fn starts_open_tag(line: &str, tag: &str) -> bool {
+    let Some(rest) = line.strip_prefix('<') else {
+        return false;
+    };
+    if rest.len() < tag.len() {
+        return false;
+    }
+    let prefix = &rest[..tag.len()];
+    if !prefix.eq_ignore_ascii_case(tag) {
+        return false;
+    }
+    matches!(
+        rest.as_bytes().get(tag.len()),
+        Some(b'>' | b'/' | b' ' | b'\t')
+    )
+}
+
+fn contains_close_tag(line: &str, tag: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    let needle = format!("</{tag}");
+    lower.match_indices(&needle).any(|(pos, _)| {
+        let after = &lower[pos + needle.len()..];
+        after.trim_start().starts_with('>')
+    })
+}
+
+fn starts_skipped_html_block(line: &str) -> Option<&'static str> {
+    SKIP_HTML_BLOCKS
+        .iter()
+        .copied()
+        .find(|&tag| starts_open_tag(line, tag))
+}
+
+/// True when an HTML line only contains anchor links and separators (like a
+/// header nav bar `<a href="#a">Download</a> · <a href="#b">Docs</a>`), not
+/// real prose.
+fn is_link_only_html(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    if !lower.contains("<a ") && !lower.contains("<a>") {
+        return false;
+    }
+    // Remove every `<a ...>...</a>` span and check whether meaningful prose
+    // remains outside the links.
+    let mut outside = String::with_capacity(line.len());
+    let mut cursor = 0;
+    while cursor < lower.len() {
+        let rest_lower = &lower[cursor..];
+        let next_a = rest_lower
+            .find("<a ")
+            .into_iter()
+            .chain(rest_lower.find("<a>"))
+            .min();
+        let Some(rel_start) = next_a else {
+            outside.push_str(&line[cursor..]);
+            break;
+        };
+        outside.push_str(&line[cursor..cursor + rel_start]);
+        let after_start = cursor + rel_start;
+        if let Some(rel_end) = lower[after_start..].find("</a>") {
+            cursor = after_start + rel_end + 4;
+        } else {
+            break;
+        }
+    }
+    let stripped = strip_html_tags(&outside);
+    let words = stripped
+        .split_whitespace()
+        .filter(|w| w.chars().any(char::is_alphanumeric))
+        .count();
+    words < 2
+}
+
+/// Removes HTML tags outside inline backtick code spans and decodes common
+/// HTML entities.
+fn strip_html_tags(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = 0;
+    let mut in_backticks = false;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '`' {
+            in_backticks = !in_backticks;
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        if !in_backticks && c == '<' {
+            let next = chars.get(i + 1).copied();
+            if next.is_some_and(|n| n.is_ascii_alphabetic() || matches!(n, '/' | '!')) {
+                if let Some(end) = (i + 1..chars.len()).find(|&j| chars[j] == '>') {
+                    // Add a space when a tag separates words (e.g. `foo<br>bar`).
+                    if !out.ends_with(char::is_whitespace) {
+                        out.push(' ');
+                    }
+                    i = end + 1;
+                    continue;
+                }
+            }
+        }
+        out.push(c);
+        i += 1;
+    }
+    decode_html_entities(&out)
+}
+
+fn decode_html_entities(text: &str) -> String {
+    if !text.contains('&') {
+        return text.to_string();
+    }
+    text.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&nbsp;", " ")
+        .replace("&mdash;", "—")
+        .replace("&ndash;", "–")
 }
 
 fn is_intro_heading(line: &str) -> bool {
@@ -485,9 +708,11 @@ fn is_prose(lines: &[String]) -> bool {
     text.split_whitespace().count() >= 6
 }
 
-/// Markdown marks taken out: `[words](link)` -> `words`, `**bold**` ->
-/// `bold`, `![picture](link)` -> nothing. Code in backticks stays.
+/// Markdown and inline HTML marks taken out: `[words](link)` -> `words`,
+/// `**bold**` -> `bold`, `![picture](link)` -> nothing, `<p>hi</p>` -> `hi`.
+/// Code in backticks stays.
 fn plain(text: &str) -> String {
+    let text = strip_html_tags(text);
     let mut out = String::with_capacity(text.len());
     let chars: Vec<char> = text.chars().collect();
     let mut i = 0;
@@ -515,7 +740,22 @@ fn plain(text: &str) -> String {
         out.push(c);
         i += 1;
     }
-    out.split_whitespace().collect::<Vec<_>>().join(" ")
+    let collapsed = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    // Clean spaces inserted before punctuation when an inline tag closed
+    // directly before `,` / `.` / `:` / `;` / `?` / `!` (e.g. `<a>issue</a>.`).
+    let mut tidy = String::with_capacity(collapsed.len());
+    let mut chars = collapsed.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == ' '
+            && chars
+                .peek()
+                .is_some_and(|n| matches!(n, '.' | ',' | ';' | ':' | '?' | '!'))
+        {
+            continue;
+        }
+        tidy.push(c);
+    }
+    tidy
 }
 
 /// At most `limit` characters, cut at the end of a sentence when one ends
@@ -581,6 +821,65 @@ mod tests {
         assert_eq!(
             first_sentence("Reads code, e.g. Rust. Then more."),
             "Reads code, e.g. Rust."
+        );
+    }
+
+    #[test]
+    fn extracts_prose_from_html_header_paragraphs() {
+        let html_readme = "\
+<div align=\"center\">
+
+<img src=\"docs/social-preview.png\" alt=\"und: an exact map\" width=\"100%\" />
+
+<p>An exact map of your codebase, read from the code, so you can explain your own project.</p>
+
+<p>
+  <a href=\"#download\">Download</a>,
+  <a href=\"#commands\">Commands</a>
+</p>
+
+</div>
+
+## Why und
+
+You build a project with AI coding agents, and the project works.
+";
+        assert_eq!(
+            first_paragraph(html_readme).as_deref(),
+            Some("An exact map of your codebase, read from the code, so you can explain your own project.")
+        );
+
+        // Multi-line `<p>` with inline HTML formatting, after a heading and a
+        // link-only nav bar, extracts the real sentence cleanly.
+        let multiline_html = "\
+<div align=\"center\">
+  <!-- Banner comment with lots of words that must be ignored -->
+  <h1>A Very Long Project Heading With Many Words</h1>
+  <p>
+    <a href=\"#docs\">Docs</a> ·
+    <a href=\"#install\">Install</a> ·
+    <a href=\"#api\">API</a> ·
+    <a href=\"#faq\">FAQ</a> ·
+    <a href=\"#license\">License</a> ·
+    <a href=\"#contrib\">Contribute</a>
+  </p>
+  <p align=\"center\">
+    <strong>MyTool</strong> reads <code>Cargo.toml</code> &amp; maps every module in your <a href=\"https://example.com\">workspace</a>.
+  </p>
+  <sub>A caption under an image with more than six words.</sub>
+</div>
+";
+        assert_eq!(
+            first_paragraph(multiline_html).as_deref(),
+            Some("MyTool reads Cargo.toml & maps every module in your workspace.")
+        );
+
+        // Code inside backticks keeps generic angle brackets intact.
+        let generic_readme =
+            "A small helper that converts `Vec<String>` into clean JSON output for local tools.\n";
+        assert_eq!(
+            first_paragraph(generic_readme).as_deref(),
+            Some("A small helper that converts `Vec<String>` into clean JSON output for local tools.")
         );
     }
 

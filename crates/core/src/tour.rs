@@ -22,9 +22,9 @@ pub const MAX_STEPS: usize = 12;
 pub const TITLE_LIMIT: usize = 80;
 pub const TEXT_LIMIT: usize = 600;
 
-/// How the title of the stop about the way from an app to its server
-/// starts: "From the web app to the server". The desktop app finds that
-/// stop by it.
+/// How the title of the stop about the way one program reaches another
+/// starts: "From the web app to the server", or "From the desktop app to
+/// the library". The desktop app finds that stop by it.
 pub const REQUEST_STOP_TITLE: &str = "From the ";
 
 /// How the title of the stop about the files most of the code uses
@@ -765,7 +765,303 @@ impl GraphIndex {
         if let Some((_, request, answer, route)) = best {
             return Some(self.request_story(request, answer, &route, voice));
         }
+        if let Some(linked) = self.part_link_story(voice) {
+            return Some(linked);
+        }
         self.run_story(voice)
+    }
+
+    /// When two program parts connect directly in code (e.g., a desktop app
+    /// or CLI calling a shared library, without HTTP requests), trace how the
+    /// strongest connected pair talks without repeating the raw link count.
+    fn part_link_story(&self, voice: Voice) -> Option<(TourStep, String)> {
+        let part_index: HashMap<&str, usize> = self
+            .parts
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.kind.is_program())
+            .map(|(idx, p)| (p.id.as_str(), idx))
+            .collect();
+        if part_index.len() < 2 {
+            return None;
+        }
+
+        // Count directed cross-program links and track which files bridge them.
+        #[derive(Default)]
+        struct LinkStats {
+            edges: usize,
+            from_files: HashMap<usize, usize>,
+            to_files: HashMap<usize, usize>,
+        }
+        let mut directed: HashMap<(usize, usize), LinkStats> = HashMap::new();
+        for (edge, &(src, dst)) in self.edges.iter().zip(&self.edge_ends) {
+            if edge.kind == EdgeKind::TestedBy || self.is_test(src) || self.is_test(dst) {
+                continue;
+            }
+            let (Some(src_file), Some(dst_file)) = (self.file_of[src], self.file_of[dst]) else {
+                continue;
+            };
+            let (Some(from_part), Some(to_part)) =
+                (self.layer_of(src_file), self.layer_of(dst_file))
+            else {
+                continue;
+            };
+            let (Some(&from_idx), Some(&to_idx)) = (
+                part_index.get(from_part.id.as_str()),
+                part_index.get(to_part.id.as_str()),
+            ) else {
+                continue;
+            };
+            if from_idx == to_idx {
+                continue;
+            }
+            let entry = directed.entry((from_idx, to_idx)).or_default();
+            entry.edges += 1;
+            *entry.from_files.entry(src_file).or_insert(0) += 1;
+            *entry.to_files.entry(dst_file).or_insert(0) += 1;
+        }
+        if directed.is_empty() {
+            return None;
+        }
+
+        // Pick the pair with the highest combined traffic, oriented so `from`
+        // is the side making more calls/imports into `to`.
+        let (&(from_idx, to_idx), stats) = directed.iter().max_by_key(|&(&(a, b), stats)| {
+            let reverse = directed.get(&(b, a)).map_or(0, |rev| rev.edges);
+            let total = stats.edges + reverse;
+            (
+                total,
+                stats.edges,
+                std::cmp::Reverse(a),
+                std::cmp::Reverse(b),
+            )
+        })?;
+        let from = &self.parts[from_idx];
+        let to = &self.parts[to_idx];
+
+        let mut ranked_to: Vec<(usize, usize)> = stats
+            .to_files
+            .iter()
+            .map(|(&file, &hits)| (file, hits))
+            .collect();
+        ranked_to.sort_by_key(|&(file, hits)| {
+            let is_init = self.nodes[file].name == "__init__.py";
+            (
+                is_init,
+                std::cmp::Reverse(hits),
+                std::cmp::Reverse(self.users[file]),
+                self.nodes[file].id.clone(),
+            )
+        });
+        let mut ranked_from: Vec<(usize, usize)> = stats
+            .from_files
+            .iter()
+            .map(|(&file, &hits)| (file, hits))
+            .collect();
+        ranked_from
+            .sort_by_key(|&(file, hits)| (std::cmp::Reverse(hits), self.nodes[file].id.clone()));
+
+        let target_file = ranked_to.first()?.0;
+
+        // Try to trace a real route from `from`'s entry file to one of the top
+        // callee files in `to`.
+        let traced = ranked_to.iter().take(3).find_map(|&(candidate, _)| {
+            let route = self.route(&self.nodes[candidate].id, ROOT_VIEW)?;
+            if route.reason != "ok" || route.steps.len() < 2 {
+                return None;
+            }
+            let starts_in_from = self
+                .by_id
+                .get(&route.steps[0].id)
+                .and_then(|&node| self.layer_of(node))
+                .is_some_and(|part| part.id == from.id);
+            starts_in_from.then_some((candidate, route))
+        });
+
+        let from_title_part = {
+            let name = plain_name(from);
+            if name.ends_with('/') {
+                format!("code in {name}")
+            } else {
+                name
+            }
+        };
+        let title = format!(
+            "{REQUEST_STOP_TITLE}{from_title_part} to {}",
+            written_the(to, false)
+        );
+
+        let in_part = |part: &Part, voice: Voice| -> String {
+            let name = plain_name(part);
+            if name.ends_with('/') {
+                format!("in {name}")
+            } else {
+                match voice {
+                    Voice::Written => format!("in {}", written_the(part, false)),
+                    Voice::Spoken => format!("in {}", spoken_the(part)),
+                }
+            }
+        };
+
+        let top_to_plain: Vec<String> = ranked_to
+            .iter()
+            .filter(|&&(file, _)| self.nodes[file].name != "__init__.py")
+            .take(2)
+            .map(|&(file, _)| self.nodes[file].name.clone())
+            .collect();
+        let top_to_plain = if top_to_plain.is_empty() {
+            ranked_to
+                .iter()
+                .take(2)
+                .map(|&(file, _)| self.nodes[file].name.clone())
+                .collect()
+        } else {
+            top_to_plain
+        };
+
+        let (focus_file, text) = if let Some((candidate, route)) = traced {
+            let file_steps: Vec<&RouteStep> = route
+                .steps
+                .iter()
+                .filter(|step| step.kind == "file")
+                .collect();
+            let start = file_steps
+                .first()
+                .map_or(self.nodes[ranked_from[0].0].name.as_str(), |s| {
+                    s.name.as_str()
+                });
+            let target_name = &self.nodes[candidate].name;
+            let between: Vec<String> = file_steps
+                .iter()
+                .skip(1)
+                .take_while(|step| step.id != self.nodes[candidate].id)
+                .map(|step| format!("`{}`", step.name))
+                .collect();
+            let other_to: Vec<String> = ranked_to
+                .iter()
+                .filter(|&&(file, _)| file != candidate && self.nodes[file].name != "__init__.py")
+                .take(2)
+                .map(|&(file, _)| format!("`{}`", self.nodes[file].name))
+                .collect();
+
+            let text = match voice {
+                Voice::Written => {
+                    let lead = if between.is_empty() {
+                        format!(
+                            "`{start}` starts {} and uses `{target_name}` {}.",
+                            written_the(from, false),
+                            in_part(to, voice)
+                        )
+                    } else {
+                        format!(
+                            "`{start}` starts {} and leads through {} to `{target_name}` {}.",
+                            written_the(from, false),
+                            join_words(&shortened(between, 3)),
+                            in_part(to, voice)
+                        )
+                    };
+                    if other_to.is_empty() {
+                        format!(
+                            "{lead} That is where {} reaches into {}.",
+                            written_the(from, false),
+                            written_the(to, false)
+                        )
+                    } else {
+                        format!(
+                            "{lead} {} also relies on {} there.",
+                            written_the(from, true),
+                            join_words(&other_to)
+                        )
+                    }
+                }
+                Voice::Spoken => {
+                    let lead = if between.is_empty() {
+                        format!(
+                            "`{start}` starts {} and uses `{target_name}` {}",
+                            spoken_the(from),
+                            in_part(to, voice)
+                        )
+                    } else {
+                        format!(
+                            "`{start}` starts {} and leads through {} to `{target_name}` {}",
+                            spoken_the(from),
+                            join_words(&shortened(between, 3)),
+                            in_part(to, voice)
+                        )
+                    };
+                    if other_to.is_empty() {
+                        format!(
+                            "{lead}. that's where {} reaches into {}",
+                            spoken_the(from),
+                            spoken_the(to)
+                        )
+                    } else {
+                        format!(
+                            "{lead}. {} also relies on {} there",
+                            spoken_the(from),
+                            join_words(&other_to)
+                        )
+                    }
+                }
+            };
+            (candidate, text)
+        } else {
+            let top_from: Vec<String> = ranked_from
+                .iter()
+                .take(2)
+                .map(|&(file, _)| format!("`{}`", self.nodes[file].name))
+                .collect();
+            let top_to: Vec<String> = ranked_to
+                .iter()
+                .filter(|&&(file, _)| self.nodes[file].name != "__init__.py")
+                .take(2)
+                .map(|&(file, _)| format!("`{}`", self.nodes[file].name))
+                .collect();
+            let top_to = if top_to.is_empty() {
+                ranked_to
+                    .iter()
+                    .take(2)
+                    .map(|&(file, _)| format!("`{}`", self.nodes[file].name))
+                    .collect()
+            } else {
+                top_to
+            };
+            let text = match voice {
+                Voice::Written => format!(
+                    "Files {} such as {} call into {} {}.",
+                    in_part(from, voice),
+                    join_words(&top_from),
+                    join_words(&top_to),
+                    in_part(to, voice)
+                ),
+                Voice::Spoken => format!(
+                    "files {} like {} call into {} {}",
+                    in_part(from, voice),
+                    join_words(&top_from),
+                    join_words(&top_to),
+                    in_part(to, voice)
+                ),
+            };
+            (target_file, text)
+        };
+
+        let mut step = self.step_for(title, text, Some(focus_file));
+        step.view = ROOT_VIEW.to_string();
+        let sentence = match voice {
+            Voice::Written => format!(
+                "{} calls into {} through files like {}.",
+                written_the(from, true),
+                written_the(to, false),
+                join_words(&top_to_plain)
+            ),
+            Voice::Spoken => format!(
+                "{} calls into {} through files like {}",
+                spoken_the(from),
+                spoken_the(to),
+                join_words(&top_to_plain)
+            ),
+        };
+        Some((step, sentence))
     }
 
     /// "Follow the numbered boxes. `main.tsx` starts the web app and leads
@@ -997,5 +1293,89 @@ impl GraphIndex {
             });
         }
         Ok(checked)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::Store;
+    use crate::{scan, ScanOptions};
+
+    #[test]
+    fn multi_part_non_web_project_gets_cross_part_story_without_repeating_edge_count() {
+        let root = std::env::temp_dir().join(format!("und-tour-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("crates/core/src")).unwrap();
+        std::fs::create_dir_all(root.join("crates/cli/src")).unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/core\", \"crates/cli\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("crates/core/Cargo.toml"),
+            "[package]\nname = \"demo-core\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("crates/core/src/lib.rs"),
+            "pub mod engine;\npub mod store;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("crates/core/src/engine.rs"),
+            "pub fn run_scan() -> usize { 1 }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("crates/core/src/store.rs"),
+            "pub fn load_graph() -> usize { 2 }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("crates/cli/Cargo.toml"),
+            "[package]\nname = \"demo-cli\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ndemo-core = { path = \"../core\" }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("crates/cli/src/main.rs"),
+            "use demo_core::engine::run_scan;\nuse demo_core::store::load_graph;\nfn main() { let _ = run_scan() + load_graph(); }\n",
+        )
+        .unwrap();
+
+        let report = scan(&ScanOptions {
+            root: root.clone(),
+            db_path: None,
+            force: true,
+        })
+        .unwrap();
+        let store = Store::open(&report.db_path).unwrap();
+        let index = GraphIndex::new(store.load_graph().unwrap());
+
+        let written = index.generated_tour_in(Voice::Written);
+        let spoken = index.generated_tour_in(Voice::Spoken);
+        let written_titles: Vec<&str> = written.steps.iter().map(|s| s.title.as_str()).collect();
+        let spoken_titles: Vec<&str> = spoken.steps.iter().map(|s| s.title.as_str()).collect();
+        assert_eq!(written_titles, spoken_titles);
+
+        let flow = spoken
+            .steps
+            .iter()
+            .find(|s| s.page.is_none() && s.title.starts_with(REQUEST_STOP_TITLE))
+            .expect("expected a cross-part flow stop starting with REQUEST_STOP_TITLE");
+        assert!(
+            !flow.text.contains("places"),
+            "flow stop should explain the code path instead of repeating an edge count: {}",
+            flow.text
+        );
+        assert!(
+            flow.text.contains("main.rs"),
+            "flow stop should name real files: {}",
+            flow.text
+        );
+        assert!(!flow.text.ends_with('.'));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -4,7 +4,7 @@
 //! git tells us which lines changed. The graph tells us which functions
 //! those lines belong to and who uses them. No AI is involved.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::process::Command;
 
@@ -274,10 +274,12 @@ pub fn changes_since(root: &Path, since: &str) -> Result<Vec<Change>> {
     // Our own data folder is not part of the project.
     let ours = format!("{}/", crate::store::DATA_DIR);
     changes.retain(|change| !change.path.starts_with(&ours));
-    for path in untracked
-        .split('\0')
-        .filter(|path| !path.is_empty() && !path.starts_with(&ours))
-    {
+    let mut cache_dirs: HashMap<String, bool> = HashMap::new();
+    for path in untracked.split('\0').filter(|path| {
+        !path.is_empty()
+            && !path.starts_with(&ours)
+            && !is_in_cache_dir(root, path, &mut cache_dirs)
+    }) {
         let (added_lines, diff_hunks) = untracked_diff(root, path);
         changes.push(Change {
             path: path.to_string(),
@@ -319,7 +321,13 @@ pub fn changed_paths(root: &Path) -> Vec<String> {
         .map(|change| change.path)
         .collect();
     if let Ok(untracked) = git(root, &["ls-files", "--others", "--exclude-standard", "-z"]) {
-        paths.extend(untracked.split('\0').map(str::to_string));
+        let mut cache_dirs: HashMap<String, bool> = HashMap::new();
+        paths.extend(
+            untracked
+                .split('\0')
+                .filter(|path| !path.is_empty() && !is_in_cache_dir(root, path, &mut cache_dirs))
+                .map(str::to_string),
+        );
     }
     // Our own data folder is not part of the project.
     let ours = format!("{}/", crate::store::DATA_DIR);
@@ -327,6 +335,32 @@ pub fn changed_paths(root: &Path) -> Vec<String> {
     paths.sort();
     paths.dedup();
     paths
+}
+
+/// True when any ancestor directory of `rel_path` under `root` is a cache or
+/// custom Cargo build directory (`CACHEDIR.TAG` or `target-*` with Cargo
+/// artifacts). Memoized per folder prefix so large build trees cost O(1)
+/// filesystem checks.
+fn is_in_cache_dir(root: &Path, rel_path: &str, cache: &mut HashMap<String, bool>) -> bool {
+    let mut prefix = String::new();
+    let mut parts = rel_path.split('/').peekable();
+    while let Some(part) = parts.next() {
+        // Only check directories (skip the file name itself).
+        if parts.peek().is_none() {
+            break;
+        }
+        if !prefix.is_empty() {
+            prefix.push('/');
+        }
+        prefix.push_str(part);
+        let is_cache = *cache
+            .entry(prefix.clone())
+            .or_insert_with(|| crate::walk::is_cache_or_build_dir(&root.join(&prefix)));
+        if is_cache {
+            return true;
+        }
+    }
+    false
 }
 
 /// Build an added-file hunk preview for an untracked text file.
@@ -1243,6 +1277,61 @@ mod tests {
             .map(|change| change.path)
             .collect();
         assert_eq!(changed_paths(&root), full);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn untracked_cache_and_custom_cargo_target_dirs_are_excluded_from_changes() {
+        let root = std::env::temp_dir().join(format!("und-impact-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let root = root.canonicalize().unwrap();
+
+        let run = |args: &[&str]| {
+            let done = Command::new("git")
+                .args(["-c", "user.name=und", "-c", "user.email=und@example.com"])
+                .args(args)
+                .current_dir(&root)
+                .output()
+                .expect("git is installed");
+            assert!(done.status.success(), "git {args:?}");
+        };
+        std::fs::write(root.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+        run(&["init", "-q"]);
+        run(&["add", "-A"]);
+        run(&["commit", "-q", "-m", "start"]);
+
+        // Create untracked cache & custom Cargo target dirs with no `.gitignore`.
+        std::fs::create_dir_all(root.join("target-gemini/debug/deps")).unwrap();
+        std::fs::write(root.join("target-gemini/.rustc_info.json"), "{}\n").unwrap();
+        std::fs::write(
+            root.join("target-gemini/debug/deps/generated.rs"),
+            "pub fn g() {}\n",
+        )
+        .unwrap();
+
+        std::fs::create_dir_all(root.join("tool-cache/sub")).unwrap();
+        std::fs::write(
+            root.join("tool-cache/CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("tool-cache/sub/data.json"), "{}\n").unwrap();
+
+        // Legitimate untracked source files (including a non-Cargo `target-*` dir) stay visible.
+        std::fs::create_dir_all(root.join("target-audience")).unwrap();
+        std::fs::write(root.join("target-audience/app.ts"), "export const x = 1;\n").unwrap();
+        std::fs::write(root.join("src/new.rs"), "pub fn n() {}\n").unwrap();
+
+        let expected = ["src/new.rs", "target-audience/app.ts"];
+        assert_eq!(changed_paths(&root), expected);
+        let full: Vec<String> = changes_since(&root, "HEAD")
+            .unwrap()
+            .into_iter()
+            .map(|change| change.path)
+            .collect();
+        assert_eq!(full, expected);
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }
