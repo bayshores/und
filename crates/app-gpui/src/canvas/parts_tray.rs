@@ -15,7 +15,7 @@
 use gpui::{point, size, Bounds, FontWeight, Hsla};
 
 use crate::canvas::draw::shape::Pt;
-use crate::canvas::parts_follow::Way;
+use crate::canvas::parts_follow::{Way, WaySource, WayStop};
 use crate::canvas::parts_frame::{DrawOp, Measure, PartsColors, Thing};
 use crate::syntax::{highlight_source, SyntaxToken};
 use crate::theme::ThemeTokens;
@@ -109,8 +109,12 @@ pub struct TrayContent {
     pub side: Hsla,
     pub width: f32,
     pub height: f32,
-    /// Every line shows its number (a block's code), not only the lit one.
+    /// Every line shows its number (a block's code or a lesson part), not
+    /// only the lit one.
     pub numbers: bool,
+    /// Every line is part of the stop's range (a lesson part): all lines
+    /// draw at full strength instead of dimming non-lit context lines.
+    pub part: bool,
     /// Where the code in view is in all of a block's code, when there is
     /// more of it than shows: the bar on the right edge and the fade at
     /// the edge where code is cut.
@@ -311,7 +315,90 @@ pub fn content(
         lines,
         place,
         numbers: false,
+        part: false,
         scroll: None,
+    }
+}
+
+/// True when `stop` of `way` shows a line range (such as a file lesson part)
+/// at full strength rather than a single lit line with surrounding context.
+pub fn is_part_stop(way: &Way, stop: &WayStop) -> bool {
+    matches!(way.source, WaySource::Lesson(_)) || stop.last > stop.line
+}
+
+/// How far a stop's line range can scroll in the walk tray, in rows.
+pub fn stop_scroll_most(way: &Way, stop: usize, room: (f32, f32)) -> usize {
+    let Some(s) = way.stops.get(stop) else {
+        return 0;
+    };
+    if !is_part_stop(way, s) {
+        return 0;
+    }
+    let total = s
+        .code
+        .iter()
+        .filter(|(n, _)| *n >= s.line && *n <= s.last)
+        .count();
+    total.saturating_sub(block_rows(room))
+}
+
+/// What the tray shows for stop `stop` of `way` at `scroll` rows: for a
+/// lesson/range stop, renders `from..=to` at full strength with a `ScrollView`
+/// capped at `block_rows(room)`; for a single-line stop, delegates to
+/// `content`.
+#[allow(clippy::too_many_arguments, reason = "what a stop's tray needs")]
+pub fn stop_content(
+    way: &Way,
+    stop: usize,
+    scroll: usize,
+    room: (f32, f32),
+    buttons: f32,
+    colors: &PartsColors,
+    measure: &dyn Measure,
+) -> TrayContent {
+    let s = &way.stops[stop];
+    if !is_part_stop(way, s) {
+        return content(way, stop, buttons, colors, measure);
+    }
+    let chosen: Vec<(u32, String)> = s
+        .code
+        .iter()
+        .filter(|(number, _)| *number >= s.line && *number <= s.last)
+        .cloned()
+        .collect();
+    let all: Vec<CodeLine> = code_lines_all(&s.path, &chosen);
+    let total = all.len();
+    let max_rows = block_rows(room);
+    let rows = max_rows.min(total.max(1));
+    let scroll = scroll.min(total.saturating_sub(rows));
+    let place = if s.last > s.line {
+        format!("{}:{}-{}", s.path, s.line, s.last)
+    } else {
+        format!("{}:{}", s.path, s.line)
+    };
+    let place_w = measure.width(&place, PLACE_SIZE, FontWeight::NORMAL, true);
+    let code_w = all
+        .iter()
+        .map(|l| measure.width(&l.text(), CODE_SIZE, FontWeight::NORMAL, true))
+        .fold(0.0, f32::max);
+    let scrolls = total > rows;
+    let well_w = (2.0 * WELL_PAD + number_width(measure) + 14.0 + code_w)
+        .max(2.0 * WELL_PAD + place_w)
+        + 8.0
+        + if scrolls { BAR_ROOM } else { 0.0 };
+    TrayContent {
+        side: s.side.map_or(colors.accent, |side| colors.part_color(side)),
+        width: 2.0 * PAD + buttons + COLUMN_GAP + well_w,
+        height: 2.0 * PAD + 2.0 * WELL_PAD + PLACE_ROW + rows.max(LEAST_ROWS) as f32 * CODE_ROW,
+        lines: all.into_iter().skip(scroll).take(rows).collect(),
+        place,
+        numbers: true,
+        part: true,
+        scroll: scrolls.then_some(ScrollView {
+            total,
+            shown: rows,
+            at: scroll,
+        }),
     }
 }
 
@@ -435,6 +522,7 @@ pub fn block_content(
         width: 2.0 * PAD + well_w,
         height: 2.0 * PAD + 2.0 * WELL_PAD + PLACE_ROW + rows.max(LEAST_ROWS) as f32 * CODE_ROW,
         numbers: true,
+        part: false,
     }
 }
 
@@ -482,31 +570,78 @@ fn stop_lines_text(code: &[(u32, String)], line: u32) -> Vec<String> {
     lines.into_iter().map(|(_, text)| text).collect()
 }
 
+/// The dedented, cut lines of a range stop (`from..=to`), without syntax
+/// highlighting, so `steady_size` can scan every stop cheaply.
+fn part_lines_text(code: &[(u32, String)], from: u32, to: u32) -> Vec<String> {
+    let chosen: Vec<&str> = code
+        .iter()
+        .filter(|(number, _)| *number >= from && *number <= to)
+        .map(|(_, text)| text.as_str())
+        .collect();
+    let indent = chosen
+        .iter()
+        .filter(|text| !text.trim().is_empty())
+        .map(|text| text.len() - text.trim_start().len())
+        .min()
+        .unwrap_or(0);
+    chosen
+        .into_iter()
+        .map(|text| {
+            let dedented: String = text.chars().skip(indent).collect();
+            if dedented.chars().count() > MOST_CHARS {
+                let mut s: String = dedented.chars().take(MOST_CHARS - 1).collect();
+                s.push('…');
+                s
+            } else {
+                dedented
+            }
+        })
+        .collect()
+}
+
 /// One steady `(width, height)` for the whole walk (and across all commands
 /// or requests in `sequence` when walking a sequence), so the centered tray
-/// and its `<` / `>` buttons do not shift between stops.
+/// and its `<` / `>` buttons do not shift between stops. `max_rows` caps the
+/// tray height so long lesson parts scroll inside the well.
 pub fn steady_size(
     way: &Way,
     sequence: &[Option<Way>],
     current: &TrayContent,
     buttons: f32,
+    max_rows: usize,
     measure: &dyn Measure,
 ) -> (f32, f32) {
+    let cap = max_rows.max(LEAST_ROWS);
     let mut widest_line = String::new();
     let mut widest_line_chars = 0usize;
     let mut widest_place = String::new();
     let mut widest_place_chars = 0usize;
     let mut max_lines = LEAST_ROWS;
+    let mut any_scrolls = current.scroll.is_some();
+    let mut any_bold = !current.part;
     let mut scan_way = |w: &Way| {
         for stop in &w.stops {
-            let place = format!("{}:{}", stop.path, stop.line);
+            let part = is_part_stop(w, stop);
+            let place = if part && stop.last > stop.line {
+                format!("{}:{}-{}", stop.path, stop.line, stop.last)
+            } else {
+                format!("{}:{}", stop.path, stop.line)
+            };
             let place_chars = place.chars().count();
             if place_chars > widest_place_chars {
                 widest_place_chars = place_chars;
                 widest_place = place;
             }
-            let lines = stop_lines_text(&stop.code, stop.line);
-            max_lines = max_lines.max(lines.len());
+            let lines = if part {
+                part_lines_text(&stop.code, stop.line, stop.last)
+            } else {
+                any_bold = true;
+                stop_lines_text(&stop.code, stop.line)
+            };
+            if part && lines.len() > cap {
+                any_scrolls = true;
+            }
+            max_lines = max_lines.max(lines.len().min(cap));
             for text in lines {
                 let chars = text.chars().count();
                 if chars > widest_line_chars {
@@ -523,10 +658,15 @@ pub fn steady_size(
             scan_way(w);
         }
     }
+    let code_weight = if any_bold {
+        FontWeight::BOLD
+    } else {
+        FontWeight::NORMAL
+    };
     let code_w = if widest_line.is_empty() {
         0.0
     } else {
-        measure.width(&widest_line, CODE_SIZE, FontWeight::BOLD, true)
+        measure.width(&widest_line, CODE_SIZE, code_weight, true)
     };
     let place_w = if widest_place.is_empty() {
         0.0
@@ -535,7 +675,8 @@ pub fn steady_size(
     };
     let well_w = (2.0 * WELL_PAD + number_width(measure) + 14.0 + code_w)
         .max(2.0 * WELL_PAD + place_w)
-        + 8.0;
+        + 8.0
+        + if any_scrolls { BAR_ROOM } else { 0.0 };
     let width = (2.0 * PAD + buttons + COLUMN_GAP + well_w).max(current.width);
     let height =
         (2.0 * PAD + 2.0 * WELL_PAD + PLACE_ROW + max_lines.max(LEAST_ROWS) as f32 * CODE_ROW)
@@ -678,7 +819,7 @@ pub fn inside_ops(
                 SyntaxToken::Plain if line.lit => colors.white,
                 _ => code.of_token(*token),
             };
-            let color = if line.lit {
+            let color = if line.lit || content.part {
                 base
             } else {
                 base.opacity(OTHER_LINES)
@@ -853,6 +994,9 @@ pub struct TrayMode<'a> {
     /// command-line tool, or every request of a tour), so the tray keeps one
     /// steady size across stops and across commands.
     pub sequence: &'a [Option<Way>],
+    /// How far the active walk stop's code is scrolled in rows (for long
+    /// lesson parts).
+    pub scroll: usize,
 }
 
 // ---------------------------------------------------------------------------
@@ -1906,5 +2050,342 @@ mod tests {
         assert!(state.mode_now().tray.1.is_some(), "the tray flows back");
         assert!(state.switch_exact());
         assert!(state.mode_now().tray.1.is_none(), "gone with the switch");
+    }
+
+    #[test]
+    fn walk_file_key_is_leftmost_when_lesson_exists_and_omitted_when_absent_or_foreign() {
+        use crate::canvas::parts_frame::{
+            build_frame, ActionKey, FrameInput, PartsMode, FIRST_CAMERA,
+        };
+        let measure = FontMeasure::new(&fonts_folder());
+        let colors = colors();
+        let (picture, codes) = sample_blocks();
+        let code = &codes[0];
+        let room = (1280.0_f32, 800.0_f32);
+
+        let keys_in =
+            |file_key: Option<ActionKey>, foreign: bool| -> Vec<(ActionKey, Bounds<f32>)> {
+                let frame = build_frame(
+                    &FrameInput {
+                        scene: &picture.scene,
+                        words: &picture.words,
+                        camera: FIRST_CAMERA,
+                        colors: &colors,
+                        size: room,
+                        t: 30.0,
+                        reduce_motion: true,
+                        pointer: None,
+                        press: None,
+                        follow: [None; 3],
+                        mode: PartsMode {
+                            can_follow: true,
+                            foreign,
+                            file_key,
+                            tray: TrayMode {
+                                block: Some((code, 0, 30.0, false)),
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        },
+                    },
+                    &measure,
+                );
+                let tray = drawn_box(&frame, |what| what == Thing::Tray, &measure).expect("tray");
+                let buttons: Vec<(ActionKey, Bounds<f32>)> = frame
+                    .ops
+                    .iter()
+                    .filter_map(|op| match op {
+                        DrawOp::Button {
+                            drawing,
+                            what: Thing::Key(key),
+                        } => Some((*key, drawing.ring.bounds)),
+                        _ => None,
+                    })
+                    .collect();
+                for (key, b) in &buttons {
+                    assert!(!meet(&tray, b), "{key:?} overlaps tray");
+                }
+                for pair in buttons.windows(2) {
+                    assert!(
+                        pair[0].1.origin.x + pair[0].1.size.width <= pair[1].1.origin.x + 0.5,
+                        "buttons overlap or out of order: {:?} vs {:?}",
+                        pair[0],
+                        pair[1]
+                    );
+                }
+                buttons
+            };
+
+        let with_lesson = keys_in(Some(ActionKey::WalkFile), false);
+        assert_eq!(
+            with_lesson.first().map(|(k, _)| *k),
+            Some(ActionKey::WalkFile),
+            "WalkFile must be leftmost in the code tray's key row"
+        );
+        assert_eq!(ActionKey::WalkFile.words(), "Walk this file");
+        assert_eq!(ActionKey::WalkFile.label(), "W");
+
+        let without_lesson = keys_in(None, false);
+        assert!(!without_lesson
+            .iter()
+            .any(|(k, _)| *k == ActionKey::WalkFile));
+
+        let foreign = keys_in(Some(ActionKey::WalkFile), true);
+        assert!(!foreign.iter().any(|(k, _)| *k == ActionKey::WalkFile));
+    }
+
+    #[test]
+    fn lesson_walk_frame_has_one_flag_full_strength_code_scroll_cap_and_smaller_long_title() {
+        use crate::canvas::parts::sample;
+        use crate::canvas::parts_follow::{lesson_way, Following};
+        use crate::canvas::parts_frame::{
+            build_frame, ActionKey, FrameInput, PartsMode, FIRST_CAMERA,
+        };
+        use und_core::enrich::{Lesson, Segment};
+
+        let measure = FontMeasure::new(&fonts_folder());
+        let colors = colors();
+        let (root, picture, index) = sample::picture_and_index("lesson-frame", &[sample::FILES]);
+        sample::write(&root);
+        let api_path = "src/api.ts";
+        let mut text = std::fs::read_to_string(root.join(api_path)).unwrap();
+        for i in 1..=25 {
+            text.push_str(&format!("export const extra{i} = {i};\n"));
+        }
+        let total_lines = text.lines().count() as u32;
+        let long_sentence = "This part holds the client endpoints that send scan requests over HTTP, packaging each call's URL path and payload through the shared JSON helper so the rest of the web app can create scans, upload video blobs, inspect individual scans, list past scans, and delete old scans cleanly without duplicating fetch boilerplate.";
+        assert!(long_sentence.chars().count() > 240);
+        let lesson = Lesson {
+            path: api_path.to_string(),
+            parts: vec![
+                Segment {
+                    from: 1,
+                    to: 1,
+                    text: "Imports the JSON fetch helpers from client.".to_string(),
+                },
+                Segment {
+                    from: 3,
+                    to: total_lines,
+                    text: long_sentence.to_string(),
+                },
+                Segment {
+                    from: total_lines,
+                    to: total_lines,
+                    text: "Final exported constant at the bottom of the file.".to_string(),
+                },
+            ],
+            text,
+        };
+        // Fix non-overlapping ranges: 1..=1, 3..=(total_lines - 1), total_lines..=total_lines.
+        let mut lesson = lesson;
+        lesson.parts[1].to = total_lines - 1;
+        let way = lesson_way(&index, &picture.scene, api_path, &lesson);
+
+        let room = (1280.0_f32, 800.0_f32);
+        let build = |stop: usize, scroll: usize| {
+            build_frame(
+                &FrameInput {
+                    scene: &picture.scene,
+                    words: &picture.words,
+                    camera: FIRST_CAMERA,
+                    colors: &colors,
+                    size: room,
+                    t: 30.0,
+                    reduce_motion: true,
+                    pointer: None,
+                    press: None,
+                    follow: [None; 3],
+                    mode: PartsMode {
+                        can_follow: true,
+                        following: Some(Following {
+                            way: &way,
+                            stop,
+                            since: 30.0,
+                            came_from: None,
+                        }),
+                        tray: TrayMode {
+                            since_begin: Some(30.0),
+                            scroll,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                },
+                &measure,
+            )
+        };
+
+        let mut title_sizes = Vec::new();
+        for stop in 0..way.stops.len() {
+            let frame = build(stop, 0);
+            let place = format!("lesson stop {stop}");
+
+            // Only 1 flag drawn, and it is for the current stop.
+            let flags: std::collections::BTreeSet<usize> = frame
+                .ops
+                .iter()
+                .filter_map(|op| match op.what() {
+                    Thing::Flag(n) => Some(n),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                flags,
+                std::collections::BTreeSet::from([stop]),
+                "{place}: only the current part's flag is drawn"
+            );
+
+            // No "part X of Y" counter text anywhere.
+            let all_text: String = frame
+                .ops
+                .iter()
+                .filter_map(|op| match op {
+                    DrawOp::Text { text, .. } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_lowercase();
+            assert!(
+                !all_text.contains(&format!("part {} of", stop + 1))
+                    && !all_text.contains(&format!("of {}", way.stops.len())),
+                "{place}: no counter text: {all_text}"
+            );
+
+            // Back / Next on earlier stops; Back / Done on last stop; never GotIt.
+            let buttons: Vec<(ActionKey, Bounds<f32>)> = frame
+                .ops
+                .iter()
+                .filter_map(|op| match op {
+                    DrawOp::Button {
+                        drawing,
+                        what: Thing::Key(key),
+                    } => Some((*key, drawing.ring.bounds)),
+                    _ => None,
+                })
+                .collect();
+            let expected_keys = if stop + 1 == way.stops.len() {
+                vec![ActionKey::Back, ActionKey::Done]
+            } else {
+                vec![ActionKey::Back, ActionKey::Next]
+            };
+            assert_eq!(
+                buttons.iter().map(|(k, _)| *k).collect::<Vec<_>>(),
+                expected_keys,
+                "{place}"
+            );
+
+            // Tray stays capped, centered, holds buttons, and covers no picture elements.
+            let tray = drawn_box(&frame, |what| what == Thing::Tray, &measure).expect("tray");
+            assert!(
+                tray.size.height <= room.1 / 3.0 + 0.5,
+                "{place}: tray too tall: {tray:?}"
+            );
+            for (key, b) in &buttons {
+                assert!(inside(b, &tray), "{place}: {key:?} out of tray");
+            }
+            for op in &frame.ops {
+                if !matches!(
+                    op.what(),
+                    Thing::Block(_)
+                        | Thing::BlockName(_)
+                        | Thing::FileName(_)
+                        | Thing::GroundName(_)
+                        | Thing::Flag(_)
+                        | Thing::TopLine
+                ) {
+                    continue;
+                }
+                let b = match op {
+                    DrawOp::Polygon { points, .. } => {
+                        let (mut lo, mut hi) = (points[0], points[0]);
+                        for p in points {
+                            lo = point(lo.x.min(p.x), lo.y.min(p.y));
+                            hi = point(hi.x.max(p.x), hi.y.max(p.y));
+                        }
+                        Bounds {
+                            origin: lo,
+                            size: size(hi.x - lo.x, hi.y - lo.y),
+                        }
+                    }
+                    DrawOp::Ellipse { center, rx, ry, .. } => Bounds {
+                        origin: point(center.x - rx, center.y - ry),
+                        size: size(2.0 * rx, 2.0 * ry),
+                    },
+                    _ => match text_box(op, &measure) {
+                        Some(b) => b,
+                        None => continue,
+                    },
+                };
+                assert!(!meet(&tray, &b), "{place}: tray overlaps {:?}", op.what());
+            }
+
+            // Record title font size.
+            let title_size = frame
+                .ops
+                .iter()
+                .find_map(|op| match op {
+                    DrawOp::Text {
+                        size,
+                        what: Thing::TopLine,
+                        ..
+                    } => Some(*size),
+                    _ => None,
+                })
+                .expect("title drawn");
+            title_sizes.push(title_size);
+
+            // Lesson code lines draw at full strength (opacity 1.0, not OTHER_LINES).
+            let code_alphas: Vec<f32> = frame
+                .ops
+                .iter()
+                .filter_map(|op| match op {
+                    DrawOp::Text {
+                        text,
+                        color,
+                        what: Thing::PanelCode,
+                        ..
+                    } if !text.chars().all(|c| c.is_ascii_digit()) => Some(color.a),
+                    _ => None,
+                })
+                .collect();
+            assert!(!code_alphas.is_empty(), "{place}: code lines drawn");
+            assert!(
+                code_alphas.iter().all(|&a| (a - 1.0).abs() < 0.01),
+                "{place}: lesson code lines must be full strength, got {code_alphas:?}"
+            );
+        }
+
+        // Stop 1 (>240 chars) uses a smaller title font size than stop 0 (<=240 chars).
+        assert!(
+            title_sizes[1] < title_sizes[0],
+            "long sentence ({}) must use smaller title size than short sentence ({})",
+            title_sizes[1],
+            title_sizes[0]
+        );
+
+        // Long part (stop 1) scrolls within block_rows(room) without changing tray height.
+        let top_content = stop_content(&way, 1, 0, room, BUTTONS_WIDTH, &colors, &measure);
+        let rows = block_rows(room);
+        assert!(top_content.part);
+        assert_eq!(top_content.lines.len(), rows);
+        assert_eq!(top_content.lines[0].number, 3);
+        let scroll_view = top_content.scroll.expect("long lesson part has ScrollView");
+        assert_eq!(scroll_view.shown, rows);
+        assert_eq!(scroll_view.at, 0);
+
+        let scrolled_content = stop_content(&way, 1, 4, room, BUTTONS_WIDTH, &colors, &measure);
+        assert_eq!(scrolled_content.lines[0].number, 7);
+        assert_eq!(scrolled_content.height, top_content.height);
+
+        let frame_top = build(1, 0);
+        let frame_scrolled = build(1, 4);
+        assert_eq!(
+            drawn_box(&frame_top, |w| w == Thing::Tray, &measure),
+            drawn_box(&frame_scrolled, |w| w == Thing::Tray, &measure),
+            "scrolling keeps tray bounds steady"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

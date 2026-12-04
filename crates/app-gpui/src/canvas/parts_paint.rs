@@ -321,6 +321,7 @@ pub fn render_parts_canvas(props: PartsCanvasProps) -> AnyElement {
                     memo.cannot = frame.cannot;
                     memo.hover_hull = frame.hover_hull;
                     memo.tray = frame.tray;
+                    memo.tray_well = frame.tray_well;
                     memo.pointed = frame.pointed;
                     memo.take(
                         frame.view,

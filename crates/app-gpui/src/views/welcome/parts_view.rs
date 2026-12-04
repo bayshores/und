@@ -106,7 +106,10 @@ impl ShellWindow {
                             .pointer
                             .is_some_and(|at| this.parts.over_tray(at));
                         if over && !zooms && dy.abs() > 0.5 {
-                            if this.parts.scroll_block_code(if dy < 0.0 { 1 } else { -1 }) {
+                            let delta = if dy < 0.0 { 1 } else { -1 };
+                            if this.parts.scroll_block_code(delta)
+                                || this.parts.scroll_follow(delta)
+                            {
                                 cx.notify();
                             }
                             return;
@@ -184,21 +187,48 @@ impl ShellWindow {
 
     /// Shows the code of a block in the tray at the bottom: its own
     /// lines, read from its file. A second click on the same block leaves
-    /// it as it is.
+    /// it as it is. Also looks up any stored file lesson off the UI thread.
     pub(super) fn open_parts_block(&mut self, block: BlockRef, cx: &mut Context<Self>) {
         if self.parts.block_code_at() == Some(block) {
             return;
         }
-        let code = self.project.as_ref().and_then(|proj| {
+        let opened = self.project.as_ref().and_then(|proj| {
             let picture = self.parts.picture(&proj.root)?;
-            self.parts
-                .mode_now()
-                .block_code(&picture, &proj.index, &proj.root, block)
+            let code =
+                self.parts
+                    .mode_now()
+                    .block_code(&picture, &proj.index, &proj.root, block)?;
+            Some((proj.root.clone(), picture.foreign, code))
         });
-        if let Some(code) = code {
-            self.parts.open_block_code(code);
-            cx.notify();
+        let Some((root, foreign, code)) = opened else {
+            return;
+        };
+        let path = code.path.clone();
+        self.parts.open_block_code(code);
+        if !foreign {
+            let lookup = self.parts.begin_file_lesson_lookup(path.clone());
+            let task = cx.background_executor().spawn({
+                let root = root.clone();
+                let path = path.clone();
+                async move {
+                    und_core::store::Store::open(&und_core::store::Store::default_path(&root))
+                        .and_then(|store| und_core::enrich::lesson_of(&store, &root, &path))
+                        .ok()
+                        .flatten()
+                }
+            });
+            cx.spawn(async move |this, cx| {
+                let found = task.await;
+                let _ = this.update(cx, |view, cx| {
+                    let same_project = view.project.as_ref().is_some_and(|proj| proj.root == root);
+                    if same_project && view.parts.finish_file_lesson_lookup(lookup, &path, found) {
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
         }
+        cx.notify();
     }
 
     /// Escape on the picture: out of following, else out of the chosen
@@ -219,6 +249,14 @@ impl ShellWindow {
         // After "Start fresh", Esc keeps the map.
         if self.parts.fresh_asked {
             self.press_action(ActionKey::KeepMap, cx);
+            return true;
+        }
+        if self
+            .parts
+            .end_lesson_walk(!platform::reduce_motion_enabled())
+        {
+            sound::play(Moment::View);
+            cx.notify();
             return true;
         }
         if self.parts.leave(!platform::reduce_motion_enabled()) {
@@ -285,6 +323,12 @@ impl ShellWindow {
         // chosen block stays the one whose code shows. Esc closes the tray
         // and gives the arrow keys back to the picture.
         if self.parts.block_code_at().is_some() {
+            if key == "w" {
+                if let Some(action) = self.parts.file_key() {
+                    self.press_action(action, cx);
+                    return true;
+                }
+            }
             let moved = match key {
                 "down" => Some(self.parts.scroll_block_code(1)),
                 "up" => Some(self.parts.scroll_block_code(-1)),
@@ -422,6 +466,41 @@ impl ShellWindow {
                     self.press_action(ActionKey::Next, cx);
                 }
                 "left" => self.press_action(ActionKey::Back, cx),
+                "down" => {
+                    if self.parts.scroll_follow(1) {
+                        cx.notify();
+                    }
+                }
+                "up" => {
+                    if self.parts.scroll_follow(-1) {
+                        cx.notify();
+                    }
+                }
+                "pagedown" => {
+                    if self.parts.scroll_follow_by_page(true) {
+                        cx.notify();
+                    }
+                }
+                "pageup" => {
+                    if self.parts.scroll_follow_by_page(false) {
+                        cx.notify();
+                    }
+                }
+                "space" => {
+                    if self.parts.scroll_follow_by_page(!back) {
+                        cx.notify();
+                    }
+                }
+                "home" => {
+                    if self.parts.scroll_follow_to_end(false) {
+                        cx.notify();
+                    }
+                }
+                "end" => {
+                    if self.parts.scroll_follow_to_end(true) {
+                        cx.notify();
+                    }
+                }
                 "q" | "b" => {
                     self.parts.leave(false);
                     let action = if key == "q" {
@@ -432,7 +511,7 @@ impl ShellWindow {
                     self.press_action(action, cx);
                 }
                 // Nothing else walks the picture while following.
-                "right" | "up" | "down" | "tab" | "o" | "f" | "p" => {}
+                "right" | "tab" | "o" | "f" | "p" => {}
                 _ => return false,
             }
             return true;
@@ -888,8 +967,20 @@ impl ShellWindow {
                 }
             }
             ActionKey::Done => {
-                self.parts.leave(!platform::reduce_motion_enabled());
+                let glides = !platform::reduce_motion_enabled();
+                if !self.parts.end_lesson_walk(glides) {
+                    self.parts.leave(glides);
+                }
                 cx.notify();
+            }
+            ActionKey::WalkFile => {
+                let started = self
+                    .project
+                    .as_ref()
+                    .is_some_and(|proj| self.parts.start_lesson(&proj.index));
+                if started {
+                    cx.notify();
+                }
             }
             ActionKey::Explain
             | ActionKey::NotNow

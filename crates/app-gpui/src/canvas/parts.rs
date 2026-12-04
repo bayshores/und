@@ -28,7 +28,7 @@ use crate::canvas::parts_commands::{
 use crate::canvas::parts_explain::{Ended, ExplainRun, Polled, RunNow, Step};
 use crate::canvas::parts_features::{ExplainedMode, FeatureWords, Progress};
 use crate::canvas::parts_follow::{
-    command_ways, glide_width, walks_of, ways_of, Following, StopOn, Way, WayStop,
+    command_ways, glide_width, lesson_way, walks_of, ways_of, Following, StopOn, Way, WayStop,
 };
 use crate::canvas::parts_found::{FoundPlace, FoundState};
 use crate::canvas::parts_frame::{
@@ -364,6 +364,7 @@ impl PartsPicture {
         match at {
             WayAt::Request(bridge) => self.ways.get(bridge)?.as_ref(),
             WayAt::Feature(feature) => self.features.as_ref()?.walks.get(feature),
+            WayAt::Lesson => None,
         }
     }
 
@@ -373,12 +374,13 @@ impl PartsPicture {
     }
 }
 
-/// Which way is followed: a request's, by bridge, or a feature's, by its
-/// place in `Explained::features`.
+/// Which way is followed: a request's, by bridge, a feature's, by its
+/// place in `Explained::features`, or a file's stored lesson.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WayAt {
     Request(usize),
     Feature(usize),
+    Lesson,
 }
 
 /// What a key does on the screens of the picture by feature.
@@ -399,6 +401,14 @@ pub struct ModeNow {
     /// The followed way, the stop, seconds since the step, and the stop
     /// before.
     pub follow: Option<(WayAt, usize, f32, Option<usize>)>,
+    /// How far the followed stop's code is scrolled in rows (for long lesson
+    /// parts).
+    pub follow_scroll: usize,
+    /// The file lesson way being walked (`WayAt::Lesson`), when active.
+    pub lesson_way: Option<Rc<Way>>,
+    /// The action for the currently open block's file (such as `WalkFile`),
+    /// placed leftmost in the key row.
+    pub file_key: Option<ActionKey>,
     /// The followed way changed with a saved file: the sentence that says
     /// so.
     pub walk_changed: Option<&'static str>,
@@ -521,9 +531,15 @@ impl ModeNow {
         width: f32,
         reduce_motion: bool,
     ) -> PartsMode<'a> {
+        let way_of = |at: WayAt| -> Option<&'a Way> {
+            match at {
+                WayAt::Lesson => self.lesson_way.as_deref(),
+                _ => picture.way(at),
+            }
+        };
         let following = self.follow.and_then(|(at, stop, since, came_from)| {
             Some(Following {
-                way: picture.way(at)?,
+                way: way_of(at)?,
                 stop,
                 since,
                 came_from,
@@ -596,7 +612,7 @@ impl ModeNow {
                     false => (at, stop, share),
                 })
                 .filter(|(_, _, share)| *share > 0.0)
-                .and_then(|(at, stop, share)| Some((picture.way(at)?, stop, share))),
+                .and_then(|(at, stop, share)| Some((way_of(at)?, stop, share))),
             edit: features
                 .zip(self.edit.as_ref())
                 .and_then(|(features, edit)| {
@@ -651,12 +667,13 @@ impl ModeNow {
             hover_morph: self.hover_morph,
             pointed_inert: self.pointed_inert,
             glass: self.glass,
+            file_key: self.file_key,
             tray: crate::canvas::parts_tray::TrayMode {
                 since_begin: self.tray.0,
                 leaving: self
                     .tray
                     .1
-                    .and_then(|(at, stop, since)| Some((picture.way(at)?, stop, since))),
+                    .and_then(|(at, stop, since)| Some((way_of(at)?, stop, since))),
                 block: self
                     .block_code
                     .as_ref()
@@ -664,6 +681,7 @@ impl ModeNow {
                         (code.as_ref(), *scroll, *since, *closing)
                     }),
                 sequence: if self.in_sequence { &picture.ways } else { &[] },
+                scroll: self.follow_scroll,
             },
         }
     }
@@ -731,11 +749,13 @@ impl ModeNow {
     }
 }
 
-/// A request being followed.
+/// A request, feature, or file lesson being followed.
 #[derive(Debug, Clone, Copy)]
 pub struct FollowState {
     pub way: WayAt,
     pub stop: usize,
+    /// How far the stop's code is scrolled in rows (for long lesson parts).
+    pub scroll: usize,
     /// When the reader came to `stop`.
     pub(crate) step_at: Instant,
     pub(crate) came_from: Option<usize>,
@@ -744,15 +764,41 @@ pub struct FollowState {
     /// When following began.
     pub(crate) began: Instant,
     /// The sentence that says the way changed with a saved file, until
-    /// the next step.
+    /// the next step (or for the rest of a lesson walk).
     pub(crate) changed: Option<&'static str>,
 }
 
-/// What the picture says when a saved file changed the followed request.
+/// A file's lesson being walked (`WayAt::Lesson`), together with the code
+/// tray snapshot to restore on Done or the first Esc.
+#[derive(Debug, Clone)]
+pub struct LessonWalk {
+    pub way: Rc<Way>,
+    pub lesson: und_core::enrich::Lesson,
+    pub return_code: Option<(Rc<crate::canvas::parts_tray::BlockCode>, usize)>,
+    pub return_selected: Option<Target>,
+}
+
+/// Lookup state for a stored lesson on the currently open block's file.
+#[derive(Debug, Clone)]
+pub enum FileLesson {
+    Loading {
+        seq: u64,
+        path: String,
+    },
+    Ready {
+        path: String,
+        lesson: Option<und_core::enrich::Lesson>,
+    },
+}
+
+/// What the picture says when a saved file changed the followed request, or
+/// changed the file of a lesson being walked.
 pub const WALK_CHANGED_FROM_HERE: &str =
     "the code of this request changed, so the walk starts again from this stop.";
 pub const WALK_CHANGED_FROM_START: &str =
     "the code of this request changed, so the walk starts again from the start.";
+pub const LESSON_CHANGED: &str =
+    "this file changed after its walk-through was written, so its lines are shown as they were.";
 
 /// Where a followed request stands on the picture read again: its way,
 /// the stop, and whether its stops changed. Its own stop when they are as
@@ -864,6 +910,75 @@ fn chosen_again(
     }
 }
 
+/// Remaps a lesson walk's stop placements (`StopOn`) from `before` onto
+/// `after` so no `BlockRef` or `SlabRef` goes out of bounds after a rescan.
+fn remap_lesson_way(
+    before: &PartsPicture,
+    after: &PartsPicture,
+    by_feature: bool,
+    way: &Way,
+) -> Way {
+    let (after_scene, after_words) = match after.features.as_ref() {
+        Some(features) if by_feature => (&features.scene, &features.words),
+        _ => (&after.scene, &after.words),
+    };
+    let slab_for_path = |path: &str| -> StopOn {
+        for (g, files) in after_words.file_ids.iter().enumerate() {
+            for (s, id) in files.iter().enumerate() {
+                if id == path {
+                    let slab = &after_scene.grounds[g].slabs[s];
+                    if let Some(b) = slab.blocks.iter().position(|block| block.node == slab.file) {
+                        return StopOn::Block(BlockRef {
+                            ground: g,
+                            slab: s,
+                            block: b,
+                        });
+                    }
+                    return StopOn::Slab(SlabRef { ground: g, slab: s });
+                }
+            }
+        }
+        StopOn::Nowhere
+    };
+    let mut next = way.clone();
+    for stop in &mut next.stops {
+        stop.on = match stop.on {
+            StopOn::Block(at) => match chosen_again(before, after, by_feature, Target::Block(at)) {
+                Some(Target::Block(new_at)) => StopOn::Block(new_at),
+                _ => slab_for_path(&stop.path),
+            },
+            StopOn::Slab(_) => slab_for_path(&stop.path),
+            StopOn::Nowhere => StopOn::Nowhere,
+        };
+    }
+    next
+}
+
+/// True when `code.at` still points to a block of `code.path` in `picture`.
+fn block_still_there(
+    picture: Option<&(PathBuf, Rc<PartsPicture>)>,
+    by_feature: Option<bool>,
+    code: &crate::canvas::parts_tray::BlockCode,
+) -> bool {
+    picture.is_some_and(|(_, picture)| {
+        let (scene, words) = match picture.features.as_ref() {
+            Some(features) if by_feature == Some(true) => (&features.scene, &features.words),
+            _ => (&picture.scene, &picture.words),
+        };
+        words
+            .file_ids
+            .get(code.at.ground)
+            .and_then(|slabs| slabs.get(code.at.slab))
+            .is_some_and(|path| *path == code.path)
+            && scene
+                .grounds
+                .get(code.at.ground)
+                .and_then(|g| g.slabs.get(code.at.slab))
+                .and_then(|s| s.blocks.get(code.at.block))
+                .is_some()
+    })
+}
+
 /// A note's text following its dot.
 #[derive(Clone, Copy, Debug)]
 struct Follow {
@@ -924,6 +1039,8 @@ pub struct PartsMemo {
     pub hover_hull: Option<(usize, Bounds<f32>)>,
     /// The tray of code at rest, as the last frame drew it.
     pub tray: Option<Bounds<f32>>,
+    /// The code well inside the tray at rest, for scrollbar dragging.
+    pub tray_well: Option<Bounds<f32>>,
     /// What the last frame lit as pointed at.
     pub pointed: Option<Target>,
 }
@@ -1052,8 +1169,15 @@ pub struct PartsState {
     pub painted_at: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// Hears when the window becomes active or not, for the idle motion.
     activation: Option<Subscription>,
-    /// The request being followed.
+    /// The request, feature, or file lesson being followed.
     pub follow: Option<FollowState>,
+    /// The file lesson currently being walked (`WayAt::Lesson`), with its
+    /// in-memory text and the block code snapshot to return to.
+    pub lesson: Option<LessonWalk>,
+    /// Lookup state for a stored lesson on the currently open block's file.
+    pub file_lesson: Option<FileLesson>,
+    /// Monotonic token to reject stale background lesson lookups.
+    lesson_lookup_seq: u64,
     /// The feature walk that ended, and when its view began to glide
     /// back to the whole picture.
     walk_left: Option<(WayAt, usize, Instant)>,
@@ -1160,6 +1284,9 @@ impl PartsState {
             painted_at: Rc::new(Cell::new(None)),
             activation: None,
             follow: None,
+            lesson: None,
+            file_lesson: None,
+            lesson_lookup_seq: 0,
             walk_left: None,
             tray_left: None,
             block_code: None,
@@ -1204,6 +1331,9 @@ impl PartsState {
         self.press = None;
         self.buttons = ButtonTracker::new();
         self.follow = None;
+        self.lesson = None;
+        self.file_lesson = None;
+        self.lesson_lookup_seq = self.lesson_lookup_seq.wrapping_add(1);
         self.tour = false;
         self.found = None;
         self.selected = None;
@@ -1254,9 +1384,35 @@ impl PartsState {
             .filter(|(built_for, _)| built_for == root)
             .map(|(_, picture)| picture.clone());
         let after = self.picture.as_ref().map(|(_, picture)| picture.clone());
+        let mut lesson_changed = false;
         let (kept, selected) = match (before, after) {
             (Some(before), Some(after)) => (
                 self.follow.and_then(|follow| {
+                    if follow.way == WayAt::Lesson {
+                        let walk = self.lesson.as_mut()?;
+                        let disk_matches = std::fs::read_to_string(root.join(&walk.lesson.path))
+                            .ok()
+                            .as_deref()
+                            == Some(walk.lesson.text.as_str());
+                        walk.way = Rc::new(remap_lesson_way(
+                            &before,
+                            &after,
+                            self.by_feature == Some(true),
+                            &walk.way,
+                        ));
+                        if !disk_matches {
+                            lesson_changed = true;
+                        }
+                        return Some(FollowState {
+                            came_from: None,
+                            changed: if !disk_matches {
+                                Some(LESSON_CHANGED)
+                            } else {
+                                follow.changed
+                            },
+                            ..follow
+                        });
+                    }
                     let (way, stop, changed) =
                         walk_again(&before, &after, follow.way, follow.stop)?;
                     Some(FollowState {
@@ -1296,6 +1452,13 @@ impl PartsState {
         // A request that is gone ends its walk, and the tour with it.
         self.tour = self.tour && kept.is_some();
         self.follow = kept;
+        if self.follow.is_none_or(|follow| follow.way != WayAt::Lesson) {
+            self.lesson = None;
+        }
+        if lesson_changed {
+            self.file_lesson = None;
+            self.lesson_lookup_seq = self.lesson_lookup_seq.wrapping_add(1);
+        }
         self.found = None;
         self.selected = selected;
         let explained = self
@@ -1308,20 +1471,23 @@ impl PartsState {
         // picture still holds the same file: the file may be gone, or
         // another block may stand there now.
         let same_place = self.block_code.as_ref().is_none_or(|(code, ..)| {
-            self.picture.as_ref().is_some_and(|(_, picture)| {
-                let words = match picture.features.as_ref() {
-                    Some(features) if self.by_feature == Some(true) => &features.words,
-                    _ => &picture.words,
-                };
-                words
-                    .file_ids
-                    .get(code.at.ground)
-                    .and_then(|slabs| slabs.get(code.at.slab))
-                    .is_some_and(|path| *path == code.path)
-            })
+            block_still_there(self.picture.as_ref(), self.by_feature, code)
         });
         if !same_place {
             self.block_code = None;
+            self.file_lesson = None;
+            self.lesson_lookup_seq = self.lesson_lookup_seq.wrapping_add(1);
+        } else if let Some(FileLesson::Ready {
+            path,
+            lesson: Some(lesson),
+        }) = &self.file_lesson
+        {
+            if std::fs::read_to_string(root.join(path)).ok().as_deref()
+                != Some(lesson.text.as_str())
+            {
+                self.file_lesson = None;
+                self.lesson_lookup_seq = self.lesson_lookup_seq.wrapping_add(1);
+            }
         }
         self.keep_edit();
     }
@@ -1590,6 +1756,9 @@ impl PartsState {
         };
         self.picture = Some((root.to_path_buf(), Rc::new(paged)));
         self.follow = None;
+        self.lesson = None;
+        self.file_lesson = None;
+        self.lesson_lookup_seq = self.lesson_lookup_seq.wrapping_add(1);
         self.selected = None;
         self.pointed = None;
         true
@@ -1610,6 +1779,9 @@ impl PartsState {
         self.pointed = None;
         self.press = None;
         self.follow = None;
+        self.lesson = None;
+        self.file_lesson = None;
+        self.lesson_lookup_seq = self.lesson_lookup_seq.wrapping_add(1);
         self.tour = false;
         self.found = None;
         self.selected = None;
@@ -1744,6 +1916,9 @@ impl PartsState {
             .follow
             .map_or_else(|| self.camera_now(), |follow| follow.camera_before);
         let began = self.follow.map_or_else(Instant::now, |follow| follow.began);
+        if at != WayAt::Lesson {
+            self.lesson = None;
+        }
         self.walk_left = None;
         // A block's code makes room for the walk's.
         self.block_code = None;
@@ -1754,6 +1929,7 @@ impl PartsState {
         self.follow = Some(FollowState {
             way: at,
             stop,
+            scroll: 0,
             step_at: crate::clock::now(),
             came_from: None,
             camera_before,
@@ -1782,6 +1958,9 @@ impl PartsState {
             return false;
         }
         self.follow = None;
+        self.lesson = None;
+        self.file_lesson = None;
+        self.lesson_lookup_seq = self.lesson_lookup_seq.wrapping_add(1);
         self.tour = false;
         self.found = None;
         self.selected = None;
@@ -1810,6 +1989,9 @@ impl PartsState {
             return false;
         }
         self.follow = None;
+        self.lesson = None;
+        self.file_lesson = None;
+        self.lesson_lookup_seq = self.lesson_lookup_seq.wrapping_add(1);
         self.selected = None;
         self.pointed = None;
         self.by_feature = Some(!by_feature);
@@ -1965,8 +2147,11 @@ impl PartsState {
         }
         follow.came_from = Some(follow.stop);
         follow.stop = next as usize;
+        follow.scroll = 0;
         follow.step_at = crate::clock::now();
-        follow.changed = None;
+        if follow.way != WayAt::Lesson {
+            follow.changed = None;
+        }
         true
     }
 
@@ -2054,6 +2239,9 @@ impl PartsState {
             self.leave(false);
             self.tray_left = None;
         }
+        self.lesson = None;
+        self.file_lesson = None;
+        self.lesson_lookup_seq = self.lesson_lookup_seq.wrapping_add(1);
         self.block_code = Some((Rc::new(code), 0, crate::clock::now(), false));
     }
 
@@ -2065,6 +2253,172 @@ impl PartsState {
             .map(|(code, _, _, _)| code.at)
     }
 
+    /// The file path of the block whose code is currently open in the tray.
+    pub fn open_block_path(&self) -> Option<&str> {
+        self.block_code
+            .as_ref()
+            .filter(|(_, _, _, closing)| !closing)
+            .map(|(code, _, _, _)| code.path.as_str())
+    }
+
+    /// Marks a background lesson lookup as in flight for `path` and returns
+    /// its token so stale async results can be ignored.
+    pub fn begin_file_lesson_lookup(&mut self, path: String) -> u64 {
+        self.lesson_lookup_seq = self.lesson_lookup_seq.wrapping_add(1);
+        let seq = self.lesson_lookup_seq;
+        self.file_lesson = Some(FileLesson::Loading { seq, path });
+        seq
+    }
+
+    /// Applies a completed background lesson lookup only if its token and
+    /// path still match the currently open block. Returns `true` when state
+    /// changed.
+    pub fn finish_file_lesson_lookup(
+        &mut self,
+        seq: u64,
+        path: &str,
+        lesson: Option<und_core::enrich::Lesson>,
+    ) -> bool {
+        let matches_pending = matches!(
+            &self.file_lesson,
+            Some(FileLesson::Loading {
+                seq: pending_seq,
+                path: pending_path,
+            }) if *pending_seq == seq && pending_path == path
+        );
+        if !matches_pending || self.lesson_lookup_seq != seq || self.open_block_path() != Some(path)
+        {
+            return false;
+        }
+        self.file_lesson = Some(FileLesson::Ready {
+            path: path.to_string(),
+            lesson,
+        });
+        true
+    }
+
+    /// Sets the loaded lesson for `path` when that file's block code tray is
+    /// open (used by tests).
+    #[cfg(test)]
+    pub fn set_file_lesson(&mut self, path: &str, lesson: Option<und_core::enrich::Lesson>) {
+        if self.open_block_path() != Some(path) {
+            return;
+        }
+        self.lesson_lookup_seq = self.lesson_lookup_seq.wrapping_add(1);
+        self.file_lesson = Some(FileLesson::Ready {
+            path: path.to_string(),
+            lesson,
+        });
+    }
+
+    /// The action offered for the currently open block's file: `WalkFile`
+    /// when a valid lesson is ready for it, and never on a foreign map or
+    /// when no lesson exists.
+    pub fn file_key(&self) -> Option<ActionKey> {
+        if self.follow.is_some() || self.found.is_some() || self.explain.is_some() {
+            return None;
+        }
+        let (_, picture) = self.picture.as_ref()?;
+        if picture.foreign {
+            return None;
+        }
+        let open_path = self.open_block_path()?;
+        match &self.file_lesson {
+            Some(FileLesson::Ready {
+                path,
+                lesson: Some(_),
+            }) if path == open_path => Some(ActionKey::WalkFile),
+            _ => None,
+        }
+    }
+
+    /// Starts walking the stored lesson loaded for the currently open block's
+    /// file. Returns `false` when no valid lesson is available or the map is
+    /// foreign.
+    pub fn start_lesson(&mut self, index: &GraphIndex) -> bool {
+        if self.file_key() != Some(ActionKey::WalkFile) {
+            return false;
+        }
+        let Some(FileLesson::Ready {
+            lesson: Some(lesson),
+            ..
+        }) = self.file_lesson.clone()
+        else {
+            return false;
+        };
+        self.start_lesson_with(index, lesson)
+    }
+
+    /// Starts walking `lesson`, saving any open block code tray so Done or
+    /// the first Esc returns to it.
+    pub fn start_lesson_with(
+        &mut self,
+        index: &GraphIndex,
+        lesson: und_core::enrich::Lesson,
+    ) -> bool {
+        let Some((_, picture)) = self.picture.as_ref() else {
+            return false;
+        };
+        if picture.foreign {
+            return false;
+        }
+        let scene = match picture.features.as_ref() {
+            Some(features) if self.by_feature == Some(true) => &features.scene,
+            _ => &picture.scene,
+        };
+        let way = lesson_way(index, scene, &lesson.path, &lesson);
+        if way.stops.is_empty() {
+            return false;
+        }
+        let return_code = self
+            .block_code
+            .as_ref()
+            .filter(|(_, _, _, closing)| !closing)
+            .map(|(code, scroll, _, _)| (code.clone(), *scroll));
+        let return_selected = self.selected;
+        self.tour = false;
+        self.lesson = Some(LessonWalk {
+            way: Rc::new(way),
+            lesson,
+            return_code,
+            return_selected,
+        });
+        self.begin(WayAt::Lesson);
+        true
+    }
+
+    /// Ends an active lesson walk (Done or first Esc) and restores the file's
+    /// code tray that was open before the walk started. Returns `false` when
+    /// not currently walking a lesson.
+    pub fn end_lesson_walk(&mut self, glides: bool) -> bool {
+        if !self
+            .follow
+            .is_some_and(|follow| follow.way == WayAt::Lesson)
+        {
+            return false;
+        }
+        let Some(follow) = self.follow.take() else {
+            return false;
+        };
+        self.tour = false;
+        self.tray_left = None;
+        let walk = self.lesson.take();
+        if let Some(LessonWalk {
+            return_code: Some((code, scroll)),
+            return_selected,
+            ..
+        }) = walk
+        {
+            if block_still_there(self.picture.as_ref(), self.by_feature, &code) {
+                self.block_code = Some((code, scroll, crate::clock::now(), false));
+                self.selected = return_selected;
+            }
+        }
+        self.start_reframe();
+        self.move_camera(follow.camera_before, glides);
+        true
+    }
+
     /// Esc or a click on empty canvas: the block's code flows back into
     /// it. `false` when no code shows.
     pub fn close_block_code(&mut self) -> bool {
@@ -2072,10 +2426,68 @@ impl PartsState {
             Some((_, _, when, closing)) if !*closing => {
                 *closing = true;
                 *when = crate::clock::now();
+                self.file_lesson = None;
+                self.lesson_lookup_seq = self.lesson_lookup_seq.wrapping_add(1);
                 true
             }
             _ => false,
         }
+    }
+
+    /// Scrolls the active walk tray (for long lesson parts) by `rows` rows.
+    /// `false` when nothing moved.
+    pub fn scroll_follow(&mut self, rows: i32) -> bool {
+        let room = self.memo.borrow().room.unwrap_or((1424.0, 838.0));
+        let Some(follow) = self.follow else {
+            return false;
+        };
+        let most = self.way().map_or(0, |way| {
+            crate::canvas::parts_tray::stop_scroll_most(way, follow.stop, room)
+        }) as i32;
+        if most == 0 {
+            return false;
+        }
+        let Some(follow) = self.follow.as_mut() else {
+            return false;
+        };
+        let next = (follow.scroll as i32 + rows).clamp(0, most) as usize;
+        if next == follow.scroll {
+            return false;
+        }
+        follow.scroll = next;
+        true
+    }
+
+    /// Page Down, Page Up, and Space while walking a long lesson part.
+    pub fn scroll_follow_by_page(&mut self, down: bool) -> bool {
+        let room = self.memo.borrow().room.unwrap_or((1424.0, 838.0));
+        let page = crate::canvas::parts_tray::block_rows(room)
+            .saturating_sub(1)
+            .max(1) as i32;
+        self.scroll_follow(if down { page } else { -page })
+    }
+
+    /// Home and End while walking a long lesson part.
+    pub fn scroll_follow_to_end(&mut self, bottom: bool) -> bool {
+        self.scroll_follow(if bottom { i32::MAX / 2 } else { i32::MIN / 2 })
+    }
+
+    /// Scrolls the active walk tray so that its first visible row is `row`.
+    fn set_follow_scroll(&mut self, row: usize) -> bool {
+        let room = self.memo.borrow().room.unwrap_or((1424.0, 838.0));
+        let Some(follow) = self.follow else {
+            return false;
+        };
+        let most = self.way().map_or(0, |way| {
+            crate::canvas::parts_tray::stop_scroll_most(way, follow.stop, room)
+        });
+        let Some(follow) = self.follow.as_mut() else {
+            return false;
+        };
+        let next = row.min(most);
+        let moved = next != follow.scroll;
+        follow.scroll = next;
+        moved
     }
 
     /// The wheel over the tray: the block's code scrolls by `rows`, within
@@ -2166,7 +2578,12 @@ impl PartsState {
         let Some(follow) = self.follow.take() else {
             return false;
         };
-        self.tray_left = Some((follow.way, follow.stop, crate::clock::now()));
+        self.lesson = None;
+        if follow.way == WayAt::Lesson {
+            self.tray_left = None;
+        } else {
+            self.tray_left = Some((follow.way, follow.stop, crate::clock::now()));
+        }
         if matches!(follow.way, WayAt::Feature(_)) {
             // How far the view had come, so that it glides back from there.
             let share = self.walk_share(follow.began);
@@ -2192,6 +2609,9 @@ impl PartsState {
             return false;
         }
         self.follow = None;
+        self.lesson = None;
+        self.file_lesson = None;
+        self.lesson_lookup_seq = self.lesson_lookup_seq.wrapping_add(1);
         self.tour = false;
         self.selected = None;
         self.found = Some(Rc::new(FoundState {
@@ -2239,6 +2659,9 @@ impl PartsState {
     /// The way being followed.
     pub fn way(&self) -> Option<&Way> {
         let follow = self.follow?;
+        if follow.way == WayAt::Lesson {
+            return self.lesson.as_ref().map(|walk| walk.way.as_ref());
+        }
         let (_, picture) = self.picture.as_ref()?;
         picture.way(follow.way)
     }
@@ -2341,6 +2764,9 @@ impl PartsState {
     /// picture.
     pub fn begin_explain(&mut self, run: ExplainRun) {
         self.follow = None;
+        self.lesson = None;
+        self.file_lesson = None;
+        self.lesson_lookup_seq = self.lesson_lookup_seq.wrapping_add(1);
         self.tour = false;
         self.found = None;
         self.selected = None;
@@ -2441,6 +2867,9 @@ impl PartsState {
                     follow.came_from,
                 )
             }),
+            follow_scroll: self.follow.map_or(0, |follow| follow.scroll),
+            lesson_way: self.lesson.as_ref().map(|walk| walk.way.clone()),
+            file_key: self.file_key(),
             walk_changed: self.follow.and_then(|follow| follow.changed),
             reframe: self.reframe_share(),
             next_request: self.next_request().is_some(),
@@ -2845,25 +3274,50 @@ impl PartsState {
         }
     }
 
-    /// The scroll bar of the block's code in the tray, if the code is
-    /// longer than the tray: where the picture starts on the window, the
-    /// bar's track and what the code shows (as the tray draws them).
+    /// The scroll bar of the code in the tray (a block's code or a long
+    /// lesson stop), if the code is longer than the tray: where the picture
+    /// starts on the window, the bar's track and what the code shows.
     fn tray_bar(&self) -> Option<(Pt, Bounds<f32>, crate::canvas::parts_tray::ScrollView)> {
         use crate::canvas::parts_tray as tray;
         let memo = self.memo.borrow();
         let (origin, bounds) = (memo.origin?, memo.tray?);
         let room = memo.room.unwrap_or((1424.0, 838.0));
-        let (code, scroll, _, closing) = self.block_code.as_ref()?;
         let rows = tray::block_rows(room);
-        if *closing || code.code.len() <= rows {
+        if let Some((code, scroll, _, closing)) = self.block_code.as_ref() {
+            if *closing || code.code.len() <= rows {
+                return None;
+            }
+            let well = memo
+                .tray_well
+                .unwrap_or_else(|| tray::places(bounds, tray::NO_BUTTONS).well);
+            let track = tray::bar_track(well, rows.max(tray::LEAST_ROWS));
+            let view = tray::ScrollView {
+                total: code.code.len(),
+                shown: rows,
+                at: (*scroll).min(code.code.len() - rows),
+            };
+            return Some((origin, track, view));
+        }
+        let follow = self.follow?;
+        let way = self.way()?;
+        let stop = way.stops.get(follow.stop)?;
+        if !tray::is_part_stop(way, stop) {
             return None;
         }
-        let well = tray::places(bounds, tray::NO_BUTTONS).well;
+        let total = stop
+            .code
+            .iter()
+            .filter(|(n, _)| *n >= stop.line && *n <= stop.last)
+            .count();
+        if total <= rows {
+            return None;
+        }
+        let well = memo.tray_well?;
         let track = tray::bar_track(well, rows.max(tray::LEAST_ROWS));
         let view = tray::ScrollView {
-            total: code.code.len(),
+            total,
             shown: rows,
-            at: (*scroll).min(code.code.len() - rows),
+            at: follow.scroll.min(total - rows),
         };
         Some((origin, track, view))
     }
@@ -2927,7 +3381,9 @@ impl PartsState {
             self.drag = None;
             self.pressed_on = None;
             let row = crate::canvas::parts_tray::row_at_thumb_top(track, view, y - grab);
-            self.set_block_code_scroll(row);
+            if !self.set_block_code_scroll(row) {
+                self.set_follow_scroll(row);
+            }
             return;
         }
         self.drag = Some((position, position, false));
@@ -2975,7 +3431,7 @@ impl PartsState {
             };
             let y = f32::from(position.y) - origin.y;
             let row = crate::canvas::parts_tray::row_at_thumb_top(track, view, y - grab);
-            return self.set_block_code_scroll(row);
+            return self.set_block_code_scroll(row) || self.set_follow_scroll(row);
         }
         if !pressed {
             self.tray_grab = None;
@@ -4644,6 +5100,187 @@ mod feature_screens {
                 }
             }
         }
+    }
+
+    #[test]
+    fn lesson_walk_state_steps_scrolls_restores_code_tray_and_handles_read_again() {
+        use crate::canvas::parts_tray::BlockCode;
+        use und_core::enrich::{Lesson, Segment};
+
+        let (root, picture, index) = sample::picture_and_index("lesson-state", &[sample::FILES]);
+        sample::write(&root);
+        let api_path = "src/api.ts";
+        let api_text = std::fs::read_to_string(root.join(api_path)).unwrap();
+        let client_path = "src/client.ts";
+        let client_text = std::fs::read_to_string(root.join(client_path)).unwrap();
+
+        let block_for = |path: &str| -> BlockRef {
+            picture
+                .words
+                .file_ids
+                .iter()
+                .enumerate()
+                .find_map(|(g, slabs)| {
+                    slabs.iter().enumerate().find_map(|(s, id)| {
+                        (id == path && !picture.scene.grounds[g].slabs[s].blocks.is_empty())
+                            .then_some(BlockRef {
+                                ground: g,
+                                slab: s,
+                                block: 0,
+                            })
+                    })
+                })
+                .unwrap_or_else(|| panic!("block for {path}"))
+        };
+        let api_block = block_for(api_path);
+        let client_block = block_for(client_path);
+
+        // Long text (25 lines) for testing walk tray scrolling too.
+        let mut long_api_text = api_text.clone();
+        for i in 1..=20 {
+            long_api_text.push_str(&format!("// extra line {i}\n"));
+        }
+        std::fs::write(root.join(api_path), &long_api_text).unwrap();
+        let line_count = long_api_text.lines().count() as u32;
+        let lesson = Lesson {
+            path: api_path.to_string(),
+            parts: vec![
+                Segment {
+                    from: 1,
+                    to: 1,
+                    text: "Pulls in the JSON helpers used by every API call.".to_string(),
+                },
+                Segment {
+                    from: 3,
+                    to: line_count,
+                    text: "Defines the API functions that send scan requests to the server."
+                        .to_string(),
+                },
+            ],
+            text: long_api_text.clone(),
+        };
+
+        // Verify lesson_way maps top-level imports to the file/slab and
+        // function lines to the innermost function node.
+        let way = lesson_way(&index, &picture.scene, api_path, &lesson);
+        assert_eq!(way.source, WaySource::Lesson(api_path.to_string()));
+        assert_eq!(way.stops.len(), 2);
+        assert_eq!((way.stops[0].line, way.stops[0].last), (1, 1));
+        assert_eq!((way.stops[1].line, way.stops[1].last), (3, line_count));
+        assert_eq!(way.stops[1].name, "createScan");
+        assert!(matches!(way.stops[1].on, StopOn::Block(_)));
+
+        let mut state = PartsState::new();
+        state.open(&root, Some(picture.clone()));
+        state.memo.borrow_mut().room = Some((1280.0, 800.0));
+
+        // Opening a block starts with no file_key until the lookup finishes.
+        state.open_block_code(BlockCode::of(
+            api_block,
+            api_path,
+            &long_api_text,
+            None,
+            None,
+        ));
+        assert_eq!(state.file_key(), None);
+
+        // Stale async lookup after switching blocks is ignored.
+        let stale_seq = state.begin_file_lesson_lookup(api_path.to_string());
+        state.open_block_code(BlockCode::of(
+            client_block,
+            client_path,
+            &client_text,
+            None,
+            None,
+        ));
+        assert!(!state.finish_file_lesson_lookup(stale_seq, api_path, Some(lesson.clone())));
+        assert_eq!(state.file_key(), None);
+
+        // Valid lookup for the currently open block surfaces WalkFile.
+        state.open_block_code(BlockCode::of(
+            api_block,
+            api_path,
+            &long_api_text,
+            None,
+            None,
+        ));
+        let seq = state.begin_file_lesson_lookup(api_path.to_string());
+        assert!(state.finish_file_lesson_lookup(seq, api_path, Some(lesson.clone())));
+        assert_eq!(state.file_key(), Some(ActionKey::WalkFile));
+
+        // Foreign map never offers WalkFile or starts a lesson walk.
+        let mut foreign_pic = picture.clone();
+        foreign_pic.foreign = true;
+        let mut foreign_state = PartsState::new();
+        foreign_state.open(&root, Some(foreign_pic));
+        foreign_state.open_block_code(BlockCode::of(
+            api_block,
+            api_path,
+            &long_api_text,
+            None,
+            None,
+        ));
+        foreign_state.set_file_lesson(api_path, Some(lesson.clone()));
+        assert_eq!(foreign_state.file_key(), None);
+        assert!(!foreign_state.start_lesson(&index));
+
+        // Start lesson walk, step Next/Back, scroll long part, reset scroll on step.
+        assert!(state.start_lesson(&index));
+        assert_eq!(state.follow.unwrap().way, WayAt::Lesson);
+        assert_eq!(state.follow.unwrap().stop, 0);
+        assert!(state.block_code_at().is_none());
+        assert_eq!(state.mode_now().walk_changed, None);
+
+        assert!(state.step(1));
+        assert_eq!(state.follow.unwrap().stop, 1);
+        assert!(state.scroll_follow(2), "long part scrolls in walk tray");
+        assert_eq!(state.follow.unwrap().scroll, 2);
+        assert!(state.step(-1));
+        assert_eq!(state.follow.unwrap().stop, 0);
+        assert_eq!(state.follow.unwrap().scroll, 0, "stepping resets scroll");
+
+        // Done (end_lesson_walk) restores the file's code tray.
+        assert!(state.end_lesson_walk(false));
+        assert!(state.follow.is_none());
+        assert!(state.lesson.is_none());
+        assert_eq!(state.block_code_at(), Some(api_block));
+        assert_eq!(state.file_key(), Some(ActionKey::WalkFile));
+
+        // First Esc returns to the file's code tray; second Esc closes it.
+        assert!(state.start_lesson(&index));
+        assert!(state.end_lesson_walk(false));
+        assert_eq!(state.block_code_at(), Some(api_block));
+        assert!(state.close_block_code());
+        assert!(state.block_code_at().is_none());
+
+        // Mid-walk read_again after the file changes on disk keeps the walk
+        // open on in-memory lesson.text with LESSON_CHANGED note.
+        state.open_block_code(BlockCode::of(
+            api_block,
+            api_path,
+            &long_api_text,
+            None,
+            None,
+        ));
+        state.set_file_lesson(api_path, Some(lesson.clone()));
+        assert!(state.start_lesson(&index));
+        std::fs::write(root.join(api_path), "// modified file\n").unwrap();
+        state.read_again(&root, Some(picture.clone()));
+        assert_eq!(state.follow.unwrap().way, WayAt::Lesson);
+        assert_eq!(state.mode_now().walk_changed, Some(LESSON_CHANGED));
+        assert_eq!(
+            state.way().unwrap().stops[0].code[0].1,
+            "import { getJson, postJson } from './client';"
+        );
+        // Stepping keeps the changed-file note on the lesson walk.
+        assert!(state.step(1));
+        assert_eq!(state.mode_now().walk_changed, Some(LESSON_CHANGED));
+        // Ending the walk does not re-offer the now-stale lesson.
+        assert!(state.end_lesson_walk(false));
+        assert_eq!(state.block_code_at(), Some(api_block));
+        assert_eq!(state.file_key(), None);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 

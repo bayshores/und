@@ -728,6 +728,7 @@ mod tests {
                 hover_morph: None,
                 pointed_inert: false,
                 glass: Glass::default(),
+                file_key: None,
                 tray: Default::default(),
             },
         };
@@ -1267,6 +1268,9 @@ mod tests {
                 follow: state.follow.zip(step).map(|(follow, (since, came_from))| {
                     (follow.way, follow.stop, t - since, came_from)
                 }),
+                follow_scroll: 0,
+                lesson_way: None,
+                file_key: None,
                 walk_changed: None,
                 reframe: reframe
                     .map(|(from, since)| (from, (t - since) / glide))
@@ -1434,6 +1438,9 @@ mod tests {
                 follow: state.follow.zip(step).map(|(follow, (since, came_from))| {
                     (follow.way, follow.stop, t - since, came_from)
                 }),
+                follow_scroll: 0,
+                lesson_way: None,
+                file_key: None,
                 walk_changed: None,
                 reframe: reframe
                     .map(|(from, since)| (from, (t - since) / glide))
@@ -1691,6 +1698,9 @@ mod tests {
                 follow: state.follow.zip(step).map(|(follow, (since, came_from))| {
                     (follow.way, follow.stop, t - since, came_from)
                 }),
+                follow_scroll: 0,
+                lesson_way: None,
+                file_key: None,
                 walk_changed: None,
                 reframe: reframe
                     .map(|(from, since)| (from, (t - since) / glide))

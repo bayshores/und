@@ -52,8 +52,12 @@ pub struct WayStop {
     pub name: String,
     /// The file's path in the project.
     pub path: String,
-    /// The line where the next thing happens, counted from 1.
+    /// The line where the next thing happens (or the first line of a lesson
+    /// part), counted from 1.
     pub line: u32,
+    /// The last line of the stop's range, counted from 1 (`line` for a
+    /// single-line stop).
+    pub last: u32,
     pub leads: Leads,
     /// The side of the ground it stands on, when it stands on one: its
     /// name takes the part's color.
@@ -78,6 +82,8 @@ pub enum WaySource {
     /// One command of a command-line tool, by the bridge from its block
     /// into the library.
     Command(usize),
+    /// A file's stored lesson, by file path.
+    Lesson(String),
 }
 
 /// The way of the request of one bridge, or through one feature.
@@ -99,7 +105,7 @@ impl Way {
     pub fn bridge(&self) -> Option<usize> {
         match self.source {
             WaySource::Request(bridge) | WaySource::Command(bridge) => Some(bridge),
-            WaySource::Feature(_) => None,
+            WaySource::Feature(_) | WaySource::Lesson(_) => None,
         }
     }
 
@@ -258,6 +264,7 @@ pub fn ways_of(
                         name: node.name.clone(),
                         path,
                         line: stop.line,
+                        last: stop.line,
                         leads: stop.leads,
                         side,
                         on,
@@ -340,6 +347,7 @@ pub fn command_ways(
                         name: nodes[node].name.clone(),
                         path,
                         line: place.line,
+                        last: place.line,
                         leads,
                         side,
                         on,
@@ -400,6 +408,7 @@ pub fn walks_of(
             name: nodes[node].name.clone(),
             path,
             line,
+            last: line,
             leads: if side == Some(GroundSide::Answers) {
                 Leads::Answers
             } else {
@@ -468,6 +477,108 @@ pub fn walks_of(
             }
         })
         .collect()
+}
+
+/// The lines `from..=to` of `text`, counted from 1.
+fn code_range(text: &str, from: u32, to: u32) -> Vec<(u32, String)> {
+    let lines: Vec<&str> = text.lines().collect();
+    let count = lines.len() as u32;
+    if count == 0 || from > count {
+        return Vec::new();
+    }
+    let first = from.max(1);
+    let last = to.max(first).min(count);
+    (first..=last)
+        .map(|number| {
+            let text = lines[number as usize - 1].replace('\t', "    ");
+            (number, text.trim_end().to_string())
+        })
+        .collect()
+}
+
+/// The innermost function of `file` containing `line` (counted from 1).
+fn function_at_line(index: &GraphIndex, file: usize, line: u32) -> Option<usize> {
+    let nodes = index.nodes();
+    index
+        .symbols_of_file(file)
+        .into_iter()
+        .enumerate()
+        .filter(|&(_, node)| nodes[node].kind == und_core::model::NodeKind::Function)
+        .filter_map(|(order, node)| {
+            let start = nodes[node].start_line?;
+            let end = nodes[node].end_line.unwrap_or(start);
+            (start <= line && line <= end).then_some((end - start, std::cmp::Reverse(order), node))
+        })
+        .min_by_key(|&(span, order, _)| (span, order))
+        .map(|(_, _, node)| node)
+}
+
+/// The way through one file's stored lesson on `scene`: one stop per part
+/// of `lesson`, its node the innermost function containing the part's first
+/// line, and its code the part's line range from `lesson.text`.
+pub fn lesson_way(
+    index: &GraphIndex,
+    scene: &PartsScene,
+    path: &str,
+    lesson: &und_core::enrich::Lesson,
+) -> Way {
+    let nodes = index.nodes();
+    let file = index.node_index(path).or_else(|| {
+        nodes
+            .iter()
+            .enumerate()
+            .find(|(idx, node)| {
+                index.file_of(*idx) == Some(*idx) && node.path.as_deref() == Some(path)
+            })
+            .map(|(idx, _)| idx)
+    });
+    let stops = lesson
+        .parts
+        .iter()
+        .map(|part| {
+            let (node, name, on, side) = match file {
+                Some(file) => {
+                    let node = function_at_line(index, file, part.from).unwrap_or(file);
+                    let (on, side) = stop_on(scene, node, file);
+                    (node, nodes[node].name.clone(), on, side)
+                }
+                None => (
+                    0,
+                    Path::new(path)
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or(path)
+                        .to_string(),
+                    StopOn::Nowhere,
+                    None,
+                ),
+            };
+            WayStop {
+                node,
+                name,
+                path: path.to_string(),
+                line: part.from,
+                last: part.to,
+                leads: if side == Some(GroundSide::Answers) {
+                    Leads::Answers
+                } else {
+                    Leads::Calls
+                },
+                side,
+                on,
+                code: code_range(&lesson.text, part.from, part.to),
+                said: Some(part.text.clone()),
+                notes: Vec::new(),
+            }
+        })
+        .collect();
+    Way {
+        source: WaySource::Lesson(path.to_string()),
+        title: path.to_string(),
+        from_start: true,
+        stops,
+        agent: None,
+    }
 }
 
 /// The request being followed, at one moment.

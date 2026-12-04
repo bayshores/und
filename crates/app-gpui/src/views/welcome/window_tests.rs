@@ -4771,3 +4771,179 @@ fn story_back_button_stays_left_of_next_and_steady_across_all_stops(cx: &mut Tes
     assert_eq!(step_after_back, total_steps - 2);
     drop(window);
 }
+
+#[gpui::test]
+fn walking_a_file_lesson_from_its_code_tray_with_keys_and_esc(cx: &mut TestAppContext) {
+    use crate::canvas::parts::{FileLesson, WayAt};
+    use crate::canvas::parts_frame::{ActionKey, Target};
+    use und_core::layout_parts::BlockRef;
+
+    let _config = TestConfigFolder::new();
+    let project = SampleProject::web_app_and_server("walk-file-lesson");
+    let (window, cx) = open_window(&project, true, cx);
+    step(cx);
+    cx.simulate_keystrokes("escape");
+    wait_for(&window, cx, "the picture shows", |window| {
+        window.shows_parts() && window.parts.has_begun()
+    });
+
+    // Store a valid 3-part lesson for src/api.ts in the project's SQLite map.
+    let db = und_core::store::Store::default_path(project.path());
+    let mut store = und_core::store::Store::open(&db).expect("open store");
+    let answer = r#"{"lessons":[{"path":"src/api.ts","segments":[
+        {"from":1,"to":1,"text":"Imports getJson and postJson from the shared client."},
+        {"from":3,"to":8,"text":"createScan and uploadVideo post new scans and video files."},
+        {"from":10,"to":17,"text":"getScan, listScans, and deleteScan read or remove scans."}
+    ]}]}"#;
+    und_core::enrich::apply_lesson(&mut store, project.path(), "src/api.ts", answer)
+        .expect("store lesson");
+    drop(store);
+
+    let block_for = |cx: &mut VisualTestContext, path: &str| -> BlockRef {
+        window.read_with(cx, |window, _| {
+            let root = &window.project.as_ref().expect("project").root;
+            let picture = window.parts.picture(root).expect("picture");
+            picture
+                .words
+                .file_ids
+                .iter()
+                .enumerate()
+                .find_map(|(g, slabs)| {
+                    slabs.iter().enumerate().find_map(|(s, id)| {
+                        (id == path && !picture.scene.grounds[g].slabs[s].blocks.is_empty())
+                            .then_some(BlockRef {
+                                ground: g,
+                                slab: s,
+                                block: 0,
+                            })
+                    })
+                })
+                .unwrap_or_else(|| panic!("block for {path}"))
+        })
+    };
+    let has_button = |window: &ShellWindow, key: ActionKey| {
+        window
+            .parts
+            .memo
+            .borrow()
+            .hits
+            .iter()
+            .any(|hit| hit.target == Target::Key(key))
+    };
+
+    let api_block = block_for(cx, "src/api.ts");
+    let client_block = block_for(cx, "src/client.ts");
+    window.update(cx, |window, cx| window.open_parts_block(api_block, cx));
+    wait_for(&window, cx, "Walk this file button appears", |window| {
+        window.parts.block_code_at() == Some(api_block)
+            && window.parts.file_key() == Some(ActionKey::WalkFile)
+            && has_button(window, ActionKey::WalkFile)
+    });
+
+    // WalkFile is the leftmost button in the key row.
+    let leftmost_key = window.read_with(cx, |window, _| {
+        window
+            .parts
+            .memo
+            .borrow()
+            .hits
+            .iter()
+            .filter_map(|hit| match hit.target {
+                Target::Key(key) => Some((key, hit.area.origin.x)),
+                _ => None,
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(key, _)| key)
+    });
+    assert_eq!(leftmost_key, Some(ActionKey::WalkFile));
+
+    // Press W to start walking the file's lesson.
+    cx.simulate_keystrokes("w");
+    wait_for(&window, cx, "lesson walk starts at stop 0", |window| {
+        window
+            .parts
+            .follow
+            .is_some_and(|f| f.way == WayAt::Lesson && f.stop == 0)
+    });
+
+    // Right moves to stop 1, Left goes back to stop 0.
+    cx.simulate_keystrokes("right");
+    wait_for(&window, cx, "lesson walk moves to stop 1", |window| {
+        window
+            .parts
+            .follow
+            .is_some_and(|f| f.way == WayAt::Lesson && f.stop == 1)
+    });
+    cx.simulate_keystrokes("left");
+    wait_for(&window, cx, "lesson walk moves back to stop 0", |window| {
+        window
+            .parts
+            .follow
+            .is_some_and(|f| f.way == WayAt::Lesson && f.stop == 0)
+    });
+
+    // Step to the last stop (stop 2): Done is offered, never GotIt.
+    cx.simulate_keystrokes("right");
+    step(cx);
+    cx.simulate_keystrokes("right");
+    wait_for(
+        &window,
+        cx,
+        "lesson walk reaches last stop with Done",
+        |window| {
+            window
+                .parts
+                .follow
+                .is_some_and(|f| f.way == WayAt::Lesson && f.stop == 2)
+                && has_button(window, ActionKey::Done)
+                && !has_button(window, ActionKey::GotIt)
+        },
+    );
+
+    // Enter (Done) returns to the file's code tray.
+    cx.simulate_keystrokes("enter");
+    wait_for(&window, cx, "Done returns to code tray", |window| {
+        window.parts.follow.is_none() && window.parts.block_code_at() == Some(api_block)
+    });
+
+    // Re-enter by clicking the "Walk this file" button directly, first Esc
+    // returns to code tray, second Esc closes it.
+    wait_for(&window, cx, "Walk this file button is back", |window| {
+        has_button(window, ActionKey::WalkFile)
+    });
+    let walk_file_btn = button_place(&window, cx, ActionKey::WalkFile);
+    cx.simulate_click(walk_file_btn, Modifiers::none());
+    wait_for(&window, cx, "lesson walk restarts on click", |window| {
+        window
+            .parts
+            .follow
+            .is_some_and(|f| f.way == WayAt::Lesson && f.stop == 0)
+    });
+    cx.simulate_keystrokes("escape");
+    wait_for(&window, cx, "first Esc returns to code tray", |window| {
+        window.parts.follow.is_none() && window.parts.block_code_at() == Some(api_block)
+    });
+    cx.simulate_keystrokes("escape");
+    wait_for(&window, cx, "second Esc closes code tray", |window| {
+        window.parts.block_code_at().is_none()
+    });
+
+    // Opening a file without a stored lesson omits WalkFile and ignores W.
+    window.update(cx, |window, cx| window.open_parts_block(client_block, cx));
+    wait_for(&window, cx, "lookup finishes with no lesson", |window| {
+        window.parts.block_code_at() == Some(client_block)
+            && matches!(
+                &window.parts.file_lesson,
+                Some(FileLesson::Ready {
+                    path,
+                    lesson: None,
+                }) if path == "src/client.ts"
+            )
+    });
+    step(cx);
+    assert!(window.read_with(cx, |window, _| !has_button(window, ActionKey::WalkFile)));
+    cx.simulate_keystrokes("w");
+    step(cx);
+    assert!(window.read_with(cx, |window, _| window.parts.follow.is_none()));
+    drop(window);
+}
