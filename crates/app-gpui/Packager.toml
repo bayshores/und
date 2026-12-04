@@ -35,6 +35,10 @@ icons = [
 path = "und-gpui"
 main = true
 
+[[binaries]]
+path = "und"
+main = false
+
 [macos]
 minimum-system-version = "13.0"
 

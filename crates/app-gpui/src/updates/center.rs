@@ -150,7 +150,11 @@ fn own_target(cx: &App) -> Option<std::path::PathBuf> {
 /// before this one has had a whole run to show it works.
 pub fn window_drawn(cx: &mut App) {
     static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if DONE.swap(true, std::sync::atomic::Ordering::SeqCst) || !cx.has_global::<UpdateCenter>() {
+    if DONE.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    crate::cli_tool::auto_sync_if_needed(cx);
+    if !cx.has_global::<UpdateCenter>() {
         return;
     }
     let Some(target) = own_target(cx) else {

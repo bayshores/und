@@ -4,12 +4,13 @@
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    div, hsla, point, px, rgb, rgba, AnyElement, BorrowAppContext, BoxShadow, ClickEvent, Context,
-    FontWeight, InteractiveElement, IntoElement, ParentElement, PathPromptOptions, Render,
-    SharedString, StatefulInteractiveElement, Styled, Window,
+    div, hsla, point, px, rgb, rgba, AnyElement, BorrowAppContext, BoxShadow, ClickEvent,
+    ClipboardItem, Context, FontWeight, InteractiveElement, IntoElement, ParentElement,
+    PathPromptOptions, Render, SharedString, StatefulInteractiveElement, Styled, Window,
 };
 
 use crate::assets::{FONT_MONO_FAMILY, FONT_UI_FAMILY};
+use crate::cli_tool::{self, CliAction, CliToolCenter};
 use crate::sound::{self, Loudness, Moment};
 use crate::theme::{EditorPreference, ThemeId, ThemeMode, ThemeStore, ThemeTokens};
 use crate::theme_import;
@@ -25,6 +26,8 @@ pub struct ThemesPopover {
     cursor: Option<Pick>,
     /// Where the mouse was last seen over the panel.
     mouse_at: Option<gpui::Point<gpui::Pixels>>,
+    /// Brief "Copied" confirmation on the command line tool's Copy button.
+    cli_copied: bool,
 }
 
 /// One choice of the panel. A click and a key do the same thing for it
@@ -47,6 +50,14 @@ pub enum Pick {
     Auto(u8),
     /// Pre-releases are offered (`true`) or skipped.
     Prereleases(bool),
+    /// Install the bundled `und` command line tool.
+    CliInstall,
+    /// Update the `und` command line tool from the bundled copy.
+    CliUpdate,
+    /// Remove the app-managed `und` command line tool.
+    CliRemove,
+    /// Copy the terminal command shown in the command line tool section.
+    CliCopy,
     /// The row that opens the screen of the agent.
     Agent,
 }
@@ -84,6 +95,7 @@ impl ThemesPopover {
             status_message: None,
             cursor: None,
             mouse_at: None,
+            cli_copied: false,
         }
     }
 
@@ -127,6 +139,14 @@ impl ThemesPopover {
             let modes = if center.installs_by_itself() { 3 } else { 2 };
             rows.push((0..modes).map(Pick::Auto).collect());
             rows.push(vec![Pick::Prereleases(false), Pick::Prereleases(true)]);
+        }
+        if let Some(cli) = cx.try_global::<CliToolCenter>() {
+            if let Some((_, _, action)) = cli.primary_action() {
+                rows.push(vec![Self::cli_pick(action)]);
+            }
+            if cli.command_hint().is_some() {
+                rows.push(vec![Pick::CliCopy]);
+            }
         }
         rows.push(vec![Pick::Agent]);
         rows
@@ -251,7 +271,42 @@ impl ThemesPopover {
                 center::choose(cx, Choice::Prereleases(on));
                 cx.notify();
             }
+            Pick::CliInstall => self.trigger_cli_action(CliAction::Install, cx),
+            Pick::CliUpdate => self.trigger_cli_action(CliAction::Update, cx),
+            Pick::CliRemove => self.trigger_cli_action(CliAction::Remove, cx),
+            Pick::CliCopy => {
+                let command = cx
+                    .try_global::<CliToolCenter>()
+                    .and_then(CliToolCenter::command_hint)
+                    .map(|(_, cmd)| cmd.to_string());
+                if let Some(cmd) = command {
+                    sound::play(Moment::Select);
+                    cx.write_to_clipboard(ClipboardItem::new_string(cmd));
+                    self.cli_copied = true;
+                    cx.notify();
+                }
+            }
             Pick::Agent => window.dispatch_action(Box::new(crate::ChooseAgent), cx),
+        }
+    }
+
+    fn cli_pick(action: CliAction) -> Pick {
+        match action {
+            CliAction::Install => Pick::CliInstall,
+            CliAction::Update => Pick::CliUpdate,
+            CliAction::Remove => Pick::CliRemove,
+        }
+    }
+
+    fn trigger_cli_action(&mut self, action: CliAction, cx: &mut Context<Self>) {
+        if !cx
+            .try_global::<CliToolCenter>()
+            .is_some_and(CliToolCenter::working)
+        {
+            sound::play(Moment::Select);
+            self.cli_copied = false;
+            cli_tool::run_action(cx, action);
+            cx.notify();
         }
     }
 
@@ -264,6 +319,7 @@ impl ThemesPopover {
     /// The keyboard leaves the panel when it closes.
     pub fn forget_cursor(&mut self) {
         self.cursor = None;
+        self.cli_copied = false;
     }
 
     /// The ring around the choice the keyboard stands on.
@@ -824,6 +880,178 @@ impl ThemesPopover {
             .into_any_element()
     }
 
+    /// "command line tool": whether `und` is installed, up to date, or needs a
+    /// click or terminal command, right under `updates`.
+    fn render_cli_tool(&self, theme: &ThemeTokens, cx: &mut Context<Self>) -> AnyElement {
+        let Some(cli) = cx.try_global::<CliToolCenter>() else {
+            return div().into_any_element();
+        };
+        let label = cli.status_line();
+        let working = cli.working();
+        let action = cli.primary_action();
+        let hint = cli.command_hint();
+        let note = cli.note();
+        let error = cli.error.clone();
+
+        let header = if let Some((id, button_label, cli_action)) = action {
+            let pick = Self::cli_pick(cli_action);
+            let pill = Self::pill(id, button_label, false, theme)
+                .debug_selector(move || id.to_string())
+                .shadow(self.ring(&pick, theme))
+                .when(working, |el| el.opacity(0.5).cursor_default())
+                .when(!working, |el| {
+                    el.text_color(rgb(theme.text_primary))
+                        .bg(rgba(theme.control_active_bg))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            this.pick(pick.clone(), window, cx);
+                        }))
+                });
+            div()
+                .px(px(18.0))
+                .min_h(px(48.0))
+                .py(px(8.0))
+                .border_t_1()
+                .border_color(rgba(theme.border_subtle))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .id("cli-tool-status")
+                        .debug_selector(|| "cli-tool-status".to_string())
+                        .min_w_0()
+                        .flex_1()
+                        .font_family(FONT_UI_FAMILY)
+                        .text_size(px(13.0))
+                        .text_color(rgb(theme.text_secondary))
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .p(px(3.0))
+                        .rounded_full()
+                        .bg(rgba(theme.control_bg))
+                        .border_1()
+                        .border_color(rgba(theme.border_subtle))
+                        .flex()
+                        .items_center()
+                        .gap(px(2.0))
+                        .child(pill),
+                )
+        } else {
+            div()
+                .px(px(18.0))
+                .min_h(px(48.0))
+                .py(px(8.0))
+                .border_t_1()
+                .border_color(rgba(theme.border_subtle))
+                .flex()
+                .items_center()
+                .child(
+                    div()
+                        .id("cli-tool-status")
+                        .debug_selector(|| "cli-tool-status".to_string())
+                        .min_w_0()
+                        .flex_1()
+                        .font_family(FONT_UI_FAMILY)
+                        .text_size(px(13.0))
+                        .text_color(rgb(theme.text_secondary))
+                        .child(label),
+                )
+        };
+
+        let copy_label = if self.cli_copied { "Copied" } else { "Copy" };
+
+        div()
+            .id("cli-tool-row")
+            .debug_selector(|| "cli-tool-row".to_string())
+            .flex()
+            .flex_col()
+            .child(header)
+            .when_some(error, |el, err| {
+                el.child(
+                    div()
+                        .id("cli-tool-error")
+                        .debug_selector(|| "cli-tool-error".to_string())
+                        .px(px(18.0))
+                        .pb(px(12.0))
+                        .font_family(FONT_UI_FAMILY)
+                        .text_size(px(13.0))
+                        .text_color(rgb(theme.accent_danger))
+                        .child(err),
+                )
+            })
+            .when_some(hint, |el, (instruction, command)| {
+                let copy_pill = Self::pill("cli-tool-copy", copy_label, false, theme)
+                    .debug_selector(|| "cli-tool-copy".to_string())
+                    .shadow(self.ring(&Pick::CliCopy, theme))
+                    .text_color(rgb(theme.text_primary))
+                    .bg(rgba(theme.control_active_bg))
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.pick(Pick::CliCopy, window, cx);
+                    }));
+                el.child(
+                    div()
+                        .px(px(18.0))
+                        .pb(px(12.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .font_family(FONT_UI_FAMILY)
+                                .text_size(px(13.0))
+                                .text_color(rgb(theme.text_secondary))
+                                .child(instruction),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .id("cli-tool-command")
+                                        .debug_selector(|| "cli-tool-command".to_string())
+                                        .min_w_0()
+                                        .flex_1()
+                                        .font_family(FONT_MONO_FAMILY)
+                                        .text_size(px(12.0))
+                                        .text_color(rgb(theme.text_primary))
+                                        .child(command),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .p(px(3.0))
+                                        .rounded_full()
+                                        .bg(rgba(theme.control_bg))
+                                        .border_1()
+                                        .border_color(rgba(theme.border_subtle))
+                                        .flex()
+                                        .items_center()
+                                        .child(copy_pill),
+                                ),
+                        ),
+                )
+            })
+            .when_some(note, |el, text| {
+                el.child(
+                    div()
+                        .px(px(18.0))
+                        .pb(px(12.0))
+                        .font_family(FONT_UI_FAMILY)
+                        .text_size(px(13.0))
+                        .text_color(rgb(theme.text_secondary))
+                        .child(text),
+                )
+            })
+            .into_any_element()
+    }
+
     /// "agent" and the current choice. A click opens the screen that
     /// chooses it (`ChooseAgent`, handled by the window).
     fn render_agent_row(&self, theme: &ThemeTokens, cx: &mut Context<Self>) -> AnyElement {
@@ -1181,6 +1409,7 @@ impl Render for ThemesPopover {
                     ),
             )
             .child(self.render_updates(&theme, cx))
+            .child(self.render_cli_tool(&theme, cx))
             .child(self.render_agent_row(&theme, cx))
     }
 }

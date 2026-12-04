@@ -9795,3 +9795,394 @@ fn changes_commit_picker_esc_and_sentence_case_labels(cx: &mut TestAppContext) {
     assert_eq!(crate::sound::Loudness::Medium.word(), "Medium");
     assert_eq!(crate::sound::Loudness::Loud.word(), "Loud");
 }
+
+/// Renders every CLI manager state inside `ThemesPopover` and verifies real
+/// mouse clicks on Install, Copy, Remove, Update, Homebrew/Cargo hints,
+/// foreign binary protection, and disk-image refusal in isolated temp folders.
+#[cfg(unix)]
+#[gpui::test]
+fn themes_popover_cli_tool_states_and_clicks(cx: &mut TestAppContext) {
+    use crate::cli_tool::{
+        self, test_support::FakeCliEnv, AppInstall, CliState, CliToolCenter, LOCAL_BIN_PATH_COMMAND,
+    };
+    use crate::views::themes_popover::ThemesPopover;
+    use semver::Version;
+    use std::sync::Arc;
+
+    let _lock = crate::platform::motion_switch_lock();
+    let _config = TestConfigFolder::new();
+
+    let root = std::env::temp_dir().join(format!("und-popover-cli-ui-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let bundle = root.join("Applications/und.app");
+    let bundled_cli = bundle.join("Contents/MacOS/und");
+    std::fs::create_dir_all(bundled_cli.parent().unwrap()).unwrap();
+    std::fs::write(&bundled_cli, "und 0.2.2\n").unwrap();
+
+    let install = AppInstall::MacApp {
+        bundle,
+        bundled_cli: bundled_cli.clone(),
+    };
+    let current = Version::new(0, 2, 2);
+
+    let env = Arc::new(FakeCliEnv::new("macos", &root));
+    cx.update(|cx| {
+        let _ = crate::assets::load_bundled_fonts(cx);
+        cx.set_global(ThemeStore::new(
+            AppSettings {
+                less_motion: true,
+                ..AppSettings::default()
+            },
+            ThemeMode::Dark,
+            false,
+        ));
+        cx.set_global(CliToolCenter::with(
+            install.clone(),
+            env.clone(),
+            current.clone(),
+        ));
+        cli_tool::refresh(cx);
+    });
+    cx.run_until_parked();
+
+    let (_popover, cx) = cx.add_window_view(|_window, _cx| ThemesPopover::new());
+    cx.simulate_resize(gpui::size(gpui::px(500.0), gpui::px(1400.0)));
+    step(cx);
+
+    let click_id = |id: &'static str, cx: &mut VisualTestContext| {
+        let bounds = cx
+            .debug_bounds(id)
+            .unwrap_or_else(|| panic!("expected {id} to be rendered"));
+        cx.simulate_click(bounds.center(), Modifiers::none());
+        step(cx);
+        cx.run_until_parked();
+        step(cx);
+    };
+
+    // 1. NotInstalled -> renders status + Install button; clicking Install creates symlink.
+    cx.update(|_, cx| {
+        let cli = cx.global::<CliToolCenter>();
+        assert_eq!(cli.status_line(), "command line tool, not installed");
+        assert!(matches!(
+            cli.state,
+            CliState::NotInstalled { can_install: true }
+        ));
+    });
+    assert!(cx.debug_bounds("cli-tool-install").is_some());
+    assert!(cx.debug_bounds("cli-tool-copy").is_none());
+    click_id("cli-tool-install", cx);
+
+    // 2. UpToDate (AppManaged, missing PATH) -> renders Remove + PATH hint + Copy.
+    let dest = env.home.join(".local/bin/und");
+    assert_eq!(std::fs::read_link(&dest).unwrap(), bundled_cli);
+    cx.update(|_, cx| {
+        let cli = cx.global::<CliToolCenter>();
+        assert_eq!(cli.status_line(), "command line tool, up to date");
+        assert!(matches!(
+            cli.state,
+            CliState::UpToDate {
+                can_remove: true,
+                ..
+            }
+        ));
+        assert!(cx.global::<ThemeStore>().settings.cli_managed_by_app);
+    });
+    assert!(cx.debug_bounds("cli-tool-remove").is_some());
+    assert!(cx.debug_bounds("cli-tool-copy").is_some());
+    click_id("cli-tool-copy", cx);
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|item| item.text()),
+        Some(LOCAL_BIN_PATH_COMMAND.to_string())
+    );
+
+    // 3. Clicking Remove deletes the app-managed symlink and flips back to NotInstalled.
+    click_id("cli-tool-remove", cx);
+    assert!(std::fs::symlink_metadata(&dest).is_err());
+    cx.update(|_, cx| {
+        assert!(matches!(
+            cx.global::<CliToolCenter>().state,
+            CliState::NotInstalled { can_install: true }
+        ));
+        assert!(!cx.global::<ThemeStore>().settings.cli_managed_by_app);
+    });
+
+    // 4. OutOfDate (Standalone in ~/.local/bin) -> renders Update button and replaces on click.
+    std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+    std::fs::write(&dest, "und 0.2.1\n").unwrap();
+    cx.update(|_, cx| cli_tool::refresh(cx));
+    cx.run_until_parked();
+    step(cx);
+    cx.update(|_, cx| {
+        let cli = cx.global::<CliToolCenter>();
+        assert_eq!(
+            cli.status_line(),
+            "command line tool, 0.2.1 is older than 0.2.2"
+        );
+        assert!(matches!(
+            cli.state,
+            CliState::OutOfDate {
+                can_update: true,
+                ..
+            }
+        ));
+    });
+    assert!(cx.debug_bounds("cli-tool-update").is_some());
+    click_id("cli-tool-update", cx);
+    assert_eq!(std::fs::read_link(&dest).unwrap(), bundled_cli);
+    cx.update(|_, cx| {
+        assert_eq!(
+            cx.global::<CliToolCenter>().status_line(),
+            "command line tool, up to date"
+        );
+    });
+    let _ = std::fs::remove_file(&dest);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Renders read-only / protected CLI states (Homebrew, Cargo, foreign binary,
+/// and macOS disk-image refusal) in fresh `ThemesPopover` windows so we verify
+/// forbidden action buttons are never rendered and Copy/Error flows work.
+#[cfg(unix)]
+#[gpui::test]
+fn themes_popover_cli_tool_protected_states_and_copy(cx: &mut TestAppContext) {
+    use crate::cli_tool::{
+        self, test_support::FakeCliEnv, AppInstall, CliOwner, CliState, CliToolCenter,
+        CARGO_UPGRADE_COMMAND, HOMEBREW_UPGRADE_COMMAND,
+    };
+    use crate::views::themes_popover::ThemesPopover;
+    use semver::Version;
+    use std::sync::Arc;
+
+    let _lock = crate::platform::motion_switch_lock();
+    let _config = TestConfigFolder::new();
+
+    let root = std::env::temp_dir().join(format!("und-popover-cli-prot-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let bundle = root.join("Applications/und.app");
+    let bundled_cli = bundle.join("Contents/MacOS/und");
+    std::fs::create_dir_all(bundled_cli.parent().unwrap()).unwrap();
+    std::fs::write(&bundled_cli, "und 0.2.2\n").unwrap();
+
+    let install = AppInstall::MacApp {
+        bundle,
+        bundled_cli,
+    };
+    let current = Version::new(0, 2, 2);
+
+    cx.update(|cx| {
+        let _ = crate::assets::load_bundled_fonts(cx);
+        cx.set_global(ThemeStore::new(
+            AppSettings {
+                less_motion: true,
+                ..AppSettings::default()
+            },
+            ThemeMode::Dark,
+            false,
+        ));
+    });
+
+    // 1. OutOfDate (Homebrew) -> NO Update button, renders brew upgrade und + Copy.
+    let brew_dir = root.join("opt/homebrew/bin");
+    std::fs::create_dir_all(&brew_dir).unwrap();
+    std::fs::write(brew_dir.join("und"), "und 0.2.1\n").unwrap();
+    let mut brew_env = FakeCliEnv::new("macos", &root.join("brew-case"));
+    brew_env.path_dirs.push(brew_dir);
+    cx.update(|cx| {
+        cx.set_global(CliToolCenter::with(
+            install.clone(),
+            Arc::new(brew_env),
+            current.clone(),
+        ));
+        cli_tool::refresh(cx);
+    });
+    cx.run_until_parked();
+    let (_win1, wcx) = cx.add_window_view(|_, _| ThemesPopover::new());
+    wcx.simulate_resize(gpui::size(gpui::px(500.0), gpui::px(1400.0)));
+    step(wcx);
+    wcx.update(|_, cx| {
+        let cli = cx.global::<CliToolCenter>();
+        assert_eq!(
+            cli.status_line(),
+            "command line tool, 0.2.1 is older than 0.2.2"
+        );
+        assert!(matches!(
+            cli.state,
+            CliState::OutOfDate {
+                found: cli_tool::FoundCli {
+                    owner: CliOwner::Homebrew,
+                    ..
+                },
+                can_update: false,
+                ..
+            }
+        ));
+    });
+    assert!(wcx.debug_bounds("cli-tool-update").is_none());
+    let copy_bounds = wcx.debug_bounds("cli-tool-copy").expect("Copy button");
+    wcx.simulate_click(copy_bounds.center(), Modifiers::none());
+    step(wcx);
+    assert_eq!(
+        wcx.read_from_clipboard().and_then(|item| item.text()),
+        Some(HOMEBREW_UPGRADE_COMMAND.to_string())
+    );
+
+    // 2. OutOfDate (Cargo) -> NO Update button, renders cargo install und-cli + Copy.
+    let cargo_env = FakeCliEnv::new("macos", &root.join("cargo-case"));
+    let cargo_bin = cargo_env.cargo_home.join("bin/und");
+    std::fs::create_dir_all(cargo_bin.parent().unwrap()).unwrap();
+    std::fs::write(&cargo_bin, "und 0.2.1\n").unwrap();
+    cx.update(|cx| {
+        cx.set_global(CliToolCenter::with(
+            install.clone(),
+            Arc::new(cargo_env),
+            current.clone(),
+        ));
+        cli_tool::refresh(cx);
+    });
+    cx.run_until_parked();
+    let (_win2, wcx) = cx.add_window_view(|_, _| ThemesPopover::new());
+    wcx.simulate_resize(gpui::size(gpui::px(500.0), gpui::px(1400.0)));
+    step(wcx);
+    assert!(wcx.debug_bounds("cli-tool-update").is_none());
+    let copy_bounds = wcx.debug_bounds("cli-tool-copy").expect("Copy button");
+    wcx.simulate_click(copy_bounds.center(), Modifiers::none());
+    step(wcx);
+    assert_eq!(
+        wcx.read_from_clipboard().and_then(|item| item.text()),
+        Some(CARGO_UPGRADE_COMMAND.to_string())
+    );
+
+    // 3. OtherBinary -> no Install/Update/Remove button, never touched.
+    let other_env = FakeCliEnv::new("macos", &root.join("other-case"));
+    let other_bin = other_env.home.join(".local/bin/und");
+    std::fs::create_dir_all(other_bin.parent().unwrap()).unwrap();
+    std::fs::write(&other_bin, "something-else 1.0\n").unwrap();
+    cx.update(|cx| {
+        cx.set_global(CliToolCenter::with(
+            install.clone(),
+            Arc::new(other_env),
+            current.clone(),
+        ));
+        cli_tool::refresh(cx);
+    });
+    cx.run_until_parked();
+    let (_win3, wcx) = cx.add_window_view(|_, _| ThemesPopover::new());
+    wcx.simulate_resize(gpui::size(gpui::px(500.0), gpui::px(1400.0)));
+    step(wcx);
+    wcx.update(|_, cx| {
+        assert_eq!(
+            cx.global::<CliToolCenter>().status_line(),
+            "command line tool, another program is named und"
+        );
+    });
+    assert!(wcx.debug_bounds("cli-tool-install").is_none());
+    assert!(wcx.debug_bounds("cli-tool-update").is_none());
+    assert!(wcx.debug_bounds("cli-tool-remove").is_none());
+
+    // 4. DMG / AppTranslocation refusal shows cli-tool-error on click.
+    let mut dmg_env = FakeCliEnv::new("macos", &root.join("dmg-case"));
+    dmg_env.force_dmg_or_translocated = true;
+    cx.update(|cx| {
+        cx.set_global(CliToolCenter::with(install, Arc::new(dmg_env), current));
+        cli_tool::refresh(cx);
+    });
+    cx.run_until_parked();
+    let (_win4, wcx) = cx.add_window_view(|_, _| ThemesPopover::new());
+    wcx.simulate_resize(gpui::size(gpui::px(500.0), gpui::px(1400.0)));
+    step(wcx);
+    let install_bounds = wcx
+        .debug_bounds("cli-tool-install")
+        .expect("Install button");
+    wcx.simulate_click(install_bounds.center(), Modifiers::none());
+    step(wcx);
+    wcx.run_until_parked();
+    step(wcx);
+    assert!(wcx.debug_bounds("cli-tool-error").is_some());
+    wcx.update(|_, cx| {
+        let err = cx.global::<CliToolCenter>().error.as_deref().unwrap_or("");
+        assert!(err.contains("move und to Applications"), "{err}");
+    });
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Opening Settings refreshes CLI status and every CLI button is reachable
+/// with keyboard navigation in `ShellWindow`.
+#[cfg(unix)]
+#[gpui::test]
+fn settings_keyboard_navigates_cli_tool_and_refreshes_on_open(cx: &mut TestAppContext) {
+    use crate::cli_tool::{
+        test_support::FakeCliEnv, AppInstall, CliState, CliToolCenter, LOCAL_BIN_PATH_COMMAND,
+    };
+    use crate::views::themes_popover::Pick;
+    use semver::Version;
+    use std::sync::Arc;
+
+    let _lock = crate::platform::motion_switch_lock();
+    let _config = TestConfigFolder::new();
+    let project = SampleProject::with_a_change("cli-keys");
+    let (window, cx) = open_window(&project, true, cx);
+
+    let root = std::env::temp_dir().join(format!("und-shell-cli-keys-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let bundle = root.join("Applications/und.app");
+    let bundled_cli = bundle.join("Contents/MacOS/und");
+    std::fs::create_dir_all(bundled_cli.parent().unwrap()).unwrap();
+    std::fs::write(&bundled_cli, "und 0.2.2\n").unwrap();
+
+    let env = Arc::new(FakeCliEnv::new("macos", &root));
+    cx.update(|_, cx| {
+        cx.set_global(agent_view::FoundAgents(Some(Vec::new())));
+        cx.set_global(CliToolCenter::with(
+            AppInstall::MacApp {
+                bundle,
+                bundled_cli: bundled_cli.clone(),
+            },
+            env.clone(),
+            Version::new(0, 2, 2),
+        ));
+    });
+
+    // Opening Settings triggers refresh from Checking -> NotInstalled.
+    cx.simulate_keystrokes("secondary-,");
+    step(cx);
+    cx.run_until_parked();
+    step(cx);
+    assert!(settings_open(&window, cx));
+    cx.update(|_, cx| {
+        assert!(matches!(
+            cx.global::<CliToolCenter>().state,
+            CliState::NotInstalled { can_install: true }
+        ));
+    });
+
+    // Navigate with arrow keys to Install and press Enter.
+    reach(Pick::CliInstall, &window, cx);
+    cx.simulate_keystrokes("enter");
+    step(cx);
+    cx.run_until_parked();
+    step(cx);
+    assert_eq!(
+        std::fs::read_link(env.home.join(".local/bin/und")).unwrap(),
+        bundled_cli
+    );
+
+    // Navigate to Copy and press Enter -> copies PATH export command.
+    reach(Pick::CliCopy, &window, cx);
+    cx.simulate_keystrokes("enter");
+    step(cx);
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|item| item.text()),
+        Some(LOCAL_BIN_PATH_COMMAND.to_string())
+    );
+
+    // Navigate to Remove and press Space -> removes symlink.
+    reach(Pick::CliRemove, &window, cx);
+    cx.simulate_keystrokes("space");
+    step(cx);
+    cx.run_until_parked();
+    step(cx);
+    assert!(std::fs::symlink_metadata(env.home.join(".local/bin/und")).is_err());
+
+    let _ = std::fs::remove_dir_all(&root);
+}
