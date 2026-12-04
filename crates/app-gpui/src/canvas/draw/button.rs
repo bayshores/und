@@ -62,8 +62,9 @@ impl ButtonLight {
 }
 
 /// The tint of a button that says which choice is on (a chosen look,
-/// agent or rule): clearly lighter than the choices beside it.
-pub const CHOSEN_TINT: f32 = 0.5;
+/// agent or rule): clearly lighter frosted glass than the choices beside it,
+/// paired with dark ink so the label stays readable.
+pub const CHOSEN_TINT: f32 = 0.74;
 
 /// The colors of the buttons, from the screen's own.
 #[derive(Clone, Copy, Debug)]
@@ -358,6 +359,78 @@ fn crescent(outline: &[(Pt, f32)], dir: (f32, f32), inset: f32, depth: f32) -> V
     shape
 }
 
+fn srgb_luminance(c: Hsla) -> f32 {
+    let rgba = gpui::Rgba::from(c);
+    let lin = |u: f32| {
+        let u = u.clamp(0.0, 1.0);
+        if u <= 0.04045 {
+            u / 12.92
+        } else {
+            ((u + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * lin(rgba.r) + 0.7152 * lin(rgba.g) + 0.0722 * lin(rgba.b)
+}
+
+fn blend_over(fg: Hsla, bg: Hsla) -> Hsla {
+    let f = gpui::Rgba::from(fg);
+    let b = gpui::Rgba::from(bg);
+    let a = f.a.clamp(0.0, 1.0);
+    gpui::Rgba {
+        r: f.r * a + b.r * (1.0 - a),
+        g: f.g * a + b.g * (1.0 - a),
+        b: f.b * a + b.b * (1.0 - a),
+        a: 1.0,
+    }
+    .into()
+}
+
+fn wcag_contrast(a: Hsla, b: Hsla) -> f32 {
+    let (la, lb) = (srgb_luminance(a), srgb_luminance(b));
+    let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+/// Picks label/mark ink that stays readable against the tinted glass face
+/// across dark and light themes, including brightly frosted chosen buttons
+/// and hovered/pressed states.
+fn button_ink(
+    colors: &ButtonColors,
+    face: &RoundShape,
+    main: bool,
+    can: bool,
+    lit: f32,
+    sunk: f32,
+    dip: f32,
+) -> Hsla {
+    if !can {
+        return mix(colors.dim, colors.canvas, 0.25 + 0.3 * dip);
+    }
+    let mid_bg = blend_over(mix(face.top, face.bottom, 0.5), colors.canvas);
+    let base_ink = if main { colors.main_ink } else { colors.ink };
+    let chosen_ink = if wcag_contrast(base_ink, mid_bg) >= 4.5 {
+        base_ink
+    } else {
+        let dark_pole = if srgb_luminance(colors.main_ink) < 0.15 {
+            colors.main_ink
+        } else {
+            mix(colors.shadow, colors.canvas, 0.15)
+        };
+        if wcag_contrast(dark_pole, mid_bg) >= wcag_contrast(colors.light, mid_bg) {
+            dark_pole
+        } else {
+            colors.light
+        }
+    };
+    let accent_share = if main { 0.5 } else { 0.6 };
+    let toward = if srgb_luminance(chosen_ink) > srgb_luminance(mid_bg) {
+        colors.light
+    } else {
+        colors.shadow
+    };
+    mix(chosen_ink, toward, accent_share * lit.max(sunk))
+}
+
 pub fn button_drawing(spec: &ButtonSpec, colors: &ButtonColors) -> ButtonDrawing {
     let ButtonSpec {
         left,
@@ -514,13 +587,7 @@ pub fn button_drawing(spec: &ButtonSpec, colors: &ButtonColors) -> ButtonDrawing
     .into_iter()
     .filter(|(piece, _)| piece.len() >= 3)
     .collect();
-    let ink = if !can {
-        mix(colors.dim, colors.canvas, 0.25 + 0.3 * dip)
-    } else if main {
-        mix(colors.main_ink, colors.light, 0.5 * lit.max(sunk))
-    } else {
-        mix(colors.ink, colors.light, 0.6 * lit.max(sunk))
-    };
+    let ink = button_ink(colors, &face, main, can, lit, sunk, dip);
     ButtonDrawing {
         ring: RoundShape {
             bounds,
@@ -804,5 +871,80 @@ mod tests {
             at_rest.ring.bounds.origin.y - drawing.ring.bounds.origin.y,
             6.0
         );
+    }
+
+    #[test]
+    fn chosen_and_active_glass_buttons_keep_at_least_aa_text_contrast() {
+        use crate::canvas::parts_frame::color;
+        use crate::theme::{ThemeId, ThemeTokens};
+        let themes: Vec<ThemeTokens> = ThemeId::builtin_dark()
+            .iter()
+            .chain(ThemeId::builtin_light().iter())
+            .filter_map(ThemeTokens::builtin)
+            .collect();
+        assert!(!themes.is_empty());
+        for theme in themes {
+            let label = theme.name.as_str();
+            let base = ButtonColors::of(
+                color(theme.canvas_bg),
+                color(theme.text_primary),
+                color(theme.text_secondary),
+                theme.mode,
+            );
+            let mut chosen = base;
+            chosen.tint_main = chosen.tint_main.max(CHOSEN_TINT);
+            for (kind, palette, is_main) in [
+                ("plain", base, false),
+                ("main", base, true),
+                ("chosen", chosen, true),
+            ] {
+                for (state, beat) in [
+                    ("rest", ButtonBeat::default()),
+                    (
+                        "hover",
+                        ButtonBeat {
+                            lit: 1.0,
+                            sink: 0.0,
+                            cannot_since: None,
+                        },
+                    ),
+                    ("press", pressed(1.0)),
+                ] {
+                    let mut s = spec(None);
+                    s.main = is_main;
+                    s.beat = beat;
+                    let drawing = button_drawing(&s, &palette);
+                    let mid_face = mix(drawing.face.top, drawing.face.bottom, 0.5);
+                    let mid_bg = blend_over(mid_face, palette.canvas);
+                    let ink_mid = blend_over(drawing.ink, mid_bg);
+                    let mid_ratio = wcag_contrast(ink_mid, mid_bg);
+                    assert!(
+                        mid_ratio >= 4.5,
+                        "{label} {kind} ({state}): mid contrast too low ({mid_ratio:.2}, ink={:?})",
+                        drawing.ink
+                    );
+                    if kind == "chosen" {
+                        let top_bg = blend_over(drawing.face.top, palette.canvas);
+                        let bot_bg = blend_over(drawing.face.bottom, palette.canvas);
+                        let top_ratio = wcag_contrast(blend_over(drawing.ink, top_bg), top_bg);
+                        let bot_ratio = wcag_contrast(blend_over(drawing.ink, bot_bg), bot_bg);
+                        assert!(
+                            top_ratio >= 4.5 && bot_ratio >= 4.5,
+                            "{label} chosen ({state}): gradient contrast too low (top={top_ratio:.2}, bottom={bot_ratio:.2}, ink={:?})",
+                            drawing.ink
+                        );
+                        if state == "rest" {
+                            assert!(
+                                drawing.face.top.a < 1.0
+                                    && drawing.face.bottom.a < drawing.face.top.a,
+                                "{label} chosen (rest): expected translucent glass gradient, got top={} bottom={}",
+                                drawing.face.top.a,
+                                drawing.face.bottom.a
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }
