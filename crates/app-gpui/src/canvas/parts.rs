@@ -2958,7 +2958,7 @@ impl PartsState {
                 self.explain = None;
                 self.by_feature = None;
             }
-            Some(Ended::Failed) | Some(Ended::Lesson(_)) | None => {}
+            Some(Ended::Failed) | Some(Ended::Lesson(_)) | Some(Ended::Change(_)) | None => {}
         }
         polled
     }
@@ -2986,7 +2986,7 @@ impl PartsState {
             Some(Ended::Stopped) => {
                 self.lesson_run = None;
             }
-            Some(Ended::Failed) | Some(Ended::Features) | None => {}
+            Some(Ended::Failed) | Some(Ended::Features) | Some(Ended::Change(_)) | None => {}
         }
         polled
     }

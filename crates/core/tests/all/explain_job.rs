@@ -12,11 +12,13 @@ use std::time::{Duration, Instant};
 use und_core::agents::AgentCommand;
 use und_core::enrich::lesson_of;
 use und_core::explain::{
-    apply_features, apply_way, Job, JobEvent, RunLock, Ways, ALREADY_RUNNING, CHANGED_FILES,
-    MAP_LOOKS_DIFFERENT, STOPPED_FOR_CHANGED_FILES,
+    apply_features, apply_way, change_explanation_of, Job, JobEvent, RunLock, Ways,
+    ALREADY_RUNNING, CHANGED_FILES, MAP_LOOKS_DIFFERENT, STOPPED_FOR_CHANGED_FILES,
 };
+use und_core::impact::{changed_parts, changes_since};
 use und_core::store::Store;
 use und_core::trust::NOT_YOURS;
+use und_core::view::GraphIndex;
 use und_core::{scan, ScanOptions};
 
 const KEYS: [&str; 3] = [
@@ -1314,4 +1316,221 @@ fn a_lesson_job_skips_agent_when_invalid_and_is_not_blocked_by_map_looks_differe
     let lesson = report.lesson.unwrap();
     assert_eq!(lesson.path, fresh);
     assert_eq!(lesson.parts[0].text, "Returns the answer 42.");
+}
+
+fn git_in(root: &Path, args: &[&str]) {
+    let done = std::process::Command::new("git")
+        .args([
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "-c",
+            "commit.gpgsign=false",
+        ])
+        .args(args)
+        .current_dir(root)
+        .output()
+        .expect("git is installed");
+    assert!(
+        done.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&done.stderr)
+    );
+}
+
+#[test]
+fn a_change_job_explains_diff_stores_by_hash_and_invalidates_on_edit() {
+    let folder = work_folder("change-good");
+    let project = folder.join("project");
+    git_in(&project, &["init", "-q"]);
+    git_in(&project, &["add", "-A"]);
+    git_in(&project, &["commit", "-q", "-m", "initial"]);
+
+    let api_path = project.join("src/api.ts");
+    let before = fs::read_to_string(&api_path).unwrap();
+    fs::write(&api_path, format!("{before}\nexport const rev = 2;\n")).unwrap();
+
+    let log = folder.join("log.txt");
+    let answer = serde_json::json!({
+        "summary": "Adds a revision constant at the bottom of the API client.",
+        "parts": [
+            {"part": 1, "text": "Exports rev = 2 at the end of src/api.ts."}
+        ]
+    })
+    .to_string();
+    let agent = lesson_agent(&folder, &log, &answer, vec![]);
+    let mut events = Vec::new();
+    let report = Job::change(&project, None, agent, None, 600)
+        .run(&AtomicBool::new(false), |e| events.push(e))
+        .unwrap();
+
+    assert_eq!(report.error, None);
+    assert_eq!(report.calls, 1);
+    assert!(matches!(events.last(), Some(JobEvent::Done(_))));
+    let explained = report.change.expect("change explanation returned");
+    assert_eq!(
+        explained.summary,
+        "Adds a revision constant at the bottom of the API client."
+    );
+    assert_eq!(
+        explained.parts,
+        vec![Some(
+            "Exports rev = 2 at the end of src/api.ts.".to_string()
+        )]
+    );
+
+    let store = Store::open(&Store::default_path(&project)).unwrap();
+    let index = GraphIndex::new(store.load_graph().unwrap());
+    let changes = changes_since(&project, "HEAD").unwrap();
+    let parts = changed_parts(&index.impact("HEAD", &changes), &index);
+    assert_eq!(
+        change_explanation_of(&store, &parts).unwrap(),
+        Some(*explained)
+    );
+    assert_eq!(run_row(&project, report.run).1, "stored");
+
+    // Further edits change the diff hash so the cached explanation drops.
+    fs::write(&api_path, format!("{before}\nexport const rev = 3;\n")).unwrap();
+    let changes2 = changes_since(&project, "HEAD").unwrap();
+    let parts2 = changed_parts(&index.impact("HEAD", &changes2), &index);
+    assert_eq!(change_explanation_of(&store, &parts2).unwrap(), None);
+}
+
+#[test]
+fn a_change_job_refuses_bad_answer_and_rejects_agent_file_edits() {
+    // Bad answer: refused, nothing stored.
+    let folder = work_folder("change-refused");
+    let project = folder.join("project");
+    git_in(&project, &["init", "-q"]);
+    git_in(&project, &["add", "-A"]);
+    git_in(&project, &["commit", "-q", "-m", "initial"]);
+    let api_path = project.join("src/api.ts");
+    let before = fs::read_to_string(&api_path).unwrap();
+    fs::write(&api_path, format!("{before}\nexport const rev = 2;\n")).unwrap();
+
+    let log = folder.join("log.txt");
+    let bad = serde_json::json!({
+        "summary": "Bad part index.",
+        "parts": [{"part": 99, "text": "Does not exist."}]
+    })
+    .to_string();
+    let agent = lesson_agent(&folder, &log, &bad, vec![]);
+    let mut events = Vec::new();
+    let report = Job::change(&project, None, agent, Some("HEAD"), 0)
+        .run(&AtomicBool::new(false), |e| events.push(e))
+        .unwrap();
+    assert!(report.change.is_none());
+    let error = report.error.as_deref().unwrap();
+    assert!(error.contains("refused"), "{error}");
+    assert!(matches!(events.last(), Some(JobEvent::Failed(e)) if e == error));
+    assert_eq!(run_row(&project, report.run).1, "refused");
+
+    // Agent modifies a file during the call: answer thrown away, run marked refused.
+    let folder = work_folder("change-edits");
+    let project = folder.join("project");
+    git_in(&project, &["init", "-q"]);
+    git_in(&project, &["add", "-A"]);
+    git_in(&project, &["commit", "-q", "-m", "initial"]);
+    let api_path = project.join("src/api.ts");
+    let before = fs::read_to_string(&api_path).unwrap();
+    fs::write(&api_path, format!("{before}\nexport const rev = 2;\n")).unwrap();
+
+    let log = folder.join("log.txt");
+    let good = serde_json::json!({
+        "summary": "Adds a revision constant.",
+        "parts": [{"part": 1, "text": "Exports rev = 2."}]
+    })
+    .to_string();
+    let agent = lesson_agent(
+        &folder,
+        &log,
+        &good,
+        vec![Step::Append(project.join("src/client.ts"), "tampered")],
+    );
+    let report = Job::change(&project, None, agent, None, 0)
+        .run(&AtomicBool::new(false), |_| {})
+        .unwrap();
+    assert!(report.files_changed && report.change.is_none());
+    assert!(report.error.as_deref().unwrap().starts_with(CHANGED_FILES));
+    assert_eq!(run_row(&project, report.run).1, "refused");
+}
+
+#[test]
+fn a_change_job_skips_agent_when_clean_or_foreign_and_is_not_blocked_by_map_looks_different() {
+    // Clean tree (no changed parts): no run, no agent.
+    let folder = work_folder("change-clean");
+    let project = folder.join("project");
+    git_in(&project, &["init", "-q"]);
+    git_in(&project, &["add", "-A"]);
+    git_in(&project, &["commit", "-q", "-m", "initial"]);
+    let log = folder.join("log.txt");
+    let agent = lesson_agent(&folder, &log, "{}", vec![]);
+    let report = Job::change(&project, None, agent, None, 0)
+        .run(&AtomicBool::new(false), |_| {})
+        .unwrap();
+    assert!(report.error.is_some() && report.run == 0 && report.change.is_none());
+    assert!(!log.exists(), "no agent was asked");
+
+    // Foreign map: no run, no agent.
+    let (folder, project) = explained("change-foreign");
+    git_in(&project, &["init", "-q"]);
+    git_in(&project, &["add", "-A"]);
+    git_in(&project, &["commit", "-q", "-m", "initial"]);
+    let api_path = project.join("src/api.ts");
+    let before = fs::read_to_string(&api_path).unwrap();
+    fs::write(&api_path, format!("{before}\nexport const rev = 2;\n")).unwrap();
+    rusqlite::Connection::open(Store::default_path(&project))
+        .unwrap()
+        .execute(
+            "UPDATE meta SET value = ?1 WHERE key = 'map_seal'",
+            [&"ab".repeat(32)],
+        )
+        .unwrap();
+    let log = folder.join("log.txt");
+    let agent = lesson_agent(&folder, &log, "{}", vec![]);
+    let runs_before = runs(&project);
+    let report = Job::change(&project, None, agent, None, 0)
+        .run(&AtomicBool::new(false), |_| {})
+        .unwrap();
+    assert!(report.error.as_deref().unwrap().starts_with(NOT_YOURS));
+    assert!(!log.exists(), "no agent was asked");
+    assert_eq!(runs(&project), runs_before);
+
+    // `map_looks_different` is true (all stored features' files are gone), yet a
+    // diff on a remaining file can still be explained.
+    let (folder, project) = explained("change-different-map");
+    fs::remove_dir_all(project.join("src")).unwrap();
+    fs::remove_dir_all(project.join("backend")).unwrap();
+    fs::create_dir_all(project.join("other")).unwrap();
+    let solo = project.join("other/solo.ts");
+    fs::write(&solo, "export function alone(): number {\n  return 1;\n}\n").unwrap();
+    git_in(&project, &["init", "-q"]);
+    git_in(&project, &["add", "-A"]);
+    git_in(&project, &["commit", "-q", "-m", "initial"]);
+    fs::write(
+        &solo,
+        "export function alone(): number {\n  return 42;\n}\n",
+    )
+    .unwrap();
+    let log = folder.join("log.txt");
+    let answer = serde_json::json!({
+        "summary": "Changes the returned constant from 1 to 42.",
+        "parts": [{"part": 1, "text": "Returns 42 instead of 1 in alone."}]
+    })
+    .to_string();
+    let agent = lesson_agent(&folder, &log, &answer, vec![]);
+    let report = Job::change(&project, None, agent, None, 400)
+        .run(&AtomicBool::new(false), |_| {})
+        .unwrap();
+    assert_eq!(report.error, None);
+    let explained = report.change.unwrap();
+    assert_eq!(
+        explained.summary,
+        "Changes the returned constant from 1 to 42."
+    );
+    assert_eq!(
+        explained.parts,
+        vec![Some("Returns 42 instead of 1 in alone.".to_string())]
+    );
 }

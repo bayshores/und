@@ -21,9 +21,11 @@ use und_core::plain::plain_role_for_file;
 use und_core::view::GraphIndex;
 
 use crate::assets::{FONT_MONO_FAMILY, FONT_UI_FAMILY};
+use crate::canvas::parts_explain::RunNow;
+use crate::canvas::parts_frame::{with_commas, RunRow};
 use crate::state::{ChangesStateSlot, GitCommitOption};
 use crate::theme::ThemeTokens;
-use crate::views::frame::quiet_pill;
+use crate::views::frame::{actions_row, main_pill, quiet_pill};
 
 /// High-level display category for the Changes tab (used by UI and unit tests).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -113,6 +115,12 @@ pub struct ChangesActions {
     pub on_select_commit: ChangesStringAction,
     pub on_return_to_map: ChangesUnitAction,
     pub on_walk_change: ChangesUnitAction,
+    pub on_explain_change: ChangesUnitAction,
+    pub on_confirm_explain_change: ChangesUnitAction,
+    pub on_retry_explain_change: ChangesUnitAction,
+    pub on_dismiss_explain_change: ChangesUnitAction,
+    pub on_stop_explain_change: ChangesUnitAction,
+    pub on_other_agent: ChangesUnitAction,
 }
 
 /// Inputs required to render one frame of the Changes main canvas.
@@ -126,6 +134,12 @@ pub struct ChangesCanvasProps<'a> {
     /// `true` when the parts picture shows for this project (`PartsState::shows`),
     /// so "Walk this change" can walk hunks on the map.
     pub can_walk_change: bool,
+    /// `true` when the map is owned and an agent is configured, so "Explain
+    /// this change" can offer an agent explanation when none is stored yet.
+    pub can_explain_change: bool,
+    /// Active offer, working, or failed agent run for explaining the current
+    /// change, rendered as a row on the Changes tab.
+    pub change_run: Option<&'a RunNow>,
     pub theme: &'a ThemeTokens,
 }
 
@@ -214,12 +228,30 @@ pub fn render_changes_panel(props: ChangesCanvasProps<'_>, actions: ChangesActio
                 props.state,
                 props.editing,
                 props.can_walk_change,
+                props.can_explain_change,
+                props.change_run,
                 impact,
                 theme,
                 actions,
             )
         }
     }
+}
+
+/// Whether the "Explain this change" pill is offered on the Changes tab header.
+pub fn should_show_explain_change(
+    can_explain_change: bool,
+    impact: &Impact,
+    state: &ChangesStateSlot,
+    change_run_active: bool,
+) -> bool {
+    can_explain_change
+        && impact
+            .changed
+            .iter()
+            .any(|file| !file.diff_hunks.is_empty())
+        && state.explanation.is_none()
+        && !change_run_active
 }
 
 /// The list of all changes, in the panel: the same files the Stack marks,
@@ -234,6 +266,8 @@ fn render_changes_list(
     state: &ChangesStateSlot,
     editing: &[String],
     can_walk_change: bool,
+    can_explain_change: bool,
+    change_run: Option<&RunNow>,
     impact: &Impact,
     theme: &ThemeTokens,
     actions: ChangesActions,
@@ -241,11 +275,14 @@ fn render_changes_list(
     let on_refresh = Rc::clone(&actions.on_refresh);
     let on_toggle_picker = Rc::clone(&actions.on_toggle_commit_picker);
     let on_walk_change = Rc::clone(&actions.on_walk_change);
-    let show_walk = can_walk_change
-        && impact
-            .changed
-            .iter()
-            .any(|file| !file.diff_hunks.is_empty());
+    let on_explain_change = Rc::clone(&actions.on_explain_change);
+    let has_hunks = impact
+        .changed
+        .iter()
+        .any(|file| !file.diff_hunks.is_empty());
+    let show_walk = can_walk_change && has_hunks;
+    let show_explain =
+        should_show_explain_change(can_explain_change, impact, state, change_run.is_some());
 
     let header = div()
         .flex_shrink_0()
@@ -254,12 +291,11 @@ fn render_changes_list(
         .border_b_1()
         .border_color(rgba(theme.border_subtle))
         .flex()
-        .items_center()
-        .gap(px(8.0))
+        .flex_col()
+        .gap(px(10.0))
         .child(
             div()
-                .min_w_0()
-                .flex_1()
+                .w_full()
                 .truncate()
                 .font_family(FONT_UI_FAMILY)
                 .text_size(px(15.0))
@@ -267,26 +303,34 @@ fn render_changes_list(
                 .text_color(rgb(theme.text_primary))
                 .child(comparison_title(&impact.since)),
         )
-        .children(show_walk.then(|| {
-            quiet_pill("changes-walk-btn", "Walk this change", theme)
-                .debug_selector(|| "changes-walk-btn".to_string())
-                .on_click(move |_: &ClickEvent, window, cx| on_walk_change(window, cx))
-        }))
         .child(
-            quiet_pill("changes-commit-picker-btn", "Pick a commit", theme)
-                .on_click(move |_: &ClickEvent, window, cx| on_toggle_picker(window, cx)),
-        )
-        .child(
-            quiet_pill(
-                "changes-refresh-btn",
-                if state.loading {
-                    "Looking again"
-                } else {
-                    "Refresh"
-                },
-                theme,
-            )
-            .on_click(move |_: &ClickEvent, window, cx| on_refresh(window, cx)),
+            actions_row()
+                .children(show_walk.then(|| {
+                    quiet_pill("changes-walk-btn", "Walk this change", theme)
+                        .debug_selector(|| "changes-walk-btn".to_string())
+                        .on_click(move |_: &ClickEvent, window, cx| on_walk_change(window, cx))
+                }))
+                .children(show_explain.then(|| {
+                    quiet_pill("changes-explain-btn", "Explain this change", theme)
+                        .debug_selector(|| "changes-explain-btn".to_string())
+                        .on_click(move |_: &ClickEvent, window, cx| on_explain_change(window, cx))
+                }))
+                .child(
+                    quiet_pill("changes-commit-picker-btn", "Pick a commit", theme)
+                        .on_click(move |_: &ClickEvent, window, cx| on_toggle_picker(window, cx)),
+                )
+                .child(
+                    quiet_pill(
+                        "changes-refresh-btn",
+                        if state.loading {
+                            "Looking again"
+                        } else {
+                            "Refresh"
+                        },
+                        theme,
+                    )
+                    .on_click(move |_: &ClickEvent, window, cx| on_refresh(window, cx)),
+                ),
         );
 
     let commit_picker = state.commit_picker_open.then(|| {
@@ -296,6 +340,26 @@ fn render_changes_list(
             theme,
             Rc::clone(&actions.on_select_commit),
         )
+    });
+
+    let explain_row = change_run.map(|run| render_change_run_row(run, theme, &actions));
+
+    let summary_block = state.explanation.as_ref().map(|explanation| {
+        div()
+            .id("changes-explain-summary")
+            .debug_selector(|| "changes-explain-summary".to_string())
+            .w_full()
+            .rounded(px(12.0))
+            .bg(rgb(theme.surface_primary))
+            .border_1()
+            .border_color(rgba(theme.border_subtle))
+            .px(px(14.0))
+            .py(px(12.0))
+            .font_family(FONT_UI_FAMILY)
+            .text_size(px(13.0))
+            .line_height(px(19.5))
+            .text_color(rgb(theme.text_primary))
+            .child(explanation.summary.clone())
     });
 
     let mut sections: Vec<AnyElement> = Vec::new();
@@ -418,10 +482,143 @@ fn render_changes_list(
                 .flex_col()
                 .gap(px(20.0))
                 .children(commit_picker)
+                .children(explain_row)
+                .children(summary_block)
                 .children(sections)
                 .children(notice),
         )
         .into_any_element()
+}
+
+/// Renders the offer, working, or failed row for an active change-explanation
+/// run on the Changes tab, driven by `RunNow::row` (`RunRow`).
+fn render_change_run_row(
+    run: &RunNow,
+    theme: &ThemeTokens,
+    actions: &ChangesActions,
+) -> AnyElement {
+    let card = div()
+        .id("changes-explain-row")
+        .debug_selector(|| "changes-explain-row".to_string())
+        .w_full()
+        .rounded(px(12.0))
+        .bg(rgb(theme.surface_primary))
+        .border_1()
+        .border_color(rgba(theme.border_subtle))
+        .px(px(14.0))
+        .py(px(12.0))
+        .flex()
+        .flex_col()
+        .gap(px(10.0));
+
+    match run.row() {
+        RunRow::Offer {
+            agent, estimate, ..
+        } => {
+            let on_confirm = Rc::clone(&actions.on_confirm_explain_change);
+            let on_dismiss = Rc::clone(&actions.on_dismiss_explain_change);
+            let on_other = Rc::clone(&actions.on_other_agent);
+            let message = if estimate > 0 {
+                format!(
+                    "{agent} reads this change, about {} tokens",
+                    with_commas(estimate)
+                )
+            } else {
+                format!("{agent} reads this change")
+            };
+            card.child(
+                div()
+                    .font_family(FONT_UI_FAMILY)
+                    .text_size(px(13.0))
+                    .line_height(px(19.0))
+                    .text_color(rgb(theme.text_secondary))
+                    .child(message),
+            )
+            .child(
+                actions_row()
+                    .child(
+                        main_pill("changes-explain-confirm-btn", "Explain it", theme)
+                            .debug_selector(|| "changes-explain-confirm-btn".to_string())
+                            .on_click(move |_: &ClickEvent, window, cx| on_confirm(window, cx)),
+                    )
+                    .child(
+                        quiet_pill("changes-explain-dismiss-btn", "Not now", theme)
+                            .debug_selector(|| "changes-explain-dismiss-btn".to_string())
+                            .on_click(move |_: &ClickEvent, window, cx| on_dismiss(window, cx)),
+                    )
+                    .child(
+                        quiet_pill("changes-explain-other-agent-btn", "Other agent", theme)
+                            .debug_selector(|| "changes-explain-other-agent-btn".to_string())
+                            .on_click(move |_: &ClickEvent, window, cx| on_other(window, cx)),
+                    ),
+            )
+            .into_any_element()
+        }
+        RunRow::Working {
+            agent,
+            used,
+            estimate,
+            ..
+        } => {
+            let on_stop = Rc::clone(&actions.on_stop_explain_change);
+            let detail = if estimate > 0 {
+                format!(
+                    "{agent} is reading this change, {} of about {} tokens used",
+                    with_commas(used),
+                    with_commas(estimate)
+                )
+            } else if used > 0 {
+                format!(
+                    "{agent} is reading this change, {} tokens used",
+                    with_commas(used)
+                )
+            } else {
+                format!("{agent} is reading this change")
+            };
+            card.child(
+                div()
+                    .font_family(FONT_UI_FAMILY)
+                    .text_size(px(13.0))
+                    .line_height(px(19.0))
+                    .text_color(rgb(theme.text_secondary))
+                    .child(detail),
+            )
+            .child(
+                actions_row().child(
+                    quiet_pill("changes-explain-stop-btn", "Stop", theme)
+                        .debug_selector(|| "changes-explain-stop-btn".to_string())
+                        .on_click(move |_: &ClickEvent, window, cx| on_stop(window, cx)),
+                ),
+            )
+            .into_any_element()
+        }
+        RunRow::Failed { error } => {
+            let on_retry = Rc::clone(&actions.on_retry_explain_change);
+            let on_dismiss = Rc::clone(&actions.on_dismiss_explain_change);
+            card.child(
+                div()
+                    .font_family(FONT_UI_FAMILY)
+                    .text_size(px(13.0))
+                    .line_height(px(19.0))
+                    .text_color(rgb(theme.accent_danger))
+                    .child(error.to_string()),
+            )
+            .child(
+                actions_row()
+                    .child(
+                        main_pill("changes-explain-retry-btn", "Try again", theme)
+                            .debug_selector(|| "changes-explain-retry-btn".to_string())
+                            .on_click(move |_: &ClickEvent, window, cx| on_retry(window, cx)),
+                    )
+                    .child(
+                        quiet_pill("changes-explain-dismiss-btn", "Not now", theme)
+                            .debug_selector(|| "changes-explain-dismiss-btn".to_string())
+                            .on_click(move |_: &ClickEvent, window, cx| on_dismiss(window, cx)),
+                    ),
+            )
+            .into_any_element()
+        }
+    }
 }
 
 /// The three names a changed file is listed under and marked with on the
@@ -1275,5 +1472,58 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn explain_change_pill_visibility_respects_hunks_cache_agent_and_active_run() {
+        use und_core::explain::ChangeExplanation;
+        use und_core::impact::{DiffHunk, DiffLine, DiffLineKind};
+
+        let mut impact = Impact {
+            since: "HEAD".to_string(),
+            changed: vec![ChangedFile {
+                path: "src/app.ts".to_string(),
+                status: ChangeStatus::Modified,
+                layer: None,
+                in_map: true,
+                symbols: Vec::new(),
+                whole_file: false,
+                added_lines: 1,
+                deleted_lines: 0,
+                diff_hunks: Vec::new(),
+            }],
+            affected: Vec::new(),
+            tests: Vec::new(),
+        };
+        let mut slot = ChangesStateSlot::default();
+
+        // No hunks -> hidden.
+        assert!(!should_show_explain_change(true, &impact, &slot, false));
+
+        // Add a hunk -> shown when owned + agent configured + no explanation + no active run.
+        impact.changed[0].diff_hunks.push(DiffHunk {
+            old_start: 1,
+            old_count: 1,
+            new_start: 1,
+            new_count: 2,
+            header: String::new(),
+            lines: vec![DiffLine {
+                kind: DiffLineKind::Added,
+                old_line: None,
+                new_line: Some(2),
+                text: "const x = 1;".to_string(),
+            }],
+        });
+        assert!(should_show_explain_change(true, &impact, &slot, false));
+        // Foreign map or no agent -> hidden.
+        assert!(!should_show_explain_change(false, &impact, &slot, false));
+        // Active offer/working/failed run -> hidden.
+        assert!(!should_show_explain_change(true, &impact, &slot, true));
+        // Stored explanation -> hidden.
+        slot.explanation = Some(ChangeExplanation {
+            summary: "Adds x.".to_string(),
+            parts: vec![Some("Defines x.".to_string())],
+        });
+        assert!(!should_show_explain_change(true, &impact, &slot, false));
     }
 }

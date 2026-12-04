@@ -1369,6 +1369,7 @@ pub struct EditView<'a> {
 pub enum RunTarget<'a> {
     Project,
     Lesson(&'a str),
+    Change,
 }
 
 /// The key row of an agent's run, in place of the picture's own keys.
@@ -1428,11 +1429,11 @@ impl RunRow<'_> {
                 Piece::plain("to explain it part by part", colors.text, size).bold(),
             ]),
             RunRow::Offer {
-                target: RunTarget::Project,
+                target: RunTarget::Project | RunTarget::Change,
                 ..
             }
             | RunRow::Working {
-                target: RunTarget::Project,
+                target: RunTarget::Project | RunTarget::Change,
                 ..
             } => None,
         }

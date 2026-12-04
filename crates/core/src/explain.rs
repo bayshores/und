@@ -25,6 +25,7 @@ use crate::requests::{requests_in_store, Requests};
 use crate::store::{RunOutcome, Store};
 use crate::view::GraphIndex;
 
+mod change;
 mod job;
 mod lesson;
 mod lock;
@@ -33,9 +34,15 @@ mod task;
 mod update;
 mod way;
 
+pub use change::{
+    apply_change, change_estimate, change_explanation_of, change_hash, change_meta_key,
+    change_task, ChangeExplanation, CHANGE_EXPLAIN_PREFIX, CHANGE_PART_LIMIT,
+    CHANGE_PART_TEXT_LIMIT, CHANGE_SUMMARY_LIMIT, CHANGE_TASK,
+};
 pub use job::{
-    Job, JobEvent, JobReport, Kind, ALREADY_RUNNING, CHANGED_FILES, FEATURES_TIMEOUT,
-    LESSON_TIMEOUT, RECIPE_TIMEOUT, STOPPED_FOR_CHANGED_FILES, WAYS_AT_ONCE, WAY_TIMEOUT,
+    Job, JobEvent, JobReport, Kind, ALREADY_RUNNING, CHANGED_FILES, CHANGE_TIMEOUT,
+    FEATURES_TIMEOUT, LESSON_TIMEOUT, RECIPE_TIMEOUT, STOPPED_FOR_CHANGED_FILES, WAYS_AT_ONCE,
+    WAY_TIMEOUT,
 };
 pub use lesson::{lesson_estimate, lesson_task, LESSON_TASK};
 pub use lock::RunLock;

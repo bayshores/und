@@ -5329,3 +5329,250 @@ fn walking_a_change_from_changes_tab_steps_on_map_and_returns_to_changes(cx: &mu
 
     drop(window);
 }
+
+#[gpui::test]
+fn explaining_a_change_from_changes_tab_shows_summary_and_feeds_walk(cx: &mut TestAppContext) {
+    use crate::canvas::parts::WayAt;
+    use crate::canvas::parts_explain::{fake, Step};
+    use crate::theme::{AgentChoice, SpendRule};
+
+    let _config = TestConfigFolder::new();
+    let project = SampleProject::web_app_and_server("explain-change-tab");
+    let git = |args: &[&str]| {
+        let done = Command::new("git")
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .current_dir(project.path())
+            .output()
+            .expect("git is installed");
+        assert!(
+            done.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&done.stderr)
+        );
+    };
+    git(&["init", "-q"]);
+    git(&["add", "-A"]);
+    git(&["commit", "-q", "-m", "Initial commit"]);
+
+    let api_file = project.path().join("src/api.ts");
+    let api_before = std::fs::read_to_string(&api_file).expect("read src/api.ts");
+    std::fs::write(
+        &api_file,
+        format!("{api_before}\nexport const apiRev = 2;\n"),
+    )
+    .expect("edit src/api.ts");
+
+    let client_file = project.path().join("src/client.ts");
+    let client_before = std::fs::read_to_string(&client_file).expect("read src/client.ts");
+    std::fs::write(
+        &client_file,
+        format!("{client_before}\nexport const clientRev = 2;\n"),
+    )
+    .expect("edit src/client.ts");
+
+    let folder = project.root.with_extension("agent");
+    let _ = std::fs::remove_dir_all(&folder);
+    std::fs::create_dir_all(&folder).unwrap();
+    let answer_path = folder.join("change-answer.json");
+    let summary_text = "Adds revision markers to both the API helpers and HTTP client.";
+    let part1_text = "Exports apiRev at the bottom of the API file so callers can read it.";
+    let answer = serde_json::json!({
+        "summary": summary_text,
+        "parts": [
+            {"part": 1, "text": part1_text}
+        ]
+    })
+    .to_string();
+    std::fs::write(&answer_path, answer).unwrap();
+    let und_core::agents::AgentCommand::Other(words) =
+        fake::agent(&folder, &[fake::Step::Print(answer_path)], &[])
+    else {
+        unreachable!()
+    };
+
+    let (window, cx) = open_window(&project, true, cx);
+    cx.update(|_, cx| {
+        cx.set_global(agent_view::FoundAgents(Some(Vec::new())));
+        let store = cx.global_mut::<ThemeStore>();
+        store.set_agent(AgentChoice::Command(words));
+        store.set_spend(SpendRule::AskOncePerProject);
+    });
+    step(cx);
+    cx.simulate_keystrokes("escape");
+    wait_for(&window, cx, "the picture shows", |window| {
+        window.shows_parts() && window.parts.has_begun()
+    });
+
+    // Switch to the Changes tab and wait for the diff to load.
+    window.update(cx, |window, cx| {
+        window.select_tab(ActiveTab::Changes, cx);
+    });
+    wait_for(&window, cx, "changes loaded with 2 files", |window| {
+        window.project.as_ref().is_some_and(|proj| {
+            proj.active_tab == ActiveTab::Changes
+                && proj
+                    .changes
+                    .impact
+                    .as_ref()
+                    .is_some_and(|impact| impact.changed.len() >= 2)
+        })
+    });
+    step(cx);
+    cx.update(|window, cx| window.draw(cx).clear());
+    assert!(cx.debug_bounds("changes-walk-btn").is_some());
+    assert!(cx.debug_bounds("changes-explain-row").is_none());
+    assert!(cx.debug_bounds("changes-explain-summary").is_none());
+    let explain_bounds = cx
+        .debug_bounds("changes-explain-btn")
+        .expect("Explain this change pill appears on owned map with agent");
+
+    // Click "Explain this change" -> offer row shows; "Not now" dismisses it.
+    cx.simulate_click(explain_bounds.center(), Modifiers::none());
+    wait_for(&window, cx, "change offer shows", |window| {
+        window
+            .change_run
+            .as_ref()
+            .is_some_and(|run| run.step == Step::Offer)
+    });
+    step(cx);
+    cx.update(|window, cx| window.draw(cx).clear());
+    assert!(cx.debug_bounds("changes-explain-row").is_some());
+    let dismiss_bounds = cx
+        .debug_bounds("changes-explain-dismiss-btn")
+        .expect("Not now button shows on offer row");
+    cx.simulate_click(dismiss_bounds.center(), Modifiers::none());
+    wait_for(&window, cx, "Not now dismisses change offer", |window| {
+        window.change_run.is_none()
+    });
+
+    // Click "Explain this change" again -> click "Explain it" -> poll to completion.
+    step(cx);
+    cx.update(|window, cx| window.draw(cx).clear());
+    let explain_bounds = cx
+        .debug_bounds("changes-explain-btn")
+        .expect("Explain this change pill reappears after Not now");
+    cx.simulate_click(explain_bounds.center(), Modifiers::none());
+    wait_for(&window, cx, "change offer shows again", |window| {
+        window
+            .change_run
+            .as_ref()
+            .is_some_and(|run| run.step == Step::Offer)
+    });
+    step(cx);
+    cx.update(|window, cx| window.draw(cx).clear());
+    let confirm_bounds = cx
+        .debug_bounds("changes-explain-confirm-btn")
+        .expect("Explain it button shows on offer row");
+    cx.simulate_click(confirm_bounds.center(), Modifiers::none());
+    wait_long(
+        &window,
+        cx,
+        "change explanation finishes and stores summary",
+        |window| {
+            window.change_run.is_none()
+                && window.project.as_ref().is_some_and(|proj| {
+                    proj.changes
+                        .explanation
+                        .as_ref()
+                        .is_some_and(|e| e.summary == summary_text)
+                })
+        },
+    );
+
+    // Summary block shows on top of Changes list and re-explaining is refused
+    // while the cached explanation matches this diff.
+    step(cx);
+    cx.update(|window, cx| window.draw(cx).clear());
+    assert!(
+        cx.debug_bounds("changes-explain-summary").is_some(),
+        "summary block renders on Changes tab"
+    );
+    assert!(
+        !window.update(cx, |window, cx| window.begin_change_explain(cx)),
+        "Explain this change is disabled once an explanation is stored for this diff"
+    );
+
+    // Click "Walk this change" -> stop 0 shows the agent's `said` sentence,
+    // stop 1 falls back to und's plain sentence (`said == None`).
+    let walk_bounds = cx
+        .debug_bounds("changes-walk-btn")
+        .expect("Walk this change pill stays available");
+    cx.simulate_click(walk_bounds.center(), Modifiers::none());
+    wait_for(
+        &window,
+        cx,
+        "change walk starts with agent sentence on stop 0",
+        |window| {
+            window
+                .project
+                .as_ref()
+                .is_some_and(|proj| proj.active_tab == ActiveTab::Map)
+                && window
+                    .parts
+                    .follow
+                    .is_some_and(|f| f.way == WayAt::Change && f.stop == 0)
+        },
+    );
+    window.read_with(cx, |window, _| {
+        let way = window.parts.change.as_ref().expect("change way active");
+        assert_eq!(way.stops.len(), 2);
+        assert_eq!(way.stops[0].said.as_deref(), Some(part1_text));
+        assert_eq!(way.stops[1].said, None);
+    });
+
+    // Esc returns to Changes tab; editing a file and refreshing drops the stale summary.
+    cx.simulate_keystrokes("escape");
+    wait_for(&window, cx, "Esc returns to Changes tab", |window| {
+        window.parts.follow.is_none()
+            && window.parts.change.is_none()
+            && window
+                .project
+                .as_ref()
+                .is_some_and(|proj| proj.active_tab == ActiveTab::Changes)
+    });
+    std::fs::write(
+        &api_file,
+        format!("{api_before}\nexport const apiRev = 3;\n"),
+    )
+    .expect("re-edit src/api.ts");
+    window.update(cx, |window, cx| window.refresh_changes(None, cx));
+    wait_for(&window, cx, "stale summary drops after edit", |window| {
+        window
+            .project
+            .as_ref()
+            .is_some_and(|proj| !proj.changes.loading && proj.changes.explanation.is_none())
+    });
+    step(cx);
+    cx.update(|window, cx| window.draw(cx).clear());
+    // Clicking Explain this change now works again because the diff changed.
+    let explain_bounds = cx
+        .debug_bounds("changes-explain-btn")
+        .expect("Explain this change pill is available again after diff edit");
+    cx.simulate_click(explain_bounds.center(), Modifiers::none());
+    wait_for(
+        &window,
+        cx,
+        "change run starts after edit invalidates cache",
+        |window| {
+            window.change_run.is_some()
+                || window.project.as_ref().is_some_and(|proj| {
+                    proj.changes
+                        .explanation
+                        .as_ref()
+                        .is_some_and(|e| e.summary == summary_text)
+                })
+        },
+    );
+    window.update(cx, |window, _| window.stop_explain());
+
+    drop(window);
+    let _ = std::fs::remove_dir_all(&folder);
+}

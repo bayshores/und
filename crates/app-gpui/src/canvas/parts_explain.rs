@@ -10,7 +10,10 @@ use std::thread::JoinHandle;
 
 use und_core::agents::{AgentCommand, Found};
 use und_core::enrich::Lesson;
-use und_core::explain::{estimate, lesson_estimate, strip_controls, Job, JobEvent};
+use und_core::explain::{
+    change_estimate, estimate, lesson_estimate, strip_controls, ChangeExplanation, Job, JobEvent,
+};
+use und_core::impact::{changed_parts, changes_since};
 use und_core::store::Store;
 use und_core::view::GraphIndex;
 
@@ -103,6 +106,29 @@ pub fn lesson_estimate_for(
     counted.map_or(0, |estimate| estimate.total)
 }
 
+/// und's estimate of the tokens `agent` spends explaining the git change since
+/// `since` (defaulting to `"HEAD"`), the agent's own instructions included. 0
+/// when the map or diff cannot be read.
+pub fn change_estimate_for(
+    root: &Path,
+    db: Option<&Path>,
+    since: Option<&str>,
+    agent: &AgentCommand,
+) -> usize {
+    let overhead = agent_overhead(agent);
+    let db = db.map_or_else(|| Store::default_path(root), Path::to_path_buf);
+    let counted = (|| {
+        let store = Store::open(&db).ok()?;
+        let since_rev = since.unwrap_or("HEAD");
+        let changes = changes_since(root, since_rev).ok()?;
+        let index = GraphIndex::new(store.load_graph().ok()?);
+        let impact = index.impact(since_rev, &changes);
+        let parts = changed_parts(&impact, &index);
+        change_estimate(&store, &parts, overhead).ok()
+    })();
+    counted.map_or(0, |estimate| estimate.total)
+}
+
 /// What an `ExplainRun` asks the agent to explain.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RunKind {
@@ -110,6 +136,8 @@ pub enum RunKind {
     Project,
     /// One source file's step-by-step lesson.
     Lesson { path: String },
+    /// The current git diff's summary and per-hunk sentences.
+    Change { since: Option<String> },
 }
 
 /// Where a run is.
@@ -139,7 +167,10 @@ pub enum Ended {
     Features,
     /// One file's lesson is stored and ready to walk.
     Lesson(Lesson),
-    /// The person stopped it before any feature or lesson was stored.
+    /// The current change's summary and per-hunk sentences are stored.
+    Change(ChangeExplanation),
+    /// The person stopped it before any feature, lesson, or change explanation
+    /// was stored.
     Stopped,
     /// It failed: the top line says why (`Step::Failed`).
     Failed,
@@ -237,6 +268,31 @@ impl ExplainRun {
         }
     }
 
+    /// The offer of `agent` for explaining the current git change in `root`
+    /// since `since` (defaulting to `"HEAD"`).
+    pub fn offer_change(
+        root: &Path,
+        db: Option<&Path>,
+        since: Option<String>,
+        agent: AgentCommand,
+    ) -> Self {
+        let estimate = change_estimate_for(root, db, since.as_deref(), &agent);
+        Self {
+            kind: RunKind::Change { since },
+            root: root.to_path_buf(),
+            db: db.map(Path::to_path_buf),
+            agent_name: shown_name(&agent),
+            agent,
+            estimate,
+            step: Step::Offer,
+            features: None,
+            reading: Vec::new(),
+            done: Vec::new(),
+            used: 0,
+            thread: None,
+        }
+    }
+
     /// Another agent was chosen while the offer or a failed run shows: the
     /// offer names it, so "try again" never runs the agent that failed
     /// when the person chose another one since. A run that works keeps
@@ -247,6 +303,9 @@ impl ExplainRun {
                 RunKind::Project => Self::offer(&self.root, self.db.as_deref(), agent),
                 RunKind::Lesson { path } => {
                     Self::offer_lesson(&self.root, self.db.as_deref(), path.clone(), agent)
+                }
+                RunKind::Change { since } => {
+                    Self::offer_change(&self.root, self.db.as_deref(), since.clone(), agent)
                 }
             };
         }
@@ -277,6 +336,13 @@ impl ExplainRun {
                 self.db.as_deref(),
                 self.agent.clone(),
                 path,
+                self.estimate,
+            ),
+            RunKind::Change { since } => Job::change(
+                &self.root,
+                self.db.as_deref(),
+                self.agent.clone(),
+                since.as_deref(),
                 self.estimate,
             ),
         };
@@ -356,6 +422,18 @@ impl ExplainRun {
                             Some(lesson) => {
                                 polled.stored = true;
                                 Ended::Lesson(lesson)
+                            }
+                            None => {
+                                self.step = Step::Failed(
+                                    "something went wrong, so und stopped the agent".to_string(),
+                                );
+                                Ended::Failed
+                            }
+                        },
+                        RunKind::Change { .. } => match report.change {
+                            Some(explanation) => {
+                                polled.stored = true;
+                                Ended::Change(*explanation)
                             }
                             None => {
                                 self.step = Step::Failed(
@@ -451,6 +529,7 @@ impl RunNow {
         let target = match &self.kind {
             RunKind::Project => RunTarget::Project,
             RunKind::Lesson { path } => RunTarget::Lesson(path),
+            RunKind::Change { .. } => RunTarget::Change,
         };
         match &self.step {
             Step::Offer => RunRow::Offer {
@@ -1219,6 +1298,164 @@ mod tests {
         assert_eq!(state.lesson_run.as_ref().unwrap().step, Step::Offer);
         assert!(state.end_lesson_explain());
         assert_eq!(state.block_code_at(), Some(api_block));
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    fn git_in(root: &Path, args: &[&str]) {
+        let done = std::process::Command::new("git")
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .current_dir(root)
+            .output()
+            .expect("git is installed");
+        assert!(
+            done.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&done.stderr)
+        );
+    }
+
+    #[test]
+    fn change_run_offers_runs_fake_agent_returns_explanation_and_populates_change_way() {
+        use crate::canvas::parts_follow::change_way;
+        use und_core::explain::change_explanation_of;
+
+        let (root, index, state, folder) = opened("change-run");
+        let pic = picture(&state, &root);
+        git_in(&root, &["init", "-q"]);
+        git_in(&root, &["add", "-A"]);
+        git_in(&root, &["commit", "-q", "-m", "Initial commit"]);
+
+        let api_file = root.join("src/api.ts");
+        let api_before = std::fs::read_to_string(&api_file).unwrap();
+        std::fs::write(
+            &api_file,
+            format!("{api_before}\nexport const apiRev = 2;\n"),
+        )
+        .unwrap();
+        let client_file = root.join("src/client.ts");
+        let client_before = std::fs::read_to_string(&client_file).unwrap();
+        std::fs::write(
+            &client_file,
+            format!("{client_before}\nexport const clientRev = 2;\n"),
+        )
+        .unwrap();
+
+        std::fs::create_dir_all(&folder).unwrap();
+        let answer_file = folder.join("change-answer.json");
+        std::fs::write(
+            &answer_file,
+            r#"{"summary":"Adds revision constants to the API and client modules.","parts":[{"part":1,"text":"Adds apiRev to mark the API revision."}]}"#,
+        )
+        .unwrap();
+
+        let agent = fake::agent(&folder, &[Does::Print(answer_file)], &[]);
+        let mut run =
+            ExplainRun::offer_change(&root, None, Some("HEAD".to_string()), agent.clone());
+        assert_eq!(
+            run.kind,
+            RunKind::Change {
+                since: Some("HEAD".to_string())
+            }
+        );
+        assert!(run.estimate > 0, "estimate should be positive");
+        let offer_now = run.now();
+        assert_eq!(offer_now.progress(), None);
+        assert!(matches!(
+            offer_now.row(),
+            RunRow::Offer {
+                target: RunTarget::Change,
+                ..
+            }
+        ));
+
+        // Changing agent preserves RunKind::Change.
+        run.change_agent(command(&["other-agent"]));
+        assert_eq!(
+            run.kind,
+            RunKind::Change {
+                since: Some("HEAD".to_string())
+            }
+        );
+        assert_eq!(run.step, Step::Offer);
+        run.change_agent(agent);
+
+        assert!(run.start());
+        let running_now = run.now();
+        assert_eq!(running_now.step, Step::Running);
+        assert_eq!(running_now.progress(), None);
+        assert!(matches!(
+            running_now.row(),
+            RunRow::Working {
+                target: RunTarget::Change,
+                ..
+            }
+        ));
+
+        let began = Instant::now();
+        let explanation = loop {
+            let polled = run.poll();
+            if let Some(ended) = polled.ended {
+                match ended {
+                    Ended::Change(explained) => break explained,
+                    other => panic!("expected Ended::Change, got {other:?}"),
+                }
+            }
+            assert!(began.elapsed() < Duration::from_secs(60), "waited a minute");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(
+            explanation.summary,
+            "Adds revision constants to the API and client modules."
+        );
+        assert_eq!(
+            explanation.parts,
+            vec![
+                Some("Adds apiRev to mark the API revision.".to_string()),
+                None,
+            ]
+        );
+
+        let store = Store::open(&Store::default_path(&root)).unwrap();
+        let changes = changes_since(&root, "HEAD").unwrap();
+        let parts = changed_parts(&index.impact("HEAD", &changes), &index);
+        assert_eq!(
+            change_explanation_of(&store, &parts).unwrap(),
+            Some(explanation.clone())
+        );
+
+        // `change_way` uses the agent's sentence for stop 0 and falls back for stop 1.
+        let way = change_way(&index, &pic.scene, &parts, &explanation.parts);
+        assert_eq!(way.stops.len(), 2);
+        assert_eq!(
+            way.stops[0].said.as_deref(),
+            Some("Adds apiRev to mark the API revision.")
+        );
+        assert_eq!(way.stops[1].said, None);
+
+        // Failing run yields Ended::Failed and RunRow::Failed.
+        let failing = fake::agent(&folder, &[Does::Fail], &[]);
+        let mut fail_run = ExplainRun::offer_change(&root, None, None, failing);
+        assert!(fail_run.start());
+        let began = Instant::now();
+        loop {
+            if let Some(ended) = fail_run.poll().ended {
+                assert_eq!(ended, Ended::Failed);
+                break;
+            }
+            assert!(began.elapsed() < Duration::from_secs(60));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(matches!(fail_run.now().row(), RunRow::Failed { .. }));
 
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&folder);
