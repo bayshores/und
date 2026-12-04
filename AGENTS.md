@@ -127,8 +127,11 @@ check is a bug, and it is fixed like one.
 
 1. Never raise a `timeout-minutes` value to make a slow job pass. Find out
    why the job is slow and fix that.
-2. Every job that compiles Rust uses `Swatinem/rust-cache`. Do not remove
-   it, and give a new job that compiles Rust the same step.
+2. Every job that compiles Rust uses `Swatinem/rust-cache` with
+   `save-if: ${{ github.ref == 'refs/heads/main' }}`. Do not remove it,
+   and give a new job that compiles Rust the same step. Pull requests
+   read the shared cache from `main` without writing throwaway caches
+   that fill GitHub's 10 GB limit and evict release caches.
 3. Before adding a step to a workflow, measure how long it takes. After
    changing a workflow, read the real timings of the next run and compare
    them with the budget:
@@ -138,12 +141,46 @@ check is a bug, and it is fixed like one.
 4. Do not do the same work twice in one run, and do not run a job that
    cannot fail. A pull request with text files only runs two small jobs
    and compiles nothing: "Find what changed" and "CI result", a few
-   seconds each. A draft pull request runs one small job; the full
-   checks wait until it is marked ready.
+   seconds each. A pull request that only changes `crates/app-gpui/`
+   runs formatting and the desktop app job, not the 3-OS `core`/`cli`
+   matrix; a pull request that only changes `crates/cli/`, `plugin/`,
+   or `scripts/` skips the desktop app job. A draft pull request runs
+   one small job; the full checks wait until it is marked ready.
 5. A newer push stops the older run of the same workflow (`concurrency`
    with `cancel-in-progress`). Keep that in every workflow.
 6. A check that needs more than its budget does not go into CI. It goes
    into the release workflow or into a workflow that is started by hand.
+
+**Watch for slowdowns proactively**
+
+Do not wait to be asked before flagging or fixing build, CI, or
+workspace slowdowns. Whenever you notice any of the issues below,
+either fix it in a small issue or open an issue and explain it in plain
+words:
+
+- **GitHub cache creeping past 8 GB**: CI prints a warning on `main`
+  when `gh api repos/bayshores/und/actions/cache/usage` crosses 8 GB.
+  Delete stale caches (`gh cache list` / `gh cache delete`) and find
+  which job saved a non-`main` or duplicate cache.
+- **Jobs running over budget or queueing on macOS**: Check real job
+  timings (`gh run view`) and look for unchanged crates being tested,
+  cache misses, or duplicate runs competing for macOS runners.
+- **Duplicate release runs on a version bump**: When committing a pure
+  version bump right before pushing a `v*` tag (no third-party library
+  changes), add `[skip ci]` to the commit message so pushing to `main`
+  does not launch a cache-warm release build that fights the tag build
+  for macOS runners.
+- **Too many tiny colliding pull requests**: When fixing several small
+  issues in the same area (especially `crates/app-gpui/`), batch
+  related fixes into one issue and one pull request instead of opening
+  many 1-file pull requests that conflict and queue runners. Still keep
+  separate issues for unrelated features or work owned by different
+  contributors.
+- **Local workspace and Rust toolchain drift**: Remove your worktree
+  with `git worktree remove` as soon as your pull request merges. If
+  local `rustc --version` falls behind CI's Rust version, or if new
+  worktrees recompile all dependencies from scratch (for example when
+  `sccache` is not enabled), flag or fix it right away.
 
 **How the release cache works**
 
