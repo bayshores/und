@@ -94,6 +94,16 @@ impl SampleProject {
         project
     }
 
+    /// A copy of `fixtures/cli-rust`, a multi-command Rust CLI project.
+    fn fixture_cli_rust(name: &str) -> Self {
+        let root =
+            std::env::temp_dir().join(format!("und-window-test-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let repository = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        crate::canvas::parts::sample::copy_folder(&repository.join("fixtures/cli-rust"), &root);
+        Self { root }
+    }
+
     /// A copy of `fixtures/webapp`, the project of the canned answers of
     /// `crates/core/tests/explain/`.
     fn fixture_webapp(name: &str) -> Self {
@@ -102,6 +112,17 @@ impl SampleProject {
         let _ = std::fs::remove_dir_all(&root);
         let repository = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
         crate::canvas::parts::sample::copy_folder(&repository.join("fixtures/webapp"), &root);
+        Self { root }
+    }
+
+    /// A copy of `fixtures/typescript`, a building-only TypeScript project
+    /// (`PartsPicture::from_store` returns `None`).
+    fn fixture_typescript(name: &str) -> Self {
+        let root =
+            std::env::temp_dir().join(format!("und-window-test-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let repository = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        crate::canvas::parts::sample::copy_folder(&repository.join("fixtures/typescript"), &root);
         Self { root }
     }
 
@@ -947,12 +968,20 @@ fn use_the_three_ways_in(less_motion: bool, cx: &mut TestAppContext) {
     });
     assert_eq!(bridges, ways, "every request, in order");
 
-    // `3`: the line of way 3 takes the typing; the small picture lights
-    // what matches, and Enter shows the places on the picture.
+    // `3`: highlights way 3; Enter focuses its line so it takes typing, the
+    // small picture lights what matches, and Enter shows the places on the
+    // picture.
     open_again(&project, &window, cx);
     cx.simulate_keystrokes("3");
     step(cx);
-    assert!(asks(&window, cx), "way 3 waits for the words");
+    assert!(asks(&window, cx), "way 3 waits to be focused");
+    assert!(window.read_with(cx, |window, _| {
+        let ways = window.ways_in.as_ref().unwrap();
+        ways.chosen == 2 && !ways.typing
+    }));
+    cx.simulate_keystrokes("enter");
+    step(cx);
+    assert!(window.read_with(cx, |window, _| { window.ways_in.as_ref().unwrap().typing }));
     cx.simulate_keystrokes("m a k e space c r e a t e space s c a n");
     let (typed, found) = window.read_with(cx, |window, _| {
         let ways = window.ways_in.as_ref().unwrap();
@@ -1003,7 +1032,7 @@ fn use_the_three_ways_in(less_motion: bool, cx: &mut TestAppContext) {
 
     // Words that match nothing: the screen says so, and Enter stays.
     open_again(&project, &window, cx);
-    cx.simulate_keystrokes("3 q z x j");
+    cx.simulate_keystrokes("3 enter q z x j");
     assert!(window.read_with(cx, |window, _| {
         window.ways_in.as_ref().unwrap().nothing_found()
     }));
@@ -1059,6 +1088,159 @@ fn a_project_opens_on_the_question_with_three_ways_in(cx: &mut TestAppContext) {
 #[gpui::test]
 fn the_three_ways_in_work_with_less_motion(cx: &mut TestAppContext) {
     use_the_three_ways_in(true, cx);
+}
+
+/// Selecting way 3 does not hijack 1, 2 or /; Enter or a click on way 3's
+/// line focuses typing (so 1, 2 and / go into the line), first Esc exits
+/// and clears typing, second Esc leaves for the map, and Enter submits (#406).
+#[gpui::test]
+fn way_three_typing_requires_enter_or_click_and_escape_steps_back(cx: &mut TestAppContext) {
+    let _config = TestConfigFolder::new();
+    let project = SampleProject::web_app_and_server("way3-typing-keys");
+    let (window, cx) = open_window(&project, true, cx);
+    step(cx);
+    assert!(asks(&window, cx));
+
+    let way_state = |window: &Entity<ShellWindow>, cx: &mut VisualTestContext| {
+        window.read_with(cx, |window, _| {
+            window.ways_in.as_ref().map(|ways| {
+                (
+                    ways.chosen,
+                    ways.typing,
+                    ways.typed.clone(),
+                    ways.found.len(),
+                )
+            })
+        })
+    };
+    let search_open = |window: &Entity<ShellWindow>, cx: &mut VisualTestContext| {
+        window.read_with(cx, |window, _| window.project.as_ref().unwrap().search_open)
+    };
+
+    // 1. Selecting way 3 via arrow keys does not focus typing: letters do
+    // not enter the line, and /, 1 and 2 keep working as shortcuts.
+    cx.simulate_keystrokes("right right");
+    assert_eq!(way_state(&window, cx), Some((2, false, String::new(), 0)));
+    cx.simulate_keystrokes("a b");
+    assert_eq!(way_state(&window, cx), Some((2, false, String::new(), 0)));
+    cx.simulate_keystrokes("/");
+    step(cx);
+    assert!(
+        search_open(&window, cx),
+        "/ opens search while way 3 is not typing"
+    );
+    cx.simulate_keystrokes("escape");
+    wait_for(&window, cx, "Esc closes search", |window| {
+        !window.project.as_ref().unwrap().search_open
+    });
+    assert!(
+        asks(&window, cx),
+        "closing search stays on the first screen"
+    );
+    cx.simulate_keystrokes("1");
+    wait_for(&window, cx, "1 still goes way 1", |window| {
+        window.ways_in.is_none() && window.parts.follow.is_some()
+    });
+
+    // Selecting way 3 via `3` also keeps `2` working.
+    open_again(&project, &window, cx);
+    cx.simulate_keystrokes("3");
+    assert_eq!(way_state(&window, cx), Some((2, false, String::new(), 0)));
+    cx.simulate_keystrokes("2");
+    wait_for(&window, cx, "2 still goes way 2", |window| {
+        window.ways_in.is_none()
+            && window.project.as_ref().unwrap().active_tab == ActiveTab::Changes
+    });
+
+    // 2. Pressing Enter on way 3 focuses typing: 1, 2, / and letters enter
+    // the line instead of triggering shortcuts.
+    open_again(&project, &window, cx);
+    cx.simulate_keystrokes("3 enter");
+    assert_eq!(way_state(&window, cx), Some((2, true, String::new(), 0)));
+    cx.simulate_keystrokes("1 2 / s c a n");
+    assert!(asks(&window, cx));
+    assert!(!search_open(&window, cx), "/ is typed while focused");
+    assert_eq!(tab(&window, cx), ActiveTab::Map);
+    assert_eq!(
+        way_state(&window, cx).map(|(c, t, text, _)| (c, t, text)),
+        Some((2, true, "12/scan".to_string()))
+    );
+    cx.simulate_keystrokes("backspace");
+    assert_eq!(
+        way_state(&window, cx).map(|(c, t, text, _)| (c, t, text)),
+        Some((2, true, "12/sca".to_string()))
+    );
+
+    // 3. First Esc exits and clears typing while staying on the first
+    // screen; shortcuts work again, and second Esc leaves for the map.
+    cx.simulate_keystrokes("escape");
+    step(cx);
+    assert!(asks(&window, cx), "first Esc stays on the first screen");
+    assert_eq!(way_state(&window, cx), Some((2, false, String::new(), 0)));
+    cx.simulate_keystrokes("/");
+    step(cx);
+    assert!(search_open(&window, cx), "/ works again after first Esc");
+    cx.simulate_keystrokes("escape");
+    wait_for(&window, cx, "Esc closes search again", |window| {
+        !window.project.as_ref().unwrap().search_open
+    });
+    cx.simulate_keystrokes("escape");
+    wait_for(&window, cx, "second Esc leaves for the map", |window| {
+        window.ways_in.is_none()
+    });
+    assert!(shows_parts(&window, cx));
+
+    // 4. Clicking way 3's typing line focuses typing (even from way 1),
+    // accepts 1/2//, and submitting typed text with Enter opens found places.
+    open_again(&project, &window, cx);
+    assert_eq!(way_state(&window, cx), Some((0, false, String::new(), 0)));
+    wait_for(&window, cx, "way 3's typing area is painted", |window| {
+        window
+            .ways_in
+            .as_ref()
+            .is_some_and(|ways| ways.memo.borrow().typing_area.is_some())
+    });
+    let typing_point = window.read_with(cx, |window, _| {
+        let memo = window.ways_in.as_ref().unwrap().memo.borrow();
+        let origin = memo.origin?;
+        let area = memo.typing_area?;
+        Some(gpui::point(
+            gpui::px(origin.x + area.origin.x + area.size.width / 2.0),
+            gpui::px(origin.y + area.origin.y + area.size.height / 2.0),
+        ))
+    });
+    cx.simulate_click(
+        typing_point.expect("typing area painted"),
+        Modifiers::none(),
+    );
+    step(cx);
+    assert_eq!(way_state(&window, cx), Some((2, true, String::new(), 0)));
+    cx.simulate_keystrokes("1 2 /");
+    assert!(!search_open(&window, cx));
+    assert_eq!(
+        way_state(&window, cx).map(|(c, t, text, _)| (c, t, text)),
+        Some((2, true, "12/".to_string()))
+    );
+    // Clear with Esc, click the typing line again, type a real query, and
+    // submit with Enter.
+    cx.simulate_keystrokes("escape");
+    step(cx);
+    assert_eq!(way_state(&window, cx), Some((2, false, String::new(), 0)));
+    cx.simulate_click(typing_point.unwrap(), Modifiers::none());
+    step(cx);
+    cx.simulate_keystrokes("c r e a t e space s c a n");
+    assert!(window.read_with(cx, |window, _| {
+        let ways = window.ways_in.as_ref().unwrap();
+        ways.typing && ways.typed == "create scan" && !ways.found.is_empty()
+    }));
+    cx.simulate_keystrokes("enter");
+    wait_for(&window, cx, "Enter submits typed text", |window| {
+        window.ways_in.is_none() && window.parts.found.is_some()
+    });
+    let found_typed = window.read_with(cx, |window, _| {
+        window.parts.found.as_ref().unwrap().typed.clone()
+    });
+    assert_eq!(found_typed, "create scan");
 }
 
 /// Opens the window with no project, with these agents "found", and
@@ -2008,6 +2190,10 @@ fn a_map_someone_else_made_shows_the_picture_and_starts_fresh(cx: &mut TestAppCo
     let (window, cx) = open_window(&project, true, cx);
     step(cx);
     assert!(asks(&window, cx));
+    assert!(
+        cx.debug_bounds("foreign-map-banner").is_none(),
+        "the banner waits until the ways-in screen leaves"
+    );
     cx.simulate_keystrokes("escape");
     wait_for(&window, cx, "the exact picture shows", |window| {
         window.shows_parts() && window.parts.has_begun()
@@ -2165,14 +2351,272 @@ fn a_map_copied_from_another_project_shows_none_of_it(cx: &mut TestAppContext) {
     assert_eq!(store.features().unwrap().len(), 3);
 }
 
+/// A building-only project (`fixtures/typescript`, where `PartsPicture` is
+/// `None`) whose map someone else made (#226): the strip above the workspace
+/// shows `trust::FOREIGN_MAP` with a clickable glass "Start fresh" button,
+/// one click only asks for confirmation ("Yes, start fresh" / "Keep map"),
+/// and confirming moves the old map aside, reseals the new map, and clears
+/// the strip.
+#[gpui::test]
+fn a_building_only_foreign_map_shows_the_banner_and_starts_fresh(cx: &mut TestAppContext) {
+    use crate::canvas::draw::button::HEIGHT;
+    let _config = TestConfigFolder::new();
+    let project = SampleProject::fixture_typescript("building-foreign-map");
+    und_core::scan(&und_core::ScanOptions {
+        root: project.root.clone(),
+        db_path: None,
+        force: false,
+    })
+    .unwrap();
+    make_foreign(&project);
+    assert!(!map_is_mine(&project));
+
+    let (window, cx) = open_window(&project, true, cx);
+    step(cx);
+    assert!(asks(&window, cx));
+    assert!(
+        cx.debug_bounds("foreign-map-banner").is_none(),
+        "the banner waits until the ways-in screen leaves"
+    );
+    cx.simulate_keystrokes("escape");
+    wait_for(&window, cx, "the building shows", |window| {
+        window.ways_in.is_none()
+    });
+    assert!(
+        !shows_parts(&window, cx),
+        "fixtures/typescript is building-only"
+    );
+    window.read_with(cx, |window, _| {
+        let proj = window.project.as_ref().unwrap();
+        assert!(proj.foreign, "ProjectState knows the map is foreign");
+        assert!(proj.from_folder.is_none());
+        assert_eq!(
+            foreign_map_sentence(proj.from_folder.as_deref()),
+            und_core::trust::FOREIGN_MAP
+        );
+        assert_eq!(
+            foreign_start_fresh_label(proj.from_folder.as_deref()),
+            "Start fresh"
+        );
+    });
+
+    wait_until_drawn(&window, cx, "foreign-map-banner");
+    let start_bounds = wait_until_drawn(&window, cx, "foreign-start-fresh-btn");
+    assert_eq!(f32::from(start_bounds.size.height), HEIGHT);
+    ends_the_strip(cx, "foreign-start-fresh-btn", "foreign-map-banner");
+
+    // Clicking "Start fresh" only asks; nothing changes yet.
+    click_on(cx, "foreign-start-fresh-btn");
+    step(cx);
+    assert!(!map_is_mine(&project), "one click changes nothing");
+    assert_eq!(set_aside(&project), 0);
+    assert!(window.read_with(cx, |window, _| window.foreign_fresh_asked));
+    wait_until_drawn(&window, cx, "foreign-confirm-fresh-btn");
+    wait_until_drawn(&window, cx, "foreign-keep-map-btn");
+
+    // Clicking "Keep map" cancels confirmation and keeps the foreign map.
+    click_on(cx, "foreign-keep-map-btn");
+    step(cx);
+    assert!(window.read_with(cx, |window, _| !window.foreign_fresh_asked));
+    assert!(!map_is_mine(&project));
+    assert_eq!(set_aside(&project), 0);
+    wait_until_drawn(&window, cx, "foreign-start-fresh-btn");
+
+    // Escape also cancels confirmation.
+    click_on(cx, "foreign-start-fresh-btn");
+    step(cx);
+    assert!(window.read_with(cx, |window, _| window.foreign_fresh_asked));
+    cx.simulate_keystrokes("escape");
+    step(cx);
+    assert!(window.read_with(cx, |window, _| !window.foreign_fresh_asked));
+    assert!(!map_is_mine(&project));
+
+    // Confirming reseals the map, moves the old one aside, and clears the banner.
+    click_on(cx, "foreign-start-fresh-btn");
+    wait_until_drawn(&window, cx, "foreign-confirm-fresh-btn");
+    click_on(cx, "foreign-confirm-fresh-btn");
+    wait_for(&window, cx, "the map is one's own", |_| {
+        map_is_mine(&project)
+    });
+    assert_eq!(set_aside(&project), 1, "the old map is kept aside");
+    wait_for(&window, cx, "ProjectState clears foreign", |window| {
+        window.project.as_ref().is_some_and(|proj| !proj.foreign)
+    });
+    // (The test window keeps the place of everything it ever drew, so
+    // what is gone is checked in the window's own state.)
+    assert!(
+        window.read_with(cx, |window, _| !window.shows_foreign_map_banner()
+            && !window.foreign_fresh_asked),
+        "the foreign banner is gone once resealed"
+    );
+}
+
+/// A building-only project with a `.und` folder copied from another of the
+/// person's projects (#226 / #398): names the original folder, offers
+/// "Start fresh here", and reseals cleanly on confirmation.
+#[gpui::test]
+fn a_building_only_copied_map_names_its_folder_and_starts_fresh(cx: &mut TestAppContext) {
+    let _config = TestConfigFolder::new();
+    let first = SampleProject::fixture_typescript("building-copied-first");
+    und_core::scan(&und_core::ScanOptions {
+        root: first.root.clone(),
+        db_path: None,
+        force: false,
+    })
+    .unwrap();
+
+    let second = SampleProject::new("building-copied-second");
+    crate::canvas::parts::sample::copy_folder(&first.root.join(".und"), &second.root.join(".und"));
+
+    let (window, cx) = open_window(&second, true, cx);
+    step(cx);
+    assert!(asks(&window, cx));
+    cx.simulate_keystrokes("escape");
+    wait_for(&window, cx, "the building shows", |window| {
+        window.ways_in.is_none()
+    });
+    assert!(!shows_parts(&window, cx));
+
+    let first_path = first.root.canonicalize().unwrap();
+    window.read_with(cx, |window, _| {
+        let proj = window.project.as_ref().unwrap();
+        assert!(proj.foreign);
+        assert_eq!(proj.from_folder.as_deref(), first_path.to_str());
+        assert_eq!(
+            foreign_map_sentence(proj.from_folder.as_deref()),
+            und_core::trust::from_elsewhere(first_path.to_str().unwrap())
+        );
+        assert_eq!(
+            foreign_start_fresh_label(proj.from_folder.as_deref()),
+            "Start fresh here"
+        );
+    });
+
+    wait_until_drawn(&window, cx, "foreign-map-banner");
+    click_on(cx, "foreign-start-fresh-btn");
+    wait_until_drawn(&window, cx, "foreign-confirm-fresh-btn");
+    assert!(!map_is_mine(&second), "one click changes nothing");
+    click_on(cx, "foreign-confirm-fresh-btn");
+    wait_for(&window, cx, "the map is this folder's own", |_| {
+        map_is_mine(&second)
+    });
+    assert_eq!(set_aside(&second), 1, "the old map is kept aside");
+    wait_for(
+        &window,
+        cx,
+        "ProjectState clears foreign and from_folder",
+        |window| {
+            window
+                .project
+                .as_ref()
+                .is_some_and(|proj| !proj.foreign && proj.from_folder.is_none())
+        },
+    );
+    assert!(
+        window.read_with(cx, |window, _| !window.shows_foreign_map_banner()
+            && !window.foreign_fresh_asked)
+    );
+}
+
+/// Serializes window tests that touch `UND_CACHE_DIR` (including tests that
+/// expect no private cache folder to be configured).
+#[cfg(unix)]
+static CACHE_DIR_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// RAII guard for `UND_CACHE_DIR` in window tests: restores the prior value
+/// and deletes any temp cache folder on drop.
+#[cfg(unix)]
+struct CacheDirGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+    prev: Option<std::ffi::OsString>,
+    dir: Option<PathBuf>,
+}
+
+#[cfg(unix)]
+impl CacheDirGuard {
+    fn unset() -> Self {
+        let lock = CACHE_DIR_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let prev = std::env::var_os(und_core::work_lock::CACHE_DIR_ENV);
+        std::env::remove_var(und_core::work_lock::CACHE_DIR_ENV);
+        Self {
+            _lock: lock,
+            prev,
+            dir: None,
+        }
+    }
+
+    fn temp(name: &str) -> Self {
+        let lock = CACHE_DIR_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let dir =
+            std::env::temp_dir().join(format!("und-window-cache-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let prev = std::env::var_os(und_core::work_lock::CACHE_DIR_ENV);
+        std::env::set_var(und_core::work_lock::CACHE_DIR_ENV, &dir);
+        Self {
+            _lock: lock,
+            prev,
+            dir: Some(dir),
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for CacheDirGuard {
+    fn drop(&mut self) {
+        match &self.prev {
+            Some(val) => std::env::set_var(und_core::work_lock::CACHE_DIR_ENV, val),
+            None => std::env::remove_var(und_core::work_lock::CACHE_DIR_ENV),
+        }
+        if let Some(dir) = &self.dir {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+/// RAII guard that chmods a folder to `0o555` and always restores its prior
+/// permissions on drop (even on panic), so temp project cleanup never fails.
+#[cfg(unix)]
+struct ReadOnlyDirGuard {
+    path: PathBuf,
+    restore_mode: u32,
+}
+
+#[cfg(unix)]
+impl ReadOnlyDirGuard {
+    fn new(path: PathBuf) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        let restore_mode = std::fs::metadata(&path)
+            .map(|m| m.permissions().mode() & 0o777)
+            .unwrap_or(0o755);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o555)).unwrap();
+        Self { path, restore_mode }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ReadOnlyDirGuard {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(
+            &self.path,
+            std::fs::Permissions::from_mode(self.restore_mode),
+        );
+    }
+}
+
 /// A project whose `.und` folder is read-only says so in one sentence,
 /// with no SQLite words. Unix only: there a folder can be made read-only
 /// for its owner.
 #[cfg(unix)]
 #[gpui::test]
 fn a_read_only_map_folder_is_said_plainly(cx: &mut TestAppContext) {
-    use std::os::unix::fs::PermissionsExt;
     let _config = TestConfigFolder::new();
+    let _cache = CacheDirGuard::unset();
     cx.update(|cx| {
         let _ = crate::assets::load_bundled_fonts(cx);
         cx.set_global(ThemeStore::new(
@@ -2189,9 +2633,7 @@ fn a_read_only_map_folder_is_said_plainly(cx: &mut TestAppContext) {
         force: false,
     })
     .unwrap();
-    let und_folder = project.path().join(".und");
-    let mode = |m| std::fs::set_permissions(&und_folder, std::fs::Permissions::from_mode(m));
-    mode(0o555).unwrap();
+    let _ro = ReadOnlyDirGuard::new(project.path().join(".und"));
     let path = project.path().to_path_buf();
     let (window, cx) = cx.add_window_view(|window, cx| {
         ShellWindow::new(Some(path), false, LaunchOverrides::default(), window, cx)
@@ -2199,7 +2641,7 @@ fn a_read_only_map_folder_is_said_plainly(cx: &mut TestAppContext) {
     wait_for(&window, cx, "the error shows", |window| {
         window.error_message.is_some()
     });
-    mode(0o755).unwrap();
+    drop(_ro);
     // The scan names the folder by its real path (`/private/var` on macOS).
     let db = und_core::store::Store::default_path(&project.path().canonicalize().unwrap());
     window.read_with(cx, |window, _| {
@@ -2208,6 +2650,148 @@ fn a_read_only_map_folder_is_said_plainly(cx: &mut TestAppContext) {
             Some(und_core::trust::ReadOnlyMap::at(&db).to_string().as_str())
         );
         assert!(window.project.is_none());
+    });
+}
+
+/// A read-only project with a private cache folder opens cleanly via the
+/// cache, shows the one-time notice once (not on second open), dismisses
+/// cleanly, and refuses pinning without writing into the project (#315).
+#[cfg(unix)]
+#[gpui::test]
+fn a_read_only_project_opens_in_cache_shows_notice_once_and_dismisses_cleanly(
+    cx: &mut TestAppContext,
+) {
+    use crate::canvas::draw::button::HEIGHT;
+    let _config = TestConfigFolder::new();
+    let _cache = CacheDirGuard::temp("ro-open-once");
+    let project = SampleProject::new("ro-cache-open");
+    // Read-only project root with no `.und` folder yet (Case D).
+    let _ro = ReadOnlyDirGuard::new(project.path().to_path_buf());
+
+    {
+        let (window, cx) = open_window(&project, true, cx);
+        window.read_with(cx, |window, _| {
+            assert_eq!(window.error_message, None);
+            let proj = window.project.as_ref().expect("project opened via cache");
+            assert!(proj.cached_map, "ProjectState knows the map is in cache");
+            assert_eq!(
+                proj.cache_notice.as_deref(),
+                Some(und_core::trust::CACHED_MAP_NOTICE),
+                "first open shows the one-time cache notice"
+            );
+            assert!(window.pins.is_empty(), "pins start empty in cache mode");
+        });
+        assert!(
+            !project.path().join(".und").exists(),
+            "nothing was written into the read-only project folder"
+        );
+        let cache_db = und_core::und_folder::cache_map_path_for(project.path())
+            .unwrap()
+            .expect("cache map path resolves");
+        assert!(cache_db.is_file(), "map was stored in und's private cache");
+
+        // The notice strip and its glass "Got it" button are drawn and aligned.
+        wait_until_drawn(&window, cx, "cache-notice-banner");
+        let dismiss_bounds = wait_until_drawn(&window, cx, "cache-notice-dismiss-btn");
+        assert_eq!(f32::from(dismiss_bounds.size.height), HEIGHT);
+        ends_the_strip(cx, "cache-notice-dismiss-btn", "cache-notice-banner");
+
+        // Clicking "Got it" dismisses the notice cleanly. (The test window keeps
+        // the bounds of everything it ever drew, so removal is checked in state.)
+        click_on(cx, "cache-notice-dismiss-btn");
+        step(cx);
+        window.read_with(cx, |window, _| {
+            let proj = window.project.as_ref().unwrap();
+            assert!(proj.cached_map, "cached_map stays true after dismissal");
+            assert_eq!(proj.cache_notice, None, "cache_notice is cleared");
+            assert!(!window.shows_cache_notice_banner());
+        });
+
+        // Dismiss ways-in, open a file's Code Proof sheet, and click Pin:
+        // nothing crashes, nothing is written, and the plain read-only notice shows.
+        cx.simulate_keystrokes("escape");
+        wait_for(&window, cx, "ways-in closes", |window| {
+            window.ways_in.is_none()
+        });
+        window.update(cx, |window, cx| {
+            window.select_on_map("src/main.ts", cx);
+        });
+        wait_until_drawn(&window, cx, "code-sheet-pin-btn");
+        click_on(cx, "code-sheet-pin-btn");
+        step(cx);
+        window.read_with(cx, |window, _| {
+            let proj = window.project.as_ref().unwrap();
+            assert!(window.pins.is_empty(), "pin was not added in cache mode");
+            assert_eq!(
+                proj.notice_message.as_deref(),
+                Some(und_core::trust::PINS_OFF_READ_ONLY)
+            );
+        });
+        assert!(
+            !project.path().join(".und").exists(),
+            "clicking Pin wrote nothing to the read-only project"
+        );
+    }
+
+    // Reopening the same read-only project in a fresh window does not show the
+    // one-time notice again.
+    let (window, cx) = open_window(&project, true, cx);
+    step(cx);
+    cx.update(|window, cx| window.draw(cx).clear());
+    window.read_with(cx, |window, _| {
+        let proj = window.project.as_ref().unwrap();
+        assert!(proj.cached_map, "still recognized as cached map");
+        assert_eq!(
+            proj.cache_notice, None,
+            "one-time notice is not shown on second open"
+        );
+        assert!(!window.shows_cache_notice_banner());
+    });
+    assert!(
+        cx.debug_bounds("cache-notice-banner").is_none(),
+        "banner does not reappear on second open"
+    );
+}
+
+/// A project whose existing `.und` folder is read-only (Case B) opens via
+/// und's private cache and reloads cleanly without failing (#315).
+#[cfg(unix)]
+#[gpui::test]
+fn a_read_only_und_folder_opens_in_cache_and_reloads_cleanly(cx: &mut TestAppContext) {
+    let _config = TestConfigFolder::new();
+    let _cache = CacheDirGuard::temp("ro-und-reload");
+    let project = SampleProject::new("ro-und-cache");
+    und_core::scan(&und_core::ScanOptions {
+        root: project.path().to_path_buf(),
+        db_path: None,
+        force: false,
+    })
+    .unwrap();
+    let _ro = ReadOnlyDirGuard::new(project.path().join(".und"));
+
+    let (window, cx) = open_window(&project, true, cx);
+    window.read_with(cx, |window, _| {
+        let proj = window.project.as_ref().expect("opened via cache");
+        assert!(proj.cached_map);
+        assert_eq!(
+            proj.cache_notice.as_deref(),
+            Some(und_core::trust::CACHED_MAP_NOTICE)
+        );
+    });
+
+    // Reloading without a scan (Store::open_for_project) and with a rescan
+    // both succeed and preserve cached_map.
+    window.update(cx, |window, cx| {
+        window.map_print.clear();
+        window.reload_map(false, cx);
+    });
+    wait_for(&window, cx, "cached map reloads", |window| {
+        !window.map_reloading && !window.map_print.is_empty()
+    });
+    window.read_with(cx, |window, _| {
+        let proj = window.project.as_ref().unwrap();
+        assert!(proj.cached_map);
+        assert_eq!(window.error_message, None);
     });
 }
 
@@ -3108,7 +3692,7 @@ fn keys_typed_over_the_settings_panel_go_nowhere(cx: &mut TestAppContext) {
     };
 
     // Way 3's line.
-    cx.simulate_keystrokes("3 m a");
+    cx.simulate_keystrokes("3 enter m a");
     let typed = |window: &Entity<ShellWindow>, cx: &mut VisualTestContext| {
         window.read_with(cx, |window, _| {
             window.ways_in.as_ref().map(|ways| ways.typed.clone())
@@ -4126,4 +4710,3835 @@ fn what_a_click_does_something_to_shows_the_hand_and_lights_up(cx: &mut TestAppC
     assert!(checked, "a block with its code showing was pointed at");
     point_at(cx, gpui::point(gpui::px(4.0), gpui::px(300.0)));
     assert!(window.read_with(cx, |window, _| !window.parts.over_button()));
+}
+
+/// Writes a fake agent for `fixtures/typescript` into `folder`, returning
+/// the command words for `AgentChoice::Command`. When `fail` is true, it
+/// fails on stderr instead of answering.
+fn fake_typescript_agent(folder: &Path, fail: bool) -> Vec<String> {
+    std::fs::create_dir_all(folder).unwrap();
+    let answers = Path::new(env!("CARGO_MANIFEST_DIR")).join("../core/tests/explain");
+    let text = |p: &Path| p.to_str().unwrap().to_string();
+    let keep_way = folder.join("way-keep.json");
+    std::fs::write(
+        &keep_way,
+        r#"{
+  "key": "keeping-shapes-in-a-list",
+  "way": [
+    {"at": "src/app.ts#main", "line": 8, "text": "main makes a store for the shapes"},
+    {"at": "src/store.ts#Store.keep", "line": 7, "text": "keep adds the circle to the list"},
+    {"at": "src/store.ts#Store.report", "line": 12, "text": "report asks the newest shape to show itself"}
+  ],
+  "notes": []
+}"#,
+    )
+    .unwrap();
+    let area_way = folder.join("way-area.json");
+    std::fs::write(
+        &area_way,
+        r#"{
+  "key": "working-out-an-area",
+  "way": [
+    {"at": "src/lib/shapes.ts#Shape.area", "line": 4, "text": "a base shape starts with area zero"},
+    {"at": "src/lib/shapes.ts#Circle.area", "line": 18, "text": "a circle works out its own area"}
+  ],
+  "notes": []
+}"#,
+    )
+    .unwrap();
+    let task_a = answers.join("typescript-areas.json");
+    let ways = [
+        ("printing-a-circle", answers.join("typescript-way.json")),
+        ("keeping-shapes-in-a-list", keep_way),
+        ("working-out-an-area", area_way),
+    ];
+    if cfg!(windows) {
+        let script = if fail {
+            "@echo off\r\necho the model is not available 1>&2\r\nexit /b 3\r\n".to_string()
+        } else {
+            let mut s = String::from("@echo off\r\n");
+            for (key, way) in &ways {
+                s.push_str(&format!(
+                    "findstr /C:\"key: {key}\" \"%~1\" >nul && (type \"{}\" & exit /b 0)\r\n",
+                    text(way)
+                ));
+            }
+            s.push_str(&format!("type \"{}\"\r\nexit /b 0\r\n", text(&task_a)));
+            s
+        };
+        let path = folder.join(if fail { "fail.cmd" } else { "fake.cmd" });
+        std::fs::write(&path, script).unwrap();
+        vec![text(&path), "{task_file}".into()]
+    } else {
+        let script = if fail {
+            "cat >/dev/null\necho 'the model is not available' >&2\nexit 3\n".to_string()
+        } else {
+            let mut s = String::from("task=$(cat)\ncase \"$task\" in\n");
+            for (key, way) in &ways {
+                s.push_str(&format!("  *\"key: {key}\"*) cat '{}' ;;\n", text(way)));
+            }
+            s.push_str(&format!("  *) cat '{}' ;;\nesac\n", text(&task_a)));
+            s
+        };
+        let path = folder.join(if fail { "fail.sh" } else { "fake.sh" });
+        std::fs::write(&path, script).unwrap();
+        vec!["sh".into(), text(&path)]
+    }
+}
+
+/// Way 1 on a project with no server (`fixtures/typescript`, issue #206):
+/// with no agent it still leads to Story; with an agent chosen and nothing
+/// stored it shows the B1 offer over the building, runs the fake agent,
+/// switches smoothly into B3 feature areas once features are stored,
+/// remembers the yes for the same project and agent, asks again for another
+/// agent, and handles failure and refresh on the building.
+#[gpui::test]
+fn way_one_on_a_project_without_a_server_offers_then_shows_feature_areas(cx: &mut TestAppContext) {
+    use crate::canvas::parts_explain::Step;
+    use crate::theme::{AgentChoice, SpendRule};
+    let _config = TestConfigFolder::new();
+    let project = SampleProject::fixture_typescript("explain-no-server");
+    let folder = project.root.with_extension("agent");
+    let _ = std::fs::remove_dir_all(&folder);
+    let words = fake_typescript_agent(&folder, false);
+    let failing = fake_typescript_agent(&folder, true);
+
+    let (window, cx) = open_window(&project, true, cx);
+    cx.update(|_, cx| {
+        cx.set_global(agent_view::FoundAgents(Some(Vec::new())));
+        cx.global_mut::<ThemeStore>().set_agent(AgentChoice::Off);
+    });
+    step(cx);
+
+    let step_of = |window: &Entity<ShellWindow>, cx: &mut VisualTestContext| {
+        window.read_with(cx, |window, _| {
+            window.parts.explain.as_ref().map(|run| run.step.clone())
+        })
+    };
+
+    // 1. No agent chosen: way 1 still leads to the Story tab.
+    assert!(!shows_parts(&window, cx));
+    cx.simulate_keystrokes("1");
+    wait_for(&window, cx, "way 1 opens Story with no agent", |window| {
+        window.ways_in.is_none()
+            && window
+                .project
+                .as_ref()
+                .is_some_and(|p| p.active_tab == ActiveTab::Story)
+    });
+    assert!(!shows_parts(&window, cx));
+    assert_eq!(step_of(&window, cx), None);
+
+    // 2. Agent chosen and nothing stored: way 1 shows B1 offer over the building.
+    open_again(&project, &window, cx);
+    cx.update(|_, cx| {
+        let store = cx.global_mut::<ThemeStore>();
+        store.set_agent(AgentChoice::Command(words.clone()));
+        store.set_spend(SpendRule::AskOncePerProject);
+    });
+    step(cx);
+    cx.simulate_keystrokes("1");
+    wait_for(&window, cx, "the offer shows on the building", |window| {
+        window.ways_in.is_none() && window.parts.explain.is_some()
+    });
+    assert_eq!(tab(&window, cx), ActiveTab::Map);
+    assert!(!shows_parts(&window, cx));
+    assert_eq!(step_of(&window, cx), Some(Step::Offer));
+    step(cx);
+    let run_btn = cx
+        .debug_bounds("explain-run-btn")
+        .expect("Explain it glass button is drawn on the building");
+    assert!(cx.debug_bounds("explain-not-now-btn").is_some());
+    assert!(cx.debug_bounds("explain-other-agent-btn").is_some());
+    assert!(cx.debug_bounds("building-explain-headline").is_some());
+
+    // Clicking "Explain it" runs the fake agent and transitions into B3 feature areas.
+    let click_at = gpui::point(
+        run_btn.origin.x + run_btn.size.width / 2.0,
+        run_btn.origin.y + run_btn.size.height / 2.0,
+    );
+    cx.simulate_click(click_at, Modifiers::none());
+    wait_long(&window, cx, "the run ends on feature areas", |window| {
+        window.parts.explain.is_none()
+    });
+    assert!(shows_parts(&window, cx));
+    assert!(window.read_with(cx, |window, _| window.parts.shows_by_feature()));
+    let (has_exact, feature_count) = window.read_with(cx, |window, _| {
+        let root = &window.project.as_ref().unwrap().root;
+        let pic = window.parts.picture(root).unwrap();
+        (
+            pic.has_exact(),
+            pic.features.as_ref().unwrap().said.explained.features.len(),
+        )
+    });
+    assert!(!has_exact, "no-server project has feature areas only");
+    assert_eq!(feature_count, 3);
+
+    let root = window.read_with(cx, |window, _| {
+        window.project.as_ref().unwrap().root.clone()
+    });
+    let (allowed, last) = cx.update(|_, cx| {
+        let settings = &cx.global::<ThemeStore>().settings;
+        let agent = und_core::agents::AgentCommand::Other(words.clone());
+        (
+            settings.explain_allowed(&root, &agent),
+            settings.last_agent.clone(),
+        )
+    });
+    assert!(allowed, "the yes is kept in the settings");
+    assert_eq!(last.as_deref(), Some("command"));
+
+    // Enter on B3 walks the lead feature (`printing-a-circle`).
+    cx.simulate_keystrokes("enter");
+    wait_for(&window, cx, "walk starts on feature areas", |window| {
+        window.parts.reading().is_some()
+    });
+    assert_eq!(
+        window
+            .read_with(cx, |window, _| window.parts.reading())
+            .map(|(path, _)| path),
+        Some("src/app.ts".to_string())
+    );
+    cx.simulate_keystrokes("escape");
+    wait_for(&window, cx, "Esc leaves walk", |window| {
+        window.parts.reading().is_none()
+    });
+
+    // 3. Re-opening with features already stored: way 1 goes straight to B3.
+    open_again(&project, &window, cx);
+    assert!(shows_parts(&window, cx));
+    cx.simulate_keystrokes("1");
+    wait_for(
+        &window,
+        cx,
+        "stored features open directly on B3",
+        |window| window.ways_in.is_none() && window.parts.shows_by_feature(),
+    );
+    assert_eq!(step_of(&window, cx), None);
+
+    // 4. Second visit with nothing stored: starts running at once on the building.
+    let db = und_core::store::Store::default_path(&project.root);
+    let _ = std::fs::remove_file(&db);
+    open_again(&project, &window, cx);
+    assert!(!shows_parts(&window, cx));
+    cx.simulate_keystrokes("1");
+    wait_for(&window, cx, "the run starts at once", |window| {
+        window.ways_in.is_none() && window.parts.explain.is_some()
+    });
+    assert_eq!(step_of(&window, cx), Some(Step::Running));
+    wait_long(&window, cx, "the second run ends on B3", |window| {
+        window.parts.explain.is_none() && window.parts.shows_by_feature()
+    });
+    assert!(shows_parts(&window, cx));
+
+    // 5. Another agent asks again on the building; Esc dismisses without spending.
+    let _ = std::fs::remove_file(&db);
+    open_again(&project, &window, cx);
+    let mut other = words.clone();
+    other.push("--again".into());
+    cx.update(|_, cx| {
+        cx.global_mut::<ThemeStore>()
+            .set_agent(AgentChoice::Command(other));
+    });
+    cx.simulate_keystrokes("1");
+    wait_for(&window, cx, "the offer shows again on building", |window| {
+        window.ways_in.is_none() && window.parts.explain.is_some()
+    });
+    assert_eq!(step_of(&window, cx), Some(Step::Offer));
+    assert!(!shows_parts(&window, cx));
+    cx.simulate_keystrokes("escape");
+    step(cx);
+    assert_eq!(step_of(&window, cx), None);
+    assert!(!shows_parts(&window, cx));
+    assert_eq!(tab(&window, cx), ActiveTab::Map);
+
+    // 6. Failure on the building shows the failure overlay; switching agent
+    // refreshes to an offer and Esc dismisses cleanly.
+    open_again(&project, &window, cx);
+    cx.update(|_, cx| {
+        let store = cx.global_mut::<ThemeStore>();
+        store.set_agent(AgentChoice::Command(failing));
+        store.set_spend(SpendRule::GoAhead);
+    });
+    cx.simulate_keystrokes("1");
+    wait_long(
+        &window,
+        cx,
+        "failing agent shows error on building",
+        |window| {
+            matches!(
+                window.parts.explain.as_ref().map(|run| &run.step),
+                Some(Step::Failed(_))
+            )
+        },
+    );
+    assert!(!shows_parts(&window, cx));
+    step(cx);
+    assert!(cx.debug_bounds("explain-try-again-btn").is_some());
+    assert!(cx.debug_bounds("explain-show-map-btn").is_some());
+    cx.update(|_, cx| {
+        cx.global_mut::<ThemeStore>()
+            .set_agent(AgentChoice::Command(words));
+    });
+    step(cx);
+    assert_eq!(step_of(&window, cx), Some(Step::Offer));
+    cx.simulate_keystrokes("escape");
+    step(cx);
+    assert_eq!(step_of(&window, cx), None);
+
+    // 7. Stopping mid-run after Task A has stored features keeps the
+    // feature-only picture in by-feature mode (never clearing `by_feature`).
+    let _ = std::fs::remove_file(&db);
+    let hang_way_script = if cfg!(windows) {
+        let path = folder.join("hang-way.cmd");
+        let task_a = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../core/tests/explain/typescript-areas.json");
+        std::fs::write(
+            &path,
+            format!(
+                "@echo off\r\n\
+                 findstr /C:\"key: printing-a-circle\" \"%~1\" >nul && (ping -n 30 127.0.0.1 >nul & exit /b 0)\r\n\
+                 findstr /C:\"key: keeping-shapes-in-a-list\" \"%~1\" >nul && (ping -n 30 127.0.0.1 >nul & exit /b 0)\r\n\
+                 findstr /C:\"key: working-out-an-area\" \"%~1\" >nul && (ping -n 30 127.0.0.1 >nul & exit /b 0)\r\n\
+                 type \"{}\"\r\nexit /b 0\r\n",
+                task_a.display()
+            ),
+        )
+        .unwrap();
+        vec![path.to_str().unwrap().to_string(), "{task_file}".into()]
+    } else {
+        let path = folder.join("hang-way.sh");
+        let task_a = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../core/tests/explain/typescript-areas.json");
+        std::fs::write(
+            &path,
+            format!(
+                "task=$(cat)\ncase \"$task\" in\n  *\"key: printing-a-circle\"*|*\"key: keeping-shapes-in-a-list\"*|*\"key: working-out-an-area\"*) sleep 30 ;;\n  *) cat '{}' ;;\nesac\n",
+                task_a.display()
+            ),
+        )
+        .unwrap();
+        vec!["sh".into(), path.to_str().unwrap().to_string()]
+    };
+    open_again(&project, &window, cx);
+    cx.update(|_, cx| {
+        let store = cx.global_mut::<ThemeStore>();
+        store.set_agent(AgentChoice::Command(hang_way_script));
+        store.set_spend(SpendRule::GoAhead);
+    });
+    cx.simulate_keystrokes("1");
+    wait_long(
+        &window,
+        cx,
+        "Task A stores features and Task B starts",
+        |window| {
+            window.shows_parts()
+                && window.parts.shows_by_feature()
+                && window.parts.explain.is_some()
+        },
+    );
+    cx.simulate_keystrokes("escape");
+    wait_long(&window, cx, "Stop ends run cleanly", |window| {
+        window.parts.explain.is_none()
+    });
+    assert!(shows_parts(&window, cx));
+    assert!(
+        window.read_with(cx, |window, _| window.parts.shows_by_feature()),
+        "stopping after features are stored keeps feature-only picture in by-feature mode"
+    );
+
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// Copies `fixtures/webapp`, scans it, and stores `good.json` together with
+/// every feature's canned way (`way-*.json`), for board B6 update tests (#242).
+fn explained_webapp_with_ways(name: &str) -> SampleProject {
+    use crate::canvas::parts_explain::fake::KEYS;
+    let project = SampleProject::explained_webapp(name);
+    let repository = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let db = und_core::store::Store::default_path(&project.root);
+    let mut store = und_core::store::Store::open(&db).unwrap();
+    for key in KEYS {
+        let way = std::fs::read_to_string(
+            repository.join(format!("crates/core/tests/explain/way-{key}.json")),
+        )
+        .unwrap();
+        und_core::explain::apply_way(&mut store, key, &way).expect("canned way is stored");
+    }
+    project
+}
+
+/// Appends `searchScans` to `src/api.ts`, keeping earlier line numbers intact
+/// so all canned `update-*.json` answers remain valid.
+fn edit_webapp_api(root: &Path) {
+    let api = root.join("src/api.ts");
+    let text = std::fs::read_to_string(&api).unwrap();
+    std::fs::write(
+        &api,
+        format!(
+            "{text}\nexport function searchScans(text: string) {{\n  return getJson(`/scans?q=${{text}}`);\n}}\n"
+        ),
+    )
+    .unwrap();
+}
+
+/// Appends a comment to `src/main.tsx` (used only by `uploading-a-video`).
+fn edit_webapp_main(root: &Path, tag: &str) {
+    let main = root.join("src/main.tsx");
+    let text = std::fs::read_to_string(&main).unwrap();
+    std::fs::write(&main, format!("{text}\n// {tag}\n")).unwrap();
+}
+
+fn fake_command_words(
+    folder: &Path,
+    ways: &[(&str, Vec<crate::canvas::parts_explain::fake::Step>)],
+) -> Vec<String> {
+    let _ = std::fs::remove_dir_all(folder);
+    match crate::canvas::parts_explain::fake::agent(folder, &[], ways) {
+        und_core::agents::AgentCommand::Other(words) => words,
+        _ => unreachable!(),
+    }
+}
+
+fn read_log_lines(log: &Path) -> Vec<String> {
+    std::fs::read_to_string(log)
+        .unwrap_or_default()
+        .lines()
+        .map(|line| line.trim().to_string())
+        .filter(|line| !line.is_empty())
+        .collect()
+}
+
+/// Board B6 update flow (#242): changing a file used by one feature shows B6
+/// only on that feature; `Enter` asks the fake agent only about that feature,
+/// shows progress states in order (`Updating` -> `Reading` -> `Done` with
+/// headline `"your command is reading what changed"` while unchanged features
+/// stay normal), and ends on B3 with no gold edge. Clicking `"Update it"` also
+/// updates after `src/api.ts` changes.
+#[gpui::test]
+fn out_of_date_feature_updates_only_stale_feature_and_clears_gold_edge(cx: &mut TestAppContext) {
+    use crate::canvas::parts_explain::fake::{Step as Does, KEYS};
+    use crate::canvas::parts_features::Progress;
+    use crate::canvas::parts_frame::{ActionKey, DrawOp, Thing};
+    use crate::theme::{AgentChoice, SpendRule};
+
+    let _config = TestConfigFolder::new();
+    let project = explained_webapp_with_ways("b6-flow");
+    let folder = project.root.with_extension("agent");
+    let log = folder.join("log.txt");
+    let gate = folder.join("go-upload");
+    let ways: Vec<(&str, Vec<Does>)> = KEYS
+        .iter()
+        .map(|key| {
+            let mut steps = vec![Does::Log(log.clone())];
+            if *key == KEYS[0] {
+                steps.push(Does::WaitFor(gate.clone()));
+            }
+            steps.push(Does::Update);
+            (*key, steps)
+        })
+        .collect();
+    let words = fake_command_words(&folder, &ways);
+
+    let (window, cx) = open_by_feature(&project, true, cx);
+    cx.update(|_, cx| {
+        cx.set_global(agent_view::FoundAgents(Some(Vec::new())));
+        let store = cx.global_mut::<ThemeStore>();
+        store.set_agent(AgentChoice::Command(words));
+        store.set_spend(SpendRule::AskOncePerProject);
+    });
+    step(cx);
+    assert!(window.read_with(cx, |w, _| w.parts.active_out_of_date().is_none()));
+
+    // Edit `src/main.tsx` (used only by `uploading-a-video`) and reload.
+    edit_webapp_main(&project.root, "changed");
+    window.update(cx, |window, cx| window.reload_map(true, cx));
+    wait_for(&window, cx, "B6 shows on stale feature", |window| {
+        window.parts.active_out_of_date().is_some()
+    });
+    let out = window.read_with(cx, |w, _| w.parts.active_out_of_date().cloned().unwrap());
+    assert_eq!(out.features.len(), 1);
+    assert_eq!(out.features[0].0, KEYS[0]);
+    assert_eq!(out.features[0].1, vec!["src/main.tsx".to_string()]);
+    assert!(out.estimate > 0, "estimate is computed from store");
+
+    // B6 draws Update it / Later buttons and a gold edge on the stale ground only.
+    step(cx);
+    let _ = button_place(&window, cx, ActionKey::Update);
+    let _ = button_place(&window, cx, ActionKey::Later);
+    let frame = window.read_with(cx, |w, _| {
+        let root = &w.project.as_ref().unwrap().root;
+        crate::canvas::parts_explain::tests_frame_for_window(&w.parts, root)
+    });
+    let edges: Vec<usize> = frame
+        .ops
+        .iter()
+        .filter_map(|op| match op.what() {
+            Thing::Edge(g) => Some(g),
+            _ => None,
+        })
+        .collect();
+    assert!(!edges.is_empty(), "gold edge drawn on B6");
+
+    // B6 never shows on the exact picture.
+    cx.simulate_keystrokes("e");
+    step(cx);
+    assert!(window.read_with(cx, |w, _| !w.parts.shows_by_feature()));
+    assert!(window.read_with(cx, |w, _| w.parts.active_out_of_date().is_none()));
+    cx.simulate_keystrokes("e");
+    step(cx);
+    assert!(window.read_with(cx, |w, _| w.parts.shows_by_feature()));
+    assert!(window.read_with(cx, |w, _| w.parts.active_out_of_date().is_some()));
+
+    // Enter starts Job::update for ONLY the stale feature; B6 hides while running.
+    cx.simulate_keystrokes("enter");
+    wait_long(
+        &window,
+        cx,
+        "update is reading the stale feature",
+        |window| {
+            window.parts.active_out_of_date().is_none()
+                && window
+                    .parts
+                    .mode_now()
+                    .run
+                    .is_some_and(|run| run.is_update && run.reading.as_deref() == Some(KEYS[0]))
+        },
+    );
+    let running_frame = window.read_with(cx, |w, _| {
+        let root = &w.project.as_ref().unwrap().root;
+        let mode = w.parts.mode_now();
+        let run = mode.run.as_ref().unwrap();
+        assert_eq!(
+            run.progress(),
+            Some(Progress::Updating {
+                updating: &[KEYS[0].to_string()],
+                reading: Some(KEYS[0]),
+                done: &[],
+            })
+        );
+        crate::canvas::parts_explain::tests_frame_for_window(&w.parts, root)
+    });
+    let top_line: String = running_frame
+        .ops
+        .iter()
+        .filter(|op| op.what() == Thing::TopLine)
+        .filter_map(|op| match op {
+            DrawOp::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert_eq!(top_line, "your command is reading what changed");
+
+    // Release gate: update finishes on B3 with no gold edge, and fake agent got only KEYS[0].
+    std::fs::write(&gate, "").unwrap();
+    wait_long(&window, cx, "update finishes on B3", |window| {
+        window.parts.explain.is_none() && window.parts.shows_by_feature()
+    });
+    assert!(window.read_with(cx, |w, _| w.parts.active_out_of_date().is_none()));
+    assert_eq!(read_log_lines(&log), vec![KEYS[0].to_string()]);
+    let done_frame = window.read_with(cx, |w, _| {
+        let root = &w.project.as_ref().unwrap().root;
+        crate::canvas::parts_explain::tests_frame_for_window(&w.parts, root)
+    });
+    assert!(
+        !done_frame
+            .ops
+            .iter()
+            .any(|op| matches!(op.what(), Thing::Edge(_))),
+        "no gold edge on B3 after update"
+    );
+
+    // Now edit `src/api.ts` (all 3 features use it), reload, and click the "Update it" glass button.
+    let _ = std::fs::remove_file(&log);
+    edit_webapp_api(&project.root);
+    window.update(cx, |window, cx| window.reload_map(true, cx));
+    wait_for(&window, cx, "B6 shows after api.ts edit", |window| {
+        window.parts.active_out_of_date().is_some()
+    });
+    step(cx);
+    let btn = button_place(&window, cx, ActionKey::Update);
+    cx.simulate_click(btn, Modifiers::none());
+    wait_long(&window, cx, "click Update it finishes on B3", |window| {
+        window.parts.explain.is_none() && window.parts.active_out_of_date().is_none()
+    });
+    let mut called = read_log_lines(&log);
+    called.sort();
+    let mut expected: Vec<String> = KEYS.iter().map(|k| k.to_string()).collect();
+    expected.sort();
+    assert_eq!(called, expected);
+
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// Board B6 update (#242): user renames, hidden features, moved functions and
+/// chosen look stay the same after updating out-of-date features.
+#[gpui::test]
+fn update_keeps_renames_hidden_features_moves_and_chosen_look(cx: &mut TestAppContext) {
+    use crate::canvas::parts_explain::fake::{Step as Does, KEYS};
+    use crate::theme::{AgentChoice, SpendRule};
+    use und_core::explain::{Arrangement, RecipeEdits};
+
+    let _config = TestConfigFolder::new();
+    let project = explained_webapp_with_ways("b6-preserve");
+    let folder = project.root.with_extension("agent");
+    let log = folder.join("log.txt");
+    let ways: Vec<(&str, Vec<Does>)> = KEYS
+        .iter()
+        .map(|key| (*key, vec![Does::Log(log.clone()), Does::Update]))
+        .collect();
+    let words = fake_command_words(&folder, &ways);
+
+    // Apply rename, hide, function move, and look choice before opening.
+    {
+        let store =
+            und_core::store::Store::open(&und_core::store::Store::default_path(&project.root))
+                .unwrap();
+        store.rename_feature(KEYS[0], Some("send a clip")).unwrap();
+        store.hide_feature(KEYS[2], true).unwrap();
+        store
+            .move_function("src/api.ts#uploadVideo", KEYS[1])
+            .unwrap();
+        store
+            .set_recipe_edits(&RecipeEdits {
+                arrangement: Some(Arrangement::Islands),
+                ..RecipeEdits::default()
+            })
+            .unwrap();
+    }
+
+    let (window, cx) = open_by_feature(&project, true, cx);
+    cx.update(|_, cx| {
+        cx.set_global(agent_view::FoundAgents(Some(Vec::new())));
+        let store = cx.global_mut::<ThemeStore>();
+        store.set_agent(AgentChoice::Command(words));
+        store.set_spend(SpendRule::AskOncePerProject);
+    });
+    step(cx);
+
+    // Edit `src/api.ts` and reload: only the two shown features appear on B6.
+    edit_webapp_api(&project.root);
+    window.update(cx, |window, cx| window.reload_map(true, cx));
+    wait_for(&window, cx, "B6 shows for shown stale features", |window| {
+        window.parts.active_out_of_date().is_some()
+    });
+    let stale_keys: Vec<String> = window.read_with(cx, |w, _| {
+        w.parts
+            .active_out_of_date()
+            .unwrap()
+            .features
+            .iter()
+            .map(|(k, _)| k.clone())
+            .collect()
+    });
+    assert_eq!(stale_keys, vec![KEYS[0].to_string(), KEYS[1].to_string()]);
+
+    cx.simulate_keystrokes("enter");
+    wait_long(&window, cx, "update finishes on B3", |window| {
+        window.parts.explain.is_none() && window.parts.active_out_of_date().is_none()
+    });
+
+    // Hidden feature was never sent to the agent.
+    let mut called = read_log_lines(&log);
+    called.sort();
+    assert_eq!(called, vec![KEYS[1].to_string(), KEYS[0].to_string()]);
+
+    // Verify rename, hidden feature, moved function, and look all stayed.
+    window.read_with(cx, |w, _| {
+        let features = w.parts.features().expect("picture by feature");
+        assert_eq!(features.look, Arrangement::Islands, "chosen look stayed");
+        let explained = &features.said.explained;
+        let upload = explained
+            .features
+            .iter()
+            .find(|f| f.key == KEYS[0])
+            .expect("upload feature shown");
+        assert_eq!(upload.name, "send a clip", "rename stayed");
+        let past = explained
+            .features
+            .iter()
+            .find(|f| f.key == KEYS[1])
+            .expect("past scans feature shown");
+        assert!(
+            past.body
+                .functions
+                .iter()
+                .any(|id| id == "src/api.ts#uploadVideo"),
+            "moved function stayed in destination feature"
+        );
+        assert!(
+            explained.hidden.iter().any(|f| f.key == KEYS[2]),
+            "hidden feature stayed hidden"
+        );
+        assert!(
+            !explained.features.iter().any(|f| f.key == KEYS[2]),
+            "hidden feature not shown"
+        );
+    });
+
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// Board B6 (#242): `Esc` "Later" hides B6 until another file changes, and
+/// clicking the `"Later"` glass button does the same.
+#[gpui::test]
+fn esc_later_hides_b6_until_another_file_changes(cx: &mut TestAppContext) {
+    use crate::canvas::parts_frame::ActionKey;
+
+    let _config = TestConfigFolder::new();
+    let project = explained_webapp_with_ways("b6-later");
+    let (window, cx) = open_by_feature(&project, true, cx);
+
+    edit_webapp_main(&project.root, "first edit");
+    window.update(cx, |window, cx| window.reload_map(true, cx));
+    wait_for(&window, cx, "B6 shows after first edit", |window| {
+        window.parts.active_out_of_date().is_some()
+    });
+
+    // Esc hides B6; switching to exact and back keeps it hidden.
+    cx.simulate_keystrokes("escape");
+    step(cx);
+    assert!(window.read_with(cx, |w, _| w.parts.active_out_of_date().is_none()));
+    assert!(window.read_with(cx, |w, _| w.parts.dismissed_stale.is_some()));
+    cx.simulate_keystrokes("e");
+    step(cx);
+    cx.simulate_keystrokes("e");
+    step(cx);
+    assert!(window.read_with(cx, |w, _| w.parts.active_out_of_date().is_none()));
+
+    // Another file change brings B6 back.
+    edit_webapp_api(&project.root);
+    window.update(cx, |window, cx| window.reload_map(true, cx));
+    wait_for(
+        &window,
+        cx,
+        "B6 reappears after another file edit",
+        |window| window.parts.active_out_of_date().is_some(),
+    );
+
+    // Clicking the "Later" glass button hides B6 again.
+    step(cx);
+    let later = button_place(&window, cx, ActionKey::Later);
+    cx.simulate_click(later, Modifiers::none());
+    step(cx);
+    assert!(window.read_with(cx, |w, _| w.parts.active_out_of_date().is_none()));
+}
+
+/// Board B6 (#242): `Esc` during an update stops the fake agent (process gone)
+/// and keeps features that already finished updated.
+#[gpui::test]
+fn esc_mid_update_stops_fake_agent_and_keeps_finished_features(cx: &mut TestAppContext) {
+    use crate::canvas::parts_explain::fake::{Step as Does, KEYS};
+    use crate::theme::{AgentChoice, SpendRule};
+
+    let _config = TestConfigFolder::new();
+    let project = explained_webapp_with_ways("b6-stop");
+    let folder = project.root.with_extension("agent");
+    #[cfg(unix)]
+    let pids = folder.join("pids");
+    let hang = vec![
+        #[cfg(unix)]
+        Does::RecordPid(pids.clone()),
+        Does::Hang,
+    ];
+    let ways: Vec<(&str, Vec<Does>)> = vec![
+        (KEYS[0], vec![Does::Update]),
+        (KEYS[1], hang.clone()),
+        (KEYS[2], hang),
+    ];
+    let words = fake_command_words(&folder, &ways);
+
+    let (window, cx) = open_by_feature(&project, true, cx);
+    cx.update(|_, cx| {
+        cx.set_global(agent_view::FoundAgents(Some(Vec::new())));
+        let store = cx.global_mut::<ThemeStore>();
+        store.set_agent(AgentChoice::Command(words));
+        store.set_spend(SpendRule::AskOncePerProject);
+    });
+    step(cx);
+
+    // Edit `src/api.ts` so all 3 features are stale.
+    edit_webapp_api(&project.root);
+    window.update(cx, |window, cx| window.reload_map(true, cx));
+    wait_for(&window, cx, "B6 shows on all 3 features", |window| {
+        window
+            .parts
+            .active_out_of_date()
+            .is_some_and(|out| out.features.len() == 3)
+    });
+
+    // Start update; wait until KEYS[0] finished and another feature's process started.
+    cx.simulate_keystrokes("enter");
+    wait_long(
+        &window,
+        cx,
+        "first feature updated while next agent hangs",
+        |window| {
+            let done_first = window
+                .parts
+                .explain
+                .as_ref()
+                .is_some_and(|run| run.done.iter().any(|k| k == KEYS[0]));
+            #[cfg(unix)]
+            let pid_recorded = std::fs::read_to_string(&pids)
+                .map(|t| !t.trim().is_empty())
+                .unwrap_or(false);
+            #[cfg(not(unix))]
+            let pid_recorded = true;
+            done_first && pid_recorded
+        },
+    );
+    #[cfg(unix)]
+    let started: Vec<u32> = std::fs::read_to_string(&pids)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| line.trim().parse().ok())
+        .collect();
+
+    // Esc mid-update stops the running agent cleanly.
+    cx.simulate_keystrokes("escape");
+    wait_long(&window, cx, "Esc stops update run", |window| {
+        window.parts.explain.is_none()
+    });
+    assert!(window.read_with(cx, |w, _| w.parts.shows_by_feature()));
+
+    // Every hanging fake agent process is gone.
+    #[cfg(unix)]
+    for pid in started {
+        let alive = std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap()
+            .success();
+        assert!(!alive, "fake agent {pid} should be stopped");
+    }
+
+    // KEYS[0] stayed updated (not stale, new `about` stored), while unfinished features stay stale.
+    let store =
+        und_core::store::Store::open(&und_core::store::Store::default_path(&project.root)).unwrap();
+    let features = store.features().unwrap();
+    let upload = features.iter().find(|f| f.key == KEYS[0]).unwrap();
+    assert!(!upload.is_stale(), "finished feature stayed updated");
+    assert!(
+        upload.about.contains("asks the server for a new scan"),
+        "updated about text stayed: {}",
+        upload.about
+    );
+    assert!(
+        features
+            .iter()
+            .find(|f| f.key == KEYS[1])
+            .unwrap()
+            .is_stale(),
+        "stopped feature remains stale"
+    );
+
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// Board B6 (#242): under `SpendRule::GoAhead`, opening the picture by feature
+/// starts the update automatically when the last save is older than 60s and
+/// does not when it is newer (injected clock, zero real waiting).
+#[gpui::test]
+fn go_ahead_auto_updates_only_after_60s_quiet_on_open(cx: &mut TestAppContext) {
+    use crate::canvas::parts_explain::fake::{Step as Does, KEYS};
+    use crate::theme::{AgentChoice, SpendRule};
+
+    let _config = TestConfigFolder::new();
+    let project = explained_webapp_with_ways("b6-go-ahead");
+    let folder = project.root.with_extension("agent");
+    let log = folder.join("log.txt");
+    let ways: Vec<(&str, Vec<Does>)> = KEYS
+        .iter()
+        .map(|key| (*key, vec![Does::Log(log.clone()), Does::Update]))
+        .collect();
+    let words = fake_command_words(&folder, &ways);
+
+    // Edit `src/main.tsx` and rescan so `uploading-a-video` is already stale on open.
+    edit_webapp_main(&project.root, "quiet test");
+    und_core::scan(&und_core::ScanOptions {
+        root: project.root.clone(),
+        db_path: None,
+        force: false,
+    })
+    .unwrap();
+
+    let (window, cx) = open_window(&project, true, cx);
+    let now = 2_000_000_i64;
+    cx.update(|_, cx| {
+        cx.set_global(agent_view::FoundAgents(Some(Vec::new())));
+        let store = cx.global_mut::<ThemeStore>();
+        store.set_agent(AgentChoice::Command(words));
+        store.set_spend(SpendRule::GoAhead);
+    });
+    // Last save 30s ago (< 60s): opening picture by feature shows B6 without starting.
+    window.update(cx, |w, _| {
+        w.test_now_ms = Some(now);
+        w.last_save_ms = Some(now - 30_000);
+    });
+    step(cx);
+    cx.simulate_keystrokes("1");
+    wait_for(&window, cx, "picture by feature opens", |window| {
+        window.ways_in.is_none() && window.parts.shows_by_feature()
+    });
+    step(cx);
+    assert!(
+        window.read_with(cx, |w, _| w.parts.explain.is_none()
+            && w.parts.active_out_of_date().is_some()),
+        "recent save must not auto-start update"
+    );
+    assert!(!log.exists(), "no agent called while files recently saved");
+
+    // Under AskOncePerProject even an old save (120s) never auto-starts.
+    cx.simulate_keystrokes("e");
+    step(cx);
+    cx.update(|_, cx| {
+        cx.global_mut::<ThemeStore>()
+            .set_spend(SpendRule::AskOncePerProject);
+    });
+    window.update(cx, |w, _| {
+        w.test_now_ms = Some(now);
+        w.last_save_ms = Some(now - 120_000);
+    });
+    cx.simulate_keystrokes("e");
+    step(cx);
+    assert!(
+        window.read_with(cx, |w, _| w.parts.explain.is_none()
+            && w.parts.active_out_of_date().is_some()),
+        "AskOncePerProject must wait for Enter"
+    );
+    assert!(!log.exists());
+
+    // Under GoAhead with last save 61s ago (> 60s): entering picture by feature auto-starts!
+    cx.simulate_keystrokes("e");
+    step(cx);
+    cx.update(|_, cx| {
+        cx.global_mut::<ThemeStore>().set_spend(SpendRule::GoAhead);
+    });
+    window.update(cx, |w, _| {
+        w.test_now_ms = Some(now);
+        w.last_save_ms = Some(now - 61_000);
+    });
+    cx.simulate_keystrokes("e");
+    wait_long(
+        &window,
+        cx,
+        "GoAhead auto-update finishes on B3",
+        |window| {
+            window.parts.shows_by_feature()
+                && window.parts.explain.is_none()
+                && window.parts.active_out_of_date().is_none()
+        },
+    );
+    assert_eq!(read_log_lines(&log), vec![KEYS[0].to_string()]);
+
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// Board B6 (#242): a feature whose code is gone is removed from the picture
+/// with zero agent calls.
+#[gpui::test]
+fn gone_feature_is_removed_with_zero_agent_calls(cx: &mut TestAppContext) {
+    use crate::canvas::parts_explain::fake::{Step as Does, KEYS};
+    use crate::theme::{AgentChoice, SpendRule};
+
+    let _config = TestConfigFolder::new();
+    let project = SampleProject::fixture_webapp("b6-gone");
+    let extra_file = project.root.join("src/extra.ts");
+    std::fs::write(&extra_file, "export function cleanup() {\n  return 1;\n}\n").unwrap();
+    let report = und_core::scan(&und_core::ScanOptions {
+        root: project.root.clone(),
+        db_path: None,
+        force: true,
+    })
+    .unwrap();
+    let mut store = und_core::store::Store::open(&report.db_path).unwrap();
+    let repository = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut good: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(repository.join("crates/core/tests/explain/good.json")).unwrap(),
+    )
+    .unwrap();
+    good["features"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({
+            "name": "cleaning up",
+            "about": "removes old temporary files",
+            "functions": ["src/extra.ts#cleanup"]
+        }));
+    good["recipe"]["order"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!("cleaning-up"));
+    und_core::explain::apply_features(&mut store, &good.to_string(), "Claude Code")
+        .expect("four features stored");
+    for key in KEYS {
+        let way = std::fs::read_to_string(
+            repository.join(format!("crates/core/tests/explain/way-{key}.json")),
+        )
+        .unwrap();
+        und_core::explain::apply_way(&mut store, key, &way).unwrap();
+    }
+    drop(store);
+
+    let folder = project.root.with_extension("agent");
+    let log = folder.join("log.txt");
+    let ways: Vec<(&str, Vec<Does>)> = KEYS
+        .iter()
+        .map(|key| (*key, vec![Does::Log(log.clone()), Does::Update]))
+        .collect();
+    let words = fake_command_words(&folder, &ways);
+
+    let (window, cx) = open_by_feature(&project, true, cx);
+    cx.update(|_, cx| {
+        cx.set_global(agent_view::FoundAgents(Some(Vec::new())));
+        let store = cx.global_mut::<ThemeStore>();
+        store.set_agent(AgentChoice::Command(words));
+        store.set_spend(SpendRule::AskOncePerProject);
+    });
+    step(cx);
+    assert_eq!(shown_features(&window, cx).len(), 4);
+
+    // Delete `src/extra.ts` and reload: only `cleaning-up` is gone, none are stale.
+    std::fs::remove_file(&extra_file).unwrap();
+    window.update(cx, |window, cx| window.reload_map(true, cx));
+    wait_for(&window, cx, "B6 shows gone feature", |window| {
+        window
+            .parts
+            .active_out_of_date()
+            .is_some_and(|out| out.gone == ["cleaning-up"] && out.features.is_empty())
+    });
+    assert_eq!(
+        window.read_with(cx, |w, _| w.parts.active_out_of_date().unwrap().estimate),
+        0
+    );
+
+    // Enter runs Job::update -> handles JobEvent::Gone with zero agent calls!
+    cx.simulate_keystrokes("enter");
+    wait_long(
+        &window,
+        cx,
+        "gone feature update finishes on B3",
+        |window| window.parts.explain.is_none() && window.parts.active_out_of_date().is_none(),
+    );
+    assert_eq!(shown_features(&window, cx), KEYS);
+    assert!(!log.exists(), "zero agent calls for a gone feature");
+
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+fn fake_command_words_full(
+    folder: &Path,
+    task_a: &[crate::canvas::parts_explain::fake::Step],
+    ways: &[(&str, Vec<crate::canvas::parts_explain::fake::Step>)],
+) -> Vec<String> {
+    let _ = std::fs::remove_dir_all(folder);
+    match crate::canvas::parts_explain::fake::agent(folder, task_a, ways) {
+        und_core::agents::AgentCommand::Other(words) => words,
+        _ => unreachable!(),
+    }
+}
+
+/// Board B5 (#238): `M` opens B5, `2` stores `Islands`, `Esc` shows `Islands`
+/// on B3, and reopening the project keeps `Islands`.
+#[gpui::test]
+fn make_yours_look_persists_across_project_reopen(cx: &mut TestAppContext) {
+    use crate::canvas::parts_frame::{ActionKey, Thing};
+    use und_core::explain::{Arrangement, ShownBy};
+
+    let _config = TestConfigFolder::new();
+    let project = SampleProject::explained_webapp("b5-look");
+    let (window, cx) = open_by_feature(&project, true, cx);
+
+    // Board B3 shows the "Make it yours" button (`M`).
+    let frame = window.read_with(cx, |w, _| {
+        let root = &w.project.as_ref().unwrap().root;
+        crate::canvas::parts_explain::tests_frame_for_window(&w.parts, root)
+    });
+    assert!(
+        frame
+            .ops
+            .iter()
+            .any(|op| op.what() == Thing::Key(ActionKey::MakeYours)),
+        "B3 action row includes MakeYours"
+    );
+
+    // M opens B5 on Strips.
+    cx.simulate_keystrokes("m");
+    wait_for(&window, cx, "M opens B5", |w| w.make_yours.is_some());
+    assert_eq!(
+        window.read_with(cx, |w, _| w.make_yours.as_ref().unwrap().screen.look),
+        Arrangement::Strips
+    );
+
+    // 2 stores Islands in recipe_edits and resets grouping to WhatItDoes.
+    cx.simulate_keystrokes("2");
+    step(cx);
+    assert_eq!(
+        window.read_with(cx, |w, _| w.make_yours.as_ref().unwrap().screen.look),
+        Arrangement::Islands
+    );
+    let store =
+        und_core::store::Store::open(&und_core::store::Store::default_path(&project.root)).unwrap();
+    assert_eq!(
+        store.recipe_edits().unwrap().arrangement,
+        Some(Arrangement::Islands)
+    );
+    assert_eq!(store.shown_by().unwrap(), ShownBy::WhatItDoes);
+    drop(store);
+
+    // Esc returns to B3 showing Islands.
+    cx.simulate_keystrokes("escape");
+    wait_for(&window, cx, "Esc closes B5", |w| w.make_yours.is_none());
+    let look_after_esc = window.read_with(cx, |w, _| {
+        let root = &w.project.as_ref().unwrap().root;
+        w.parts
+            .picture(root)
+            .unwrap()
+            .features
+            .as_ref()
+            .unwrap()
+            .said
+            .explained
+            .recipe
+            .arrangement
+    });
+    assert_eq!(look_after_esc, Arrangement::Islands);
+
+    // Reopening the project in a fresh window keeps Islands.
+    let (window2, cx2) = open_by_feature(&project, true, cx);
+    let look_after_reopen = window2.read_with(cx2, |w, _| {
+        let root = &w.project.as_ref().unwrap().root;
+        w.parts
+            .picture(root)
+            .unwrap()
+            .features
+            .as_ref()
+            .unwrap()
+            .said
+            .explained
+            .recipe
+            .arrangement
+    });
+    assert_eq!(look_after_reopen, Arrangement::Islands);
+}
+
+/// Board B5 (#238): `Tab` to "plain words", `Space`, `Enter` runs
+/// `Job::update_all` with the fake agent for every shown feature, and the
+/// "ask again" sentence end goes away when done.
+#[gpui::test]
+fn make_yours_words_change_runs_update_all_with_fake_agent(cx: &mut TestAppContext) {
+    use crate::canvas::parts_explain::fake::{Step as Does, KEYS};
+    use crate::theme::{AgentChoice, SpendRule};
+    use und_core::explain::Words;
+
+    let _config = TestConfigFolder::new();
+    let project = explained_webapp_with_ways("b5-words");
+    let folder = project.root.with_extension("agent");
+    let log = folder.join("log.txt");
+    let ways: Vec<(&str, Vec<Does>)> = KEYS
+        .iter()
+        .map(|key| (*key, vec![Does::Log(log.clone()), Does::Update]))
+        .collect();
+    let words = fake_command_words(&folder, &ways);
+
+    let (window, cx) = open_by_feature(&project, true, cx);
+    cx.update(|_, cx| {
+        cx.set_global(agent_view::FoundAgents(Some(Vec::new())));
+        let store = cx.global_mut::<ThemeStore>();
+        store.set_agent(AgentChoice::Command(words));
+        store.set_spend(SpendRule::AskOncePerProject);
+    });
+    step(cx);
+
+    cx.simulate_keystrokes("m");
+    wait_for(&window, cx, "M opens B5", |w| w.make_yours.is_some());
+
+    // Tab to "plain words" (stop 1), Space switches to programmer words and sets ask_again.
+    cx.simulate_keystrokes("tab space");
+    step(cx);
+    assert!(window.read_with(cx, |w, _| {
+        let my = w.make_yours.as_ref().unwrap();
+        my.screen.at == 1 && my.screen.ask_again.is_some()
+    }));
+    let store =
+        und_core::store::Store::open(&und_core::store::Store::default_path(&project.root)).unwrap();
+    assert_eq!(store.words().unwrap(), Words::Programmer);
+    drop(store);
+
+    // Enter starts Job::update_all across every shown feature.
+    cx.simulate_keystrokes("enter");
+    wait_long(&window, cx, "Job::update_all finishes on B3", |w| {
+        w.make_yours.is_none() && w.parts.explain.is_none() && w.parts.shows_by_feature()
+    });
+
+    let mut asked = read_log_lines(&log);
+    asked.sort();
+    let mut expected: Vec<String> = KEYS.iter().map(|k| k.to_string()).collect();
+    expected.sort();
+    assert_eq!(
+        asked, expected,
+        "every shown feature received an update task"
+    );
+
+    // Reopening B5 has no ask_again sentence end.
+    cx.simulate_keystrokes("m");
+    wait_for(&window, cx, "B5 reopens clean", |w| w.make_yours.is_some());
+    assert!(window.read_with(cx, |w, _| {
+        w.make_yours.as_ref().unwrap().screen.ask_again.is_none()
+    }));
+
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// Board B5 (#238): typing "draw it like a subway map" and pressing `Enter`
+/// runs `Job::recipe`; the fake agent answers `recipe-subway.json`, storing
+/// `ways: lines` on the picture and showing und's `SaidRecipe` sentence.
+#[gpui::test]
+fn make_yours_typed_subway_map_runs_recipe_and_shows_said_sentence(cx: &mut TestAppContext) {
+    use crate::canvas::parts_explain::fake::Step as Does;
+    use crate::theme::{AgentChoice, SpendRule};
+    use und_core::explain::Ways;
+
+    let _config = TestConfigFolder::new();
+    let project = explained_webapp_with_ways("b5-subway");
+    let folder = project.root.with_extension("agent");
+    let words = fake_command_words_full(&folder, &[Does::Recipe("recipe-subway.json")], &[]);
+
+    let (window, cx) = open_by_feature(&project, true, cx);
+    cx.update(|_, cx| {
+        cx.set_global(agent_view::FoundAgents(Some(Vec::new())));
+        let store = cx.global_mut::<ThemeStore>();
+        store.set_agent(AgentChoice::Command(words));
+        store.set_spend(SpendRule::AskEveryTime);
+    });
+    step(cx);
+
+    cx.simulate_keystrokes("m");
+    wait_for(&window, cx, "M opens B5", |w| w.make_yours.is_some());
+
+    // Tab 4 times to reach the typed line, type the wish, press Enter.
+    cx.simulate_keystrokes("tab tab tab tab");
+    step(cx);
+    assert!(window.read_with(cx, |w, _| w.make_yours.as_ref().unwrap().screen.typing()));
+    cx.simulate_keystrokes("d r a w space i t space l i k e space a space s u b w a y space m a p");
+    step(cx);
+    assert_eq!(
+        window.read_with(cx, |w, _| w
+            .make_yours
+            .as_ref()
+            .unwrap()
+            .screen
+            .typed
+            .clone()),
+        "draw it like a subway map"
+    );
+
+    cx.simulate_keystrokes("enter");
+    wait_long(
+        &window,
+        cx,
+        "Job::recipe finishes and shows SaidRecipe sentence",
+        |w| {
+            w.parts.explain.is_none()
+                && w.make_yours
+                    .as_ref()
+                    .is_some_and(|my| !my.screen.running_recipe && my.screen.said_recipe.is_some())
+        },
+    );
+
+    let said = window.read_with(cx, |w, _| {
+        w.make_yours
+            .as_ref()
+            .unwrap()
+            .screen
+            .said_recipe
+            .clone()
+            .unwrap()
+    });
+    assert_eq!(said, "strips, with each feature's way drawn as a line");
+
+    let store =
+        und_core::store::Store::open(&und_core::store::Store::default_path(&project.root)).unwrap();
+    assert_eq!(store.explained().unwrap().unwrap().recipe.ways, Ways::Lines);
+    drop(store);
+
+    let picture_ways = window.read_with(cx, |w, _| {
+        let root = &w.project.as_ref().unwrap().root;
+        w.parts
+            .picture(root)
+            .unwrap()
+            .features
+            .as_ref()
+            .unwrap()
+            .said
+            .explained
+            .recipe
+            .ways
+    });
+    assert_eq!(picture_ways, Ways::Lines);
+
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// Board B5 (#238): while a run is active on the project, B5 shows
+/// `"und is already asking {agent} about this project"` in place of the cost
+/// and refuses to start a second concurrent run.
+#[gpui::test]
+fn make_yours_refuses_concurrent_run_with_sentence(cx: &mut TestAppContext) {
+    use crate::canvas::parts_explain::fake::{Step as Does, KEYS};
+    use crate::canvas::parts_explain::Step;
+    use crate::theme::{AgentChoice, SpendRule};
+
+    let _config = TestConfigFolder::new();
+    let project = explained_webapp_with_ways("b5-concurrent");
+    let folder = project.root.with_extension("agent");
+    let gate = folder.join("go-update");
+    let recipe_log = folder.join("recipe.log");
+    let ways: Vec<(&str, Vec<Does>)> = KEYS
+        .iter()
+        .map(|key| {
+            let mut steps = Vec::new();
+            if *key == KEYS[0] {
+                steps.push(Does::WaitFor(gate.clone()));
+            }
+            steps.push(Does::Update);
+            (*key, steps)
+        })
+        .collect();
+    let words = fake_command_words_full(
+        &folder,
+        &[
+            Does::Log(recipe_log.clone()),
+            Does::Recipe("recipe-subway.json"),
+        ],
+        &ways,
+    );
+
+    let (window, cx) = open_by_feature(&project, true, cx);
+    cx.update(|_, cx| {
+        cx.set_global(agent_view::FoundAgents(Some(Vec::new())));
+        let store = cx.global_mut::<ThemeStore>();
+        store.set_agent(AgentChoice::Command(words));
+        store.set_spend(SpendRule::AskOncePerProject);
+    });
+    step(cx);
+
+    // Make one feature stale and start its update run (blocked on `gate`).
+    edit_webapp_main(&project.root, "busy");
+    window.update(cx, |w, cx| w.reload_map(true, cx));
+    wait_for(&window, cx, "B6 shows stale feature", |w| {
+        w.parts.active_out_of_date().is_some()
+    });
+    cx.simulate_keystrokes("enter");
+    wait_for(&window, cx, "update run is active", |w| {
+        w.parts
+            .explain
+            .as_ref()
+            .is_some_and(|run| run.step == Step::Running)
+    });
+
+    // Open B5 while the update run is active.
+    window.update(cx, |w, cx| w.open_make_yours(cx));
+    step(cx);
+    assert_eq!(
+        window.read_with(cx, |w, _| {
+            w.make_yours
+                .as_ref()
+                .unwrap()
+                .screen
+                .already_running
+                .clone()
+        }),
+        Some("your command".to_string())
+    );
+
+    // Type a recipe wish and press Enter: refused, no second run starts.
+    cx.simulate_keystrokes("tab tab tab tab i s l a n d s enter");
+    step(cx);
+    assert!(window.read_with(cx, |w, _| {
+        let my = w.make_yours.as_ref().unwrap();
+        !my.screen.running_recipe
+            && my.screen.already_running.as_deref() == Some("your command")
+            && w.parts
+                .explain
+                .as_ref()
+                .is_some_and(|run| !run.is_recipe() && run.step == Step::Running)
+    }));
+    assert!(!recipe_log.exists(), "second run must not start");
+
+    // Release the gate and let the first run finish cleanly.
+    std::fs::write(&gate, "go").unwrap();
+    wait_long(&window, cx, "first run finishes", |w| {
+        w.parts.explain.is_none()
+    });
+    assert!(window.read_with(cx, |w, _| {
+        w.make_yours
+            .as_ref()
+            .unwrap()
+            .screen
+            .already_running
+            .is_none()
+    }));
+
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// Board B5 (#238): with "no agent", the typed line says "choose an agent
+/// first", `Space` opens the agent screen, and closing the agent screen
+/// returns straight to B5 with the newly chosen agent.
+#[gpui::test]
+fn make_yours_with_no_agent_says_choose_an_agent_first_and_returns_from_agent_screen(
+    cx: &mut TestAppContext,
+) {
+    use crate::theme::AgentChoice;
+
+    let _config = TestConfigFolder::new();
+    let project = SampleProject::explained_webapp("b5-no-agent");
+    let (window, cx) = open_by_feature(&project, true, cx);
+    let claude = und_core::agents::Found {
+        agent: und_core::agents::known("claude").unwrap(),
+        path: PathBuf::from("/usr/local/bin/claude"),
+        version: Some("2.0.14 (Claude Code)".to_string()),
+    };
+    cx.update(|_, cx| {
+        cx.set_global(agent_view::FoundAgents(Some(vec![claude])));
+        cx.global_mut::<ThemeStore>().set_agent(AgentChoice::Off);
+    });
+    step(cx);
+
+    cx.simulate_keystrokes("m");
+    wait_for(&window, cx, "M opens B5 with no agent", |w| {
+        w.make_yours.is_some()
+    });
+    assert!(window.read_with(cx, |w, _| {
+        let my = w.make_yours.as_ref().unwrap();
+        my.screen.no_agent && my.screen.agent == "no agent"
+    }));
+
+    // Tab to typed line and press Space: opens the agent screen over B5.
+    cx.simulate_keystrokes("tab tab tab tab space");
+    wait_for(&window, cx, "Space on typed line opens agent screen", |w| {
+        w.agent_screen.is_some() && w.make_yours.is_some()
+    });
+
+    // Pick Claude Code (1) and Esc: returns to B5 with updated agent name.
+    cx.simulate_keystrokes("1 escape");
+    wait_for(
+        &window,
+        cx,
+        "Esc on agent screen returns to B5 with Claude Code",
+        |w| w.agent_screen.is_none() && w.make_yours.is_some(),
+    );
+    assert!(window.read_with(cx, |w, _| {
+        let my = w.make_yours.as_ref().unwrap();
+        !my.screen.no_agent && my.screen.agent == "Claude Code"
+    }));
+}
+
+/// Board B5 (#238): hidden features appear on B5 and unhiding via `Space` or
+/// a mouse click restores them on B3.
+#[gpui::test]
+fn make_yours_unhides_hidden_feature_with_space_or_click(cx: &mut TestAppContext) {
+    use crate::canvas::make_yours::MakeYoursTarget;
+    use crate::canvas::parts_explain::fake::KEYS;
+
+    let _config = TestConfigFolder::new();
+    let project = SampleProject::explained_webapp("b5-hidden");
+    {
+        let store =
+            und_core::store::Store::open(&und_core::store::Store::default_path(&project.root))
+                .unwrap();
+        store.hide_feature(KEYS[1], true).unwrap();
+        store.hide_feature(KEYS[2], true).unwrap();
+    }
+
+    let (window, cx) = open_by_feature(&project, true, cx);
+    assert_eq!(shown_features(&window, cx), vec![KEYS[0].to_string()]);
+
+    cx.simulate_keystrokes("m");
+    wait_for(&window, cx, "M opens B5 with two hidden features", |w| {
+        w.make_yours
+            .as_ref()
+            .is_some_and(|my| my.screen.hidden.len() == 2)
+    });
+
+    // 1. Space on the first hidden feature (stop 4) restores it.
+    cx.simulate_keystrokes("tab tab tab tab space");
+    step(cx);
+    assert_eq!(
+        window.read_with(cx, |w, _| w
+            .make_yours
+            .as_ref()
+            .unwrap()
+            .screen
+            .hidden
+            .len()),
+        1
+    );
+
+    // 2. Click on the remaining hidden feature word (stop 4) restores it too.
+    wait_for(&window, cx, "B5 painted hidden word hit box", |w| {
+        w.make_yours.as_ref().is_some_and(|my| {
+            my.memo
+                .borrow()
+                .hits
+                .iter()
+                .any(|h| h.target == MakeYoursTarget::Word(4))
+        })
+    });
+    let click_at = window
+        .read_with(cx, |w, _| {
+            let memo = w.make_yours.as_ref()?.memo.borrow();
+            let origin = memo.origin?;
+            let hit = memo
+                .hits
+                .iter()
+                .find(|h| h.target == MakeYoursTarget::Word(4))?;
+            Some(gpui::point(
+                gpui::px(origin.x + hit.area.origin.x + hit.area.size.width / 2.0),
+                gpui::px(origin.y + hit.area.origin.y + hit.area.size.height / 2.0),
+            ))
+        })
+        .expect("hidden word hit box exists");
+    cx.simulate_click(click_at, Modifiers::none());
+    step(cx);
+    assert!(window.read_with(cx, |w, _| {
+        w.make_yours.as_ref().unwrap().screen.hidden.is_empty()
+    }));
+
+    // Esc returns to B3 with all 3 features visible again.
+    cx.simulate_keystrokes("escape");
+    wait_for(&window, cx, "Esc closes B5", |w| w.make_yours.is_none());
+    assert_eq!(shown_features(&window, cx), KEYS);
+}
+
+/// Helper: types an ASCII string (letters, digits, spaces) via simulated keystrokes.
+fn simulate_phrase(cx: &mut VisualTestContext, text: &str) {
+    let keys: Vec<String> = text
+        .chars()
+        .map(|ch| {
+            if ch == ' ' {
+                "space".to_string()
+            } else {
+                ch.to_string()
+            }
+        })
+        .collect();
+    cx.simulate_keystrokes(&keys.join(" "));
+}
+
+/// Board C2 (#282): keyboard-only flow on a temporary copy of `fixtures/webapp`
+/// with canned features — `L`, `Enter`, walk to the end, too-few-words refusal
+/// (`BadSentence`), backspace + valid sentence, `Enter` saves to `understood.json`
+/// and lights up the feature with `sound::lights_come_on`, `C` copies the plain
+/// paragraph to clipboard, and `L` returns to B3 where the 4th button
+/// `"Show what I understand"` now appears.
+#[gpui::test]
+fn lights_on_keyboard_flow_refusal_save_and_clipboard(cx: &mut TestAppContext) {
+    use crate::canvas::parts_follow::WALK_EXPLAIN_PROMPT;
+    use crate::canvas::parts_frame::{ActionKey, DrawOp, Target, Thing};
+    use crate::sound::{Heard, Moment, Request};
+
+    let _config = TestConfigFolder::new();
+    let heard = Heard::new();
+    let project = explained_webapp_with_ways("c2-keyboard");
+    let (window, cx) = open_by_feature(&project, true, cx);
+
+    // Before anything is lit, B3 does not show the 4th button `ActionKey::Lights`.
+    step(cx);
+    assert!(window.read_with(cx, |w, _| {
+        !w.parts
+            .memo
+            .borrow()
+            .hits
+            .iter()
+            .any(|hit| hit.target == Target::Key(ActionKey::Lights))
+    }));
+
+    // `L` always works and opens board C2 ("lights on"), offering `LightUp`
+    // and hiding `CopySaid` while nothing is lit yet.
+    cx.simulate_keystrokes("l");
+    wait_for(&window, cx, "L opens lights-on view", |w| {
+        w.parts.shows_lights()
+    });
+    button_place(&window, cx, ActionKey::LightUp);
+    assert!(window.read_with(cx, |w, _| {
+        !w.parts
+            .memo
+            .borrow()
+            .hits
+            .iter()
+            .any(|hit| hit.target == Target::Key(ActionKey::CopySaid))
+    }));
+
+    // `Enter` walks the next unlit feature (the lead: `uploading-a-video`).
+    cx.simulate_keystrokes("enter");
+    wait_for(&window, cx, "Enter starts walking the lead feature", |w| {
+        w.parts.walked_feature_key().as_deref() == Some("uploading-a-video")
+    });
+
+    // Step through to the last stop using only the keyboard.
+    for _ in 0..12 {
+        if window.read_with(cx, |w, _| w.parts.at_feature_last_stop()) {
+            break;
+        }
+        cx.simulate_keystrokes("right");
+        step(cx);
+    }
+    assert!(window.read_with(cx, |w, _| w.parts.at_feature_last_stop()));
+
+    // Verify the last stop renders the inline prompt and `Keep` button.
+    let frame_ops = window.read_with(cx, |w, _| {
+        let root = &w.project.as_ref().unwrap().root;
+        crate::canvas::parts_explain::tests_frame_for_window(&w.parts, root).ops
+    });
+    assert!(frame_ops.iter().any(|op| matches!(
+        op,
+        DrawOp::Text { text, what: Thing::WalkExplain, .. } if text == WALK_EXPLAIN_PROMPT
+    )));
+    button_place(&window, cx, ActionKey::KeepSaid);
+
+    // Too few words: refused inline (`BadSentence`), stays open, nothing saved.
+    let _ = heard.take_requests();
+    simulate_phrase(cx, "too few");
+    cx.simulate_keystrokes("enter");
+    step(cx);
+    assert!(window.read_with(cx, |w, _| w.parts.at_feature_last_stop()));
+    let refused = window.read_with(cx, |w, _| w.parts.walk_explain.refused.clone());
+    assert!(
+        refused
+            .as_deref()
+            .is_some_and(|msg| msg.contains("2 words") && msg.contains("4")),
+        "expected BadSentence refusal, got {refused:?}"
+    );
+    assert!(heard.take().contains(&Moment::Error));
+    assert!(und_core::catchup::Understood::load(&project.root)
+        .unwrap()
+        .explanations
+        .is_empty());
+
+    // Backspace the too-short text, type a valid sentence, and press `Enter`.
+    for _ in 0.."too few".len() {
+        cx.simulate_keystrokes("backspace");
+    }
+    let sentence = "you pick a video to upload";
+    simulate_phrase(cx, sentence);
+    let _ = heard.take_requests();
+    cx.simulate_keystrokes("enter");
+    wait_for(
+        &window,
+        cx,
+        "feature lights up and returns to board C2",
+        |w| w.parts.shows_lights() && w.parts.has_lit(),
+    );
+
+    // `understood.json` holds the sentence, and the feature is lit.
+    let saved = und_core::catchup::Understood::load(&project.root).unwrap();
+    assert_eq!(
+        saved
+            .explanations
+            .get("uploading-a-video")
+            .map(|e| e.sentence.as_str()),
+        Some(sentence)
+    );
+    assert!(window.read_with(cx, |w, _| {
+        let lights = w.parts.lights.as_ref().unwrap();
+        lights
+            .lights
+            .lit_features
+            .contains(&"uploading-a-video".to_string())
+            && !lights.view.lit.is_empty()
+    }));
+
+    // `sound::lights_come_on` scheduled `Moment::LightUp`.
+    let requests = heard.take_requests();
+    assert!(
+        requests.iter().any(|req| matches!(
+            req,
+            Request::Later(due) if due.iter().any(|d| d.moment == Moment::LightUp)
+        )),
+        "expected LightUp sound from lights_come_on, got {requests:?}"
+    );
+
+    // `C` copies the plain paragraph text to the app's clipboard.
+    let expected_paragraph = window
+        .read_with(cx, |w, _| w.parts.lights_said_text())
+        .expect("paragraph text exists once a feature is lit");
+    assert!(expected_paragraph.contains(sentence));
+    cx.simulate_keystrokes("c");
+    step(cx);
+    let copied = cx
+        .update(|_, cx| cx.read_from_clipboard())
+        .and_then(|item| item.text());
+    assert_eq!(copied.as_deref(), Some(expected_paragraph.as_str()));
+
+    // `L` returns to B3. On a web app with no screenshot yet, the changing 4th
+    // button is `ActionKey::AddScreen` (`S`); once a screenshot exists it flips
+    // to `ActionKey::Lights` (`L`, "Show what I understand"). Both keys always work.
+    cx.simulate_keystrokes("l");
+    wait_for(&window, cx, "L returns to B3", |w| !w.parts.shows_lights());
+    button_place(&window, cx, ActionKey::AddScreen);
+    let png = sample_png_bytes([140, 192, 250]);
+    window.update(cx, |w, cx| {
+        assert!(w.begin_add_screenshot_bytes(png, cx));
+    });
+    cx.simulate_keystrokes("enter");
+    wait_for(&window, cx, "screenshot saved", |w| {
+        let root = &w.project.as_ref().unwrap().root;
+        w.parts.picture(root).is_some_and(|p| p.screens.len() == 1)
+    });
+    button_place(&window, cx, ActionKey::Lights);
+
+    // `L` re-opens lights-on and `Esc` returns to B3.
+    cx.simulate_keystrokes("l");
+    wait_for(&window, cx, "L opens C2 again", |w| w.parts.shows_lights());
+    cx.simulate_keystrokes("escape");
+    wait_for(&window, cx, "Esc leaves C2", |w| !w.parts.shows_lights());
+}
+
+/// Board C2 (#282): clickable glass button path — clicking `LightUp`, `Next`,
+/// `Keep`, `CopySaid`, `HideLights`, and B3's `"Show what I understand"`
+/// (`Lights`) performs the exact same flow as the keyboard.
+#[gpui::test]
+fn lights_on_clickable_buttons_match_keyboard_flow(cx: &mut TestAppContext) {
+    use crate::canvas::parts_frame::ActionKey;
+
+    let _config = TestConfigFolder::new();
+    let project = explained_webapp_with_ways("c2-clicks");
+    let (window, cx) = open_by_feature(&project, true, cx);
+
+    // Enter C2 with `L`, then click `LightUp`.
+    cx.simulate_keystrokes("l");
+    wait_for(&window, cx, "C2 opens", |w| w.parts.shows_lights());
+    let light_up_btn = button_place(&window, cx, ActionKey::LightUp);
+    cx.simulate_click(light_up_btn, Modifiers::none());
+    wait_for(&window, cx, "click LightUp starts walk", |w| {
+        w.parts.walked_feature_key().as_deref() == Some("uploading-a-video")
+    });
+
+    // Click `Next` to reach the last stop.
+    for _ in 0..12 {
+        if window.read_with(cx, |w, _| w.parts.at_feature_last_stop()) {
+            break;
+        }
+        let next_btn = button_place(&window, cx, ActionKey::Next);
+        cx.simulate_click(next_btn, Modifiers::none());
+        step(cx);
+    }
+    assert!(window.read_with(cx, |w, _| w.parts.at_feature_last_stop()));
+
+    // Click `Keep` with empty input: refused inline and stays on last stop.
+    let keep_btn = button_place(&window, cx, ActionKey::KeepSaid);
+    cx.simulate_click(keep_btn, Modifiers::none());
+    step(cx);
+    assert!(window.read_with(cx, |w, _| {
+        w.parts.at_feature_last_stop() && w.parts.walk_explain.refused.is_some()
+    }));
+
+    // Type a valid sentence and click `Keep`.
+    let sentence = "clicking keep lights up this feature";
+    simulate_phrase(cx, sentence);
+    step(cx);
+    let keep_btn = button_place(&window, cx, ActionKey::KeepSaid);
+    cx.simulate_click(keep_btn, Modifiers::none());
+    wait_for(&window, cx, "click Keep saves and returns to C2", |w| {
+        w.parts.shows_lights() && w.parts.has_lit()
+    });
+
+    // Click `CopySaid` and verify clipboard text.
+    let expected = window
+        .read_with(cx, |w, _| w.parts.lights_said_text())
+        .unwrap();
+    let copy_btn = button_place(&window, cx, ActionKey::CopySaid);
+    cx.simulate_click(copy_btn, Modifiers::none());
+    step(cx);
+    let copied = cx
+        .update(|_, cx| cx.read_from_clipboard())
+        .and_then(|item| item.text());
+    assert_eq!(copied.as_deref(), Some(expected.as_str()));
+
+    // Click `HideLights` to return to B3. Once a screenshot exists on this web
+    // app, B3's changing 4th button flips from `AddScreen` to `Lights`
+    // ("Show what I understand"), and clicking it returns to C2.
+    let hide_btn = button_place(&window, cx, ActionKey::HideLights);
+    cx.simulate_click(hide_btn, Modifiers::none());
+    wait_for(&window, cx, "click HideLights returns to B3", |w| {
+        !w.parts.shows_lights()
+    });
+    button_place(&window, cx, ActionKey::AddScreen);
+    let png = sample_png_bytes([166, 180, 220]);
+    window.update(cx, |w, cx| {
+        assert!(w.begin_add_screenshot_bytes(png, cx));
+    });
+    let keep_screen_btn = button_place(&window, cx, ActionKey::KeepScreen);
+    cx.simulate_click(keep_screen_btn, Modifiers::none());
+    wait_for(&window, cx, "screenshot saved", |w| {
+        let root = &w.project.as_ref().unwrap().root;
+        w.parts.picture(root).is_some_and(|p| p.screens.len() == 1)
+    });
+    let lights_btn = button_place(&window, cx, ActionKey::Lights);
+    cx.simulate_click(lights_btn, Modifiers::none());
+    wait_for(&window, cx, "click Lights returns to C2", |w| {
+        w.parts.shows_lights()
+    });
+}
+
+/// Board C2 (#282): mutating a lit feature's function and rescanning dims that
+/// function with its `"changed since you understood it"` note (and `GoDim`
+/// sound), and neither `features_task` nor `update_task` ever contains the
+/// person's written sentence.
+#[gpui::test]
+fn lights_on_dims_after_code_change_and_keeps_sentence_out_of_agent_tasks(cx: &mut TestAppContext) {
+    use crate::canvas::parts_frame::{DrawOp, NoteKind, Thing};
+    use crate::sound::{Heard, Moment, Request};
+
+    let _config = TestConfigFolder::new();
+    let heard = Heard::new();
+    let project = explained_webapp_with_ways("c2-dim-privacy");
+    let (window, cx) = open_by_feature(&project, true, cx);
+
+    // Light up `uploading-a-video` with a unique sentinel sentence.
+    cx.simulate_keystrokes("l");
+    wait_for(&window, cx, "C2 opens", |w| w.parts.shows_lights());
+    cx.simulate_keystrokes("enter");
+    wait_for(&window, cx, "walk starts", |w| {
+        w.parts.walked_feature_key().as_deref() == Some("uploading-a-video")
+    });
+    for _ in 0..12 {
+        if window.read_with(cx, |w, _| w.parts.at_feature_last_stop()) {
+            break;
+        }
+        cx.simulate_keystrokes("right");
+        step(cx);
+    }
+    let sentinel = "private zebra explanation for uploading video";
+    simulate_phrase(cx, sentinel);
+    cx.simulate_keystrokes("enter");
+    wait_for(&window, cx, "feature is lit", |w| {
+        w.parts.shows_lights() && w.parts.has_lit()
+    });
+    assert!(window.read_with(cx, |w, _| w
+        .parts
+        .lights
+        .as_ref()
+        .unwrap()
+        .view
+        .dim
+        .is_empty()));
+
+    // Check `features_task` never contains the person's sentence.
+    let db = und_core::store::Store::default_path(&project.root);
+    {
+        let store = und_core::store::Store::open(&db).unwrap();
+        let index = window.read_with(cx, |w, _| Arc::clone(&w.project.as_ref().unwrap().index));
+        let requests = und_core::requests::requests_in_store(&index, &store).unwrap();
+        let task = und_core::explain::features_task(&index, &requests, &store).unwrap();
+        assert!(!task.text.contains("zebra"));
+        assert!(!task.text.contains(sentinel));
+    }
+
+    // Mutate `start` inside `src/main.tsx` (used by `uploading-a-video`) and rescan.
+    let _ = heard.take_requests();
+    let mutated = "import { createScan, uploadVideo } from \"./api\";\n\n\
+                   export async function start(video: Blob) {\n  \
+                     const id = await createScan();\n  \
+                     console.log(id);\n  \
+                     await uploadVideo(id, video);\n\
+                   }\n";
+    save_and_read_again(&project, "src/main.tsx", mutated, &window, cx);
+
+    // Check `update_task` never contains the person's sentence either.
+    {
+        let store = und_core::store::Store::open(&db).unwrap();
+        let index = window.read_with(cx, |w, _| Arc::clone(&w.project.as_ref().unwrap().index));
+        let task =
+            und_core::explain::update_task(&index, &store, &project.root, "uploading-a-video")
+                .unwrap();
+        assert!(!task.text.contains("zebra"));
+        assert!(!task.text.contains(sentinel));
+    }
+
+    // Board C2 stays active and `start` is now dim with its note and `GoDim` sound.
+    assert!(window.read_with(cx, |w, _| w.parts.shows_lights()));
+    let dims = window.read_with(cx, |w, _| w.parts.lights.as_ref().unwrap().view.dim.clone());
+    assert!(
+        dims.iter()
+            .any(|d| d.words == "changed since you understood it"
+                && d.place.starts_with("line ")
+                && d.place.ends_with(" of src/main.tsx")),
+        "expected dim entry for mutated start(), got {dims:?}"
+    );
+    let requests = heard.take_requests();
+    assert!(
+        requests.iter().any(|req| matches!(
+            req,
+            Request::Later(due) if due.iter().any(|d| d.moment == Moment::GoDim)
+        )),
+        "expected GoDim sound after rescan, got {requests:?}"
+    );
+
+    // The frame built from the window's live state draws both the gold dim ring
+    // and the dimmed note.
+    let frame_ops = window.read_with(cx, |w, _| {
+        let root = &w.project.as_ref().unwrap().root;
+        crate::canvas::parts_explain::tests_frame_for_window(&w.parts, root).ops
+    });
+    assert!(frame_ops
+        .iter()
+        .any(|op| matches!(op.what(), Thing::Dimmed(_))));
+    let note_text: String = frame_ops
+        .iter()
+        .filter_map(|op| match op {
+            DrawOp::Text {
+                text,
+                what: Thing::Note(NoteKind::Dimmed(0)),
+                ..
+            } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        note_text.contains("changed since you understood it"),
+        "expected dimmed note text, got {note_text:?}"
+    );
+}
+
+/// Synthesizes valid PNG bytes for headless screenshot tests (#285).
+fn sample_png_bytes(accent: [u8; 3]) -> Vec<u8> {
+    let (w, h) = (96u32, 64u32);
+    let mut rgba = vec![0u8; (w * h * 4) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let color = if y < 12 {
+                [28, 31, 40, 255]
+            } else if y > 40 && x > 56 && x < 86 && y < 56 {
+                [accent[0], accent[1], accent[2], 255]
+            } else {
+                [230, 234, 240, 255]
+            };
+            let i = ((y * w + x) * 4) as usize;
+            rgba[i..i + 4].copy_from_slice(&color);
+        }
+    }
+    crate::canvas::screens::ScreenImage::from_rgba(w, h, rgba)
+        .expect("synthesized PNG decodes")
+        .png_bytes()
+        .to_vec()
+}
+
+/// Window coordinates of a `Target` hit from the last painted picture.
+fn target_place(
+    window: &Entity<ShellWindow>,
+    cx: &mut VisualTestContext,
+    target: crate::canvas::parts_frame::Target,
+) -> gpui::Point<gpui::Pixels> {
+    wait_for(window, cx, "target hit is drawn", |w| {
+        w.parts
+            .memo
+            .borrow()
+            .hits
+            .iter()
+            .any(|hit| hit.target == target)
+    });
+    window.read_with(cx, |w, _| {
+        let memo = w.parts.memo.borrow();
+        let origin = memo.origin.expect("the picture was painted");
+        let hit = memo
+            .hits
+            .iter()
+            .find(|hit| hit.target == target)
+            .unwrap_or_else(|| panic!("target {target:?} not in hits"));
+        gpui::point(
+            gpui::px(origin.x + hit.area.origin.x + hit.area.size.width / 2.0),
+            gpui::px(origin.y + hit.area.origin.y + hit.area.size.height / 2.0),
+        )
+    })
+}
+
+/// Finds a clickable screen point inside a block on the painted picture.
+fn block_point(
+    window: &Entity<ShellWindow>,
+    cx: &mut VisualTestContext,
+    block: und_core::layout_parts::BlockRef,
+) -> gpui::Point<gpui::Pixels> {
+    use crate::canvas::parts_frame::Target;
+    let found = window.read_with(cx, |w, _| {
+        let memo = w.parts.memo.borrow();
+        let origin = memo.origin?;
+        let (width, height) = memo.room?;
+        for y in (0..height as i32).step_by(6) {
+            for x in (0..width as i32).step_by(6) {
+                let pt = gpui::point(gpui::px(origin.x + x as f32), gpui::px(origin.y + y as f32));
+                if w.parts.target_at(pt) == Some(Target::Block(block)) {
+                    return Some(pt);
+                }
+            }
+        }
+        None
+    });
+    found.unwrap_or_else(|| panic!("block {block:?} not clickable on canvas"))
+}
+
+/// Board B7 (#285): chosen file path (injected without opening an OS dialog) ->
+/// suggested block highlighted -> arrows and block click move the suggestion ->
+/// Enter keeps and stores the screenshot (`Source::Person`), renders it on the
+/// picture, and updates B3's changing 4th button. Also verifies exact-picture
+/// suggestion (`words.start`).
+#[gpui::test]
+fn add_screenshot_choose_path_arrows_click_keep_and_exact_suggestion(cx: &mut TestAppContext) {
+    use crate::canvas::parts_frame::{ActionKey, DrawOp, Target, Thing};
+
+    let _config = TestConfigFolder::new();
+    let project = explained_webapp_with_ways("b7-choose");
+    let (window, cx) = open_by_feature(&project, true, cx);
+
+    let img_path = project.root.join("chosen.png");
+    std::fs::write(&img_path, sample_png_bytes([140, 192, 250])).unwrap();
+
+    // B3 starts with "Add a screenshot" (`S`) as its changing 4th button.
+    let add_btn = button_place(&window, cx, ActionKey::AddScreen);
+    window.update(cx, |w, _| {
+        w.next_screenshot_path = Some(img_path.clone());
+    });
+    cx.simulate_click(add_btn, Modifiers::none());
+    wait_for(&window, cx, "point-at-code mode starts", |w| {
+        w.parts.pending_screen.is_some()
+    });
+
+    // Suggested block is the first web-app stop of the lead feature (`start`).
+    let first_fn = window.read_with(cx, |w, _| {
+        w.parts
+            .pending_screen
+            .as_ref()
+            .unwrap()
+            .current()
+            .unwrap()
+            .function_name
+            .clone()
+    });
+    assert_eq!(first_fn, "start");
+    button_place(&window, cx, ActionKey::KeepScreen);
+    button_place(&window, cx, ActionKey::CancelScreen);
+
+    // Arrow keys move the suggestion away and back.
+    cx.simulate_keystrokes("right");
+    step(cx);
+    let second_fn = window.read_with(cx, |w, _| {
+        w.parts
+            .pending_screen
+            .as_ref()
+            .unwrap()
+            .current()
+            .unwrap()
+            .function_name
+            .clone()
+    });
+    assert_ne!(
+        second_fn, first_fn,
+        "right arrow must move to another block"
+    );
+    cx.simulate_keystrokes("left");
+    step(cx);
+    let back_fn = window.read_with(cx, |w, _| {
+        w.parts
+            .pending_screen
+            .as_ref()
+            .unwrap()
+            .current()
+            .unwrap()
+            .function_name
+            .clone()
+    });
+    assert_eq!(back_fn, first_fn, "left arrow returns to first suggestion");
+
+    // Clicking another candidate block moves the suggestion directly to it.
+    let target_cand = window.read_with(cx, |w, _| {
+        let pending = w.parts.pending_screen.as_ref().unwrap();
+        pending
+            .candidates
+            .iter()
+            .find(|c| c.function_name != "start")
+            .cloned()
+            .expect("second candidate block")
+    });
+    let pt = block_point(&window, cx, target_cand.block);
+    cx.simulate_click(pt, Modifiers::none());
+    step(cx);
+    let clicked_fn = window.read_with(cx, |w, _| {
+        w.parts
+            .pending_screen
+            .as_ref()
+            .unwrap()
+            .current()
+            .unwrap()
+            .function_id
+            .clone()
+    });
+    assert_eq!(clicked_fn, target_cand.function_id);
+
+    // Pressing Enter stores the screenshot via #275 and renders it on the picture.
+    cx.simulate_keystrokes("enter");
+    wait_for(&window, cx, "screenshot stored and rendered", |w| {
+        let root = &w.project.as_ref().unwrap().root;
+        w.parts.pending_screen.is_none()
+            && w.parts.picture(root).is_some_and(|p| p.screens.len() == 1)
+    });
+    let shelf = crate::canvas::screens::app_shelf().expect("test shelf");
+    let store =
+        und_core::store::Store::open(&und_core::store::Store::default_path(&project.root)).unwrap();
+    let stored = und_core::screens::list(&store, &shelf).unwrap();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].function, target_cand.function_id);
+    assert_eq!(stored[0].source, und_core::screens::Source::Person);
+
+    let screen_id = stored[0].id;
+    let frame_ops = window.read_with(cx, |w, _| {
+        let root = &w.project.as_ref().unwrap().root;
+        crate::canvas::parts_explain::tests_frame_for_window(&w.parts, root).ops
+    });
+    assert!(frame_ops.iter().any(|op| matches!(
+        op,
+        DrawOp::Image {
+            what: Thing::Screen(id),
+            ..
+        } if *id == screen_id
+    )));
+    // Once a screenshot exists, B3 drops the "Add a screenshot" 4th button.
+    step(cx);
+    assert!(window.read_with(cx, |w, _| {
+        !w.parts
+            .memo
+            .borrow()
+            .hits
+            .iter()
+            .any(|h| h.target == Target::Key(ActionKey::AddScreen))
+    }));
+
+    // Switch to the exact picture (`E`), press `S` with an injected path ->
+    // suggests the exact picture's starting block (`start`).
+    cx.simulate_keystrokes("e");
+    wait_for(&window, cx, "exact picture shows", |w| {
+        !w.parts.shows_by_feature()
+    });
+    window.update(cx, |w, _| {
+        w.next_screenshot_path = Some(img_path.clone());
+    });
+    cx.simulate_keystrokes("s");
+    wait_for(&window, cx, "S opens point-at-code on exact picture", |w| {
+        w.parts.pending_screen.is_some()
+    });
+    let exact_fn = window.read_with(cx, |w, _| {
+        w.parts
+            .pending_screen
+            .as_ref()
+            .unwrap()
+            .current()
+            .unwrap()
+            .function_name
+            .clone()
+    });
+    assert_eq!(exact_fn, "start");
+    cx.simulate_keystrokes("escape");
+    wait_for(&window, cx, "Esc cancels exact pending", |w| {
+        w.parts.pending_screen.is_none()
+    });
+}
+
+/// Board B7 (#285): Cmd/Ctrl-V pastes clipboard image bytes into point-at-code
+/// mode, and clicking the glass `Keep` button stores and renders it.
+#[gpui::test]
+fn add_screenshot_paste_image_bytes_and_keep(cx: &mut TestAppContext) {
+    use crate::canvas::parts_frame::{ActionKey, DrawOp, Thing};
+
+    let _config = TestConfigFolder::new();
+    let project = explained_webapp_with_ways("b7-paste");
+    let (window, cx) = open_by_feature(&project, true, cx);
+
+    let png = sample_png_bytes([125, 207, 232]);
+    let img = gpui::Image::from_bytes(gpui::ImageFormat::Png, png);
+    cx.update(|_, cx| {
+        cx.write_to_clipboard(gpui::ClipboardItem::new_image(&img));
+    });
+    cx.simulate_keystrokes("secondary-v");
+    wait_for(&window, cx, "paste enters point-at-code mode", |w| {
+        w.parts.pending_screen.is_some()
+    });
+
+    let keep_btn = button_place(&window, cx, ActionKey::KeepScreen);
+    cx.simulate_click(keep_btn, Modifiers::none());
+    wait_for(&window, cx, "pasted screenshot kept and rendered", |w| {
+        let root = &w.project.as_ref().unwrap().root;
+        w.parts.pending_screen.is_none()
+            && w.parts.picture(root).is_some_and(|p| p.screens.len() == 1)
+    });
+
+    let shelf = crate::canvas::screens::app_shelf().expect("test shelf");
+    let store =
+        und_core::store::Store::open(&und_core::store::Store::default_path(&project.root)).unwrap();
+    let stored = und_core::screens::list(&store, &shelf).unwrap();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].source, und_core::screens::Source::Person);
+
+    let frame_ops = window.read_with(cx, |w, _| {
+        let root = &w.project.as_ref().unwrap().root;
+        crate::canvas::parts_explain::tests_frame_for_window(&w.parts, root).ops
+    });
+    assert!(frame_ops.iter().any(|op| matches!(
+        op,
+        DrawOp::Image {
+            what: Thing::Screen(_),
+            ..
+        }
+    )));
+}
+
+/// Board B7 (#285): dropping an image file onto an open project enters
+/// point-at-code mode and stores the screenshot on Keep, while dropping a
+/// folder still scans that folder instead.
+#[gpui::test]
+fn add_screenshot_drop_image_stores_while_drop_folder_scans(cx: &mut TestAppContext) {
+    let _config = TestConfigFolder::new();
+    let project = explained_webapp_with_ways("b7-drop");
+    let other = SampleProject::web_app_and_server("b7-drop-other");
+    let (window, cx) = open_by_feature(&project, true, cx);
+
+    let dropped_png = project.root.join("dropped.png");
+    std::fs::write(&dropped_png, sample_png_bytes([92, 196, 138])).unwrap();
+
+    window.update(cx, |w, cx| {
+        w.handle_dropped_path(dropped_png.clone(), cx);
+    });
+    wait_for(&window, cx, "dropped image enters point-at-code", |w| {
+        w.parts.pending_screen.is_some() && w.scanning.is_none()
+    });
+    cx.simulate_keystrokes("enter");
+    wait_for(&window, cx, "dropped image stored", |w| {
+        let root = &w.project.as_ref().unwrap().root;
+        w.parts.pending_screen.is_none()
+            && w.parts.picture(root).is_some_and(|p| p.screens.len() == 1)
+    });
+
+    // Dropping a folder still opens and scans that project folder.
+    let other_root = other.root.canonicalize().unwrap_or(other.root.clone());
+    window.update(cx, |w, cx| {
+        w.handle_dropped_path(other.root.clone(), cx);
+    });
+    wait_for(&window, cx, "dropped folder opens new project", |w| {
+        w.project.as_ref().is_some_and(|p| p.root == other_root) && w.parts.pending_screen.is_none()
+    });
+}
+
+/// Board B7 (#285): Esc and clicking `Cancel` discard the pending screenshot
+/// without storing anything in the database or on the shelf.
+#[gpui::test]
+fn add_screenshot_escape_and_cancel_store_nothing(cx: &mut TestAppContext) {
+    use crate::canvas::parts_frame::ActionKey;
+
+    let _config = TestConfigFolder::new();
+    let project = explained_webapp_with_ways("b7-cancel");
+    let (window, cx) = open_by_feature(&project, true, cx);
+
+    let img_path = project.root.join("discard.png");
+    std::fs::write(&img_path, sample_png_bytes([217, 186, 146])).unwrap();
+
+    // Esc discards without writing.
+    window.update(cx, |w, cx| {
+        assert!(w.begin_add_screenshot_path(img_path.clone(), cx));
+    });
+    wait_for(&window, cx, "pending active", |w| {
+        w.parts.pending_screen.is_some()
+    });
+    cx.simulate_keystrokes("escape");
+    wait_for(&window, cx, "Esc cancels pending", |w| {
+        w.parts.pending_screen.is_none()
+    });
+
+    // Clicking glass `Cancel` discards without writing.
+    let bytes = sample_png_bytes([217, 186, 146]);
+    window.update(cx, |w, cx| {
+        assert!(w.begin_add_screenshot_bytes(bytes, cx));
+    });
+    let cancel_btn = button_place(&window, cx, ActionKey::CancelScreen);
+    cx.simulate_click(cancel_btn, Modifiers::none());
+    wait_for(&window, cx, "Cancel discards pending", |w| {
+        w.parts.pending_screen.is_none()
+    });
+
+    let shelf = crate::canvas::screens::app_shelf().expect("test shelf");
+    let store =
+        und_core::store::Store::open(&und_core::store::Store::default_path(&project.root)).unwrap();
+    assert!(und_core::screens::list(&store, &shelf).unwrap().is_empty());
+    assert!(window.read_with(cx, |w, _| {
+        let root = &w.project.as_ref().unwrap().root;
+        w.parts.picture(root).is_some_and(|p| p.screens.is_empty())
+    }));
+}
+
+/// Board B7 (#285): refused images (corrupt bytes, SVG file) show #275's
+/// `NotAdded.sentence` in warning color next to the row without storing, and
+/// foreign maps refuse cleanly and hide the add-screenshot button.
+#[gpui::test]
+fn add_screenshot_refused_images_and_foreign_map_show_warning(cx: &mut TestAppContext) {
+    use crate::canvas::parts_frame::{ActionKey, DrawOp, PartsColors, Target, Thing};
+
+    let _config = TestConfigFolder::new();
+    let project = explained_webapp_with_ways("b7-refused");
+    let (window, cx) = open_by_feature(&project, true, cx);
+
+    // 1. Corrupt PNG bytes -> Keep refuses with NotAdded.sentence in warning color.
+    window.update(cx, |w, cx| {
+        assert!(w.begin_add_screenshot_bytes(b"\x89PNG\r\n\x1a\nnot-valid-png".to_vec(), cx));
+    });
+    cx.simulate_keystrokes("enter");
+    wait_for(&window, cx, "corrupt image shows warning", |w| {
+        w.parts.pending_screen.is_none() && w.parts.screen_warning.is_some()
+    });
+    let warning_msg = window.read_with(cx, |w, _| w.parts.screen_warning.clone().unwrap());
+    assert!(
+        warning_msg.contains("could not read the image"),
+        "expected NotAdded sentence, got {warning_msg:?}"
+    );
+    let colors = PartsColors::of(&ThemeTokens::static_noir());
+    let frame_ops = window.read_with(cx, |w, _| {
+        let root = &w.project.as_ref().unwrap().root;
+        crate::canvas::parts_explain::tests_frame_for_window(&w.parts, root).ops
+    });
+    let warn_texts: Vec<_> = frame_ops
+        .iter()
+        .filter_map(|op| match op {
+            DrawOp::Text {
+                text,
+                color,
+                what: Thing::ScreenWarning,
+                ..
+            } => Some((text.as_str(), *color)),
+            _ => None,
+        })
+        .collect();
+    assert!(!warn_texts.is_empty());
+    for (_, color) in &warn_texts {
+        assert_eq!(gpui::Hsla { a: 1.0, ..*color }, colors.warning);
+    }
+
+    // 2. SVG file -> Keep refuses with NotAdded.sentence without storing.
+    let svg_path = project.root.join("diagram.svg");
+    std::fs::write(
+        &svg_path,
+        "<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>",
+    )
+    .unwrap();
+    window.update(cx, |w, cx| {
+        assert!(w.begin_add_screenshot_path(svg_path.clone(), cx));
+    });
+    cx.simulate_keystrokes("enter");
+    wait_for(&window, cx, "SVG file shows warning", |w| {
+        w.parts.pending_screen.is_none()
+            && w.parts
+                .screen_warning
+                .as_deref()
+                .is_some_and(|s| s.contains("not a PNG, JPEG or WebP"))
+    });
+
+    let shelf = crate::canvas::screens::app_shelf().expect("test shelf");
+    let store =
+        und_core::store::Store::open(&und_core::store::Store::default_path(&project.root)).unwrap();
+    assert!(und_core::screens::list(&store, &shelf).unwrap().is_empty());
+
+    // 3. Foreign map hides the AddScreen button and refuses cleanly.
+    window.update(cx, |w, cx| {
+        w.parts.screen_warning = None;
+        let root = w.project.as_ref().unwrap().root.clone();
+        if let Some(proj) = w.project.as_mut() {
+            proj.foreign = true;
+        }
+        if let Some(pic) = w.parts.picture(&root) {
+            let mut foreign_pic = (*pic).clone();
+            foreign_pic.foreign = true;
+            w.parts.features_changed(&root, Some(foreign_pic), false);
+        }
+        cx.notify();
+    });
+    step(cx);
+    assert!(window.read_with(cx, |w, _| {
+        !w.parts
+            .memo
+            .borrow()
+            .hits
+            .iter()
+            .any(|h| h.target == Target::Key(ActionKey::AddScreen))
+    }));
+    cx.simulate_keystrokes("s");
+    step(cx);
+    assert!(window.read_with(cx, |w, _| {
+        w.parts.pending_screen.is_none() && w.parts.screen_warning.is_some()
+    }));
+}
+
+/// Board B7 (#285): selecting an existing screenshot (by click or keyboard) and
+/// clicking glass `Remove` or pressing `Delete` removes it from store & picture.
+#[gpui::test]
+fn select_screenshot_and_remove_by_button_and_delete_key(cx: &mut TestAppContext) {
+    use crate::canvas::parts_frame::{ActionKey, Target};
+
+    let _config = TestConfigFolder::new();
+    let project = explained_webapp_with_ways("b7-remove");
+    let (window, cx) = open_by_feature(&project, true, cx);
+
+    // Add two screenshots on two different blocks.
+    let png1 = sample_png_bytes([140, 192, 250]);
+    window.update(cx, |w, cx| {
+        assert!(w.begin_add_screenshot_bytes(png1, cx));
+    });
+    cx.simulate_keystrokes("enter");
+    wait_for(&window, cx, "first screenshot added", |w| {
+        let root = &w.project.as_ref().unwrap().root;
+        w.parts.picture(root).is_some_and(|p| p.screens.len() == 1)
+    });
+
+    let png2 = sample_png_bytes([92, 196, 138]);
+    window.update(cx, |w, cx| {
+        assert!(w.begin_add_screenshot_bytes(png2, cx));
+    });
+    cx.simulate_keystrokes("right enter");
+    wait_for(&window, cx, "second screenshot added", |w| {
+        let root = &w.project.as_ref().unwrap().root;
+        w.parts.picture(root).is_some_and(|p| p.screens.len() == 2)
+    });
+
+    let (id1, id2) = window.read_with(cx, |w, _| {
+        let root = &w.project.as_ref().unwrap().root;
+        let pic = w.parts.picture(root).unwrap();
+        (pic.screens[0].id, pic.screens[1].id)
+    });
+
+    // 1. Click screenshot 1 -> glass `Remove` button appears -> click `Remove`.
+    let screen1_pt = target_place(&window, cx, Target::Screen(id1));
+    cx.simulate_click(screen1_pt, Modifiers::none());
+    wait_for(&window, cx, "screenshot 1 selected", |w| {
+        w.parts.selected_screen_id() == Some(id1)
+    });
+    let remove_btn = button_place(&window, cx, ActionKey::RemoveScreen);
+    cx.simulate_click(remove_btn, Modifiers::none());
+    wait_for(&window, cx, "screenshot 1 removed", |w| {
+        let root = &w.project.as_ref().unwrap().root;
+        w.parts
+            .picture(root)
+            .is_some_and(|p| p.screens.len() == 1 && p.screens[0].id == id2)
+    });
+
+    // 2. Select screenshot 2 with keyboard alone (`right`) and press `Delete`.
+    cx.simulate_keystrokes("right");
+    wait_for(&window, cx, "screenshot 2 selected by keyboard", |w| {
+        w.parts.selected_screen_id() == Some(id2)
+    });
+    cx.simulate_keystrokes("delete");
+    wait_for(&window, cx, "screenshot 2 removed by Delete key", |w| {
+        let root = &w.project.as_ref().unwrap().root;
+        w.parts.picture(root).is_some_and(|p| p.screens.is_empty())
+    });
+
+    let shelf = crate::canvas::screens::app_shelf().expect("test shelf");
+    let store =
+        und_core::store::Store::open(&und_core::store::Store::default_path(&project.root)).unwrap();
+    assert!(und_core::screens::list(&store, &shelf).unwrap().is_empty());
+    // With 0 screenshots again, B3's changing 4th button returns to "Add a screenshot".
+    button_place(&window, cx, ActionKey::AddScreen);
+}
+
+/// Board B7 (#286): project with `docs/screenshot.png`, a README image, and an
+/// ignored `node_modules/pkg/screen.png` decoy shows `"found in your project"`
+/// on `S` (never opening the OS file chooser), lists only the first two, and
+/// selecting via click or keyboard enters `#285`'s point-at-code step and saves
+/// with `Source::Project`.
+#[gpui::test]
+fn project_screenshot_candidates_click_and_keyboard_save_with_project_source(
+    cx: &mut TestAppContext,
+) {
+    use crate::canvas::parts_frame::{ActionKey, DrawOp, Target, Thing};
+
+    let _config = TestConfigFolder::new();
+    let project = explained_webapp_with_ways("b7-cands-select");
+    std::fs::create_dir_all(project.root.join("docs")).unwrap();
+    std::fs::create_dir_all(project.root.join("assets")).unwrap();
+    std::fs::create_dir_all(project.root.join("node_modules/pkg")).unwrap();
+    std::fs::write(
+        project.root.join("docs/screenshot.png"),
+        sample_png_bytes([140, 192, 250]),
+    )
+    .unwrap();
+    std::fs::write(
+        project.root.join("assets/preview.png"),
+        sample_png_bytes([92, 196, 138]),
+    )
+    .unwrap();
+    std::fs::write(
+        project.root.join("node_modules/pkg/screen.png"),
+        sample_png_bytes([226, 112, 92]),
+    )
+    .unwrap();
+    std::fs::write(
+        project.root.join("README.md"),
+        "# Sample\n\n![App preview](assets/preview.png)\n",
+    )
+    .unwrap();
+
+    let (window, cx) = open_by_feature(&project, true, cx);
+
+    // Clicking "Add a screenshot" opens "found in your project" without opening OS chooser.
+    let add_btn = button_place(&window, cx, ActionKey::AddScreen);
+    cx.simulate_click(add_btn, Modifiers::none());
+    wait_for(&window, cx, "candidate picker opens", |w| {
+        w.parts.candidate_picker.is_some()
+    });
+    assert_eq!(
+        window.read_with(cx, |w, _| w.screenshot_file_chooser_opened),
+        0,
+        "OS file chooser must not open when project candidates exist"
+    );
+
+    let listed: Vec<String> = window.read_with(cx, |w, _| {
+        w.parts
+            .candidate_picker
+            .as_ref()
+            .unwrap()
+            .candidates
+            .iter()
+            .map(|c| c.display.clone())
+            .collect()
+    });
+    assert_eq!(listed, vec!["assets/preview.png", "docs/screenshot.png"]);
+
+    // Frame headline says "found in your project" and "Choose another file" button is present.
+    let frame_ops = window.read_with(cx, |w, _| {
+        let root = &w.project.as_ref().unwrap().root;
+        crate::canvas::parts_explain::tests_frame_for_window(&w.parts, root).ops
+    });
+    let headline: String = frame_ops
+        .iter()
+        .filter_map(|op| match op {
+            DrawOp::Text {
+                text,
+                what: Thing::TopLine,
+                ..
+            } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert_eq!(headline, crate::canvas::screens::CANDIDATES_HEADLINE);
+    button_place(&window, cx, ActionKey::ChooseScreenFile);
+    button_place(&window, cx, ActionKey::PickScreenCandidate);
+    button_place(&window, cx, ActionKey::CancelScreen);
+
+    // 1. Select first candidate via click -> enters #285's point-at-code step -> Keep saves Source::Project.
+    let cand0_pt = target_place(&window, cx, Target::ScreenCandidate(0));
+    cx.simulate_click(cand0_pt, Modifiers::none());
+    wait_for(&window, cx, "click candidate enters point-at-code", |w| {
+        w.parts.candidate_picker.is_none() && w.parts.pending_screen.is_some()
+    });
+    cx.simulate_keystrokes("enter");
+    wait_for(&window, cx, "first project candidate saved", |w| {
+        let root = &w.project.as_ref().unwrap().root;
+        w.parts.pending_screen.is_none()
+            && w.parts.picture(root).is_some_and(|p| p.screens.len() == 1)
+    });
+
+    // 2. Press S again -> select second candidate via keyboard (down + enter) -> save on next block.
+    cx.simulate_keystrokes("s");
+    wait_for(&window, cx, "candidate picker reopens via S", |w| {
+        w.parts.candidate_picker.is_some()
+    });
+    assert_eq!(
+        window.read_with(cx, |w, _| w.screenshot_file_chooser_opened),
+        0
+    );
+    cx.simulate_keystrokes("down");
+    step(cx);
+    assert_eq!(
+        window.read_with(cx, |w, _| w.parts.candidate_picker.as_ref().unwrap().chosen),
+        1
+    );
+    cx.simulate_keystrokes("enter");
+    wait_for(&window, cx, "keyboard Enter enters point-at-code", |w| {
+        w.parts.candidate_picker.is_none() && w.parts.pending_screen.is_some()
+    });
+    cx.simulate_keystrokes("right enter");
+    wait_for(&window, cx, "second project candidate saved", |w| {
+        let root = &w.project.as_ref().unwrap().root;
+        w.parts.pending_screen.is_none()
+            && w.parts.picture(root).is_some_and(|p| p.screens.len() == 2)
+    });
+
+    let shelf = crate::canvas::screens::app_shelf().expect("test shelf");
+    let store =
+        und_core::store::Store::open(&und_core::store::Store::default_path(&project.root)).unwrap();
+    let stored = und_core::screens::list(&store, &shelf).unwrap();
+    assert_eq!(stored.len(), 2);
+    assert!(
+        stored
+            .iter()
+            .all(|s| s.source == und_core::screens::Source::Project),
+        "candidates picked from project must save with Source::Project, got {stored:?}"
+    );
+}
+
+/// Board B7 (#286): a fake-bytes `.png` candidate in the project is listed by
+/// name without opening/decoding it, enters point-at-code cleanly, and is
+/// refused with `NotAdded.sentence` in warning color only when confirmed.
+#[gpui::test]
+fn project_screenshot_fake_bytes_candidate_refused_only_on_confirm(cx: &mut TestAppContext) {
+    let _config = TestConfigFolder::new();
+    let project = explained_webapp_with_ways("b7-cands-fake");
+    std::fs::create_dir_all(project.root.join("docs")).unwrap();
+    std::fs::write(
+        project.root.join("docs/fake-screenshot.png"),
+        b"not a real png image at all",
+    )
+    .unwrap();
+
+    let (window, cx) = open_by_feature(&project, true, cx);
+
+    cx.simulate_keystrokes("s");
+    wait_for(&window, cx, "fake-bytes candidate listed", |w| {
+        w.parts.candidate_picker.is_some()
+    });
+    let listed: Vec<String> = window.read_with(cx, |w, _| {
+        w.parts
+            .candidate_picker
+            .as_ref()
+            .unwrap()
+            .candidates
+            .iter()
+            .map(|c| c.display.clone())
+            .collect()
+    });
+    assert_eq!(listed, vec!["docs/fake-screenshot.png"]);
+    assert!(window.read_with(cx, |w, _| w.parts.screen_warning.is_none()));
+
+    // Selecting it enters point-at-code without opening or refusing yet.
+    cx.simulate_keystrokes("enter");
+    wait_for(&window, cx, "enters point-at-code without decoding", |w| {
+        w.parts.candidate_picker.is_none() && w.parts.pending_screen.is_some()
+    });
+    assert!(window.read_with(cx, |w, _| w.parts.screen_warning.is_none()));
+
+    // Confirming via Enter decodes through #275 and shows NotAdded.sentence warning.
+    cx.simulate_keystrokes("enter");
+    wait_for(&window, cx, "refused only on confirm", |w| {
+        w.parts.pending_screen.is_none() && w.parts.screen_warning.is_some()
+    });
+    let warning = window.read_with(cx, |w, _| w.parts.screen_warning.clone().unwrap());
+    assert!(
+        warning.contains("not a PNG, JPEG or WebP"),
+        "expected NotAdded.sentence refusal, got {warning:?}"
+    );
+
+    let shelf = crate::canvas::screens::app_shelf().expect("test shelf");
+    let store =
+        und_core::store::Store::open(&und_core::store::Store::default_path(&project.root)).unwrap();
+    assert!(und_core::screens::list(&store, &shelf).unwrap().is_empty());
+}
+
+/// Board B7 (#286): Esc / Cancel closes the candidate picker cleanly; clicking
+/// `"Choose another file"` opens `#285`'s file chooser (`Source::Person`); and
+/// a project with 0 candidates goes straight to `#285`'s file chooser.
+#[gpui::test]
+fn project_screenshot_choose_another_file_cancel_and_zero_candidates_flow(cx: &mut TestAppContext) {
+    use crate::canvas::parts_frame::ActionKey;
+
+    let _config = TestConfigFolder::new();
+    let project = explained_webapp_with_ways("b7-cands-fallback");
+    std::fs::create_dir_all(project.root.join("docs")).unwrap();
+    let candidate_path = project.root.join("docs/screenshot.png");
+    std::fs::write(&candidate_path, sample_png_bytes([140, 192, 250])).unwrap();
+
+    // Non-candidate file (not in README, name does not contain "screen").
+    let other_path = project.root.join("chosen-photo.png");
+    std::fs::write(&other_path, sample_png_bytes([125, 207, 232])).unwrap();
+
+    let (window, cx) = open_by_feature(&project, true, cx);
+
+    // 1. Esc closes picker without opening chooser or adding anything.
+    cx.simulate_keystrokes("s");
+    wait_for(&window, cx, "picker opens", |w| {
+        w.parts.candidate_picker.is_some()
+    });
+    cx.simulate_keystrokes("escape");
+    wait_for(&window, cx, "Esc closes picker", |w| {
+        w.parts.candidate_picker.is_none() && w.parts.pending_screen.is_none()
+    });
+    assert_eq!(
+        window.read_with(cx, |w, _| w.screenshot_file_chooser_opened),
+        0
+    );
+
+    // 2. Clicking glass Cancel closes picker cleanly.
+    cx.simulate_keystrokes("s");
+    wait_for(&window, cx, "picker opens again", |w| {
+        w.parts.candidate_picker.is_some()
+    });
+    let cancel_btn = button_place(&window, cx, ActionKey::CancelScreen);
+    cx.simulate_click(cancel_btn, Modifiers::none());
+    wait_for(&window, cx, "Cancel closes picker", |w| {
+        w.parts.candidate_picker.is_none() && w.parts.pending_screen.is_none()
+    });
+
+    // 3. Clicking glass "Choose another file" invokes #285's file chooser (Source::Person).
+    cx.simulate_keystrokes("s");
+    wait_for(&window, cx, "picker opens third time", |w| {
+        w.parts.candidate_picker.is_some()
+    });
+    let choose_btn = button_place(&window, cx, ActionKey::ChooseScreenFile);
+    window.update(cx, |w, _| {
+        w.next_screenshot_path = Some(other_path.clone());
+    });
+    cx.simulate_click(choose_btn, Modifiers::none());
+    wait_for(
+        &window,
+        cx,
+        "Choose another file enters point-at-code",
+        |w| w.parts.candidate_picker.is_none() && w.parts.pending_screen.is_some(),
+    );
+    assert_eq!(
+        window.read_with(cx, |w, _| w.screenshot_file_chooser_opened),
+        1
+    );
+    cx.simulate_keystrokes("enter");
+    wait_for(&window, cx, "chosen file saved", |w| {
+        let root = &w.project.as_ref().unwrap().root;
+        w.parts.pending_screen.is_none()
+            && w.parts.picture(root).is_some_and(|p| p.screens.len() == 1)
+    });
+
+    let shelf = crate::canvas::screens::app_shelf().expect("test shelf");
+    let store =
+        und_core::store::Store::open(&und_core::store::Store::default_path(&project.root)).unwrap();
+    let stored = und_core::screens::list(&store, &shelf).unwrap();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].source, und_core::screens::Source::Person);
+
+    // 4. With 0 candidates in the project, pressing S goes straight to #285's file chooser.
+    std::fs::remove_file(&candidate_path).unwrap();
+    window.update(cx, |w, _| {
+        w.next_screenshot_path = Some(other_path.clone());
+    });
+    cx.simulate_keystrokes("s");
+    wait_for(
+        &window,
+        cx,
+        "0 candidates goes straight to file chooser",
+        |w| w.parts.candidate_picker.is_none() && w.parts.pending_screen.is_some(),
+    );
+    assert_eq!(
+        window.read_with(cx, |w, _| w.screenshot_file_chooser_opened),
+        2
+    );
+    cx.simulate_keystrokes("escape");
+    wait_for(&window, cx, "Esc cancels pending", |w| {
+        w.parts.pending_screen.is_none()
+    });
+}
+
+/// Issue #427 (Box 2): stopping an explain run after Task A + 1 feature way
+/// shows a plain lowercase stopped-early notice and clickable glass `Continue`
+/// button on the feature picture, survives reload and project reopen, resumes
+/// ONLY the missing features via `Job::continue_ways` (never re-running Task A
+/// or already-explained features), handles `Esc` mid-continue cleanly, and
+/// clears the notice once all missing ways finish.
+#[gpui::test]
+fn stopped_run_shows_notice_and_continue_resumes_only_missing_ways(cx: &mut TestAppContext) {
+    use crate::canvas::parts_explain::fake::{Step as Does, KEYS};
+    use crate::canvas::parts_features::Progress;
+    use crate::canvas::parts_frame::{ActionKey, DrawOp, Target, Thing};
+    use crate::theme::{AgentChoice, SpendRule};
+
+    let _config = TestConfigFolder::new();
+    let project = SampleProject::fixture_webapp("stop-resume-427");
+    let folder = project.root.with_extension("agent");
+    let log = folder.join("log.txt");
+    let gate1 = folder.join("go-past");
+    let gate2 = folder.join("go-keep");
+    let words = fake_command_words_full(
+        &folder,
+        &[Does::Log(log.clone()), Does::Answer],
+        &[
+            (KEYS[0], vec![Does::Log(log.clone()), Does::Answer]),
+            (
+                KEYS[1],
+                vec![
+                    Does::WaitFor(gate1.clone()),
+                    Does::Log(log.clone()),
+                    Does::Answer,
+                ],
+            ),
+            (
+                KEYS[2],
+                vec![
+                    Does::WaitFor(gate2.clone()),
+                    Does::Log(log.clone()),
+                    Does::Answer,
+                ],
+            ),
+        ],
+    );
+
+    let mark_text = |window: &Entity<ShellWindow>, cx: &mut VisualTestContext| -> String {
+        window.read_with(cx, |w, _| {
+            let root = &w.project.as_ref().unwrap().root;
+            let frame = crate::canvas::parts_explain::tests_frame_for_window(&w.parts, root);
+            frame
+                .ops
+                .iter()
+                .filter(|op| op.what() == Thing::Mark)
+                .filter_map(|op| match op {
+                    DrawOp::Text { text, .. } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+    };
+    let has_continue_button = |window: &Entity<ShellWindow>, cx: &mut VisualTestContext| -> bool {
+        window.read_with(cx, |w, _| {
+            let root = &w.project.as_ref().unwrap().root;
+            let frame = crate::canvas::parts_explain::tests_frame_for_window(&w.parts, root);
+            frame
+                .ops
+                .iter()
+                .any(|op| op.what() == Thing::Key(ActionKey::Continue))
+        })
+    };
+
+    let (window, cx) = open_window(&project, true, cx);
+    cx.update(|_, cx| {
+        cx.set_global(agent_view::FoundAgents(Some(Vec::new())));
+        let store = cx.global_mut::<ThemeStore>();
+        store.set_agent(AgentChoice::Command(words.clone()));
+        store.set_spend(SpendRule::AskEveryTime);
+    });
+    step(cx);
+
+    // Way 1 offers the agent; Enter starts the explain run.
+    cx.simulate_keystrokes("1");
+    wait_for(&window, cx, "explain offer shows", |w| {
+        w.ways_in.is_none() && w.parts.explain.is_some()
+    });
+    cx.simulate_keystrokes("enter");
+
+    // Wait until Task A + KEYS[0] way are stored, while KEYS[1] and KEYS[2] wait.
+    wait_long(&window, cx, "first feature way stored", |w| {
+        w.parts.shows_by_feature()
+            && w.parts
+                .mode_now()
+                .run
+                .is_some_and(|run| run.done.contains(&KEYS[0].to_string()))
+    });
+
+    // Esc stops the run cleanly after Task A + 1 feature way.
+    cx.simulate_keystrokes("escape");
+    wait_long(&window, cx, "stopped explain run lands on B3", |w| {
+        w.parts.explain.is_none() && w.parts.shows_by_feature()
+    });
+
+    assert_eq!(
+        window.read_with(cx, |w, _| w.parts.stopped_missing_ways().to_vec()),
+        vec![KEYS[1].to_string(), KEYS[2].to_string()]
+    );
+    assert_eq!(
+        mark_text(&window, cx),
+        "stopped early — 2 features still need to be read"
+    );
+    assert!(has_continue_button(&window, cx));
+
+    // Reloading the map keeps the stopped-early notice and Continue button.
+    window.update(cx, |w, cx| {
+        w.map_print.clear();
+        w.reload_map(true, cx);
+    });
+    wait_for(&window, cx, "reload finishes", |w| !w.map_reloading);
+    assert_eq!(
+        mark_text(&window, cx),
+        "stopped early — 2 features still need to be read"
+    );
+    assert!(has_continue_button(&window, cx));
+
+    // Reopening the project in a fresh window persists the notice and Continue button.
+    let (window2, cx2) = open_by_feature(&project, true, cx);
+    cx2.update(|_, cx| {
+        cx.set_global(agent_view::FoundAgents(Some(Vec::new())));
+        let store = cx.global_mut::<ThemeStore>();
+        store.set_agent(AgentChoice::Command(words.clone()));
+        store.set_spend(SpendRule::AskEveryTime);
+    });
+    step(cx2);
+    assert_eq!(
+        window2.read_with(cx2, |w, _| w.parts.stopped_missing_ways().to_vec()),
+        vec![KEYS[1].to_string(), KEYS[2].to_string()]
+    );
+    assert_eq!(
+        mark_text(&window2, cx2),
+        "stopped early — 2 features still need to be read"
+    );
+    assert!(has_continue_button(&window2, cx2));
+
+    // Clear the log before clicking Continue so we verify ONLY remaining ways run.
+    let _ = std::fs::remove_file(&log);
+    // Allow KEYS[1] to finish, keep KEYS[2] gated so we can verify Progress::Continuing
+    // and mid-continue Esc stop.
+    std::fs::write(&gate1, "").unwrap();
+
+    let continue_btn = button_place(&window2, cx2, ActionKey::Continue);
+    cx2.simulate_click(continue_btn, Modifiers::none());
+
+    wait_long(
+        &window2,
+        cx2,
+        "continue finishes KEYS[1] while reading KEYS[2]",
+        |w| {
+            w.parts.mode_now().run.is_some_and(|run| {
+                run.is_continue
+                    && run.done.contains(&KEYS[1].to_string())
+                    && run.reading.as_deref() == Some(KEYS[2])
+            })
+        },
+    );
+
+    // While continuing: Progress::Continuing targets ONLY KEYS[1] & KEYS[2],
+    // leaving KEYS[0] untouched, and concurrent start_continue is rejected.
+    window2.update(cx2, |w, cx| {
+        let mode = w.parts.mode_now();
+        let run = mode.run.as_ref().expect("continue run active");
+        assert_eq!(
+            run.progress(),
+            Some(Progress::Continuing {
+                missing: &[KEYS[1].to_string(), KEYS[2].to_string()],
+                reading: Some(KEYS[2]),
+                done: &[KEYS[1].to_string()],
+            })
+        );
+        assert!(
+            !w.start_continue(cx),
+            "concurrent run guard rejects overlapping continue"
+        );
+    });
+
+    // Pressing Esc mid-continue keeps KEYS[1]'s newly stored way and still shows
+    // the notice for the 1 remaining feature (KEYS[2]).
+    cx2.simulate_keystrokes("escape");
+    wait_long(&window2, cx2, "mid-continue stop settles on B3", |w| {
+        w.parts.explain.is_none() && w.parts.shows_by_feature()
+    });
+    assert_eq!(
+        window2.read_with(cx2, |w, _| w.parts.stopped_missing_ways().to_vec()),
+        vec![KEYS[2].to_string()]
+    );
+    assert_eq!(
+        mark_text(&window2, cx2),
+        "stopped early — 1 feature still needs to be read"
+    );
+    assert!(has_continue_button(&window2, cx2));
+
+    // Release gate2 and click Continue to finish the last remaining feature.
+    std::fs::write(&gate2, "").unwrap();
+    let continue_btn = button_place(&window2, cx2, ActionKey::Continue);
+    cx2.simulate_click(continue_btn, Modifiers::none());
+    wait_long(
+        &window2,
+        cx2,
+        "continue finishes final way and clears notice",
+        |w| {
+            w.parts.explain.is_none()
+                && w.parts.shows_by_feature()
+                && w.parts.stopped_missing_ways().is_empty()
+        },
+    );
+
+    // Notice and Continue button disappear once all missing ways finish.
+    assert_eq!(mark_text(&window2, cx2), "");
+    assert!(!has_continue_button(&window2, cx2));
+    assert!(window2.read_with(cx2, |w, _| {
+        !w.parts
+            .memo
+            .borrow()
+            .hits
+            .iter()
+            .any(|hit| hit.target == Target::Key(ActionKey::Continue))
+    }));
+
+    // Fake agent was NEVER asked for Task A or KEYS[0] during Continue — only KEYS[1] and KEYS[2].
+    let called = read_log_lines(&log);
+    assert_eq!(called, vec![KEYS[1].to_string(), KEYS[2].to_string()]);
+
+    // Every shown feature now has its way stored in the database.
+    let store =
+        und_core::store::Store::open(&und_core::store::Store::default_path(&project.root)).unwrap();
+    let features = store.features().unwrap();
+    assert_eq!(features.len(), 3);
+    assert!(
+        features.iter().all(|f| !f.body.way.is_empty()),
+        "all 3 features have stored ways"
+    );
+    assert!(und_core::explain::stopped_missing_ways(&store)
+        .unwrap()
+        .is_empty());
+
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// Issue #427 (Box 2): `Continue` respects `no_agent` (`AgentChoice::Off`) and
+/// foreign maps cleanly without showing a clickable Continue button or running
+/// any agent.
+#[gpui::test]
+fn stopped_run_continue_respects_no_agent_and_foreign_map(cx: &mut TestAppContext) {
+    use crate::canvas::parts_explain::fake::{Step as Does, KEYS};
+    use crate::canvas::parts_frame::{ActionKey, DrawOp, Thing};
+    use crate::theme::{AgentChoice, SpendRule};
+
+    let _config = TestConfigFolder::new();
+    let project = SampleProject::fixture_webapp("stop-guards-427");
+    let folder = project.root.with_extension("agent");
+    let gate = folder.join("never-released");
+    let words = fake_command_words_full(
+        &folder,
+        &[Does::Answer],
+        &[
+            (KEYS[0], vec![Does::Answer]),
+            (KEYS[1], vec![Does::WaitFor(gate.clone()), Does::Answer]),
+            (KEYS[2], vec![Does::WaitFor(gate.clone()), Does::Answer]),
+        ],
+    );
+
+    let (window, cx) = open_window(&project, true, cx);
+    cx.update(|_, cx| {
+        cx.set_global(agent_view::FoundAgents(Some(Vec::new())));
+        let store = cx.global_mut::<ThemeStore>();
+        store.set_agent(AgentChoice::Command(words.clone()));
+        store.set_spend(SpendRule::AskEveryTime);
+    });
+    step(cx);
+
+    // Produce a real stopped partial run (Task A + KEYS[0] stored, 2 missing).
+    cx.simulate_keystrokes("1");
+    wait_for(&window, cx, "offer shows", |w| w.parts.explain.is_some());
+    cx.simulate_keystrokes("enter");
+    wait_long(&window, cx, "first way stored", |w| {
+        w.parts
+            .mode_now()
+            .run
+            .is_some_and(|run| run.done.contains(&KEYS[0].to_string()))
+    });
+    cx.simulate_keystrokes("escape");
+    wait_long(&window, cx, "stopped on B3", |w| {
+        w.parts.explain.is_none() && w.parts.shows_by_feature()
+    });
+
+    // Switch to no_agent: notice stays truthful, but Continue button disappears
+    // and pressing `c` or calling `start_continue` does nothing.
+    cx.update(|_, cx| {
+        cx.global_mut::<ThemeStore>().set_agent(AgentChoice::Off);
+    });
+    for _ in 0..4 {
+        step(cx);
+    }
+    let no_agent_frame = window.read_with(cx, |w, _| {
+        let root = &w.project.as_ref().unwrap().root;
+        crate::canvas::parts_explain::tests_frame_for_window(&w.parts, root)
+    });
+    assert!(
+        !no_agent_frame
+            .ops
+            .iter()
+            .any(|op| op.what() == Thing::Key(ActionKey::Continue)),
+        "Continue button hidden with no_agent"
+    );
+    cx.simulate_keystrokes("c");
+    step(cx);
+    assert!(window.read_with(cx, |w, _| w.parts.explain.is_none()));
+    assert!(!window.update(cx, |w, cx| w.start_continue(cx)));
+
+    // Restore agent, seal the map as foreign, and reopen: neither stopped notice
+    // nor Continue button appears, and start_continue refuses cleanly.
+    make_foreign(&project);
+    let (window2, cx2) = open_window(&project, true, cx);
+    cx2.update(|_, cx| {
+        cx.set_global(agent_view::FoundAgents(Some(Vec::new())));
+        let store = cx.global_mut::<ThemeStore>();
+        store.set_agent(AgentChoice::Command(words));
+        store.set_spend(SpendRule::AskEveryTime);
+    });
+    step(cx2);
+    cx2.simulate_keystrokes("escape");
+    wait_for(&window2, cx2, "foreign picture shows", |w| {
+        w.ways_in.is_none() && w.shows_parts() && w.parts.has_begun()
+    });
+    assert!(window2.read_with(cx2, |w, _| w.project.as_ref().unwrap().foreign));
+    assert!(window2.read_with(cx2, |w, _| w.parts.stopped_missing_ways().is_empty()));
+    let foreign_frame = window2.read_with(cx2, |w, _| {
+        let root = &w.project.as_ref().unwrap().root;
+        crate::canvas::parts_explain::tests_frame_for_window(&w.parts, root)
+    });
+    let foreign_mark: String = foreign_frame
+        .ops
+        .iter()
+        .filter(|op| op.what() == Thing::Mark)
+        .filter_map(|op| match op {
+            DrawOp::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        !foreign_mark.contains("stopped early"),
+        "foreign map shows foreign notice, not stopped-early notice: {foreign_mark:?}"
+    );
+    assert!(
+        !foreign_frame
+            .ops
+            .iter()
+            .any(|op| op.what() == Thing::Key(ActionKey::Continue)),
+        "foreign map hides Continue button"
+    );
+    assert!(!window2.update(cx2, |w, cx| w.start_continue(cx)));
+
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// Clicking a feature that has no walk must never be a silent dead click:
+/// it answers with `Moment::Cannot` and shakes/dims the feature name (and
+/// still dims + plays `Moment::Cannot` under Motion: Less) (#313).
+#[gpui::test]
+fn walkless_feature_click_answers_with_cannot_shake_and_sound(cx: &mut TestAppContext) {
+    use crate::canvas::parts_frame::Target;
+    use crate::sound::{Heard, Moment};
+    let _config = TestConfigFolder::new();
+    let heard = Heard::new();
+    let project = SampleProject::fixture_webapp("walkless-click");
+    let answers = Path::new(env!("CARGO_MANIFEST_DIR")).join("../core/tests/explain");
+    let features_json = std::fs::read_to_string(answers.join("good.json")).unwrap();
+    {
+        let report = und_core::scan(&und_core::ScanOptions {
+            root: project.root.clone(),
+            db_path: None,
+            force: true,
+        })
+        .unwrap();
+        let mut store = und_core::store::Store::open(&report.db_path).unwrap();
+        let stored = und_core::explain::apply_features(&mut store, &features_json, "Claude Code")
+            .expect("features stored");
+        let way_json = crate::canvas::parts::sample::UPLOAD_WAY;
+        und_core::explain::apply_way(&mut store, &stored.stored[0], way_json).unwrap();
+    }
+
+    let (window, cx) = open_window(&project, false, cx);
+    step(cx);
+    // Way 1 opens the picture by feature.
+    cx.simulate_keystrokes("1");
+    wait_for(&window, cx, "picture by feature shows", |w| {
+        w.ways_in.is_none() && w.shows_parts() && w.parts.shows_by_feature()
+    });
+    // Remove stops from the second feature's walk so clicking it exercises
+    // the walkless-feature path on screen.
+    window.update(cx, |w, cx| {
+        let root = w.project.as_ref().unwrap().root.clone();
+        let mut pic = (*w.parts.picture(&root).unwrap()).clone();
+        pic.features.as_mut().unwrap().walks[1].stops.clear();
+        w.parts.read_again(&root, Some(pic));
+        cx.notify();
+    });
+    // Settle the initial picture build without waiting in real time.
+    crate::clock::advance(Duration::from_secs(6));
+    for _ in 0..4 {
+        step(cx);
+    }
+
+    // Find a feature ground whose feature has NO walk.
+    let (walkless_ground, click_pos) = window.read_with(cx, |w, _| {
+        let memo = w.parts.memo.borrow();
+        let origin = memo.origin.expect("painted");
+        let features = w.parts.features().expect("features");
+        let (g, hit) = memo
+            .hits
+            .iter()
+            .filter_map(|hit| match hit.target {
+                Target::Feature(g) => Some((g, hit)),
+                _ => None,
+            })
+            .find(|(g, _)| {
+                features
+                    .scene
+                    .grounds
+                    .get(*g)
+                    .and_then(|gr| gr.feature)
+                    .is_some_and(|f| !w.parts.feature_has_walk(f))
+            })
+            .expect("a walkless feature hit on screen");
+        let pos = gpui::point(
+            gpui::px(origin.x + hit.area.origin.x + hit.area.size.width / 2.0),
+            gpui::px(origin.y + hit.area.origin.y + hit.area.size.height / 2.0),
+        );
+        (g, pos)
+    });
+
+    // Click the walkless feature name under Full Motion.
+    crate::platform::set_less_motion(false);
+    let _ = heard.take();
+    cx.simulate_mouse_move(click_pos, None, Modifiers::none());
+    step(cx);
+    cx.simulate_mouse_down(click_pos, MouseButton::Left, Modifiers::none());
+    step(cx);
+    cx.simulate_mouse_up(click_pos, MouseButton::Left, Modifiers::none());
+    step(cx);
+    let sounds = heard.take();
+    assert!(
+        sounds.contains(&Moment::Cannot),
+        "walkless feature click must play Moment::Cannot: {sounds:?}"
+    );
+    window.read_with(cx, |w, _| {
+        assert!(w.parts.follow.is_none(), "no walk started");
+        assert!(
+            w.parts
+                .item_beat(Target::Feature(walkless_ground))
+                .cannot_since
+                .is_some(),
+            "walkless feature triggers cannot shake/dim beat"
+        );
+    });
+
+    // Also verify under Motion: Less (color-only dip + Moment::Cannot, zero shake).
+    crate::platform::set_less_motion(true);
+    let _ = heard.take();
+    cx.simulate_mouse_down(click_pos, MouseButton::Left, Modifiers::none());
+    step(cx);
+    cx.simulate_mouse_up(click_pos, MouseButton::Left, Modifiers::none());
+    step(cx);
+    let sounds_less = heard.take();
+    assert!(
+        sounds_less.contains(&Moment::Cannot),
+        "Motion: Less walkless feature click still plays Moment::Cannot: {sounds_less:?}"
+    );
+    window.read_with(cx, |w, _| {
+        let beat = w.parts.item_beat(Target::Feature(walkless_ground));
+        assert!(beat.cannot_since.is_some());
+        assert_eq!(
+            crate::anim::button::cannot_shake_dx(beat.cannot_since.unwrap(), true),
+            0.0,
+            "Motion: Less produces zero shake displacement"
+        );
+    });
+    crate::platform::set_less_motion(false);
+}
+
+/// Switching between exact and by-feature views starts a smooth matching-node
+/// transition under Full Motion and snaps immediately under Motion: Less;
+/// hovering and pressing a block drives the shared `ItemTracker` beat (#313).
+#[gpui::test]
+fn look_and_view_switches_and_canvas_items_answer_smoothly_and_snap_with_less_motion(
+    cx: &mut TestAppContext,
+) {
+    use crate::canvas::parts_frame::Target;
+    use und_core::layout_parts::{BlockRef, PartsItem};
+    let _config = TestConfigFolder::new();
+    let project = SampleProject::fixture_webapp("view-transition-items");
+    let answers = Path::new(env!("CARGO_MANIFEST_DIR")).join("../core/tests/explain");
+    let features_json = std::fs::read_to_string(answers.join("good.json")).unwrap();
+    {
+        let report = und_core::scan(&und_core::ScanOptions {
+            root: project.root.clone(),
+            db_path: None,
+            force: true,
+        })
+        .unwrap();
+        let mut store = und_core::store::Store::open(&report.db_path).unwrap();
+        und_core::explain::apply_features(&mut store, &features_json, "Claude Code")
+            .expect("features stored");
+    }
+
+    crate::platform::set_less_motion(false);
+    let (window, cx) = open_window(&project, false, cx);
+    step(cx);
+    cx.simulate_keystrokes("1");
+    wait_for(&window, cx, "picture by feature shows", |w| {
+        w.ways_in.is_none() && w.shows_parts() && w.parts.shows_by_feature()
+    });
+    crate::clock::advance(Duration::from_secs(6));
+    for _ in 0..4 {
+        step(cx);
+    }
+
+    // Switch by-feature -> exact: smooth transition starts.
+    assert!(window.update(cx, |w, cx| {
+        let switched = w.parts.switch_exact();
+        cx.notify();
+        switched
+    }));
+    window.read_with(cx, |w, _| {
+        assert_eq!(w.parts.by_feature, Some(false));
+        assert!(
+            w.parts.transition_share(false).is_some(),
+            "exact <-> by-feature switch starts smooth transition"
+        );
+        assert!(w.parts.keeps_moving(false, true));
+    });
+    step(cx);
+
+    // Switch back exact -> by-feature under Motion: Less: snaps immediately.
+    crate::platform::set_less_motion(true);
+    assert!(window.update(cx, |w, cx| {
+        let switched = w.parts.switch_exact();
+        cx.notify();
+        switched
+    }));
+    window.read_with(cx, |w, _| {
+        assert_eq!(w.parts.by_feature, Some(true));
+        assert!(
+            w.parts.transition_share(true).is_none(),
+            "Motion: Less snaps view switches with no transition"
+        );
+    });
+    step(cx);
+
+    // Switch to exact (settled) and hover + press a block under Full Motion vs Motion: Less.
+    assert!(window.update(cx, |w, cx| {
+        let switched = w.parts.switch_exact();
+        cx.notify();
+        switched
+    }));
+    step(cx);
+    let (block_ref, block_pos) = window.read_with(cx, |w, _| {
+        let memo = w.parts.memo.borrow();
+        let origin = memo.origin.expect("painted");
+        let view = memo.view.expect("view");
+        let picture = w
+            .parts
+            .picture(&w.project.as_ref().unwrap().root)
+            .expect("picture");
+        let at = BlockRef {
+            ground: 0,
+            slab: 0,
+            block: 0,
+        };
+        let a = picture.scene.area(PartsItem::Block(at));
+        let p = view.at(a.x + a.width / 2.0, a.y + a.height, a.z + a.depth / 2.0);
+        (
+            at,
+            gpui::point(gpui::px(origin.x + p.x), gpui::px(origin.y + p.y)),
+        )
+    });
+
+    // Motion: Less: instant color-only hover, zero sink on press.
+    cx.simulate_mouse_move(block_pos, None, Modifiers::none());
+    step(cx);
+    cx.simulate_mouse_down(block_pos, MouseButton::Left, Modifiers::none());
+    step(cx);
+    window.read_with(cx, |w, _| {
+        let beat = w.parts.item_beat(Target::Block(block_ref));
+        assert_eq!(beat.lit, 1.0, "Motion: Less lights block immediately");
+        assert_eq!(beat.sink, 0.0, "Motion: Less does not sink block on press");
+    });
+    cx.simulate_mouse_up(block_pos, MouseButton::Left, Modifiers::none());
+    step(cx);
+
+    // Full Motion: settle tray close and verify smooth hover-in and press-sink.
+    crate::platform::set_less_motion(false);
+    // Close block code tray so the block is interactive again.
+    cx.simulate_keystrokes("escape");
+    crate::clock::advance(Duration::from_secs(2));
+    for _ in 0..4 {
+        step(cx);
+    }
+    cx.simulate_mouse_move(
+        gpui::point(gpui::px(4.0), gpui::px(4.0)),
+        None,
+        Modifiers::none(),
+    );
+    step(cx);
+    let block_pos = window.read_with(cx, |w, _| {
+        let memo = w.parts.memo.borrow();
+        let origin = memo.origin.expect("painted");
+        let view = memo.view.expect("view");
+        let picture = w
+            .parts
+            .picture(&w.project.as_ref().unwrap().root)
+            .expect("picture");
+        let a = picture.scene.area(PartsItem::Block(block_ref));
+        let p = view.at(a.x + a.width / 2.0, a.y + a.height, a.z + a.depth / 2.0);
+        gpui::point(gpui::px(origin.x + p.x), gpui::px(origin.y + p.y))
+    });
+    window.read_with(cx, |w, _| {
+        w.parts.freeze_clock();
+        w.parts.advance_clock(500.0);
+    });
+    cx.simulate_mouse_move(block_pos, None, Modifiers::none());
+    step(cx);
+    window.read_with(cx, |w, _| {
+        w.parts.advance_clock(40.0);
+        let beat = w.parts.item_beat(Target::Block(block_ref));
+        assert!(
+            beat.lit > 0.5 && beat.lit < 1.0,
+            "hover eases in smoothly at 40ms: {beat:?}"
+        );
+    });
+    cx.simulate_mouse_down(block_pos, MouseButton::Left, Modifiers::none());
+    step(cx);
+    window.read_with(cx, |w, _| {
+        w.parts.advance_clock(f64::from(crate::anim::SINK_IN_MS));
+        let beat = w.parts.item_beat(Target::Block(block_ref));
+        assert!(beat.sink > 0.99, "block sinks smoothly on press: {beat:?}");
+    });
+}
+
+/// Regression test for #557: keep the mouse cursor at one stationary (x, y)
+/// point and click repeatedly through a multi-command walk. Both `<` and `>`
+/// must stay at the exact same screen coordinates, keep advancing across
+/// commands (and stepping back across commands), and preserve the pointing
+/// hand hover state without moving the mouse.
+#[gpui::test]
+fn stationary_mouse_clicks_through_commands_without_button_shift_or_hover_drop(
+    cx: &mut TestAppContext,
+) {
+    use crate::canvas::parts_frame::{ActionKey, Target};
+
+    let _config = TestConfigFolder::new();
+    let project = SampleProject::fixture_cli_rust("stationary-walk");
+    let (window, cx) = open_window(&project, false, cx);
+    step(cx);
+    cx.simulate_keystrokes("escape");
+    wait_for(&window, cx, "the CLI picture shows", |window| {
+        window.shows_parts() && window.parts.has_begun()
+    });
+    wait_for(&window, cx, "FollowCommand button arrives", |window| {
+        window
+            .parts
+            .memo
+            .borrow()
+            .hits
+            .iter()
+            .any(|hit| hit.target == Target::Key(ActionKey::FollowCommand))
+    });
+
+    // Enter the command walk.
+    let start_btn = button_place(&window, cx, ActionKey::FollowCommand);
+    cx.simulate_click(start_btn, Modifiers::none());
+    wait_for(&window, cx, "command walk opens", |window| {
+        window.parts.reading().is_some()
+            && window
+                .parts
+                .memo
+                .borrow()
+                .hits
+                .iter()
+                .any(|hit| hit.target == Target::Key(ActionKey::Next))
+    });
+    for _ in 0..8 {
+        step(cx);
+    }
+
+    // Record the `<` and `>` button coordinates ONCE. Never re-query them
+    // while clicking: a real user keeps their mouse stationary.
+    let next_pos = button_place(&window, cx, ActionKey::Next);
+    let back_pos = button_place(&window, cx, ActionKey::Back);
+    let first_way = window.read_with(cx, |window, _| window.parts.follow.unwrap().way);
+
+    // Hover over `>` once and verify the pointing hand shows.
+    cx.simulate_mouse_move(next_pos, None, Modifiers::none());
+    step(cx);
+    assert!(
+        window.read_with(cx, |window, _| window.parts.over_button()),
+        "hovering Next shows pointing hand"
+    );
+
+    // Click at the exact same `next_pos` repeatedly until we cross into a
+    // second command (and advance at least once inside it).
+    let mut visited = vec![window.read_with(cx, |window, _| {
+        let f = window.parts.follow.unwrap();
+        (f.way, f.stop)
+    })];
+    let mut crossed_command = false;
+    for click in 0..10 {
+        let before = *visited.last().unwrap();
+        cx.simulate_click(next_pos, Modifiers::none());
+        for _ in 0..4 {
+            step(cx);
+        }
+        let (after, still_hand, next_now, back_now, can_back) =
+            window.read_with(cx, |window, _| {
+                let f = window.parts.follow.unwrap();
+                let memo = window.parts.memo.borrow();
+                let origin = memo.origin.unwrap();
+                let hit_center = |key: ActionKey| {
+                    memo.hits.iter().find_map(|hit| match hit.target {
+                        Target::Key(k) if k == key => Some(gpui::point(
+                            gpui::px(origin.x + hit.area.origin.x + hit.area.size.width / 2.0),
+                            gpui::px(origin.y + hit.area.origin.y + hit.area.size.height / 2.0),
+                        )),
+                        _ => None,
+                    })
+                };
+                (
+                    (f.way, f.stop),
+                    window.parts.over_button(),
+                    hit_center(ActionKey::Next),
+                    hit_center(ActionKey::Back),
+                    window.parts.can_press(ActionKey::Back),
+                )
+            });
+        assert_ne!(
+            after, before,
+            "click {click} at stationary next_pos advanced"
+        );
+        assert!(
+            still_hand,
+            "click {click}: pointing hand stayed active without moving the mouse"
+        );
+        assert!(
+            can_back,
+            "click {click}: Back stays enabled after leaving the very first stop"
+        );
+        let back_now = back_now.expect("Back button still exists");
+        assert!(
+            (f32::from(back_now.x) - f32::from(back_pos.x)).abs() < 0.5
+                && (f32::from(back_now.y) - f32::from(back_pos.y)).abs() < 0.5,
+            "click {click}: Back button shifted from {back_pos:?} to {back_now:?}"
+        );
+        visited.push(after);
+        if after.0 != first_way {
+            crossed_command = true;
+            if let Some(next_now) = next_now {
+                assert!(
+                    (f32::from(next_now.x) - f32::from(next_pos.x)).abs() < 0.5
+                        && (f32::from(next_now.y) - f32::from(next_pos.y)).abs() < 0.5,
+                    "click {click}: Next button shifted from {next_pos:?} to {next_now:?}"
+                );
+            }
+            if after.1 > 0 || next_now.is_none() {
+                break;
+            }
+        } else {
+            let next_now = next_now.expect("Next stays a circle before the final command's end");
+            assert!(
+                (f32::from(next_now.x) - f32::from(next_pos.x)).abs() < 0.5
+                    && (f32::from(next_now.y) - f32::from(next_pos.y)).abs() < 0.5,
+                "click {click}: Next button shifted from {next_pos:?} to {next_now:?}"
+            );
+        }
+    }
+    assert!(
+        crossed_command,
+        "stationary clicks on Next rolled seamlessly into the next command: {visited:?}"
+    );
+
+    // Now hover `<` once and click at the stationary `back_pos` all the way
+    // back across the command boundary to the very first stop.
+    cx.simulate_mouse_move(back_pos, None, Modifiers::none());
+    step(cx);
+    assert!(window.read_with(cx, |window, _| window.parts.over_button()));
+
+    for expected in visited.iter().rev().skip(1) {
+        cx.simulate_click(back_pos, Modifiers::none());
+        for _ in 0..4 {
+            step(cx);
+        }
+        let (now, still_hand) = window.read_with(cx, |window, _| {
+            let f = window.parts.follow.unwrap();
+            ((f.way, f.stop), window.parts.over_button())
+        });
+        assert_eq!(now, *expected, "stationary Back walked cleanly back");
+        assert!(still_hand, "Back kept pointing hand without mouse move");
+    }
+    drop(window);
+}
+
+#[gpui::test]
+fn find_while_ways_in_is_open_dismisses_overlay_and_shows_file(cx: &mut TestAppContext) {
+    let _config = TestConfigFolder::new();
+    let project = SampleProject::fixture_webapp("find-from-ways-in");
+    let (window, cx) = open_window(&project, true, cx);
+    step(cx);
+    assert!(asks(&window, cx), "project opens on the ways-in screen");
+
+    // Open Find while the ways-in overlay is showing.
+    cx.simulate_keystrokes("/");
+    step(cx);
+    assert!(
+        window.read_with(cx, |window, _| window.project.as_ref().unwrap().search_open),
+        "Find opens over the ways-in screen"
+    );
+    assert!(
+        asks(&window, cx),
+        "opening Find alone keeps ways-in underneath until a file is chosen"
+    );
+
+    // Search for a file and press Enter to jump to it.
+    cx.simulate_keystrokes("s c a n s");
+    step(cx);
+    cx.simulate_keystrokes("enter");
+    wait_for(
+        &window,
+        cx,
+        "jumping from Find dismisses ways-in and opens the file",
+        |window| {
+            let proj = window.project.as_ref().unwrap();
+            window.ways_in.is_none()
+                && !proj.search_open
+                && proj.active_tab == ActiveTab::Map
+                && proj.selected_file_id.is_some()
+                && window.cached_proof.is_some()
+        },
+    );
+
+    let selected = window.read_with(cx, |window, _| {
+        window
+            .project
+            .as_ref()
+            .unwrap()
+            .selected_file_id
+            .clone()
+            .unwrap()
+    });
+    assert!(
+        selected.contains("scans"),
+        "expected a file matching 'scans', got {selected}"
+    );
+    drop(window);
+}
+
+#[gpui::test]
+fn quiz_try_again_keeps_show_answer_and_new_round_steady(cx: &mut TestAppContext) {
+    let _config = TestConfigFolder::new();
+    let project = SampleProject::new("quiz-steady-buttons");
+    let (window, cx) = open_window(&project, true, cx);
+
+    cx.simulate_keystrokes("secondary-3");
+    std::thread::sleep(Duration::from_millis(20));
+    step(cx);
+    step(cx);
+
+    let wrong_key = window.read_with(cx, |window, _| {
+        let q = window
+            .project
+            .as_ref()
+            .unwrap()
+            .quiz
+            .current_question()
+            .expect("quiz has a question");
+        let wrong_idx = (0..q.choices.len()).find(|&i| i != q.answer).unwrap();
+        format!("{}", wrong_idx + 1)
+    });
+    let right_key = window.read_with(cx, |window, _| {
+        let q = window
+            .project
+            .as_ref()
+            .unwrap()
+            .quiz
+            .current_question()
+            .expect("quiz has a question");
+        format!("{}", q.answer + 1)
+    });
+
+    // Asking state: Skip on row 1, 5 new questions on row 2.
+    let _skip_bounds = cx
+        .debug_bounds("quiz-skip-btn")
+        .expect("Skip button is drawn");
+    let new_round_asking = cx
+        .debug_bounds("quiz-new-round-btn")
+        .expect("5 new questions is drawn");
+
+    // Pick a wrong answer -> Offered state.
+    cx.simulate_keystrokes(&wrong_key);
+    step(cx);
+    step(cx);
+    assert!(window.read_with(cx, |window, _| {
+        matches!(
+            window.project.as_ref().unwrap().quiz.second_try,
+            Some(QuizSecondTry::Offered(_))
+        )
+    }));
+
+    let show_offered = cx
+        .debug_bounds("quiz-show-answer-btn")
+        .expect("Show me the answer is drawn");
+    let try_again = cx
+        .debug_bounds("quiz-try-again-btn")
+        .expect("Try again is drawn");
+    let new_round_offered = cx
+        .debug_bounds("quiz-new-round-btn")
+        .expect("5 new questions is drawn");
+
+    assert!(
+        try_again.origin.x >= show_offered.origin.x + show_offered.size.width,
+        "Try again ({try_again:?}) must sit to the right of Show me the answer ({show_offered:?})"
+    );
+    assert!(
+        (f32::from(try_again.origin.y) - f32::from(show_offered.origin.y)).abs() < 0.5,
+        "Show me the answer and Try again stay on the same row"
+    );
+    assert_eq!(
+        new_round_offered, new_round_asking,
+        "5 new questions must not shift when entering Offered state"
+    );
+
+    // Click Try again once -> Trying state.
+    let try_again_center = try_again.center();
+    cx.simulate_click(try_again_center, Modifiers::none());
+    step(cx);
+    step(cx);
+    assert!(window.read_with(cx, |window, _| {
+        matches!(
+            window.project.as_ref().unwrap().quiz.second_try,
+            Some(QuizSecondTry::Trying(_))
+        )
+    }));
+
+    let show_trying = cx
+        .debug_bounds("quiz-show-answer-btn")
+        .expect("Show me the answer stays drawn");
+    let new_round_trying = cx
+        .debug_bounds("quiz-new-round-btn")
+        .expect("5 new questions stays drawn");
+    assert_eq!(
+        show_trying, show_offered,
+        "Show me the answer must not slide after clicking Try again"
+    );
+    assert_eq!(
+        new_round_trying, new_round_offered,
+        "5 new questions must not slide after clicking Try again"
+    );
+
+    // A quick second click at Try again's old spot hits empty space and must
+    // NOT reveal the answer or restart the round.
+    cx.simulate_click(try_again_center, Modifiers::none());
+    step(cx);
+    step(cx);
+    let (answered_after_double_click, second_try_now, question_idx) =
+        window.read_with(cx, |window, _| {
+            let quiz = &window.project.as_ref().unwrap().quiz;
+            (
+                quiz.is_current_answered(),
+                quiz.second_try,
+                quiz.question_index,
+            )
+        });
+    assert!(
+        !answered_after_double_click,
+        "double-clicking Try again must not reveal the answer"
+    );
+    assert!(matches!(second_try_now, Some(QuizSecondTry::Trying(_))));
+    assert_eq!(question_idx, 0);
+
+    // Answering correctly keeps 5 new questions in the exact same spot.
+    cx.simulate_keystrokes(&right_key);
+    step(cx);
+    step(cx);
+    let next_btn = cx
+        .debug_bounds("quiz-next-question-btn")
+        .expect("Next question is drawn");
+    let open_map_btn = cx
+        .debug_bounds("quiz-open-map-btn")
+        .expect("Show it on the map is drawn");
+    let new_round_answered = cx
+        .debug_bounds("quiz-new-round-btn")
+        .expect("5 new questions stays drawn when answered");
+    assert!(
+        open_map_btn.origin.x >= next_btn.origin.x + next_btn.size.width,
+        "Show it on the map sits to the right of Next question"
+    );
+    assert_eq!(
+        new_round_answered, new_round_asking,
+        "5 new questions stays in the exact same position across all states"
+    );
+    drop(window);
+}
+
+#[gpui::test]
+fn story_back_button_stays_left_of_next_and_steady_across_all_stops(cx: &mut TestAppContext) {
+    let _config = TestConfigFolder::new();
+    let project = SampleProject::new("story-steady-back");
+    let (window, cx) = open_window(&project, true, cx);
+
+    cx.simulate_keystrokes("secondary-2");
+    std::thread::sleep(Duration::from_millis(20));
+    step(cx);
+    step(cx);
+
+    let total_steps = window.read_with(cx, |window, cx| {
+        window.story_state.as_ref().unwrap().read(cx).total_steps()
+    });
+    assert!(total_steps >= 3, "need first, middle, and last stops");
+
+    let back_first = cx
+        .debug_bounds("story-prev-btn")
+        .expect("Back is drawn on the first stop");
+    let next_first = cx
+        .debug_bounds("story-next-btn")
+        .expect("Next is drawn on the first stop");
+    assert!(
+        back_first.origin.x + back_first.size.width <= next_first.origin.x,
+        "Back ({back_first:?}) must be to the left of Next ({next_first:?}) on stop 1"
+    );
+    assert!(
+        (f32::from(back_first.origin.y) - f32::from(next_first.origin.y)).abs() < 0.5,
+        "Back and Next sit on the same row on stop 1"
+    );
+    assert!(cx.debug_bounds("story-explore-map-btn").is_none());
+
+    // Step through every middle stop and onto the last stop.
+    for stop_idx in 1..total_steps {
+        cx.simulate_keystrokes("right");
+        std::thread::sleep(Duration::from_millis(20));
+        step(cx);
+        step(cx);
+
+        let back_now = cx
+            .debug_bounds("story-prev-btn")
+            .unwrap_or_else(|| panic!("Back is drawn on stop {}", stop_idx + 1));
+        let next_now = cx
+            .debug_bounds("story-next-btn")
+            .unwrap_or_else(|| panic!("Forward button is drawn on stop {}", stop_idx + 1));
+
+        assert_eq!(
+            back_now,
+            back_first,
+            "Back moved or resized on stop {}",
+            stop_idx + 1
+        );
+        assert!(
+            back_now.origin.x + back_now.size.width <= next_now.origin.x,
+            "Back must stay to the left of the forward button on stop {}",
+            stop_idx + 1
+        );
+        assert_eq!(
+            next_now.origin,
+            next_first.origin,
+            "Forward button origin shifted on stop {}",
+            stop_idx + 1
+        );
+
+        if stop_idx + 1 == total_steps {
+            let explore = cx
+                .debug_bounds("story-explore-map-btn")
+                .expect("Go to the map is drawn on the last stop");
+            assert!(
+                explore.origin.x >= next_now.origin.x + next_now.size.width,
+                "Go to the map ({explore:?}) sits to the right of Quiz me ({next_now:?})"
+            );
+            assert!(
+                (f32::from(explore.origin.y) - f32::from(back_now.origin.y)).abs() < 0.5,
+                "All three footer buttons stay on one row on the last stop"
+            );
+        }
+    }
+
+    // Clicking Back at its steady first-stop coordinates walks back one stop.
+    cx.simulate_click(back_first.center(), Modifiers::none());
+    step(cx);
+    step(cx);
+    let step_after_back = window.read_with(cx, |window, cx| {
+        window.story_state.as_ref().unwrap().read(cx).current_step
+    });
+    assert_eq!(step_after_back, total_steps - 2);
+    drop(window);
 }

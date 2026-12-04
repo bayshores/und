@@ -1,5 +1,10 @@
 //! Shared timing constants, easing curves, and smooth camera interpolation
 //! helpers for native 60/120fps GPUI transitions.
+//!
+//! One source of truth for the whole app: buttons, canvas items (blocks,
+//! bridges, feature names, words), toolbar, stack, territory, ways in,
+//! make it yours, and agent pick all share these timings and curves. With
+//! Motion: Less, everything snaps to its end state with color-only feedback.
 
 use std::time::{Duration, Instant};
 
@@ -8,12 +13,12 @@ use gpui::{ease_out_quint, Animation};
 use crate::state::ActiveTab;
 
 // The motion of the picture: springs, a timeline and presets, all as plain
-// functions of time. Nothing calls them yet; the picture view of issue #172
-// is their user, so dead code is allowed here until it lands.
+// functions of time.
 #[allow(dead_code)]
 pub mod motion;
 
-// How a button feels: pointing, pressing, letting go, and its events.
+// How a button or interactive item feels: pointing, pressing, letting go,
+// and its events.
 pub mod button;
 
 /// Fixed width of each tab button inside the centered toolbar capsule so
@@ -24,11 +29,60 @@ pub const TOOLBAR_TAB_GAP: f32 = 2.0;
 /// Inner horizontal padding inside the toolbar capsule before the first tab.
 pub const TOOLBAR_CAPSULE_PAD_X: f32 = 4.0;
 
+// ---------------------------------------------------------------------------
+// Interactive response timings (shared by buttons and canvas items)
+// ---------------------------------------------------------------------------
+
+/// How fast a pointed-at state arrives after the pointer enters an item.
+pub const POINT_IN_MS: f32 = 80.0;
+/// How fast the pointed-at light fades after the pointer leaves an item.
+pub const POINT_OUT_MS: f32 = 120.0;
+/// How fast a pressed item squashes / sinks down under the mouse button.
+pub const SINK_IN_MS: f32 = 70.0;
+/// How fast a released item springs back (and feature hover buttons morph).
+pub const SINK_OUT_MS: f32 = 260.0;
+/// Down-stroke duration before a button's action fires, in milliseconds.
+pub const PRESS_DOWN_MS: u64 = 90;
+/// Down-stroke duration before a button's action fires.
+pub const PRESS_DOWN: Duration = Duration::from_millis(PRESS_DOWN_MS);
+/// How long an action that cannot be done dims and shakes sideways.
+pub const CANNOT_MS: f32 = 240.0;
+/// Maximum horizontal shake displacement for a cannot-do response, in pixels.
+pub const CANNOT_SHAKE_PX: f32 = 2.0;
+/// Grace window keeping a hovered feature's buttons open while the pointer
+/// travels from the name to the buttons, in milliseconds.
+pub const HOVER_GRACE_MS: f64 = 300.0;
+/// Time constant (seconds) for cursor-reactive glass light trailing.
+pub const LIGHT_TRAIL_SECS: f32 = POINT_OUT_MS / 1000.0;
+/// Time constant (seconds) for subtle foreground parallax trailing.
+pub const PARALLAX_TRAIL_SECS: f32 = 0.20;
+
+// ---------------------------------------------------------------------------
+// View, screen, and look transition timings
+// ---------------------------------------------------------------------------
+
 pub const TAB_PILL_MS: u64 = 210;
 pub const PAGE_TRANSITION_MS: u64 = 180;
 pub const SHEET_TRANSITION_MS: u64 = 180;
 pub const POPOVER_TRANSITION_MS: u64 = 160;
+pub const POPOVER_CLOSE_MS: u64 = 140;
 pub const CAMERA_GLIDE_MS: u64 = 220;
+/// How long a choice highlight glides on `ways_in` and `make_yours`.
+pub const CHOOSE_TRANSITION_MS: u64 = 220;
+pub const CHOOSE_LEN: f32 = CHOOSE_TRANSITION_MS as f32 / 1000.0;
+/// How long matching blocks/nodes glide between looks or views
+/// (`exact <-> by-feature`, `strips <-> islands <-> building`).
+pub const VIEW_TRANSITION_MS: u64 = 380;
+pub const VIEW_TRANSITION_SECS: f32 = VIEW_TRANSITION_MS as f32 / 1000.0;
+/// How long a sentence line arrives on guided setup screens.
+pub const LINE_ARRIVE_SECS: f32 = 0.30;
+/// How long a carried block takes to rise when lifted, and to land.
+pub const LIFT_LEN: Duration = Duration::from_millis(220);
+pub const LAND_LEN: Duration = Duration::from_millis(480);
+/// How long a hidden feature takes to sink, and the remaining features to
+/// close up into their new places.
+pub const HIDE_LEN: Duration = Duration::from_millis(450);
+pub const CLOSE_LEN: Duration = Duration::from_millis(500);
 
 /// Linear interpolation between two floating-point values.
 #[inline]
@@ -41,6 +95,41 @@ pub fn lerp(from: f32, to: f32, t: f32) -> f32 {
 pub fn ease_out_cubic(t: f32) -> f32 {
     let clamped = t.clamp(0.0, 1.0);
     1.0 - (1.0 - clamped).powi(3)
+}
+
+/// Cubic ease-in-out curve in `[0.0, 1.0]`: slow, fast, slow.
+#[inline]
+pub fn ease_in_out_cubic(t: f32) -> f32 {
+    let x = t.clamp(0.0, 1.0);
+    if x < 0.5 {
+        4.0 * x * x * x
+    } else {
+        1.0 - (-2.0 * x + 2.0).powi(3) / 2.0
+    }
+}
+
+/// Damped spring settle from `1.0` at `x = 0.0` to `0.0` at `x = 1.0`,
+/// going slightly past `0.0` once before resting. Used for button release,
+/// canvas item release, and feature hover button morph.
+#[inline]
+pub fn spring_settle(x: f32) -> f32 {
+    if x <= 0.0 {
+        return 1.0;
+    }
+    if x >= 1.0 {
+        return 0.0;
+    }
+    (-4.5 * x).exp() * (7.0 * x).cos() * (1.0 - x * x * x)
+}
+
+/// Eased transition progress in `[0.0, 1.0]` for `elapsed_secs` over
+/// `duration_secs`. Under Motion: Less, snaps immediately to `1.0`.
+#[inline]
+pub fn transition_share(elapsed_secs: f32, duration_secs: f32, reduce_motion: bool) -> f32 {
+    if reduce_motion || duration_secs <= 0.0 {
+        return 1.0;
+    }
+    ease_out_cubic((elapsed_secs / duration_secs).clamp(0.0, 1.0))
 }
 
 /// Standard crisp ease-out GPUI `Animation` for UI transitions. With
@@ -171,5 +260,37 @@ mod tests {
         assert!((z1 - 1.3).abs() < 1e-4);
         assert!((x1 - 120.0).abs() < 1e-4);
         assert!((y1 - (-40.0)).abs() < 1e-4);
+    }
+
+    #[test]
+    fn unified_timings_and_curves_share_one_source_and_snap_under_less_motion() {
+        // Button module re-exports the exact constants from `anim`.
+        assert_eq!(button::POINT_IN_MS, POINT_IN_MS);
+        assert_eq!(button::POINT_OUT_MS, POINT_OUT_MS);
+        assert_eq!(button::SINK_IN_MS, SINK_IN_MS);
+        assert_eq!(button::SINK_OUT_MS, SINK_OUT_MS);
+        assert_eq!(button::CANNOT_MS, CANNOT_MS);
+        assert_eq!(button::CANNOT_SHAKE_PX, CANNOT_SHAKE_PX);
+        assert_eq!(PRESS_DOWN, Duration::from_millis(PRESS_DOWN_MS));
+        assert!((CHOOSE_LEN - CHOOSE_TRANSITION_MS as f32 / 1000.0).abs() < 1e-6);
+        assert!((VIEW_TRANSITION_SECS - VIEW_TRANSITION_MS as f32 / 1000.0).abs() < 1e-6);
+
+        // Shared spring settle starts at 1, dips slightly below 0, and rests at 0.
+        assert_eq!(spring_settle(0.0), 1.0);
+        assert_eq!(spring_settle(1.0), 0.0);
+        let min_val = (0..=40)
+            .map(|i| spring_settle(i as f32 / 40.0))
+            .fold(f32::MAX, f32::min);
+        assert!(min_val < -0.03 && min_val > -0.2, "overshoot {min_val}");
+
+        // Shared transition_share eases smoothly and snaps to 1.0 under Motion: Less.
+        assert_eq!(transition_share(0.0, VIEW_TRANSITION_SECS, false), 0.0);
+        let mid = transition_share(VIEW_TRANSITION_SECS * 0.5, VIEW_TRANSITION_SECS, false);
+        assert!(mid > 0.7 && mid < 1.0, "cubic ease-out mid {mid}");
+        assert_eq!(
+            transition_share(VIEW_TRANSITION_SECS, VIEW_TRANSITION_SECS, false),
+            1.0
+        );
+        assert_eq!(transition_share(0.0, VIEW_TRANSITION_SECS, true), 1.0);
     }
 }

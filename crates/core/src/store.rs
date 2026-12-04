@@ -32,12 +32,38 @@ use crate::und_folder::{
     NoDiskWait,
 };
 
-/// The name a map that `Store::start_fresh` replaced keeps, after the
+/// The name a foreign map that `Store::start_fresh` replaced keeps, after the
 /// name of the map file and a dot.
 pub const ASIDE: &str = "from-someone";
 
+/// The name a corrupt map that `Store::start_fresh` replaced keeps, after the
+/// name of the map file and a dot.
+pub const CORRUPT_ASIDE: &str = "corrupt";
+
+/// True when `db_path` exists as a regular file and cannot be read as a
+/// healthy SQLite database (for example, non-database bytes or a truncated or
+/// damaged file).
+fn is_corrupt_database(db_path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(db_path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    let flags =
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = match Connection::open_with_flags(db_path, flags) {
+        Ok(conn) => conn,
+        Err(err) => return crate::trust::is_broken_map(&err.into()),
+    };
+    match conn.query_row("PRAGMA quick_check(1)", [], |row| row.get::<_, String>(0)) {
+        Ok(status) => status != "ok",
+        Err(err) => crate::trust::is_broken_map(&err.into()),
+    }
+}
+
 /// Moves the map at `db_path` and its `-wal` and `-shm` files to a name
-/// no file has yet: `<name>.from-someone-<seconds>`, with `-2`, `-3` and
+/// no file has yet: `<name>.<label>-<seconds>`, with `-2`, `-3` and
 /// so on after it when that is taken. A link is moved itself, never what
 /// it points at. Returns the new path of the map, `None` when there was no
 /// map.
@@ -46,13 +72,27 @@ pub const ASIDE: &str = "from-someone";
 /// connection keeps it from moving, and then nothing has moved), and when
 /// a later one cannot move, the ones moved already go back. A map split
 /// from its `-wal` would lose its latest commits.
+#[cfg_attr(not(test), allow(dead_code))]
 fn move_aside(db_path: &Path) -> Result<Option<PathBuf>> {
-    move_aside_with(db_path, &|from, to| std::fs::rename(from, to))
+    move_aside_as(db_path, ASIDE)
+}
+
+fn move_aside_as(db_path: &Path, label: &str) -> Result<Option<PathBuf>> {
+    move_aside_with_label(db_path, label, &|from, to| std::fs::rename(from, to))
 }
 
 /// `move_aside`, with the rename given, so a test can make one fail.
+#[cfg_attr(not(test), allow(dead_code))]
 fn move_aside_with(
     db_path: &Path,
+    rename: &dyn Fn(&Path, &Path) -> std::io::Result<()>,
+) -> Result<Option<PathBuf>> {
+    move_aside_with_label(db_path, ASIDE, rename)
+}
+
+fn move_aside_with_label(
+    db_path: &Path,
+    label: &str,
     rename: &dyn Fn(&Path, &Path) -> std::io::Result<()>,
 ) -> Result<Option<PathBuf>> {
     let with = |path: &Path, suffix: &str| {
@@ -70,7 +110,7 @@ fn move_aside_with(
     let seconds = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |since| since.as_secs());
-    let base = with(db_path, &format!(".{ASIDE}-{seconds}"));
+    let base = with(db_path, &format!(".{label}-{seconds}"));
     let mut aside = base.clone();
     let mut n = 1;
     while ["", "-wal", "-shm"].iter().any(|s| there(&with(&aside, s))) {
@@ -102,6 +142,23 @@ fn move_aside_with(
 
 /// Folder (inside the scanned project) that holds our data.
 pub const DATA_DIR: &str = ".und";
+
+/// Where und keeps a project's map.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MapLocation {
+    /// Inside the project's `.und` folder (or an explicit `--db` path).
+    InProject,
+    /// Inside und's private cache folder because the project's `.und`
+    /// folder could not be written. Holds the map file path.
+    InCache(PathBuf),
+}
+
+impl MapLocation {
+    /// True when the map lives in und's private cache folder.
+    pub fn is_in_cache(&self) -> bool {
+        matches!(self, MapLocation::InCache(_))
+    }
+}
 
 /// The keys of `meta` whose values an agent or a person wrote (`und
 /// enrich`'s tour among them). In a database someone else made they read
@@ -155,6 +212,9 @@ pub struct Store {
     /// The file is in WAL mode. Only then may a commit skip waiting for
     /// the disk (`DiskWait`).
     wal: bool,
+    /// The map lives in und's private cache folder because the project's
+    /// `.und` folder could not be written.
+    in_cache: bool,
 }
 
 /// A file's cached facts, still as JSON text, with stat metadata and
@@ -267,21 +327,113 @@ impl Store {
         })
     }
 
-    /// Move the database at `db_path`, someone else's map, aside and make
-    /// a new, empty one of the person's own. A scan fills it. Nothing is
-    /// deleted: the old map and its `-wal` and `-shm` files keep their
-    /// contents under `graph.db.from-someone-<seconds since 1970>` in the
-    /// same folder (`ASIDE`), where SQLite can still open them together.
+    /// Open the map of the project in `root`, creating it if needed. Uses
+    /// `<root>/.und/graph.db` when writable; when the project folder, `.und`
+    /// or `graph.db` is read-only, falls back to und's private cache folder
+    /// (`<cache>/und/maps/<hash>/graph.db`). If the cache folder is not
+    /// configured or is also read-only, returns `trust::ReadOnlyMap`.
+    /// Symlinks (`trust::LinkedMap`) and corrupt writable maps
+    /// (`trust::BrokenMap`) are still refused without falling back.
+    pub fn open_for_project(root: &Path) -> Result<Store> {
+        let project_db = Store::default_path(root);
+        match Store::open(&project_db) {
+            Ok(store) => Ok(store),
+            Err(err) if crate::trust::is_read_only(&err) => {
+                let cache_db = match crate::und_folder::cache_map_path(root, true) {
+                    Ok(Some(path)) => path,
+                    Ok(None) => return Err(err),
+                    Err(cache_err) if crate::trust::is_read_only(&cache_err) => return Err(err),
+                    Err(cache_err) => return Err(cache_err),
+                };
+                match Store::open(&cache_db) {
+                    Ok(mut store) => {
+                        store.in_cache = true;
+                        Ok(store)
+                    }
+                    Err(cache_err) if crate::trust::is_read_only(&cache_err) => Err(err),
+                    Err(cache_err) => Err(cache_err),
+                }
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Open an existing map of the project in `root` without creating one:
+    /// `<root>/.und/graph.db` when present and writable, or an existing
+    /// cached map in und's private cache folder when `.und` cannot be
+    /// written. Returns `Ok(None)` when the project has no map yet.
+    pub fn open_existing_for_project(root: &Path) -> Result<Option<Store>> {
+        let project_db = Store::default_path(root);
+        refuse_links(&project_db)?;
+        if std::fs::symlink_metadata(&project_db).is_ok() {
+            return match Store::open(&project_db) {
+                Ok(store) => Ok(Some(store)),
+                Err(err) if crate::trust::is_read_only(&err) => {
+                    let cache_db = match crate::und_folder::cache_map_path(root, false) {
+                        Ok(Some(path)) => path,
+                        Ok(None) => return Err(err),
+                        Err(cache_err) if crate::trust::is_read_only(&cache_err) => {
+                            return Err(err)
+                        }
+                        Err(cache_err) => return Err(cache_err),
+                    };
+                    if std::fs::symlink_metadata(&cache_db).is_err() {
+                        return Ok(None);
+                    }
+                    match Store::open(&cache_db) {
+                        Ok(mut store) => {
+                            store.in_cache = true;
+                            Ok(Some(store))
+                        }
+                        Err(cache_err) if crate::trust::is_read_only(&cache_err) => Err(err),
+                        Err(cache_err) => Err(cache_err),
+                    }
+                }
+                Err(err) => Err(err),
+            };
+        }
+        if crate::und_folder::project_is_read_only(root)? {
+            let Some(cache_db) = crate::und_folder::cache_map_path(root, false)? else {
+                return Ok(None);
+            };
+            if std::fs::symlink_metadata(&cache_db).is_err() {
+                return Ok(None);
+            }
+            return match Store::open(&cache_db) {
+                Ok(mut store) => {
+                    store.in_cache = true;
+                    Ok(Some(store))
+                }
+                Err(cache_err) if crate::trust::is_read_only(&cache_err) => {
+                    Err(crate::trust::ReadOnlyMap::at(&project_db).into())
+                }
+                Err(cache_err) => Err(cache_err),
+            };
+        }
+        Ok(None)
+    }
+
+    /// Move the database at `db_path` aside and make a new, empty one of
+    /// the person's own. A scan fills it. Nothing is deleted: the old map
+    /// and its `-wal` and `-shm` files keep their contents under
+    /// `graph.db.from-someone-<seconds since 1970>` (for a foreign/readable
+    /// map, `ASIDE`) or `graph.db.corrupt-<seconds since 1970>` (for a
+    /// broken or unreadable map, `CORRUPT_ASIDE`) in the same folder.
     pub fn start_fresh(db_path: &Path) -> Result<Store> {
         // Without the person's key, the new map would be no one's: move
         // nothing.
         let key = key_for_store()?;
         // Through a linked `.und`, the files moved would be elsewhere.
         refuse_links(db_path)?;
+        let label = if is_corrupt_database(db_path) {
+            CORRUPT_ASIDE
+        } else {
+            ASIDE
+        };
         // The old map's screenshots may go later, once und can prove the
         // map is gone everywhere (`screen_sweep`).
         crate::screen_sweep::note_fresh(db_path);
-        move_aside(db_path)?;
+        move_aside_as(db_path, label)?;
         Store::open_as(db_path, &key)
     }
 
@@ -442,6 +594,7 @@ impl Store {
             files_seal: None,
             screens_label: true,
             wal,
+            in_cache: crate::und_folder::is_cache_map_path(db_path),
         };
 
         // Upgrade older databases that predate `nodes.loc`.
@@ -779,6 +932,36 @@ impl Store {
             return Ok(false);
         }
         self.remove_meta("words_dropped")?;
+        Ok(true)
+    }
+
+    /// True when this map lives in und's private cache folder because the
+    /// project's `.und` folder cannot be written.
+    pub fn is_in_cache(&self) -> bool {
+        self.in_cache
+    }
+
+    /// Where this map lives: inside the project (or an explicit `--db`
+    /// path) or in und's private cache folder.
+    pub fn map_location(&self) -> MapLocation {
+        if self.in_cache {
+            MapLocation::InCache(self.path.clone())
+        } else {
+            MapLocation::InProject
+        }
+    }
+
+    /// True once for a map kept in und's private cache folder. After it
+    /// returns `true`, later calls on the same cached map return `false`,
+    /// so callers show `trust::CACHED_MAP_NOTICE` once per project.
+    pub fn take_cache_notice(&self) -> Result<bool> {
+        if !self.in_cache {
+            return Ok(false);
+        }
+        if self.meta("cache_notice_shown")?.is_some() {
+            return Ok(false);
+        }
+        self.set_meta("cache_notice_shown", "1")?;
         Ok(true)
     }
 
@@ -1722,6 +1905,21 @@ impl Store {
         Ok(used.max(0) as u64)
     }
 
+    /// How the most recent agent run ended (`explain_runs.outcome`), or
+    /// `None` when no run is recorded or the map is not the person's own.
+    pub fn last_explain_outcome(&self) -> Result<Option<RunOutcome>> {
+        if !self.mine {
+            return Ok(None);
+        }
+        let outcome: Option<String> = self
+            .conn
+            .prepare("SELECT outcome FROM explain_runs ORDER BY run DESC LIMIT 1")?
+            .query_map([], |row| row.get::<_, String>(0))?
+            .next()
+            .transpose()?;
+        Ok(outcome.as_deref().and_then(RunOutcome::from_name))
+    }
+
     /// Every stored feature, in the order of the picture (`place`), with
     /// the user's own changes (`feature_edits`) applied over the agent's
     /// words, and the files that changed since the agent's answer was
@@ -2513,6 +2711,18 @@ impl RunOutcome {
             RunOutcome::Failed => "failed",
         }
     }
+
+    /// The stored name back; `None` for any other text.
+    pub fn from_name(text: &str) -> Option<RunOutcome> {
+        [
+            RunOutcome::Stored,
+            RunOutcome::Refused,
+            RunOutcome::Stopped,
+            RunOutcome::Failed,
+        ]
+        .into_iter()
+        .find(|outcome| outcome.as_str() == text)
+    }
 }
 
 /// The time now, in milliseconds since 1970.
@@ -2647,6 +2857,7 @@ mod tests {
             files_seal: None,
             screens_label: true,
             wal: false,
+            in_cache: false,
         };
         store.screens_label = store.give_screens_a_label().unwrap();
         assert!(!store.screens_label);

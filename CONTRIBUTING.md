@@ -21,11 +21,9 @@ The full rules, for people and for their coding agents, are in
 
 ## Build it
 
-You need [Rust](https://rustup.rs/), [Node.js](https://nodejs.org/) 24 and
-[pnpm](https://pnpm.io/installation).
+You need [Rust](https://rustup.rs/).
 
 ```sh
-cd ui && pnpm install && pnpm build && cd ..   # the map page
 cargo build                                    # the und program
 cargo run -p und-app-gpui -- path/to/project   # the desktop app
 ```

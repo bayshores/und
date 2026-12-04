@@ -146,6 +146,9 @@ pub struct Pack {
     pub files: Vec<PackFile>,
     /// Files that would be listed too, if `max_files` were larger.
     pub left_out: usize,
+    /// Whether the map holds at least one indexed source-code file (`NodeKind::File`).
+    #[serde(skip)]
+    pub has_code_files: bool,
 }
 
 /// The words of a text, in lower case. A code name is split where a
@@ -237,12 +240,14 @@ impl GraphIndex {
                 asked.push((word, short));
             }
         }
+        let has_code_files = self.nodes.iter().any(|node| node.kind == NodeKind::File);
         let mut pack = Pack {
             task: task.trim().to_string(),
             words: asked.iter().map(|(word, _)| word.clone()).collect(),
             unmatched: Vec::new(),
             files: Vec::new(),
             left_out: 0,
+            has_code_files,
         };
         if asked.is_empty() && options.pinned.is_empty() {
             return pack;
