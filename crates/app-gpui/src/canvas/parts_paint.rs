@@ -7,10 +7,10 @@ use std::rc::Rc;
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    canvas, div, fill, font, point, px, rgb, size, AnyElement, App, Bounds, Font, FontWeight, Hsla,
-    InteractiveElement, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ParentElement, Pixels, Point, ScrollWheelEvent, SharedString, StatefulInteractiveElement,
-    Styled, TextRun, Window,
+    canvas, div, fill, font, point, px, rgb, size, AnyElement, App, Bounds, Corners, Font,
+    FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ParentElement, Pixels, Point, ScrollWheelEvent, SharedString,
+    StatefulInteractiveElement, Styled, TextRun, Window,
 };
 
 use crate::assets::{FONT_MONO_FAMILY, FONT_UI_FAMILY};
@@ -172,6 +172,33 @@ pub fn paint_ops(ops: &[DrawOp], origin: Pt, window: &mut Window, cx: &mut App) 
                 );
             }
             DrawOp::Button { drawing, .. } => paint_button(window, origin, drawing),
+            DrawOp::Image {
+                bounds,
+                radius,
+                alpha,
+                image,
+                ..
+            } => {
+                if *alpha <= 0.0 {
+                    continue;
+                }
+                let corner = at(bounds.origin);
+                let target = Bounds {
+                    origin: point(px(corner.x), px(corner.y)),
+                    size: size(px(bounds.size.width), px(bounds.size.height)),
+                };
+                let _ = window.paint_image(
+                    target,
+                    Corners::all(px(*radius)),
+                    image.render_image(),
+                    0,
+                    false,
+                );
+                if *alpha < 0.99 {
+                    let veil = gpui::hsla(0.0, 0.0, 0.05, (1.0 - *alpha).clamp(0.0, 1.0));
+                    window.paint_quad(fill(target, veil).corner_radii(px(*radius)));
+                }
+            }
         }
     }
 }

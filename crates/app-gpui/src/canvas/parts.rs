@@ -65,6 +65,9 @@ pub struct PartsPicture {
     /// The person's own map, made for the project in this other folder
     /// (`Store::made_for_folder`); `foreign` is set too.
     pub from_folder: Option<String>,
+    /// Screenshots standing in the picture (board B7), loaded from the
+    /// person's shelf when this map is theirs.
+    pub screens: Vec<crate::canvas::screens::LoadedScreen>,
 }
 
 /// The pages of a command-line tool's picture (board A3), and the one
@@ -231,6 +234,7 @@ impl PartsPicture {
             commands: None,
             foreign: false,
             from_folder: None,
+            screens: Vec::new(),
         })
     }
 
@@ -253,6 +257,7 @@ impl PartsPicture {
             commands: Some(commands),
             foreign: false,
             from_folder: None,
+            screens: Vec::new(),
         })
     }
 
@@ -271,6 +276,7 @@ impl PartsPicture {
             commands: Some(commands),
             foreign: self.foreign,
             from_folder: self.from_folder.clone(),
+            screens: self.screens.clone(),
         })
     }
 
@@ -304,7 +310,23 @@ impl PartsPicture {
         project: &str,
         root: &Path,
     ) -> Option<Self> {
+        let shelf = und_core::screens::Shelf::person().ok();
+        Self::from_store_with_shelf(index, store, project, root, shelf.as_ref())
+    }
+
+    /// `from_store` reading screenshots from `shelf` when provided (skipping
+    /// cleanly on foreign maps per `trust::NotYours`).
+    pub fn from_store_with_shelf(
+        index: &GraphIndex,
+        store: &Store,
+        project: &str,
+        root: &Path,
+        shelf: Option<&und_core::screens::Shelf>,
+    ) -> Option<Self> {
         let requests = requests_in_store(index, store).ok()?;
+        let screens = shelf
+            .map(|shelf| crate::canvas::screens::load_screens(index, store, shelf))
+            .unwrap_or_default();
         // A project with no web app and server may be a command-line tool.
         if let Some(mut picture) = Self::of(index, &requests, project, Some(root))
             .or_else(|| Self::of_commands(index, store, &requests, project, root))
@@ -315,9 +337,12 @@ impl PartsPicture {
             }
             picture.foreign = !store.is_mine();
             picture.from_folder = store.made_for_folder().map(str::to_string);
+            picture.screens = screens;
             return Some(picture);
         }
-        Self::by_feature_from_store(index, store, project, root)
+        let mut picture = Self::by_feature_from_store(index, store, project, root)?;
+        picture.screens = screens;
+        Some(picture)
     }
 
     /// The picture of a scanned project that the exact picture does not
@@ -333,6 +358,10 @@ impl PartsPicture {
         let requests = requests_in_store(index, store).ok()?;
         let explained = store.explained().ok()??;
         let features = FeaturePicture::of(index, &requests, &explained, project, Some(root))?;
+        let screens = und_core::screens::Shelf::person()
+            .ok()
+            .map(|shelf| crate::canvas::screens::load_screens(index, store, &shelf))
+            .unwrap_or_default();
         Some(Self {
             scene: features.scene.clone(),
             words: features.words.clone(),
@@ -342,6 +371,7 @@ impl PartsPicture {
             commands: None,
             foreign: !store.is_mine(),
             from_folder: store.made_for_folder().map(str::to_string),
+            screens,
         })
     }
 
@@ -733,6 +763,7 @@ impl ModeNow {
                         refused: we.refused.as_deref(),
                     })
                 }),
+            screens: &picture.screens,
         }
     }
 
@@ -3082,7 +3113,7 @@ impl PartsState {
         }
         match target {
             Target::Key(_) => true,
-            Target::Word(_) => false,
+            Target::Word(_) | Target::Screen(_) => false,
             Target::Feature(_) => by_feature,
             Target::Bridge(bridge) => self
                 .picture
