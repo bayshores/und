@@ -174,6 +174,13 @@ const WORD_KEYS: [&str; 8] = [
     "words_dropped",
 ];
 
+/// Prefix of `meta` keys that hold agent-written explanations of a diff.
+const CHANGE_EXPLAIN_META_PREFIX: &str = "change_explain:";
+
+fn is_word_key(key: &str) -> bool {
+    WORD_KEYS.contains(&key) || key.starts_with(CHANGE_EXPLAIN_META_PREFIX)
+}
+
 /// How long a connection waits for another und program that is writing to
 /// the same map, before it gives up with "database is busy". Set on every
 /// connection in `Store::open`, and only there.
@@ -823,14 +830,14 @@ impl Store {
                     let old_words: i64 = tx.query_row(
                         "SELECT (SELECT COUNT(*) FROM summaries) + (SELECT COUNT(*) FROM lessons)
                               + (SELECT COUNT(*) FROM group_names)
-                              + (SELECT COUNT(*) FROM meta WHERE key = 'tour')
+                              + (SELECT COUNT(*) FROM meta WHERE key = 'tour' OR key LIKE 'change_explain:%')
                               + (SELECT COUNT(*) FROM screens)",
                         [],
                         |row| row.get(0),
                     )?;
                     tx.execute_batch(
                         "DELETE FROM files; DELETE FROM other_files; DELETE FROM summaries; DELETE FROM lessons;
-                         DELETE FROM group_names; DELETE FROM meta WHERE key IN ('tour', 'scan_started_ns', 'scan_summary');
+                         DELETE FROM group_names; DELETE FROM meta WHERE key IN ('tour', 'scan_started_ns', 'scan_summary') OR key LIKE 'change_explain:%';
                          DELETE FROM screens;",
                     )?;
                     if old_words > 0 || files_there {
@@ -1076,7 +1083,7 @@ impl Store {
     }
 
     pub fn meta(&self, key: &str) -> Result<Option<String>> {
-        if !self.mine && WORD_KEYS.contains(&key) {
+        if !self.mine && is_word_key(key) {
             return Ok(None);
         }
         let mut statement = self.conn.prepare("SELECT value FROM meta WHERE key = ?1")?;
@@ -1100,7 +1107,7 @@ impl Store {
     }
 
     pub fn set_meta(&self, key: &str, value: &str) -> Result<()> {
-        if WORD_KEYS.contains(&key) {
+        if is_word_key(key) {
             self.own()?;
         }
         self.conn.execute(
@@ -1112,7 +1119,7 @@ impl Store {
     }
 
     pub fn remove_meta(&self, key: &str) -> Result<()> {
-        if WORD_KEYS.contains(&key) {
+        if is_word_key(key) {
             self.own()?;
         }
         self.conn

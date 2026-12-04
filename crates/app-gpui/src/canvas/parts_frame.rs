@@ -64,6 +64,12 @@ const LEFT: f32 = 36.0;
 const LINE_TOP: f32 = 32.0;
 const LINE_SIZE: f32 = 26.0;
 const LINE_HEIGHT: f32 = 32.5;
+/// Smaller headline size used for long sentences (such as file lesson parts
+/// over 240 characters) so they fit cleanly without crowding the picture.
+const LONG_LINE_CHARS: usize = 240;
+const LONG_LINE_SIZE: f32 = 19.0;
+const LONG_LINE_HEIGHT: f32 = 25.0;
+const LONG_LINE_WIDTH: f32 = 960.0;
 pub(crate) const MARK_HEIGHT: f32 = 22.0;
 const LINE_WIDTH: f32 = 700.0;
 /// The middle of the key row, up from the bottom edge.
@@ -378,6 +384,12 @@ pub enum ActionKey {
     SureFresh,
     /// After "Start fresh", Esc: keeps the map as it is.
     KeepMap,
+    /// In a file's code tray when a stored lesson exists, W: walks the file
+    /// through its lesson.
+    WalkFile,
+    /// In a file's code tray when no stored lesson exists and an agent is
+    /// set up, W: offers to explain the file with the agent.
+    ExplainFile,
     /// On the picture, S: choose a screenshot to attach to its code (board B7).
     AddScreen,
     /// In the "found in your project" picker, Enter: use the selected image (#286).
@@ -405,7 +417,7 @@ pub fn rising_count(scene: &PartsScene) -> usize {
 impl ActionKey {
     /// Every action, in the order they are declared.
     #[cfg(test)]
-    pub const ALL: [ActionKey; 49] = [
+    pub const ALL: [ActionKey; 51] = [
         ActionKey::Main,
         ActionKey::Open,
         ActionKey::FollowThis,
@@ -449,6 +461,8 @@ impl ActionKey {
         ActionKey::StartFresh,
         ActionKey::SureFresh,
         ActionKey::KeepMap,
+        ActionKey::WalkFile,
+        ActionKey::ExplainFile,
         ActionKey::AddScreen,
         ActionKey::PickScreenCandidate,
         ActionKey::ChooseScreenFile,
@@ -467,6 +481,8 @@ impl ActionKey {
             | ActionKey::FollowThis
             | ActionKey::Walk
             | ActionKey::WalkThis
+            | ActionKey::WalkFile
+            | ActionKey::ExplainFile
             | ActionKey::Exact
             | ActionKey::MakeYours
             | ActionKey::ByFeature
@@ -527,6 +543,7 @@ impl ActionKey {
             ActionKey::MakeYours => "M",
             ActionKey::StartFresh | ActionKey::SureFresh => "F",
             ActionKey::KeepMap => "Esc",
+            ActionKey::WalkFile | ActionKey::ExplainFile => "W",
             ActionKey::GotIt => "G",
             ActionKey::Pin | ActionKey::Unpin => "P",
             ActionKey::Quiz => "Q",
@@ -583,6 +600,8 @@ impl ActionKey {
             ActionKey::StartFresh => "Start fresh",
             ActionKey::SureFresh => "Yes, start fresh",
             ActionKey::KeepMap => "Keep this map",
+            ActionKey::WalkFile => "Walk this file",
+            ActionKey::ExplainFile => "Explain this file",
             ActionKey::AddScreen => "Add a screenshot",
             ActionKey::PickScreenCandidate => "Use this image",
             ActionKey::ChooseScreenFile => "Choose another file",
@@ -1161,6 +1180,9 @@ pub struct PartsColors {
     pub white: Hsla,
     /// A stop already passed while following a request.
     pub success: Hsla,
+    /// Diff row tint bands in the walk tray, matching `views/diff_sheet.rs`.
+    pub diff_added: Hsla,
+    pub diff_deleted: Hsla,
     pub buttons: ButtonColors,
     /// The colors of code in the tray of a walked step.
     pub code: crate::canvas::parts_tray::CodeColors,
@@ -1291,6 +1313,20 @@ impl PartsColors {
             light: mix(bridge_word, white, 0.7),
             white,
             success: color(theme.accent_success),
+            diff_added: {
+                let alpha = match mode {
+                    ThemeMode::Dark => 0x22 as f32 / 255.0,
+                    ThemeMode::Light => 0x1A as f32 / 255.0,
+                };
+                color(theme.accent_success).opacity(alpha)
+            },
+            diff_deleted: {
+                let alpha = match mode {
+                    ThemeMode::Dark => 0x22 as f32 / 255.0,
+                    ThemeMode::Light => 0x1A as f32 / 255.0,
+                };
+                color(theme.accent_danger).opacity(alpha)
+            },
             buttons,
             code: crate::canvas::parts_tray::CodeColors::of(theme),
         }
@@ -1423,6 +1459,9 @@ pub struct PartsMode<'a> {
     pub pointed_inert: bool,
     /// The light and the parallax of the glass.
     pub glass: Glass,
+    /// Action offered for the currently open block's file (such as
+    /// `WalkFile`), inserted leftmost in the key row.
+    pub file_key: Option<ActionKey>,
     /// How the tray of a walked step moves (`parts_tray`).
     pub tray: crate::canvas::parts_tray::TrayMode<'a>,
     /// At least one feature is lit: the picture by feature shows `L`
@@ -1473,13 +1512,30 @@ pub struct EditView<'a> {
     pub carrying: bool,
 }
 
+/// What an agent's run is explaining, for the top line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunTarget<'a> {
+    Project,
+    Lesson(&'a str),
+    Change,
+}
+
 /// The key row of an agent's run, in place of the picture's own keys.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RunRow<'a> {
     /// Board B1: the offer, with the agent's name and und's estimate.
-    Offer { agent: &'a str, estimate: usize },
-    /// Board B2: the tokens used so far, and the estimate.
-    Working { used: usize, estimate: usize },
+    Offer {
+        agent: &'a str,
+        estimate: usize,
+        target: RunTarget<'a>,
+    },
+    /// Board B2: the agent working, tokens used so far, and the estimate.
+    Working {
+        agent: &'a str,
+        used: usize,
+        estimate: usize,
+        target: RunTarget<'a>,
+    },
     /// The run failed: why, in one sentence, for the top line.
     Failed { error: &'a str },
 }
@@ -1494,6 +1550,43 @@ impl RunRow<'_> {
         }
     }
 
+    /// The top line sentence for a run, when it replaces the picture's own
+    /// headline: a failed run's error in red, or a file-lesson offer/working
+    /// sentence with the file path in monospace.
+    fn top_line_pieces(self, colors: &PartsColors, size: f32) -> Option<Vec<Piece>> {
+        match self {
+            RunRow::Failed { error } => Some(vec![Piece::plain(error, colors.claim, size).bold()]),
+            RunRow::Offer {
+                agent,
+                target: RunTarget::Lesson(path),
+                ..
+            } => Some(vec![
+                Piece::plain(agent, colors.accent, size).bold(),
+                Piece::plain("can read", colors.text, size).bold(),
+                Piece::plain(path, colors.text, size).mono().bold().whole(),
+                Piece::plain("and explain it part by part", colors.text, size).bold(),
+            ]),
+            RunRow::Working {
+                agent,
+                target: RunTarget::Lesson(path),
+                ..
+            } => Some(vec![
+                Piece::plain(agent, colors.accent, size).bold(),
+                Piece::plain("is reading", colors.text, size).bold(),
+                Piece::plain(path, colors.text, size).mono().bold().whole(),
+                Piece::plain("to explain it part by part", colors.text, size).bold(),
+            ]),
+            RunRow::Offer {
+                target: RunTarget::Project | RunTarget::Change,
+                ..
+            }
+            | RunRow::Working {
+                target: RunTarget::Project | RunTarget::Change,
+                ..
+            } => None,
+        }
+    }
+
     /// The quiet words after `key`'s own, numbers bold: "Claude Code
     /// reads it, about 3,000 tokens", "1,900 of about 3,000 tokens used".
     fn tail(self, key: ActionKey, colors: &PartsColors) -> Vec<Piece> {
@@ -1504,12 +1597,17 @@ impl RunRow<'_> {
                 .whole()
         };
         match (self, key) {
-            (RunRow::Offer { agent, estimate }, ActionKey::Explain) => vec![
+            (
+                RunRow::Offer {
+                    agent, estimate, ..
+                },
+                ActionKey::Explain,
+            ) => vec![
                 quiet(&format!("{agent} reads it, about")),
                 number(estimate),
                 quiet("tokens"),
             ],
-            (RunRow::Working { used, estimate }, ActionKey::Stop) => vec![
+            (RunRow::Working { used, estimate, .. }, ActionKey::Stop) => vec![
                 number(used),
                 quiet("of about"),
                 number(estimate),
@@ -1553,6 +1651,8 @@ pub struct Frame {
     pub hover_hull: Option<(usize, Bounds<f32>)>,
     /// The tray of code at rest, where the wheel scrolls its code.
     pub tray: Option<Bounds<f32>>,
+    /// The code well inside the tray at rest, for scrollbar dragging.
+    pub tray_well: Option<Bounds<f32>>,
 }
 
 /// Where a carried block hovers: `h` px over its footprint and `dx` px to
@@ -3873,7 +3973,12 @@ fn tray_now<'a>(
         key_places.iter().map(|place| place.plan.width).sum::<f32>()
             + BUTTON_GAP * (key_places.len() - 1) as f32
     };
-    let steady_buttons = if way.bridge().is_some() {
+    let steady_buttons = if way.bridge().is_some()
+        || matches!(
+            way.source,
+            crate::canvas::parts_follow::WaySource::Lesson(_)
+                | crate::canvas::parts_follow::WaySource::Change
+        ) {
         let done_row = ButtonPlan::plain(ActionKey::Back, measure).width
             + BUTTON_GAP
             + ButtonPlan::plain(ActionKey::Done, measure).width;
@@ -3881,9 +3986,16 @@ fn tray_now<'a>(
     } else {
         buttons
     };
-    let content = parts_tray::content(way, stop, buttons, colors, measure);
-    let (steady_w, steady_h) =
-        parts_tray::steady_size(way, mode.sequence, &content, steady_buttons, measure);
+    let max_rows = parts_tray::block_rows(room);
+    let content = parts_tray::stop_content(way, stop, mode.scroll, room, buttons, colors, measure);
+    let (steady_w, steady_h) = parts_tray::steady_size(
+        way,
+        mode.sequence,
+        &content,
+        steady_buttons,
+        max_rows,
+        measure,
+    );
     let target = parts_tray::tray_box(steady_w, steady_h, room);
     let reserve = steady_h + parts_tray::INSET + 16.0;
     let fade = |s: f32, len: f32| (s / len).clamp(0.0, 1.0);
@@ -3900,7 +4012,7 @@ fn tray_now<'a>(
                     parts_tray::CODE_FADE
                 }
         })
-        .map(|prev| parts_tray::content(way, prev, buttons, colors, measure));
+        .map(|prev| parts_tray::stop_content(way, prev, 0, room, buttons, colors, measure));
     let drawn = target;
     let (glass, base, share) = if leaving {
         if rm {
@@ -4169,9 +4281,12 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
     // While a request is followed or places are found, what is not on
     // them is dim, in one look (`parts_follow::faces_for`).
     // A feature being walked keeps the picture by feature under it.
-    let walking = following
-        .as_ref()
-        .is_some_and(|following| following.way.bridge().is_none());
+    let walking = following.as_ref().is_some_and(|following| {
+        matches!(
+            following.way.source,
+            crate::canvas::parts_follow::WaySource::Feature(_)
+        )
+    });
     let explained = mode
         .explained
         .filter(|_| (following.is_none() || walking) && found.is_none() && !bare);
@@ -4217,14 +4332,11 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         || pending_screen.is_some()
         || candidate_picker.is_some()
         || explained.is_some_and(|ex| ex.progress != Progress::Shown);
-    let failed = match mode.run {
-        Some(RunRow::Failed { error }) if following.is_none() => Some(error),
-        _ => None,
-    };
+    let run = mode.run.filter(|_| following.is_none() && found.is_none());
+    let run_top_line = run.and_then(|run| run.top_line_pieces(colors, LINE_SIZE));
     let screens_allowed = !bare
         && following.is_none()
         && found.is_none()
-        && failed.is_none()
         && mode.run.is_none()
         && commands.is_none()
         && lights.is_none()
@@ -4235,12 +4347,14 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
     } else {
         Vec::new()
     };
+    let mut title_size = LINE_SIZE;
+    let mut title_height = LINE_HEIGHT;
+    let mut title_width = LINE_WIDTH.min(room.0 - 2.0 * LEFT);
     let line_pieces = match &following {
         _ if bare => Vec::new(),
-        // A failed run says why, in the agent's red.
-        None if failed.is_some() => {
-            vec![Piece::plain(failed.unwrap(), colors.claim, LINE_SIZE).bold()]
-        }
+        // A failed run says why (in the agent's red), and a file-lesson
+        // offer/working run names the file in monospace.
+        None if run_top_line.is_some() => run_top_line.clone().unwrap(),
         None if pending_screen.is_some() => {
             vec![Piece::plain(
                 crate::canvas::screens::PENDING_HEADLINE,
@@ -4272,19 +4386,36 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         // While a way is followed, the step's sentence is the title; its
         // code is in the tray at the bottom (`parts_tray`).
         Some(following) => {
-            crate::canvas::parts_follow::sentence(following.way, following.stop, colors)
+            let pieces =
+                crate::canvas::parts_follow::sentence(following.way, following.stop, colors);
+            let chars = following
+                .way
+                .stops
+                .get(following.stop)
+                .and_then(|stop| stop.said.as_deref())
+                .map_or_else(
+                    || {
+                        pieces
+                            .iter()
+                            .map(|piece| piece.text.chars().count())
+                            .sum::<usize>()
+                            + pieces.len().saturating_sub(1)
+                    },
+                    |said| said.chars().count(),
+                );
+            if chars > LONG_LINE_CHARS {
+                title_size = LONG_LINE_SIZE;
+                title_height = LONG_LINE_HEIGHT;
+                title_width = LONG_LINE_WIDTH.min(room.0 - 2.0 * LEFT);
+            }
+            pieces
                 .into_iter()
-                .map(|piece| piece.sized(LINE_SIZE))
+                .map(|piece| piece.sized(title_size))
                 .collect()
         }
         None => top_line_pieces(words, scene, colors),
     };
-    let line = lay_out(
-        &line_pieces,
-        LINE_WIDTH.min(room.0 - 2.0 * LEFT),
-        LINE_HEIGHT,
-        measure,
-    );
+    let line = lay_out(&line_pieces, title_width, title_height, measure);
     let line_origin = point(LEFT, LINE_TOP);
     word_hits(&mut hits, &line, &line_pieces, line_origin, &mut group);
     let (line_w, mut line_h) = line.size();
@@ -4354,7 +4485,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
             }
         })
         .map(|pieces| {
-            let laid = lay_out(&pieces, LINE_WIDTH, MARK_HEIGHT, measure);
+            let laid = lay_out(&pieces, title_width, MARK_HEIGHT, measure);
             let origin = point(LEFT, line_origin.y + line_h + 4.0);
             (pieces, laid, origin)
         });
@@ -4390,7 +4521,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
             (!pieces.is_empty()).then_some(pieces)
         })
         .map(|pieces| {
-            let laid = lay_out(&pieces, LINE_WIDTH, MARK_HEIGHT, measure);
+            let laid = lay_out(&pieces, title_width, MARK_HEIGHT, measure);
             let origin = point(LEFT, line_origin.y + line_h + 4.0);
             (pieces, laid, origin)
         });
@@ -4426,7 +4557,6 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         _ => None,
     };
     let mut keys = Vec::new();
-    let run = mode.run.filter(|_| following.is_none() && found.is_none());
     match (&following, mode.selected) {
         (None, _) if pending_screen.is_some() => {
             keys.extend([ActionKey::KeepScreen, ActionKey::CancelScreen]);
@@ -4550,6 +4680,17 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         keys.extend([ActionKey::SureFresh, ActionKey::KeepMap]);
     } else if foreign {
         keys.push(ActionKey::StartFresh);
+    }
+    if let Some(key) = mode.file_key {
+        if following.is_none()
+            && found.is_none()
+            && run.is_none()
+            && !foreign
+            && !bare
+            && code_shows
+        {
+            keys.insert(0, key);
+        }
     }
     if bare {
         keys.clear();
@@ -4744,7 +4885,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
             (line_origin.y + line_h + crate::canvas::screens::SKY_HEADROOM).max(PICTURE_TOP + 64.0),
         )
     } else {
-        (explained.is_some() || commands.is_some() || following.is_some())
+        (explained.is_some() || commands.is_some() || following.is_some() || run_top_line.is_some())
             .then(|| (line_origin.y + line_h + 28.0).max(PICTURE_TOP))
     };
     // While a way is followed the picture stands above the tray: its room
@@ -5542,6 +5683,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
             cannot,
             hover_hull: None,
             tray: None,
+            tray_well: None,
         };
     };
 
@@ -5898,6 +6040,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
             cannot,
             hover_hull: None,
             tray: None,
+            tray_well: None,
         };
     }
 
@@ -6546,7 +6689,15 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         };
         // The disc last drawn on each place, for the flags that share it.
         let mut last_on: Vec<(StopOn, Bounds<f32>)> = Vec::new();
+        let one_flag = matches!(
+            following.way.source,
+            crate::canvas::parts_follow::WaySource::Lesson(_)
+                | crate::canvas::parts_follow::WaySource::Change
+        );
         for number in 0..following.way.stops.len() {
+            if one_flag && number != following.stop {
+                continue;
+            }
             // A stop with no place of its own borrows a neighbor's, so no
             // number is missing.
             let on = following.way.flag_on(number);
@@ -6857,7 +7008,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         }
         let at = point(
             line_origin.x + word.x,
-            line_origin.y + word.row as f32 * LINE_HEIGHT + arrival.rise_px,
+            line_origin.y + word.row as f32 * title_height + arrival.rise_px,
         );
         let accent = piece.names == Some(Names::Project);
         if accent && sweep < 1.0 {
@@ -6876,7 +7027,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                     text: letter,
                     at: point(x, at.y),
                     size: piece.size,
-                    line_height: LINE_HEIGHT,
+                    line_height: title_height,
                     color: mix(colors.text, piece.color, share).opacity(arrival.opacity),
                     weight: piece.weight(),
                     mono: false,
@@ -6891,7 +7042,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
             text: word.text.clone(),
             at,
             size: piece.size,
-            line_height: LINE_HEIGHT,
+            line_height: title_height,
             color: piece.color.opacity(arrival.opacity),
             weight: piece.weight(),
             mono: piece.mono,
@@ -6912,7 +7063,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         line_group,
         line_word_lit,
         rm,
-        |_| (colors.accent, LINE_SIZE),
+        |_| (colors.accent, title_size),
         Thing::TopLine,
     );
 
@@ -7795,6 +7946,9 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         cannot,
         hover_hull,
         tray: tray.as_ref().map(|tray| tray.target),
+        tray_well: tray
+            .as_ref()
+            .map(|tray| parts_tray::places(tray.target, tray.buttons).well),
     }
 }
 
@@ -10117,6 +10271,7 @@ mod tests {
                 hover_morph: None,
                 pointed_inert: false,
                 glass: Glass::default(),
+                file_key: None,
                 tray: Default::default(),
                 has_lit: false,
                 lights_since: None,
@@ -11699,6 +11854,231 @@ def delete_item():
         // Clears the ground name and picks the left side (1 file hit vs 2 on right).
         assert!(!line_meets_box(from, to, &ground, LEADER_CLEAR), "{to:?}");
         assert!(to.x < 450.0, "prefers 1 file crossing over 2: {to:?}");
+    }
+
+    #[test]
+    fn explain_file_button_and_lesson_run_rows_render_mono_path_without_dimming_or_overlap() {
+        let picture = picture();
+        let colors = colors();
+        let room = (1424.0, 838.0);
+        let normal = idle(&picture);
+        let block = BlockRef {
+            ground: 0,
+            slab: 0,
+            block: 0,
+        };
+        let path = "src/api.ts";
+        let code = crate::canvas::parts_tray::BlockCode::of(
+            block,
+            path,
+            "import { getJson } from './client';\nexport function createScan() {}\n",
+            None,
+            None,
+        );
+        let tray_with_code = || crate::canvas::parts_tray::TrayMode {
+            block: Some((&code, 0, 1.0, false)),
+            ..Default::default()
+        };
+        let render = |mode: PartsMode<'_>| {
+            build_frame(
+                &FrameInput {
+                    scene: &picture.scene,
+                    words: &picture.words,
+                    camera: FIRST_CAMERA,
+                    colors: &colors,
+                    size: room,
+                    t: 30.0,
+                    reduce_motion: true,
+                    pointer: None,
+                    press: None,
+                    follow: [None; 3],
+                    mode,
+                },
+                &CharMeasure,
+            )
+        };
+        let button_hits = |frame: &Frame| -> Vec<(ActionKey, Bounds<f32>)> {
+            frame
+                .hits
+                .iter()
+                .filter_map(|hit| match hit.target {
+                    Target::Key(key) => Some((key, hit.area)),
+                    _ => None,
+                })
+                .collect()
+        };
+        let all_blocks: Vec<BlockRef> = picture
+            .scene
+            .grounds
+            .iter()
+            .enumerate()
+            .flat_map(|(g, ground)| {
+                ground.slabs.iter().enumerate().flat_map(move |(s, slab)| {
+                    (0..slab.blocks.len()).map(move |b| BlockRef {
+                        ground: g,
+                        slab: s,
+                        block: b,
+                    })
+                })
+            })
+            .collect();
+
+        let baseline = render(PartsMode {
+            can_follow: true,
+            tray: tray_with_code(),
+            ..PartsMode::default()
+        });
+
+        // 1. ExplainFile is leftmost when no lesson exists and an agent is set up.
+        assert_eq!(ActionKey::ExplainFile.label(), "W");
+        assert_eq!(ActionKey::ExplainFile.words(), "Explain this file");
+        let explain_key_frame = render(PartsMode {
+            can_follow: true,
+            file_key: Some(ActionKey::ExplainFile),
+            tray: tray_with_code(),
+            ..PartsMode::default()
+        });
+        let hits = button_hits(&explain_key_frame);
+        let leftmost = hits
+            .iter()
+            .min_by(|a, b| a.1.origin.x.total_cmp(&b.1.origin.x))
+            .map(|(k, _)| *k);
+        assert_eq!(leftmost, Some(ActionKey::ExplainFile));
+
+        // Omitted when foreign or when file_key is None.
+        let foreign_frame = render(PartsMode {
+            can_follow: true,
+            foreign: true,
+            file_key: Some(ActionKey::ExplainFile),
+            tray: tray_with_code(),
+            ..PartsMode::default()
+        });
+        assert!(!button_hits(&foreign_frame)
+            .iter()
+            .any(|(k, _)| *k == ActionKey::ExplainFile));
+        let no_agent_frame = render(PartsMode {
+            can_follow: true,
+            file_key: None,
+            tray: tray_with_code(),
+            ..PartsMode::default()
+        });
+        assert!(!button_hits(&no_agent_frame)
+            .iter()
+            .any(|(k, _)| *k == ActionKey::ExplainFile));
+
+        // 2. Offer, Working, and Failed states render without dimming or overlaps.
+        let cases: [(&str, RunRow<'_>, &[ActionKey], bool); 3] = [
+            (
+                "offer",
+                RunRow::Offer {
+                    agent: "Claude Code",
+                    estimate: 1200,
+                    target: RunTarget::Lesson(path),
+                },
+                &[ActionKey::Explain, ActionKey::NotNow, ActionKey::OtherAgent],
+                true,
+            ),
+            (
+                "working",
+                RunRow::Working {
+                    agent: "Claude Code",
+                    used: 400,
+                    estimate: 1200,
+                    target: RunTarget::Lesson(path),
+                },
+                &[ActionKey::Stop],
+                true,
+            ),
+            (
+                "failed",
+                RunRow::Failed {
+                    error: "the agent timed out",
+                },
+                &[ActionKey::TryAgain, ActionKey::ShowExact],
+                false,
+            ),
+        ];
+
+        for (label, row, expected_keys, expect_mono_path) in cases {
+            let frame = render(PartsMode {
+                can_follow: true,
+                run: Some(row),
+                tray: tray_with_code(),
+                ..PartsMode::default()
+            });
+            let hits = button_hits(&frame);
+            let actual_keys: Vec<ActionKey> = hits.iter().map(|(k, _)| *k).collect();
+            assert_eq!(actual_keys, expected_keys, "{label}: keys");
+
+            // Buttons do not overlap each other or the code tray.
+            for (i, (ka, a)) in hits.iter().enumerate() {
+                for (kb, b) in hits.iter().skip(i + 1) {
+                    assert!(
+                        !overlaps(a, b, 0.0),
+                        "{label}: buttons {ka:?} and {kb:?} overlap"
+                    );
+                }
+                if let Some(tray) = frame.tray {
+                    assert!(
+                        !overlaps(a, &tray, 0.0),
+                        "{label}: button {ka:?} overlaps the code tray"
+                    );
+                }
+            }
+
+            // TopLine does not overlap the code tray, and renders path in mono.
+            let top_ops: Vec<_> = frame
+                .ops
+                .iter()
+                .filter(|op| op.what() == Thing::TopLine)
+                .collect();
+            assert!(!top_ops.is_empty(), "{label}: top line present");
+            if let Some(tray) = frame.tray {
+                for op in &top_ops {
+                    if let Some(b) = letters(op) {
+                        assert!(!overlaps(&b, &tray, 0.0), "{label}: top line overlaps tray");
+                    }
+                }
+            }
+            if expect_mono_path {
+                assert!(
+                    top_ops.iter().any(|op| matches!(
+                        op,
+                        DrawOp::Text {
+                            text,
+                            mono: true,
+                            ..
+                        } if text == path
+                    )),
+                    "{label}: expected mono path `{path}` in TopLine, got: {top_ops:?}"
+                );
+            } else {
+                assert!(
+                    top_ops.iter().any(|op| matches!(
+                        op,
+                        DrawOp::Text { color, .. } if *color == colors.claim
+                    )),
+                    "{label}: failed TopLine should be red"
+                );
+            }
+
+            // Picture is NOT dimmed in any file-lesson run state: every block
+            // keeps the exact brightness of the open-tray baseline, and no
+            // block is dimmer than the idle picture.
+            for &at in &all_blocks {
+                assert!(
+                    (top_of(&frame, Thing::Block(at)).l - top_of(&baseline, Thing::Block(at)).l)
+                        .abs()
+                        < 1e-4,
+                    "{label}: block {at:?} brightness changed during file-lesson run"
+                );
+                assert!(
+                    top_of(&frame, Thing::Block(at)).l + 1e-4
+                        >= top_of(&normal, Thing::Block(at)).l,
+                    "{label}: block {at:?} must not be dimmed"
+                );
+            }
+        }
     }
 
     #[test]

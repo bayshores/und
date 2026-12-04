@@ -237,6 +237,12 @@ pub struct ShellWindow {
     /// Counts the readings of the list of changes: only the newest one
     /// is shown.
     changes_gen: u64,
+    /// Active offer, working, or failed agent run explaining the current change
+    /// on the Changes tab.
+    pub(super) change_run: Option<crate::canvas::parts_explain::ExplainRun>,
+    /// Diff hash of the change that `change_run` was opened for, so edits or
+    /// commit switches clear stale offers/runs automatically.
+    change_run_hash: Option<String>,
     /// When the last save was heard of. `UND_WATCH_LOG=1` prints how
     /// long the map and the list took to follow it.
     last_save_ms: Option<i64>,
@@ -376,6 +382,8 @@ impl ShellWindow {
             agent_watch_gen: 0,
             agent_wake: None,
             changes_gen: 0,
+            change_run: None,
+            change_run_hash: None,
             last_save_ms: None,
             #[cfg(test)]
             test_now_ms: None,
@@ -1031,6 +1039,11 @@ impl ShellWindow {
                         let asked_tab = overrides.initial_tab.is_some();
                         view.parts.open(&bundle.root, bundle.parts);
                         view.parts.set_out_of_date(bundle.out_of_date, false);
+                        if let Some(run) = view.change_run.as_mut() {
+                            run.stop();
+                        }
+                        view.change_run = None;
+                        view.change_run_hash = None;
                         view.parts_code_sheet = false;
                         let mut state = ProjectState::new(
                             bundle.root,
@@ -1701,7 +1714,7 @@ impl ShellWindow {
         self.project = None;
         self.agent_screen = None;
         // Leaving the project stops its agent.
-        self.parts.explain = None;
+        self.stop_explain();
         self.ways_in = None;
         self.make_yours = None;
         self.parts_code_sheet = false;
@@ -1869,6 +1882,15 @@ impl ShellWindow {
             return;
         };
         if let Some(since) = since_override {
+            if proj.changes.since != since {
+                if let Some(run) = self.change_run.as_mut() {
+                    run.stop();
+                }
+                self.change_run = None;
+                self.change_run_hash = None;
+                proj.changes.explanation = None;
+                proj.changes.diff_hash = None;
+            }
             proj.changes.since = since;
         }
         proj.changes.commit_picker_open = false;
@@ -1913,7 +1935,20 @@ impl ShellWindow {
             let commits = load_recent_commits(&root);
             let changes = und_core::impact::changes_since(&root, &since)?;
             let impact = index.impact(&since, &changes);
-            Ok::<_, anyhow::Error>((impact, commits))
+            let parts = und_core::impact::changed_parts(&impact, &index);
+            let diff_hash = (!parts.is_empty()).then(|| und_core::explain::change_hash(&parts));
+            let explanation = if !parts.is_empty() {
+                Store::open(&Store::default_path(&root))
+                    .ok()
+                    .and_then(|store| {
+                        und_core::explain::change_explanation_of(&store, &parts)
+                            .ok()
+                            .flatten()
+                    })
+            } else {
+                None
+            };
+            Ok::<_, anyhow::Error>((impact, commits, diff_hash, explanation))
         });
 
         cx.spawn(async move |this, cx| {
@@ -1924,11 +1959,28 @@ impl ShellWindow {
                 }
                 if let Some(proj) = view.project.as_mut() {
                     match result {
-                        Ok((impact, commits)) => {
+                        Ok((impact, commits, diff_hash, explanation)) => {
                             proj.changes.apply_impact(impact, commits);
+                            proj.changes.diff_hash = diff_hash.clone();
+                            proj.changes.explanation = explanation;
+                            let stale = view.change_run_hash != diff_hash
+                                || diff_hash.is_none()
+                                || proj.changes.explanation.is_some();
+                            if stale {
+                                if let Some(run) = view.change_run.as_mut() {
+                                    run.stop();
+                                }
+                                view.change_run = None;
+                                view.change_run_hash = None;
+                            }
                         }
                         Err(err) => {
                             proj.changes.apply_error(err.to_string());
+                            if let Some(run) = view.change_run.as_mut() {
+                                run.stop();
+                            }
+                            view.change_run = None;
+                            view.change_run_hash = None;
                         }
                     }
                 }
@@ -1979,6 +2031,35 @@ impl ShellWindow {
             self.refresh_changes(None, cx);
         }
         cx.notify();
+    }
+
+    /// Starts walking the current Changes tab diff on the Map tab.
+    pub(super) fn walk_current_change(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(proj) = self.project.as_ref() else {
+            return false;
+        };
+        if !self.parts.shows(&proj.root) {
+            return false;
+        }
+        let Some(impact) = proj.changes.impact.as_ref() else {
+            return false;
+        };
+        let parts = und_core::impact::changed_parts(impact, &proj.index);
+        if parts.is_empty() {
+            return false;
+        }
+        let said: &[Option<String>] = proj
+            .changes
+            .explanation
+            .as_ref()
+            .map(|explained| explained.parts.as_slice())
+            .unwrap_or(&[]);
+        if !self.parts.start_change_walk(&proj.index, &parts, said) {
+            return false;
+        }
+        self.ways_in = None;
+        self.select_tab(ActiveTab::Map, cx);
+        true
     }
 
     fn step_territory_camera(
@@ -4113,6 +4194,18 @@ impl ShellWindow {
         let weak_picker = cx.weak_entity();
         let weak_commit = cx.weak_entity();
         let weak_back = cx.weak_entity();
+        let weak_walk = cx.weak_entity();
+        let weak_explain = cx.weak_entity();
+        let weak_confirm = cx.weak_entity();
+        let weak_retry = cx.weak_entity();
+        let weak_dismiss = cx.weak_entity();
+        let weak_stop = cx.weak_entity();
+        let weak_other_agent = cx.weak_entity();
+        let can_walk_change = self.parts.shows(&proj.root);
+        let found = agent_view::found_agents(cx).unwrap_or(&[]);
+        let can_explain_change = !proj.foreign
+            && crate::theme::chosen_agent(&cx.global::<ThemeStore>().settings, found).is_some();
+        let change_run_now = self.change_run.as_ref().map(|run| run.now());
 
         let picture = stack_element(
             &mut self.stack,
@@ -4136,6 +4229,9 @@ impl ShellWindow {
                 index: &proj.index,
                 state: &proj.changes,
                 editing: &self.agent.editing(agent::now_ms()),
+                can_walk_change,
+                can_explain_change,
+                change_run: change_run_now.as_ref(),
                 theme,
             },
             ChangesActions {
@@ -4191,6 +4287,41 @@ impl ShellWindow {
                 on_return_to_map: Rc::new(move |_window, cx| {
                     let _ = weak_back.update(cx, |this, cx| {
                         this.select_tab(ActiveTab::Map, cx);
+                    });
+                }),
+                on_walk_change: Rc::new(move |_window, cx| {
+                    let _ = weak_walk.update(cx, |this, cx| {
+                        this.walk_current_change(cx);
+                    });
+                }),
+                on_explain_change: Rc::new(move |_window, cx| {
+                    let _ = weak_explain.update(cx, |this, cx| {
+                        this.begin_change_explain(cx);
+                    });
+                }),
+                on_confirm_explain_change: Rc::new(move |_window, cx| {
+                    let _ = weak_confirm.update(cx, |this, cx| {
+                        this.confirm_change_explain(cx);
+                    });
+                }),
+                on_retry_explain_change: Rc::new(move |_window, cx| {
+                    let _ = weak_retry.update(cx, |this, cx| {
+                        this.retry_change_explain(cx);
+                    });
+                }),
+                on_dismiss_explain_change: Rc::new(move |_window, cx| {
+                    let _ = weak_dismiss.update(cx, |this, cx| {
+                        this.dismiss_change_explain(cx);
+                    });
+                }),
+                on_stop_explain_change: Rc::new(move |_window, cx| {
+                    let _ = weak_stop.update(cx, |this, cx| {
+                        this.stop_change_explain_run(cx);
+                    });
+                }),
+                on_other_agent: Rc::new(move |_window, cx| {
+                    let _ = weak_other_agent.update(cx, |this, cx| {
+                        this.open_agent_screen(cx);
                     });
                 }),
             },

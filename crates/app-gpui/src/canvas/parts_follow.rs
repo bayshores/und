@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use gpui::{point, size, Bounds, FontWeight, Hsla};
+use und_core::impact::{ChangeStatus, ChangedPart, DiffLineKind};
 use und_core::layout_parts::{BlockRef, GroundSide, PartsScene, SlabRef};
 use und_core::request_chain::Leads;
 use und_core::requests::{RequestStatus, Requests};
@@ -43,6 +44,18 @@ pub struct SaidNote {
     pub text: String,
 }
 
+/// Diff summary for a change walk stop (`WaySource::Change`), used to build
+/// und's own plain sentence when no agent sentence (`said`) is provided.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChangeStopInfo {
+    /// `true` when this hunk touches a function (`stop.name` is the function
+    /// name); `false` for file-level edits or deleted files.
+    pub has_function: bool,
+    pub status: ChangeStatus,
+    pub added_lines: u32,
+    pub deleted_lines: u32,
+}
+
 /// One function on the way of a request, or of a feature.
 #[derive(Clone, Debug, PartialEq)]
 pub struct WayStop {
@@ -52,8 +65,12 @@ pub struct WayStop {
     pub name: String,
     /// The file's path in the project.
     pub path: String,
-    /// The line where the next thing happens, counted from 1.
+    /// The line where the next thing happens (or the first line of a lesson
+    /// part), counted from 1.
     pub line: u32,
+    /// The last line of the stop's range, counted from 1 (`line` for a
+    /// single-line stop).
+    pub last: u32,
     pub leads: Leads,
     /// The side of the ground it stands on, when it stands on one: its
     /// name takes the part's color.
@@ -61,6 +78,11 @@ pub struct WayStop {
     pub on: StopOn,
     /// About twelve lines of the file around `line`: (number, text).
     pub code: Vec<(u32, String)>,
+    /// Per-line diff kind for a change walk stop (parallel to `code`; empty
+    /// for non-change stops).
+    pub diff_kinds: Vec<DiffLineKind>,
+    /// Diff summary for a change walk stop (`WaySource::Change`).
+    pub change: Option<ChangeStopInfo>,
     /// The agent's sentence about this stop; `None` on a request's way,
     /// whose sentence is made from the code's own names.
     pub said: Option<String>,
@@ -78,6 +100,10 @@ pub enum WaySource {
     /// One command of a command-line tool, by the bridge from its block
     /// into the library.
     Command(usize),
+    /// A file's stored lesson, by file path.
+    Lesson(String),
+    /// A git diff walked hunk by hunk.
+    Change,
 }
 
 /// The way of the request of one bridge, or through one feature.
@@ -99,7 +125,7 @@ impl Way {
     pub fn bridge(&self) -> Option<usize> {
         match self.source {
             WaySource::Request(bridge) | WaySource::Command(bridge) => Some(bridge),
-            WaySource::Feature(_) => None,
+            WaySource::Feature(_) | WaySource::Lesson(_) | WaySource::Change => None,
         }
     }
 
@@ -108,13 +134,15 @@ impl Way {
     /// the files their code calls) borrows the place of the nearest stop
     /// before it that has one, or after it when none does: its flag then
     /// stands beside that stop's flag, and the flags count 1, 2, 3 with no
-    /// number missing (#508). `Nowhere` only when no stop
-    /// of the way stands on the picture.
+    /// number missing (#508). On a change walk (`WaySource::Change`), a stop
+    /// off the picture keeps `StopOn::Nowhere` so no flag is drawn on the
+    /// wrong block. `Nowhere` also when no stop of the way stands on the
+    /// picture.
     pub fn flag_on(&self, n: usize) -> StopOn {
         let Some(stop) = self.stops.get(n) else {
             return StopOn::Nowhere;
         };
-        if stop.on != StopOn::Nowhere {
+        if stop.on != StopOn::Nowhere || self.source == WaySource::Change {
             return stop.on;
         }
         let before = self.stops[..n].iter().rev();
@@ -259,10 +287,13 @@ pub fn ways_of(
                         name: node.name.clone(),
                         path,
                         line: stop.line,
+                        last: stop.line,
                         leads: stop.leads,
                         side,
                         on,
                         code,
+                        diff_kinds: Vec::new(),
+                        change: None,
                         said: None,
                         notes: Vec::new(),
                     }
@@ -341,10 +372,13 @@ pub fn command_ways(
                         name: nodes[node].name.clone(),
                         path,
                         line: place.line,
+                        last: place.line,
                         leads,
                         side,
                         on,
                         code,
+                        diff_kinds: Vec::new(),
+                        change: None,
                         said: None,
                         notes: Vec::new(),
                     }
@@ -401,6 +435,7 @@ pub fn walks_of(
             name: nodes[node].name.clone(),
             path,
             line,
+            last: line,
             leads: if side == Some(GroundSide::Answers) {
                 Leads::Answers
             } else {
@@ -409,6 +444,8 @@ pub fn walks_of(
             side,
             on,
             code,
+            diff_kinds: Vec::new(),
+            change: None,
             said: Some(said),
             notes,
         }
@@ -469,6 +506,243 @@ pub fn walks_of(
             }
         })
         .collect()
+}
+
+/// The lines `from..=to` of `text`, counted from 1.
+fn code_range(text: &str, from: u32, to: u32) -> Vec<(u32, String)> {
+    let lines: Vec<&str> = text.lines().collect();
+    let count = lines.len() as u32;
+    if count == 0 || from > count {
+        return Vec::new();
+    }
+    let first = from.max(1);
+    let last = to.max(first).min(count);
+    (first..=last)
+        .map(|number| {
+            let text = lines[number as usize - 1].replace('\t', "    ");
+            (number, text.trim_end().to_string())
+        })
+        .collect()
+}
+
+/// The innermost function of `file` containing `line` (counted from 1).
+fn function_at_line(index: &GraphIndex, file: usize, line: u32) -> Option<usize> {
+    let nodes = index.nodes();
+    index
+        .symbols_of_file(file)
+        .into_iter()
+        .enumerate()
+        .filter(|&(_, node)| nodes[node].kind == und_core::model::NodeKind::Function)
+        .filter_map(|(order, node)| {
+            let start = nodes[node].start_line?;
+            let end = nodes[node].end_line.unwrap_or(start);
+            (start <= line && line <= end).then_some((end - start, std::cmp::Reverse(order), node))
+        })
+        .min_by_key(|&(span, order, _)| (span, order))
+        .map(|(_, _, node)| node)
+}
+
+/// The way through one file's stored lesson on `scene`: one stop per part
+/// of `lesson`, its node the innermost function containing the part's first
+/// line, and its code the part's line range from `lesson.text`.
+pub fn lesson_way(
+    index: &GraphIndex,
+    scene: &PartsScene,
+    path: &str,
+    lesson: &und_core::enrich::Lesson,
+) -> Way {
+    let nodes = index.nodes();
+    let file = index.node_index(path).or_else(|| {
+        nodes
+            .iter()
+            .enumerate()
+            .find(|(idx, node)| {
+                index.file_of(*idx) == Some(*idx) && node.path.as_deref() == Some(path)
+            })
+            .map(|(idx, _)| idx)
+    });
+    let stops = lesson
+        .parts
+        .iter()
+        .map(|part| {
+            let (node, name, on, side) = match file {
+                Some(file) => {
+                    let node = function_at_line(index, file, part.from).unwrap_or(file);
+                    let (on, side) = stop_on(scene, node, file);
+                    (node, nodes[node].name.clone(), on, side)
+                }
+                None => (
+                    0,
+                    Path::new(path)
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or(path)
+                        .to_string(),
+                    StopOn::Nowhere,
+                    None,
+                ),
+            };
+            WayStop {
+                node,
+                name,
+                path: path.to_string(),
+                line: part.from,
+                last: part.to,
+                leads: if side == Some(GroundSide::Answers) {
+                    Leads::Answers
+                } else {
+                    Leads::Calls
+                },
+                side,
+                on,
+                code: code_range(&lesson.text, part.from, part.to),
+                diff_kinds: Vec::new(),
+                change: None,
+                said: Some(part.text.clone()),
+                notes: Vec::new(),
+            }
+        })
+        .collect();
+    Way {
+        source: WaySource::Lesson(path.to_string()),
+        title: path.to_string(),
+        from_start: true,
+        stops,
+        agent: None,
+    }
+}
+
+/// The most stops a change walk shows before noting the rest were left out.
+pub const CHANGE_STOP_LIMIT: usize = 30;
+
+/// The way through a project's changed hunks (`parts`) on `scene`: one stop
+/// per hunk (capped at `CHANGE_STOP_LIMIT`), with per-line diff kinds and
+/// optional agent-written `said` sentences. Deleted files and files not on the
+/// picture stand on `StopOn::Nowhere`.
+pub fn change_way(
+    index: &GraphIndex,
+    scene: &PartsScene,
+    parts: &[ChangedPart],
+    said: &[Option<String>],
+) -> Way {
+    let nodes = index.nodes();
+    let find_file = |path: &str| {
+        index
+            .node_index(path)
+            .filter(|&idx| index.file_of(idx) == Some(idx))
+            .or_else(|| {
+                nodes
+                    .iter()
+                    .enumerate()
+                    .find(|(idx, node)| {
+                        index.file_of(*idx) == Some(*idx) && node.path.as_deref() == Some(path)
+                    })
+                    .map(|(idx, _)| idx)
+            })
+    };
+
+    let mut stops: Vec<WayStop> = parts
+        .iter()
+        .take(CHANGE_STOP_LIMIT)
+        .enumerate()
+        .map(|(idx, part)| {
+            let (node, name, on, side, has_function) = if part.status == ChangeStatus::Deleted {
+                (0, part.path.clone(), StopOn::Nowhere, None, false)
+            } else if let Some(file) = find_file(&part.path) {
+                match part
+                    .function
+                    .as_ref()
+                    .and_then(|sym| index.node_index(&sym.id).map(|n| (n, sym)))
+                {
+                    Some((func_node, sym)) => {
+                        let (on, side) = stop_on(scene, func_node, file);
+                        (func_node, sym.name.clone(), on, side, true)
+                    }
+                    None => {
+                        let (on, side) = stop_on(scene, file, file);
+                        (file, part.path.clone(), on, side, false)
+                    }
+                }
+            } else {
+                match part.function.as_ref() {
+                    Some(sym) => (0, sym.name.clone(), StopOn::Nowhere, None, true),
+                    None => (0, part.path.clone(), StopOn::Nowhere, None, false),
+                }
+            };
+
+            let mut code = Vec::with_capacity(part.lines.len());
+            let mut diff_kinds = Vec::with_capacity(part.lines.len());
+            for line in &part.lines {
+                let number = match line.kind {
+                    DiffLineKind::Deleted => line.old_line.unwrap_or(0),
+                    DiffLineKind::Context | DiffLineKind::Added => {
+                        line.new_line.or(line.old_line).unwrap_or(0)
+                    }
+                };
+                code.push((
+                    number,
+                    line.text.replace('\t', "    ").trim_end().to_string(),
+                ));
+                diff_kinds.push(line.kind);
+            }
+
+            let stop_said = said
+                .get(idx)
+                .and_then(|s| s.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+
+            WayStop {
+                node,
+                name,
+                path: part.path.clone(),
+                line: part.from,
+                last: part.to,
+                leads: if side == Some(GroundSide::Answers) {
+                    Leads::Answers
+                } else {
+                    Leads::Calls
+                },
+                side,
+                on,
+                code,
+                diff_kinds,
+                change: Some(ChangeStopInfo {
+                    has_function,
+                    status: part.status,
+                    added_lines: part.added_lines,
+                    deleted_lines: part.deleted_lines,
+                }),
+                said: stop_said,
+                notes: Vec::new(),
+            }
+        })
+        .collect();
+
+    let left_out = parts.len().saturating_sub(CHANGE_STOP_LIMIT);
+    if left_out > 0 {
+        let text = if left_out == 1 {
+            "1 more changed part was left out.".to_string()
+        } else {
+            format!("{left_out} more changed parts were left out.")
+        };
+        if let Some(last) = stops.last_mut() {
+            last.notes.push(SaidNote {
+                kind: und_core::explain::NoteKind::Fact,
+                line: 0,
+                text,
+            });
+        }
+    }
+
+    Way {
+        source: WaySource::Change,
+        title: "this change".to_string(),
+        from_start: true,
+        stops,
+        agent: None,
+    }
 }
 
 /// The request being followed, at one moment.
@@ -807,6 +1081,9 @@ pub(crate) fn sentence(way: &Way, number: usize, colors: &PartsColors) -> Vec<Pi
     if let WaySource::Command(_) = way.source {
         return command_sentence(way, number, colors);
     }
+    if way.source == WaySource::Change {
+        return change_sentence(stop, colors);
+    }
     let this = name_piece(&stop.name, stop.side, colors);
     let request = || {
         Piece::plain("request", colors.bridge_word, SENTENCE_SIZE)
@@ -925,6 +1202,51 @@ fn command_sentence(way: &Way, number: usize, colors: &PartsColors) -> Vec<Piece
         }
         None => vec![this],
     }
+}
+
+/// und's own plain sentence for a change walk stop when no agent sentence is
+/// present, e.g. `"createScan in src/scan.ts got 4 new lines and lost 2."`.
+fn change_sentence(stop: &WayStop, colors: &PartsColors) -> Vec<Piece> {
+    let info = stop.change.unwrap_or(ChangeStopInfo {
+        has_function: stop.name != stop.path,
+        status: ChangeStatus::Modified,
+        added_lines: 0,
+        deleted_lines: 0,
+    });
+    let path_piece = |path: &str, color: Hsla| {
+        Piece::plain(path, color, SENTENCE_SIZE)
+            .bold()
+            .mono()
+            .whole()
+    };
+    let mut pieces = if info.has_function {
+        vec![
+            name_piece(&stop.name, stop.side, colors),
+            words_piece("in", colors),
+            path_piece(&stop.path, colors.text),
+        ]
+    } else {
+        vec![path_piece(&stop.path, side_color(stop.side, colors))]
+    };
+    let lines_word = |n: u32| if n == 1 { "line" } else { "lines" };
+    let tail = match (info.status, info.added_lines, info.deleted_lines) {
+        (ChangeStatus::Deleted, 0, 0) => "was deleted.".to_string(),
+        (ChangeStatus::Deleted, 0, del) => {
+            format!("was deleted, losing {del} {}.", lines_word(del))
+        }
+        (_, add, del) if add > 0 && del > 0 => {
+            format!("got {add} new {} and lost {del}.", lines_word(add))
+        }
+        (_, add, 0) if add > 0 => {
+            format!("got {add} new {}.", lines_word(add))
+        }
+        (_, 0, del) if del > 0 => {
+            format!("lost {del} {}.", lines_word(del))
+        }
+        _ => "changed.".to_string(),
+    };
+    pieces.push(words_piece(&tail, colors));
+    pieces
 }
 
 /// The agent's sentence about a stop: the names of the way's functions
@@ -1124,5 +1446,199 @@ mod tests {
         assert_eq!(late.last().map(|l| l.0), Some(30));
         assert_eq!(late.len(), 12);
         assert!(code_around("one\ntwo\n", 1).len() == 2);
+    }
+
+    #[test]
+    fn change_way_builds_plain_sentences_caps_at_thirty_and_maps_nowhere() {
+        use crate::canvas::parts::sample;
+        use crate::theme::ThemeTokens;
+        use und_core::impact::{ChangedPart, DiffLine, Symbol};
+
+        let (root, picture, index) = sample::picture_and_index("change-way", &[sample::FILES]);
+        let colors = PartsColors::of(&ThemeTokens::static_noir());
+
+        let join_sentence = |way: &Way, stop: usize| -> String {
+            sentence(way, stop, &colors)
+                .into_iter()
+                .map(|p| p.text().to_string())
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+
+        let make_part = |path: &str,
+                         status: ChangeStatus,
+                         func: Option<(&str, &str)>,
+                         added: u32,
+                         deleted: u32|
+         -> ChangedPart {
+            let mut lines = Vec::new();
+            for i in 0..deleted {
+                lines.push(DiffLine {
+                    kind: DiffLineKind::Deleted,
+                    old_line: Some(i + 1),
+                    new_line: None,
+                    text: format!("old line {i}"),
+                });
+            }
+            for i in 0..added {
+                lines.push(DiffLine {
+                    kind: DiffLineKind::Added,
+                    old_line: None,
+                    new_line: Some(i + 1),
+                    text: format!("new line {i}"),
+                });
+            }
+            ChangedPart {
+                path: path.to_string(),
+                status,
+                from: 1,
+                to: added.max(deleted).max(1),
+                function: func.map(|(id, name)| Symbol {
+                    id: id.to_string(),
+                    name: name.to_string(),
+                }),
+                added_lines: added,
+                deleted_lines: deleted,
+                lines,
+            }
+        };
+
+        // 1. Plain sentences for every combination + StopOn mapping + said override.
+        let parts = vec![
+            make_part(
+                "src/api.ts",
+                ChangeStatus::Modified,
+                Some(("src/api.ts#createScan", "createScan")),
+                4,
+                2,
+            ),
+            make_part(
+                "src/api.ts",
+                ChangeStatus::Modified,
+                Some(("src/api.ts#createScan", "createScan")),
+                1,
+                1,
+            ),
+            make_part(
+                "src/api.ts",
+                ChangeStatus::Modified,
+                Some(("src/api.ts#createScan", "createScan")),
+                1,
+                0,
+            ),
+            make_part(
+                "src/api.ts",
+                ChangeStatus::Modified,
+                Some(("src/api.ts#createScan", "createScan")),
+                4,
+                0,
+            ),
+            make_part(
+                "src/api.ts",
+                ChangeStatus::Modified,
+                Some(("src/api.ts#createScan", "createScan")),
+                0,
+                1,
+            ),
+            make_part(
+                "src/api.ts",
+                ChangeStatus::Modified,
+                Some(("src/api.ts#createScan", "createScan")),
+                0,
+                2,
+            ),
+            make_part("src/api.ts", ChangeStatus::Modified, None, 3, 1),
+            make_part("src/deleted.ts", ChangeStatus::Deleted, None, 0, 3),
+            make_part("src/one_gone.ts", ChangeStatus::Deleted, None, 0, 1),
+            make_part("docs/unmapped.md", ChangeStatus::Modified, None, 2, 0),
+        ];
+
+        let said = vec![
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("Updates the unmapped docs note.".to_string()),
+        ];
+
+        let way = change_way(&index, &picture.scene, &parts, &said);
+        assert_eq!(way.source, WaySource::Change);
+        assert_eq!(way.stops.len(), parts.len());
+
+        assert_eq!(
+            join_sentence(&way, 0),
+            "createScan in src/api.ts got 4 new lines and lost 2."
+        );
+        assert_eq!(
+            join_sentence(&way, 1),
+            "createScan in src/api.ts got 1 new line and lost 1."
+        );
+        assert_eq!(
+            join_sentence(&way, 2),
+            "createScan in src/api.ts got 1 new line."
+        );
+        assert_eq!(
+            join_sentence(&way, 3),
+            "createScan in src/api.ts got 4 new lines."
+        );
+        assert_eq!(
+            join_sentence(&way, 4),
+            "createScan in src/api.ts lost 1 line."
+        );
+        assert_eq!(
+            join_sentence(&way, 5),
+            "createScan in src/api.ts lost 2 lines."
+        );
+        assert_eq!(
+            join_sentence(&way, 6),
+            "src/api.ts got 3 new lines and lost 1."
+        );
+        assert_eq!(
+            join_sentence(&way, 7),
+            "src/deleted.ts was deleted, losing 3 lines."
+        );
+        assert_eq!(
+            join_sentence(&way, 8),
+            "src/one_gone.ts was deleted, losing 1 line."
+        );
+        assert_eq!(join_sentence(&way, 9), "Updates the unmapped docs note.");
+
+        // Mapped function lands on a Block; deleted and unmapped files stay
+        // StopOn::Nowhere and never borrow a neighbor's flag.
+        assert!(matches!(way.stops[0].on, StopOn::Block(_)));
+        assert_eq!(way.stops[7].on, StopOn::Nowhere);
+        assert_eq!(way.flag_on(7), StopOn::Nowhere);
+        assert_eq!(way.stops[9].on, StopOn::Nowhere);
+        assert_eq!(way.flag_on(9), StopOn::Nowhere);
+
+        // 2. Cap at 30 stops with plural and singular left-out notes.
+        let many: Vec<ChangedPart> = (0..35)
+            .map(|_| make_part("src/api.ts", ChangeStatus::Modified, None, 1, 0))
+            .collect();
+        let capped = change_way(&index, &picture.scene, &many, &[]);
+        assert_eq!(capped.stops.len(), CHANGE_STOP_LIMIT);
+        assert!(capped.stops[0].notes.is_empty());
+        assert_eq!(
+            capped.stops.last().unwrap().notes[0].text,
+            "5 more changed parts were left out."
+        );
+
+        let capped_one = change_way(&index, &picture.scene, &many[..31], &[]);
+        assert_eq!(capped_one.stops.len(), CHANGE_STOP_LIMIT);
+        assert_eq!(
+            capped_one.stops.last().unwrap().notes[0].text,
+            "1 more changed part was left out."
+        );
+
+        let exact = change_way(&index, &picture.scene, &many[..30], &[]);
+        assert_eq!(exact.stops.len(), CHANGE_STOP_LIMIT);
+        assert!(exact.stops.last().unwrap().notes.is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

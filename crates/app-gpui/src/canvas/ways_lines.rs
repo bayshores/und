@@ -1910,7 +1910,7 @@ pub fn add_to_frame(
     };
     let walked = match mode.follow {
         Some((WayAt::Feature(f), ..)) => Some(f),
-        Some((WayAt::Request(_), ..)) => return,
+        Some((WayAt::Request(_) | WayAt::Lesson | WayAt::Change, ..)) => return,
         None => None,
     };
     let selected = mode

@@ -8545,6 +8545,811 @@ fn story_back_button_stays_left_of_next_and_steady_across_all_stops(cx: &mut Tes
     drop(window);
 }
 
+#[gpui::test]
+fn walking_a_file_lesson_from_its_code_tray_with_keys_and_esc(cx: &mut TestAppContext) {
+    use crate::canvas::parts::{FileLesson, WayAt};
+    use crate::canvas::parts_frame::{ActionKey, Target};
+    use und_core::layout_parts::BlockRef;
+
+    let _config = TestConfigFolder::new();
+    let project = SampleProject::web_app_and_server("walk-file-lesson");
+    let (window, cx) = open_window(&project, true, cx);
+    step(cx);
+    cx.simulate_keystrokes("escape");
+    wait_for(&window, cx, "the picture shows", |window| {
+        window.shows_parts() && window.parts.has_begun()
+    });
+
+    // Store a valid 3-part lesson for src/api.ts in the project's SQLite map.
+    let db = und_core::store::Store::default_path(project.path());
+    let mut store = und_core::store::Store::open(&db).expect("open store");
+    let answer = r#"{"lessons":[{"path":"src/api.ts","segments":[
+        {"from":1,"to":1,"text":"Imports getJson and postJson from the shared client."},
+        {"from":3,"to":8,"text":"createScan and uploadVideo post new scans and video files."},
+        {"from":10,"to":17,"text":"getScan, listScans, and deleteScan read or remove scans."}
+    ]}]}"#;
+    und_core::enrich::apply_lesson(&mut store, project.path(), "src/api.ts", answer)
+        .expect("store lesson");
+    drop(store);
+
+    let block_for = |cx: &mut VisualTestContext, path: &str| -> BlockRef {
+        window.read_with(cx, |window, _| {
+            let root = &window.project.as_ref().expect("project").root;
+            let picture = window.parts.picture(root).expect("picture");
+            picture
+                .words
+                .file_ids
+                .iter()
+                .enumerate()
+                .find_map(|(g, slabs)| {
+                    slabs.iter().enumerate().find_map(|(s, id)| {
+                        (id == path && !picture.scene.grounds[g].slabs[s].blocks.is_empty())
+                            .then_some(BlockRef {
+                                ground: g,
+                                slab: s,
+                                block: 0,
+                            })
+                    })
+                })
+                .unwrap_or_else(|| panic!("block for {path}"))
+        })
+    };
+    let has_button = |window: &ShellWindow, key: ActionKey| {
+        window
+            .parts
+            .memo
+            .borrow()
+            .hits
+            .iter()
+            .any(|hit| hit.target == Target::Key(key))
+    };
+
+    let api_block = block_for(cx, "src/api.ts");
+    let client_block = block_for(cx, "src/client.ts");
+    window.update(cx, |window, cx| window.open_parts_block(api_block, cx));
+    wait_for(&window, cx, "Walk this file button appears", |window| {
+        window.parts.block_code_at() == Some(api_block)
+            && window.parts.file_key() == Some(ActionKey::WalkFile)
+            && has_button(window, ActionKey::WalkFile)
+    });
+
+    // WalkFile is the leftmost button in the key row.
+    let leftmost_key = window.read_with(cx, |window, _| {
+        window
+            .parts
+            .memo
+            .borrow()
+            .hits
+            .iter()
+            .filter_map(|hit| match hit.target {
+                Target::Key(key) => Some((key, hit.area.origin.x)),
+                _ => None,
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(key, _)| key)
+    });
+    assert_eq!(leftmost_key, Some(ActionKey::WalkFile));
+
+    // Press W to start walking the file's lesson.
+    cx.simulate_keystrokes("w");
+    wait_for(&window, cx, "lesson walk starts at stop 0", |window| {
+        window
+            .parts
+            .follow
+            .is_some_and(|f| f.way == WayAt::Lesson && f.stop == 0)
+    });
+
+    // Right moves to stop 1, Left goes back to stop 0.
+    cx.simulate_keystrokes("right");
+    wait_for(&window, cx, "lesson walk moves to stop 1", |window| {
+        window
+            .parts
+            .follow
+            .is_some_and(|f| f.way == WayAt::Lesson && f.stop == 1)
+    });
+    cx.simulate_keystrokes("left");
+    wait_for(&window, cx, "lesson walk moves back to stop 0", |window| {
+        window
+            .parts
+            .follow
+            .is_some_and(|f| f.way == WayAt::Lesson && f.stop == 0)
+    });
+
+    // Step to the last stop (stop 2): Done is offered, never GotIt.
+    cx.simulate_keystrokes("right");
+    step(cx);
+    cx.simulate_keystrokes("right");
+    wait_for(
+        &window,
+        cx,
+        "lesson walk reaches last stop with Done",
+        |window| {
+            window
+                .parts
+                .follow
+                .is_some_and(|f| f.way == WayAt::Lesson && f.stop == 2)
+                && has_button(window, ActionKey::Done)
+                && !has_button(window, ActionKey::GotIt)
+        },
+    );
+
+    // Enter (Done) returns to the file's code tray.
+    cx.simulate_keystrokes("enter");
+    wait_for(&window, cx, "Done returns to code tray", |window| {
+        window.parts.follow.is_none() && window.parts.block_code_at() == Some(api_block)
+    });
+
+    // Re-enter by clicking the "Walk this file" button directly, first Esc
+    // returns to code tray, second Esc closes it.
+    wait_for(&window, cx, "Walk this file button is back", |window| {
+        has_button(window, ActionKey::WalkFile)
+    });
+    let walk_file_btn = button_place(&window, cx, ActionKey::WalkFile);
+    cx.simulate_click(walk_file_btn, Modifiers::none());
+    wait_for(&window, cx, "lesson walk restarts on click", |window| {
+        window
+            .parts
+            .follow
+            .is_some_and(|f| f.way == WayAt::Lesson && f.stop == 0)
+    });
+    cx.simulate_keystrokes("escape");
+    wait_for(&window, cx, "first Esc returns to code tray", |window| {
+        window.parts.follow.is_none() && window.parts.block_code_at() == Some(api_block)
+    });
+    cx.simulate_keystrokes("escape");
+    wait_for(&window, cx, "second Esc closes code tray", |window| {
+        window.parts.block_code_at().is_none()
+    });
+
+    // Opening a file without a stored lesson omits WalkFile and ignores W.
+    window.update(cx, |window, cx| window.open_parts_block(client_block, cx));
+    wait_for(&window, cx, "lookup finishes with no lesson", |window| {
+        window.parts.block_code_at() == Some(client_block)
+            && matches!(
+                &window.parts.file_lesson,
+                Some(FileLesson::Ready {
+                    path,
+                    lesson: None,
+                }) if path == "src/client.ts"
+            )
+    });
+    step(cx);
+    assert!(window.read_with(cx, |window, _| !has_button(window, ActionKey::WalkFile)));
+    cx.simulate_keystrokes("w");
+    step(cx);
+    assert!(window.read_with(cx, |window, _| window.parts.follow.is_none()));
+    drop(window);
+}
+
+#[gpui::test]
+fn explaining_a_file_from_its_code_tray_saves_lesson_and_auto_starts_walk(cx: &mut TestAppContext) {
+    use crate::canvas::parts::{FileLesson, WayAt};
+    use crate::canvas::parts_explain::{fake, Step};
+    use crate::canvas::parts_frame::{ActionKey, Target};
+    use crate::theme::{AgentChoice, SpendRule};
+    use und_core::layout_parts::BlockRef;
+
+    let _config = TestConfigFolder::new();
+    let project = SampleProject::web_app_and_server("explain-file-lesson");
+    let folder = project.root.with_extension("agent");
+    let _ = std::fs::remove_dir_all(&folder);
+    std::fs::create_dir_all(&folder).unwrap();
+    let answer_path = folder.join("lesson-api.json");
+    let answer = r#"{"lessons":[{"path":"src/api.ts","segments":[
+        {"from":1,"to":1,"text":"Imports getJson and postJson from the shared client."},
+        {"from":3,"to":8,"text":"createScan and uploadVideo post new scans and video files."},
+        {"from":10,"to":17,"text":"getScan, listScans, and deleteScan read or remove scans."}
+    ]}]}"#;
+    std::fs::write(&answer_path, answer).unwrap();
+    let und_core::agents::AgentCommand::Other(words) =
+        fake::agent(&folder, &[fake::Step::Print(answer_path)], &[])
+    else {
+        unreachable!()
+    };
+
+    let (window, cx) = open_window(&project, true, cx);
+    cx.update(|_, cx| {
+        cx.set_global(agent_view::FoundAgents(Some(Vec::new())));
+        let store = cx.global_mut::<ThemeStore>();
+        store.set_agent(AgentChoice::Command(words));
+        store.set_spend(SpendRule::AskOncePerProject);
+    });
+    step(cx);
+    cx.simulate_keystrokes("escape");
+    wait_for(&window, cx, "the picture shows", |window| {
+        window.shows_parts() && window.parts.has_begun()
+    });
+
+    let api_block = window.read_with(cx, |window, _| {
+        let root = &window.project.as_ref().expect("project").root;
+        let picture = window.parts.picture(root).expect("picture");
+        picture
+            .words
+            .file_ids
+            .iter()
+            .enumerate()
+            .find_map(|(g, slabs)| {
+                slabs.iter().enumerate().find_map(|(s, id)| {
+                    (id == "src/api.ts" && !picture.scene.grounds[g].slabs[s].blocks.is_empty())
+                        .then_some(BlockRef {
+                            ground: g,
+                            slab: s,
+                            block: 0,
+                        })
+                })
+            })
+            .expect("block for src/api.ts")
+    });
+    let has_button = |window: &ShellWindow, key: ActionKey| {
+        window
+            .parts
+            .memo
+            .borrow()
+            .hits
+            .iter()
+            .any(|hit| hit.target == Target::Key(key))
+    };
+
+    // Open src/api.ts with no stored lesson: ExplainFile appears leftmost.
+    window.update(cx, |window, cx| window.open_parts_block(api_block, cx));
+    wait_for(&window, cx, "Explain this file button appears", |window| {
+        window.parts.block_code_at() == Some(api_block)
+            && matches!(
+                &window.parts.file_lesson,
+                Some(FileLesson::Ready {
+                    path,
+                    lesson: None,
+                }) if path == "src/api.ts"
+            )
+            && window.parts.file_key() == Some(ActionKey::ExplainFile)
+            && has_button(window, ActionKey::ExplainFile)
+    });
+    let leftmost_key = window.read_with(cx, |window, _| {
+        window
+            .parts
+            .memo
+            .borrow()
+            .hits
+            .iter()
+            .filter_map(|hit| match hit.target {
+                Target::Key(key) => Some((key, hit.area.origin.x)),
+                _ => None,
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(key, _)| key)
+    });
+    assert_eq!(leftmost_key, Some(ActionKey::ExplainFile));
+
+    // Press W -> offer appears; Esc -> dismisses offer without closing code tray.
+    cx.simulate_keystrokes("w");
+    wait_for(&window, cx, "lesson offer shows", |window| {
+        window
+            .parts
+            .lesson_run
+            .as_ref()
+            .is_some_and(|run| run.step == Step::Offer)
+            && window.parts.explain.is_none()
+            && window.parts.block_code_at() == Some(api_block)
+    });
+    cx.simulate_keystrokes("escape");
+    wait_for(&window, cx, "Esc dismisses lesson offer", |window| {
+        window.parts.lesson_run.is_none()
+            && window.parts.block_code_at() == Some(api_block)
+            && has_button(window, ActionKey::ExplainFile)
+    });
+
+    // Click "Explain this file" -> offer appears -> Enter runs fake agent ->
+    // lesson is saved in SQLite and walk starts automatically.
+    let explain_btn = button_place(&window, cx, ActionKey::ExplainFile);
+    cx.simulate_click(explain_btn, Modifiers::none());
+    wait_for(&window, cx, "lesson offer shows on click", |window| {
+        window
+            .parts
+            .lesson_run
+            .as_ref()
+            .is_some_and(|run| run.step == Step::Offer)
+    });
+    cx.simulate_keystrokes("enter");
+    wait_long(
+        &window,
+        cx,
+        "lesson finishes and auto-starts walk",
+        |window| {
+            window.parts.lesson_run.is_none()
+                && window
+                    .parts
+                    .follow
+                    .is_some_and(|f| f.way == WayAt::Lesson && f.stop == 0)
+        },
+    );
+
+    // Verify the lesson was persisted in SQLite.
+    let db = und_core::store::Store::default_path(project.path());
+    let store = und_core::store::Store::open(&db).expect("open store");
+    let stored = und_core::enrich::lesson_of(&store, project.path(), "src/api.ts")
+        .expect("read lesson")
+        .expect("lesson saved in SQLite");
+    assert_eq!(stored.parts.len(), 3);
+    drop(store);
+
+    // Esc returns to the code tray, which now offers "Walk this file".
+    cx.simulate_keystrokes("escape");
+    wait_for(
+        &window,
+        cx,
+        "Esc returns to code tray with Walk this file",
+        |window| {
+            window.parts.follow.is_none()
+                && window.parts.block_code_at() == Some(api_block)
+                && window.parts.file_key() == Some(ActionKey::WalkFile)
+                && has_button(window, ActionKey::WalkFile)
+        },
+    );
+
+    // Turning agent off hides ExplainFile on a file with no stored lesson.
+    cx.update(|_, cx| {
+        cx.global_mut::<ThemeStore>().set_agent(AgentChoice::Off);
+    });
+    let client_block = window.read_with(cx, |window, _| {
+        let root = &window.project.as_ref().expect("project").root;
+        let picture = window.parts.picture(root).expect("picture");
+        picture
+            .words
+            .file_ids
+            .iter()
+            .enumerate()
+            .find_map(|(g, slabs)| {
+                slabs.iter().enumerate().find_map(|(s, id)| {
+                    (id == "src/client.ts" && !picture.scene.grounds[g].slabs[s].blocks.is_empty())
+                        .then_some(BlockRef {
+                            ground: g,
+                            slab: s,
+                            block: 0,
+                        })
+                })
+            })
+            .expect("block for src/client.ts")
+    });
+    window.update(cx, |window, cx| window.open_parts_block(client_block, cx));
+    wait_for(&window, cx, "client lookup finishes", |window| {
+        window.parts.block_code_at() == Some(client_block)
+            && matches!(
+                &window.parts.file_lesson,
+                Some(FileLesson::Ready {
+                    path,
+                    lesson: None,
+                }) if path == "src/client.ts"
+            )
+    });
+    step(cx);
+    assert!(window.read_with(cx, |window, _| {
+        window.parts.file_key().is_none() && !has_button(window, ActionKey::ExplainFile)
+    }));
+
+    drop(window);
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+#[gpui::test]
+fn walking_a_change_from_changes_tab_steps_on_map_and_returns_to_changes(cx: &mut TestAppContext) {
+    use crate::canvas::parts::WayAt;
+    use crate::canvas::parts_frame::{ActionKey, Target};
+
+    let has_button = |window: &ShellWindow, key: ActionKey| {
+        window
+            .parts
+            .memo
+            .borrow()
+            .hits
+            .iter()
+            .any(|hit| hit.target == Target::Key(key))
+    };
+
+    let _config = TestConfigFolder::new();
+    let project = SampleProject::web_app_and_server("walk-change-tab");
+
+    // Put the project in git with one initial commit, then edit two files so
+    // the change walk has two stops.
+    let git = |args: &[&str]| {
+        let done = Command::new("git")
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .current_dir(project.path())
+            .output()
+            .expect("git is installed");
+        assert!(
+            done.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&done.stderr)
+        );
+    };
+    git(&["init", "-q"]);
+    git(&["add", "-A"]);
+    git(&["commit", "-q", "-m", "Initial commit"]);
+
+    let api_file = project.path().join("src/api.ts");
+    let api_before = std::fs::read_to_string(&api_file).expect("read src/api.ts");
+    std::fs::write(
+        &api_file,
+        format!("{api_before}\nexport const apiRev = 2;\n"),
+    )
+    .expect("edit src/api.ts");
+
+    let client_file = project.path().join("src/client.ts");
+    let client_before = std::fs::read_to_string(&client_file).expect("read src/client.ts");
+    std::fs::write(
+        &client_file,
+        format!("{client_before}\nexport const clientRev = 2;\n"),
+    )
+    .expect("edit src/client.ts");
+
+    let (window, cx) = open_window(&project, true, cx);
+    // Start in building view (!PartsState::shows) before opening the Changes
+    // tab, so we can verify "Walk this change" is never drawn when the parts
+    // picture is not shown.
+    window.update(cx, |window, cx| {
+        let root = window.project.as_ref().unwrap().root.clone();
+        assert!(window.parts.switch(&root));
+        window.select_tab(ActiveTab::Changes, cx);
+    });
+    wait_for(&window, cx, "changes loaded with 2 files", |window| {
+        window.project.as_ref().is_some_and(|proj| {
+            proj.active_tab == ActiveTab::Changes
+                && proj
+                    .changes
+                    .impact
+                    .as_ref()
+                    .is_some_and(|impact| impact.changed.len() >= 2)
+        })
+    });
+    step(cx);
+    cx.update(|window, cx| window.draw(cx).clear());
+    assert!(!shows_parts(&window, cx));
+    assert!(
+        cx.debug_bounds("changes-walk-btn").is_none(),
+        "Walk this change must not show when PartsState::shows is false"
+    );
+    assert!(
+        !window.update(cx, |window, cx| window.walk_current_change(cx)),
+        "walk_current_change refuses to start when PartsState::shows is false"
+    );
+
+    // Switch back to the parts picture: "Walk this change" appears.
+    window.update(cx, |window, cx| {
+        let root = window.project.as_ref().unwrap().root.clone();
+        assert!(window.parts.switch(&root));
+        cx.notify();
+    });
+    step(cx);
+    cx.update(|window, cx| window.draw(cx).clear());
+    assert!(shows_parts(&window, cx));
+    let walk_bounds = cx
+        .debug_bounds("changes-walk-btn")
+        .expect("Walk this change pill appears when parts picture shows");
+
+    // Click "Walk this change" -> switches to Map tab and starts WayAt::Change at stop 0.
+    cx.simulate_click(walk_bounds.center(), Modifiers::none());
+    wait_for(&window, cx, "change walk starts on Map tab", |window| {
+        window
+            .project
+            .as_ref()
+            .is_some_and(|proj| proj.active_tab == ActiveTab::Map)
+            && window
+                .parts
+                .follow
+                .is_some_and(|f| f.way == WayAt::Change && f.stop == 0)
+    });
+
+    // Right steps to stop 1 (last stop), where Done is offered.
+    cx.simulate_keystrokes("right");
+    wait_for(
+        &window,
+        cx,
+        "change walk reaches last stop with Done",
+        |window| {
+            window
+                .parts
+                .follow
+                .is_some_and(|f| f.way == WayAt::Change && f.stop == 1)
+                && has_button(window, ActionKey::Done)
+        },
+    );
+
+    // Enter (Done) ends the change walk and returns to the Changes tab.
+    cx.simulate_keystrokes("enter");
+    wait_for(&window, cx, "Done returns to Changes tab", |window| {
+        window.parts.follow.is_none()
+            && window.parts.change.is_none()
+            && window
+                .project
+                .as_ref()
+                .is_some_and(|proj| proj.active_tab == ActiveTab::Changes)
+    });
+
+    // Clicking "Walk this change" again and pressing Esc also returns to Changes.
+    step(cx);
+    cx.update(|window, cx| window.draw(cx).clear());
+    let walk_bounds = cx
+        .debug_bounds("changes-walk-btn")
+        .expect("Walk this change pill returns on Changes tab");
+    cx.simulate_click(walk_bounds.center(), Modifiers::none());
+    wait_for(&window, cx, "change walk restarts", |window| {
+        window
+            .project
+            .as_ref()
+            .is_some_and(|proj| proj.active_tab == ActiveTab::Map)
+            && window
+                .parts
+                .follow
+                .is_some_and(|f| f.way == WayAt::Change && f.stop == 0)
+    });
+    cx.simulate_keystrokes("escape");
+    wait_for(&window, cx, "Esc returns to Changes tab", |window| {
+        window.parts.follow.is_none()
+            && window.parts.change.is_none()
+            && window
+                .project
+                .as_ref()
+                .is_some_and(|proj| proj.active_tab == ActiveTab::Changes)
+    });
+
+    drop(window);
+}
+
+#[gpui::test]
+fn explaining_a_change_from_changes_tab_shows_summary_and_feeds_walk(cx: &mut TestAppContext) {
+    use crate::canvas::parts::WayAt;
+    use crate::canvas::parts_explain::{fake, Step};
+    use crate::theme::{AgentChoice, SpendRule};
+
+    let _config = TestConfigFolder::new();
+    let project = SampleProject::web_app_and_server("explain-change-tab");
+    let git = |args: &[&str]| {
+        let done = Command::new("git")
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .current_dir(project.path())
+            .output()
+            .expect("git is installed");
+        assert!(
+            done.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&done.stderr)
+        );
+    };
+    git(&["init", "-q"]);
+    git(&["add", "-A"]);
+    git(&["commit", "-q", "-m", "Initial commit"]);
+
+    let api_file = project.path().join("src/api.ts");
+    let api_before = std::fs::read_to_string(&api_file).expect("read src/api.ts");
+    std::fs::write(
+        &api_file,
+        format!("{api_before}\nexport const apiRev = 2;\n"),
+    )
+    .expect("edit src/api.ts");
+
+    let client_file = project.path().join("src/client.ts");
+    let client_before = std::fs::read_to_string(&client_file).expect("read src/client.ts");
+    std::fs::write(
+        &client_file,
+        format!("{client_before}\nexport const clientRev = 2;\n"),
+    )
+    .expect("edit src/client.ts");
+
+    let folder = project.root.with_extension("agent");
+    let _ = std::fs::remove_dir_all(&folder);
+    std::fs::create_dir_all(&folder).unwrap();
+    let answer_path = folder.join("change-answer.json");
+    let summary_text = "Adds revision markers to both the API helpers and HTTP client.";
+    let part1_text = "Exports apiRev at the bottom of the API file so callers can read it.";
+    let answer = serde_json::json!({
+        "summary": summary_text,
+        "parts": [
+            {"part": 1, "text": part1_text}
+        ]
+    })
+    .to_string();
+    std::fs::write(&answer_path, answer).unwrap();
+    let und_core::agents::AgentCommand::Other(words) =
+        fake::agent(&folder, &[fake::Step::Print(answer_path)], &[])
+    else {
+        unreachable!()
+    };
+
+    let (window, cx) = open_window(&project, true, cx);
+    cx.update(|_, cx| {
+        cx.set_global(agent_view::FoundAgents(Some(Vec::new())));
+        let store = cx.global_mut::<ThemeStore>();
+        store.set_agent(AgentChoice::Command(words));
+        store.set_spend(SpendRule::AskOncePerProject);
+    });
+    step(cx);
+    cx.simulate_keystrokes("escape");
+    wait_for(&window, cx, "the picture shows", |window| {
+        window.shows_parts() && window.parts.has_begun()
+    });
+
+    // Switch to the Changes tab and wait for the diff to load.
+    window.update(cx, |window, cx| {
+        window.select_tab(ActiveTab::Changes, cx);
+    });
+    wait_for(&window, cx, "changes loaded with 2 files", |window| {
+        window.project.as_ref().is_some_and(|proj| {
+            proj.active_tab == ActiveTab::Changes
+                && proj
+                    .changes
+                    .impact
+                    .as_ref()
+                    .is_some_and(|impact| impact.changed.len() >= 2)
+        })
+    });
+    step(cx);
+    cx.update(|window, cx| window.draw(cx).clear());
+    assert!(cx.debug_bounds("changes-walk-btn").is_some());
+    assert!(cx.debug_bounds("changes-explain-row").is_none());
+    assert!(cx.debug_bounds("changes-explain-summary").is_none());
+    let explain_bounds = cx
+        .debug_bounds("changes-explain-btn")
+        .expect("Explain this change pill appears on owned map with agent");
+
+    // Click "Explain this change" -> offer row shows; "Not now" dismisses it.
+    cx.simulate_click(explain_bounds.center(), Modifiers::none());
+    wait_for(&window, cx, "change offer shows", |window| {
+        window
+            .change_run
+            .as_ref()
+            .is_some_and(|run| run.step == Step::Offer)
+    });
+    step(cx);
+    cx.update(|window, cx| window.draw(cx).clear());
+    assert!(cx.debug_bounds("changes-explain-row").is_some());
+    let dismiss_bounds = cx
+        .debug_bounds("changes-explain-dismiss-btn")
+        .expect("Not now button shows on offer row");
+    cx.simulate_click(dismiss_bounds.center(), Modifiers::none());
+    wait_for(&window, cx, "Not now dismisses change offer", |window| {
+        window.change_run.is_none()
+    });
+
+    // Click "Explain this change" again -> click "Explain it" -> poll to completion.
+    step(cx);
+    cx.update(|window, cx| window.draw(cx).clear());
+    let explain_bounds = cx
+        .debug_bounds("changes-explain-btn")
+        .expect("Explain this change pill reappears after Not now");
+    cx.simulate_click(explain_bounds.center(), Modifiers::none());
+    wait_for(&window, cx, "change offer shows again", |window| {
+        window
+            .change_run
+            .as_ref()
+            .is_some_and(|run| run.step == Step::Offer)
+    });
+    step(cx);
+    cx.update(|window, cx| window.draw(cx).clear());
+    let confirm_bounds = cx
+        .debug_bounds("changes-explain-confirm-btn")
+        .expect("Explain it button shows on offer row");
+    cx.simulate_click(confirm_bounds.center(), Modifiers::none());
+    wait_long(
+        &window,
+        cx,
+        "change explanation finishes and stores summary",
+        |window| {
+            window.change_run.is_none()
+                && window.project.as_ref().is_some_and(|proj| {
+                    proj.changes
+                        .explanation
+                        .as_ref()
+                        .is_some_and(|e| e.summary == summary_text)
+                })
+        },
+    );
+
+    // Summary block shows on top of Changes list and re-explaining is refused
+    // while the cached explanation matches this diff.
+    step(cx);
+    cx.update(|window, cx| window.draw(cx).clear());
+    assert!(
+        cx.debug_bounds("changes-explain-summary").is_some(),
+        "summary block renders on Changes tab"
+    );
+    assert!(
+        !window.update(cx, |window, cx| window.begin_change_explain(cx)),
+        "Explain this change is disabled once an explanation is stored for this diff"
+    );
+
+    // Click "Walk this change" -> stop 0 shows the agent's `said` sentence,
+    // stop 1 falls back to und's plain sentence (`said == None`).
+    let walk_bounds = cx
+        .debug_bounds("changes-walk-btn")
+        .expect("Walk this change pill stays available");
+    cx.simulate_click(walk_bounds.center(), Modifiers::none());
+    wait_for(
+        &window,
+        cx,
+        "change walk starts with agent sentence on stop 0",
+        |window| {
+            window
+                .project
+                .as_ref()
+                .is_some_and(|proj| proj.active_tab == ActiveTab::Map)
+                && window
+                    .parts
+                    .follow
+                    .is_some_and(|f| f.way == WayAt::Change && f.stop == 0)
+        },
+    );
+    window.read_with(cx, |window, _| {
+        let way = window.parts.change.as_ref().expect("change way active");
+        assert_eq!(way.stops.len(), 2);
+        assert_eq!(way.stops[0].said.as_deref(), Some(part1_text));
+        assert_eq!(way.stops[1].said, None);
+    });
+
+    // Esc returns to Changes tab; editing a file and refreshing drops the stale summary.
+    cx.simulate_keystrokes("escape");
+    wait_for(&window, cx, "Esc returns to Changes tab", |window| {
+        window.parts.follow.is_none()
+            && window.parts.change.is_none()
+            && window
+                .project
+                .as_ref()
+                .is_some_and(|proj| proj.active_tab == ActiveTab::Changes)
+    });
+    std::fs::write(
+        &api_file,
+        format!("{api_before}\nexport const apiRev = 3;\n"),
+    )
+    .expect("re-edit src/api.ts");
+    window.update(cx, |window, cx| window.refresh_changes(None, cx));
+    wait_for(&window, cx, "stale summary drops after edit", |window| {
+        window
+            .project
+            .as_ref()
+            .is_some_and(|proj| !proj.changes.loading && proj.changes.explanation.is_none())
+    });
+    step(cx);
+    cx.update(|window, cx| window.draw(cx).clear());
+    // Clicking Explain this change now works again because the diff changed.
+    let explain_bounds = cx
+        .debug_bounds("changes-explain-btn")
+        .expect("Explain this change pill is available again after diff edit");
+    cx.simulate_click(explain_bounds.center(), Modifiers::none());
+    wait_for(
+        &window,
+        cx,
+        "change run starts after edit invalidates cache",
+        |window| {
+            window.change_run.is_some()
+                || window.project.as_ref().is_some_and(|proj| {
+                    proj.changes
+                        .explanation
+                        .as_ref()
+                        .is_some_and(|e| e.summary == summary_text)
+                })
+        },
+    );
+    window.update(cx, |window, _| window.stop_explain());
+
+    drop(window);
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
 /// Keys inside the Find modal stay in the modal: Enter selects the file without
 /// launching the external editor or starting a request walk, jumping from the
 /// first screen dismisses it, Esc closes the opened code sheet over the parts

@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use und_core::explain::ChangeExplanation;
 use und_core::impact::Impact;
 use und_core::layout_territory::TerritoryCard;
 use und_core::overview::Overview;
@@ -567,6 +568,8 @@ pub struct ChangesStateSlot {
     pub loading: bool,
     pub loaded: bool,
     pub impact: Option<Impact>,
+    pub diff_hash: Option<String>,
+    pub explanation: Option<ChangeExplanation>,
     pub error: Option<String>,
     pub selected_file: Option<String>,
     pub commit_picker_open: bool,
@@ -581,6 +584,8 @@ impl Default for ChangesStateSlot {
             loading: false,
             loaded: false,
             impact: None,
+            diff_hash: None,
+            explanation: None,
             error: None,
             selected_file: None,
             commit_picker_open: false,
@@ -612,6 +617,8 @@ impl ChangesStateSlot {
 
     pub fn apply_error(&mut self, message: String) {
         self.impact = None;
+        self.diff_hash = None;
+        self.explanation = None;
         self.selected_file = None;
         self.error = Some(message);
         self.loading = false;

@@ -31,12 +31,14 @@ use anyhow::Result;
 use super::lock::RunLock;
 use super::task::{Estimate, STOPS_ASSUMED, STOP_ANSWER_TOKENS};
 use super::{
-    apply_features_in_run, apply_said_recipe_in_run, apply_update_in_run, apply_way_in_run,
-    features_task, gone_features, lesson_task, map_looks_different, recipe_task, update_task,
-    way_task, Refused, SaidRecipe, Task, MAP_LOOKS_DIFFERENT,
+    apply_change, apply_features_in_run, apply_said_recipe_in_run, apply_update_in_run,
+    apply_way_in_run, change_task, features_task, gone_features, lesson_task, map_looks_different,
+    recipe_task, update_task, way_task, ChangeExplanation, Refused, SaidRecipe, Task,
+    MAP_LOOKS_DIFFERENT,
 };
 use crate::agents::{self, AgentCommand, Limits, RunError, RunOutput};
 use crate::enrich::{apply_lesson, Lesson};
+use crate::impact::{changed_parts, changes_since, ChangedPart};
 use crate::requests::requests_in_store;
 use crate::store::{RunOutcome, Store};
 use crate::view::GraphIndex;
@@ -49,6 +51,8 @@ pub const WAY_TIMEOUT: Duration = Duration::from_secs(3 * 60);
 pub const RECIPE_TIMEOUT: Duration = Duration::from_secs(2 * 60);
 /// How long the file lesson task may take.
 pub const LESSON_TIMEOUT: Duration = Duration::from_secs(3 * 60);
+/// How long the change explanation task may take.
+pub const CHANGE_TIMEOUT: Duration = Duration::from_secs(3 * 60);
 /// How many tasks B run at the same time.
 pub const WAYS_AT_ONCE: usize = 2;
 
@@ -127,6 +131,8 @@ pub struct JobReport {
     pub said: Option<Box<SaidRecipe>>,
     /// In a lesson job: the stored lesson for the file, checked against disk.
     pub lesson: Option<Lesson>,
+    /// In a change job: the stored summary and per-part sentences for the diff.
+    pub change: Option<Box<ChangeExplanation>>,
 }
 
 /// What a job asks the agent.
@@ -143,6 +149,9 @@ pub enum Kind {
     Recipe { sentence: String },
     /// The lesson task for one source file.
     Lesson { path: String },
+    /// The change explanation task for the current git diff since `since`
+    /// (defaulting to `"HEAD"`).
+    Change { since: Option<String> },
 }
 
 /// One run of the user's agent over a project.
@@ -160,6 +169,8 @@ pub struct Job {
     pub recipe_timeout: Duration,
     /// How long the file lesson task may take.
     pub lesson_timeout: Duration,
+    /// How long the change explanation task may take.
+    pub change_timeout: Duration,
     /// A timeout for one feature's task B instead of `way_timeout`, by
     /// key. For tests only, to let one task time out quickly while the
     /// others have plenty of time.
@@ -218,6 +229,7 @@ impl Job {
             way_timeout: WAY_TIMEOUT,
             recipe_timeout: RECIPE_TIMEOUT,
             lesson_timeout: LESSON_TIMEOUT,
+            change_timeout: CHANGE_TIMEOUT,
             way_timeouts: HashMap::new(),
         }
     }
@@ -305,6 +317,24 @@ impl Job {
         }
     }
 
+    /// A job that asks the agent to explain the git diff since `since`
+    /// (defaulting to `"HEAD"`), in one call, and stores it under the diff's
+    /// hash. `estimate` is `change_estimate` for the diff.
+    pub fn change(
+        root: &Path,
+        db: Option<&Path>,
+        agent: AgentCommand,
+        since: Option<&str>,
+        estimate: usize,
+    ) -> Job {
+        Job {
+            kind: Kind::Change {
+                since: since.map(str::to_string),
+            },
+            ..Job::new(root, db, agent, estimate)
+        }
+    }
+
     /// Runs the job. `cancel` stops it (see the module comment). Events
     /// go to `on_event` on this thread. An `Err` is a problem of und
     /// itself, like a map that cannot be written; the run row is then
@@ -359,6 +389,7 @@ impl Job {
         }
         // Single-call tasks are built before the run: when there is nothing
         // valid to ask about, no run is recorded and no agent is started.
+        let mut change_parts_buf: Option<Vec<ChangedPart>> = None;
         let once = match &self.kind {
             Kind::Recipe { sentence } => match recipe_task(&store, sentence) {
                 Ok(task) => Some(task),
@@ -366,6 +397,13 @@ impl Job {
             },
             Kind::Lesson { path } => match lesson_task(&store, &self.root, path) {
                 Ok(task) => Some(task),
+                Err(error) => return end_before(error.to_string(), &mut on_event),
+            },
+            Kind::Change { since } => match self.prepare_change(&store, since.as_deref()) {
+                Ok((parts, task)) => {
+                    change_parts_buf = Some(parts);
+                    Some(task)
+                }
                 Err(error) => return end_before(error.to_string(), &mut on_event),
             },
             _ => None,
@@ -379,6 +417,7 @@ impl Job {
             self.work(
                 &mut store,
                 once.as_ref(),
+                change_parts_buf.as_deref(),
                 cancel,
                 &mut report,
                 &mut on_event,
@@ -405,12 +444,13 @@ impl Job {
         Ok(report)
     }
 
-    /// Both phases, the update, the recipe, or the lesson (its task in
-    /// `once`); the outcome for the run row.
+    /// Both phases, the update, the recipe, the lesson, or the change
+    /// explanation (its task in `once`); the outcome for the run row.
     fn work(
         &self,
         store: &mut Store,
         once: Option<&Task>,
+        change_parts: Option<&[ChangedPart]>,
         cancel: &AtomicBool,
         report: &mut JobReport,
         on_event: &mut impl FnMut(JobEvent),
@@ -438,6 +478,15 @@ impl Job {
                 let task = once.expect("a lesson job has its task");
                 if let Some(outcome) =
                     self.say_lesson(store, path, task, cancel, report, on_event)?
+                {
+                    return Ok(outcome);
+                }
+            }
+            Kind::Change { .. } => {
+                let task = once.expect("a change job has its task");
+                let parts = change_parts.expect("a change job has its changed parts");
+                if let Some(outcome) =
+                    self.say_change(store, parts, task, cancel, report, on_event)?
                 {
                     return Ok(outcome);
                 }
@@ -538,10 +587,53 @@ impl Job {
         }
     }
 
-    /// One call of the agent, for task A, the recipe task, or a lesson task:
-    /// its answer, or `None` when the job ends here (the agent failed, the
-    /// person stopped it, or the agent changed a file of the project), with
-    /// the reason in `report.error`.
+    /// Computes the current changed parts since `since` (default `"HEAD"`) and
+    /// builds the change explanation task.
+    fn prepare_change(
+        &self,
+        store: &Store,
+        since: Option<&str>,
+    ) -> Result<(Vec<ChangedPart>, Task)> {
+        let since_rev = since.unwrap_or("HEAD");
+        let changes = changes_since(&self.root, since_rev)?;
+        let index = GraphIndex::new(store.load_graph()?);
+        let impact = index.impact(since_rev, &changes);
+        let parts = changed_parts(&impact, &index);
+        let task = change_task(store, &parts)?;
+        Ok((parts, task))
+    }
+
+    /// The change explanation task for the current diff. `Some(outcome)` when
+    /// nothing was stored.
+    fn say_change(
+        &self,
+        store: &mut Store,
+        parts: &[ChangedPart],
+        task: &Task,
+        cancel: &AtomicBool,
+        report: &mut JobReport,
+        on_event: &mut impl FnMut(JobEvent),
+    ) -> Result<Option<RunOutcome>> {
+        let timeout = self.change_timeout;
+        let Some(answer) = self.ask_once(store, task, timeout, cancel, report, on_event)? else {
+            return Ok(Some(Self::ended(report)));
+        };
+        match apply_change(store, parts, &answer) {
+            Ok(explanation) => {
+                report.change = Some(Box::new(explanation));
+                Ok(None)
+            }
+            Err(error) => {
+                report.error = Some(error.downcast::<Refused>()?.to_string());
+                Ok(Some(RunOutcome::Refused))
+            }
+        }
+    }
+
+    /// One call of the agent, for task A, the recipe task, a lesson task, or a
+    /// change task: its answer, or `None` when the job ends here (the agent
+    /// failed, the person stopped it, or the agent changed a file of the
+    /// project), with the reason in `report.error`.
     fn ask_once(
         &self,
         store: &Store,
