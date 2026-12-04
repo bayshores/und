@@ -293,7 +293,8 @@ impl PartsPicture {
     }
 
     /// The picture of a scanned project, from the requests its store
-    /// keeps.
+    /// keeps, its command-line tool's commands, or the features an agent
+    /// stored when the exact picture does not fit.
     pub fn from_store(
         index: &GraphIndex,
         store: &Store,
@@ -302,23 +303,24 @@ impl PartsPicture {
     ) -> Option<Self> {
         let requests = requests_in_store(index, store).ok()?;
         // A project with no web app and server may be a command-line tool.
-        let mut picture = Self::of(index, &requests, project, Some(root))
-            .or_else(|| Self::of_commands(index, store, &requests, project, root))?;
-        if let Ok(Some(explained)) = store.explained() {
-            picture.features =
-                FeaturePicture::of(index, &requests, &explained, project, Some(root));
+        if let Some(mut picture) = Self::of(index, &requests, project, Some(root))
+            .or_else(|| Self::of_commands(index, store, &requests, project, root))
+        {
+            if let Ok(Some(explained)) = store.explained() {
+                picture.features =
+                    FeaturePicture::of(index, &requests, &explained, project, Some(root));
+            }
+            picture.foreign = !store.is_mine();
+            picture.from_folder = store.made_for_folder().map(str::to_string);
+            return Some(picture);
         }
-        picture.foreign = !store.is_mine();
-        picture.from_folder = store.made_for_folder().map(str::to_string);
-        Some(picture)
+        Self::by_feature_from_store(index, store, project, root)
     }
 
     /// The picture of a scanned project that the exact picture does not
     /// fit (one with no server), when an agent explained it: the picture
     /// by feature, laid out as areas, and nothing to show in its place.
-    /// `None` when no features are stored. Only the tests and the check
-    /// pictures open such a project for now; way 1 opens it with #205.
-    #[cfg(test)]
+    /// `None` when no features are stored.
     pub fn by_feature_from_store(
         index: &GraphIndex,
         store: &Store,
@@ -335,8 +337,8 @@ impl PartsPicture {
             requests,
             features: Some(features),
             commands: None,
-            foreign: false,
-            from_folder: None,
+            foreign: !store.is_mine(),
+            from_folder: store.made_for_folder().map(str::to_string),
         })
     }
 
@@ -1139,7 +1141,7 @@ impl PartsState {
         self.tray_left = None;
         self.block_code = None;
         self.reframe = None;
-        self.by_feature = None;
+        self.by_feature = self.by_feature_only().then_some(true);
         self.explain = None;
         self.edit = Default::default();
         self.hiding = None;
@@ -1229,7 +1231,11 @@ impl PartsState {
             .picture
             .as_ref()
             .is_some_and(|(_, p)| p.features.is_some());
-        self.by_feature = self.by_feature.filter(|_| explained);
+        self.by_feature = if self.by_feature_only() {
+            Some(true)
+        } else {
+            self.by_feature.filter(|_| explained)
+        };
         self.fresh_asked = false;
         // A block's code stays in the tray only while its place in the
         // picture still holds the same file: the file may be gone, or
@@ -1705,6 +1711,14 @@ impl PartsState {
         self.pointed = None;
         self.by_feature = Some(true);
         true
+    }
+
+    /// `true` when the loaded picture has only feature areas (no exact
+    /// picture to fall back to).
+    fn by_feature_only(&self) -> bool {
+        self.picture
+            .as_ref()
+            .is_some_and(|(_, picture)| !picture.has_exact() && picture.features.is_some())
     }
 
     /// `true` while the picture by feature shows.
@@ -2250,8 +2264,13 @@ impl PartsState {
             let db = db.unwrap_or_else(|| Store::default_path(&root));
             if let Ok(store) = Store::open(&db) {
                 if let Some(picture) = PartsPicture::from_store(index, &store, project, &root) {
+                    let had = self.picture.is_some();
                     let has = picture.features.is_some();
                     self.picture = Some((root.clone(), Rc::new(picture)));
+                    if !had {
+                        self.shown_since.set(None);
+                        self.building.remove(&root);
+                    }
                     // A walk keeps going; its way is read again.
                     if self.follow.is_none() && has {
                         self.by_feature = Some(true);
@@ -2268,7 +2287,7 @@ impl PartsState {
             }
             Some(Ended::Stopped) => {
                 self.explain = None;
-                self.by_feature = None;
+                self.by_feature = self.by_feature_only().then_some(true);
             }
             Some(Ended::Failed) | None => {}
         }

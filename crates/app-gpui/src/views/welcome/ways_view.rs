@@ -104,7 +104,10 @@ pub(in crate::views) enum Lead {
     Follow,
     /// The picture by what the project does, when an agent explained it.
     Features,
-    /// The Story tab, for a project with only the building.
+    /// The building with the agent offer (board B1), for a project with no
+    /// server and no stored features yet when an agent is chosen.
+    Explain,
+    /// The Story tab, for a project with only the building and no agent.
     Story,
     Changes,
     /// The normal picture.
@@ -116,7 +119,7 @@ pub(in crate::views) enum Lead {
 
 impl ShellWindow {
     /// Where way `way` leads in the open project.
-    pub(in crate::views) fn lead_of(&self, way: usize) -> Lead {
+    pub(in crate::views) fn lead_of(&self, way: usize, cx: &Context<Self>) -> Lead {
         let follows = self.project.as_ref().is_some_and(|proj| {
             self.parts.shows(&proj.root)
                 && self
@@ -131,9 +134,16 @@ impl ShellWindow {
                     .picture(&proj.root)
                     .is_some_and(|picture| picture.features.is_some())
         });
+        let can_explain = self.project.as_ref().is_some_and(|proj| !proj.foreign)
+            && crate::theme::chosen_agent(
+                &cx.global::<ThemeStore>().settings,
+                agent_view::found_agents(cx).unwrap_or(&[]),
+            )
+            .is_some();
         match way {
             0 if explained => Lead::Features,
             0 if follows => Lead::Follow,
+            0 if can_explain => Lead::Explain,
             0 => Lead::Story,
             1 => Lead::Changes,
             _ => Lead::Map,
@@ -217,8 +227,20 @@ impl ShellWindow {
             .picture(&root)
             .filter(|_| self.parts.shows(&root));
         let minutes = picture.as_ref().map(|picture| {
-            let stops = picture.ways.iter().flatten().map(|way| way.stops.len());
-            minutes_for(stops.sum())
+            let stops: usize = if !picture.has_exact() {
+                picture
+                    .features
+                    .as_ref()
+                    .map_or(0, |f| f.walks.iter().map(|way| way.stops.len()).sum())
+            } else {
+                picture
+                    .ways
+                    .iter()
+                    .flatten()
+                    .map(|way| way.stops.len())
+                    .sum()
+            };
+            minutes_for(stops)
         });
         let outlined: Vec<Changed> = picture
             .as_ref()
@@ -569,7 +591,7 @@ impl ShellWindow {
         let lead = match key {
             WayKey::Map => Lead::Map,
             _ if ways.chosen == 2 && !ways.found.is_empty() => Lead::Found,
-            _ => self.lead_of(ways.chosen),
+            _ => self.lead_of(ways.chosen, cx),
         };
         match lead {
             Lead::Follow => {
@@ -581,6 +603,14 @@ impl ShellWindow {
             }
             Lead::Features => {
                 self.parts.show_by_feature();
+            }
+            Lead::Explain => {
+                // No server and no stored features yet: the offer (or run)
+                // sits over the building, falling back to Story if no agent
+                // can run.
+                if !self.begin_explain(cx) {
+                    self.select_tab(ActiveTab::Story, cx);
+                }
             }
             Lead::Story => self.select_tab(ActiveTab::Story, cx),
             Lead::Changes => self.select_tab(ActiveTab::Changes, cx),

@@ -4309,3 +4309,341 @@ fn what_a_click_does_something_to_shows_the_hand_and_lights_up(cx: &mut TestAppC
     point_at(cx, gpui::point(gpui::px(4.0), gpui::px(300.0)));
     assert!(window.read_with(cx, |window, _| !window.parts.over_button()));
 }
+
+/// Writes a fake agent for `fixtures/typescript` into `folder`, returning
+/// the command words for `AgentChoice::Command`. When `fail` is true, it
+/// fails on stderr instead of answering.
+fn fake_typescript_agent(folder: &Path, fail: bool) -> Vec<String> {
+    std::fs::create_dir_all(folder).unwrap();
+    let answers = Path::new(env!("CARGO_MANIFEST_DIR")).join("../core/tests/explain");
+    let text = |p: &Path| p.to_str().unwrap().to_string();
+    let keep_way = folder.join("way-keep.json");
+    std::fs::write(
+        &keep_way,
+        r#"{
+  "key": "keeping-shapes-in-a-list",
+  "way": [
+    {"at": "src/app.ts#main", "line": 8, "text": "main makes a store for the shapes"},
+    {"at": "src/store.ts#Store.keep", "line": 7, "text": "keep adds the circle to the list"},
+    {"at": "src/store.ts#Store.report", "line": 12, "text": "report asks the newest shape to show itself"}
+  ],
+  "notes": []
+}"#,
+    )
+    .unwrap();
+    let area_way = folder.join("way-area.json");
+    std::fs::write(
+        &area_way,
+        r#"{
+  "key": "working-out-an-area",
+  "way": [
+    {"at": "src/lib/shapes.ts#Shape.area", "line": 4, "text": "a base shape starts with area zero"},
+    {"at": "src/lib/shapes.ts#Circle.area", "line": 18, "text": "a circle works out its own area"}
+  ],
+  "notes": []
+}"#,
+    )
+    .unwrap();
+    let task_a = answers.join("typescript-areas.json");
+    let ways = [
+        ("printing-a-circle", answers.join("typescript-way.json")),
+        ("keeping-shapes-in-a-list", keep_way),
+        ("working-out-an-area", area_way),
+    ];
+    if cfg!(windows) {
+        let script = if fail {
+            "@echo off\r\necho the model is not available 1>&2\r\nexit /b 3\r\n".to_string()
+        } else {
+            let mut s = String::from("@echo off\r\n");
+            for (key, way) in &ways {
+                s.push_str(&format!(
+                    "findstr /C:\"key: {key}\" \"%~1\" >nul && (type \"{}\" & exit /b 0)\r\n",
+                    text(way)
+                ));
+            }
+            s.push_str(&format!("type \"{}\"\r\nexit /b 0\r\n", text(&task_a)));
+            s
+        };
+        let path = folder.join(if fail { "fail.cmd" } else { "fake.cmd" });
+        std::fs::write(&path, script).unwrap();
+        vec![text(&path), "{task_file}".into()]
+    } else {
+        let script = if fail {
+            "cat >/dev/null\necho 'the model is not available' >&2\nexit 3\n".to_string()
+        } else {
+            let mut s = String::from("task=$(cat)\ncase \"$task\" in\n");
+            for (key, way) in &ways {
+                s.push_str(&format!("  *\"key: {key}\"*) cat '{}' ;;\n", text(way)));
+            }
+            s.push_str(&format!("  *) cat '{}' ;;\nesac\n", text(&task_a)));
+            s
+        };
+        let path = folder.join(if fail { "fail.sh" } else { "fake.sh" });
+        std::fs::write(&path, script).unwrap();
+        vec!["sh".into(), text(&path)]
+    }
+}
+
+/// Way 1 on a project with no server (`fixtures/typescript`, issue #206):
+/// with no agent it still leads to Story; with an agent chosen and nothing
+/// stored it shows the B1 offer over the building, runs the fake agent,
+/// switches smoothly into B3 feature areas once features are stored,
+/// remembers the yes for the same project and agent, asks again for another
+/// agent, and handles failure and refresh on the building.
+#[gpui::test]
+fn way_one_on_a_project_without_a_server_offers_then_shows_feature_areas(cx: &mut TestAppContext) {
+    use crate::canvas::parts_explain::Step;
+    use crate::theme::{AgentChoice, SpendRule};
+    let _config = TestConfigFolder::new();
+    let project = SampleProject::fixture_typescript("explain-no-server");
+    let folder = project.root.with_extension("agent");
+    let _ = std::fs::remove_dir_all(&folder);
+    let words = fake_typescript_agent(&folder, false);
+    let failing = fake_typescript_agent(&folder, true);
+
+    let (window, cx) = open_window(&project, true, cx);
+    cx.update(|_, cx| {
+        cx.set_global(agent_view::FoundAgents(Some(Vec::new())));
+        cx.global_mut::<ThemeStore>().set_agent(AgentChoice::Off);
+    });
+    step(cx);
+
+    let step_of = |window: &Entity<ShellWindow>, cx: &mut VisualTestContext| {
+        window.read_with(cx, |window, _| {
+            window.parts.explain.as_ref().map(|run| run.step.clone())
+        })
+    };
+
+    // 1. No agent chosen: way 1 still leads to the Story tab.
+    assert!(!shows_parts(&window, cx));
+    cx.simulate_keystrokes("1");
+    wait_for(&window, cx, "way 1 opens Story with no agent", |window| {
+        window.ways_in.is_none()
+            && window
+                .project
+                .as_ref()
+                .is_some_and(|p| p.active_tab == ActiveTab::Story)
+    });
+    assert!(!shows_parts(&window, cx));
+    assert_eq!(step_of(&window, cx), None);
+
+    // 2. Agent chosen and nothing stored: way 1 shows B1 offer over the building.
+    open_again(&project, &window, cx);
+    cx.update(|_, cx| {
+        let store = cx.global_mut::<ThemeStore>();
+        store.set_agent(AgentChoice::Command(words.clone()));
+        store.set_spend(SpendRule::AskOncePerProject);
+    });
+    step(cx);
+    cx.simulate_keystrokes("1");
+    wait_for(&window, cx, "the offer shows on the building", |window| {
+        window.ways_in.is_none() && window.parts.explain.is_some()
+    });
+    assert_eq!(tab(&window, cx), ActiveTab::Map);
+    assert!(!shows_parts(&window, cx));
+    assert_eq!(step_of(&window, cx), Some(Step::Offer));
+    step(cx);
+    let run_btn = cx
+        .debug_bounds("explain-run-btn")
+        .expect("Explain it glass button is drawn on the building");
+    assert!(cx.debug_bounds("explain-not-now-btn").is_some());
+    assert!(cx.debug_bounds("explain-other-agent-btn").is_some());
+    assert!(cx.debug_bounds("building-explain-headline").is_some());
+
+    // Clicking "Explain it" runs the fake agent and transitions into B3 feature areas.
+    let click_at = gpui::point(
+        run_btn.origin.x + run_btn.size.width / 2.0,
+        run_btn.origin.y + run_btn.size.height / 2.0,
+    );
+    cx.simulate_click(click_at, Modifiers::none());
+    wait_long(&window, cx, "the run ends on feature areas", |window| {
+        window.parts.explain.is_none()
+    });
+    assert!(shows_parts(&window, cx));
+    assert!(window.read_with(cx, |window, _| window.parts.shows_by_feature()));
+    let (has_exact, feature_count) = window.read_with(cx, |window, _| {
+        let root = &window.project.as_ref().unwrap().root;
+        let pic = window.parts.picture(root).unwrap();
+        (
+            pic.has_exact(),
+            pic.features.as_ref().unwrap().said.explained.features.len(),
+        )
+    });
+    assert!(!has_exact, "no-server project has feature areas only");
+    assert_eq!(feature_count, 3);
+
+    let root = window.read_with(cx, |window, _| {
+        window.project.as_ref().unwrap().root.clone()
+    });
+    let (allowed, last) = cx.update(|_, cx| {
+        let settings = &cx.global::<ThemeStore>().settings;
+        let agent = und_core::agents::AgentCommand::Other(words.clone());
+        (
+            settings.explain_allowed(&root, &agent),
+            settings.last_agent.clone(),
+        )
+    });
+    assert!(allowed, "the yes is kept in the settings");
+    assert_eq!(last.as_deref(), Some("command"));
+
+    // Enter on B3 walks the lead feature (`printing-a-circle`).
+    cx.simulate_keystrokes("enter");
+    wait_for(&window, cx, "walk starts on feature areas", |window| {
+        window.parts.reading().is_some()
+    });
+    assert_eq!(
+        window
+            .read_with(cx, |window, _| window.parts.reading())
+            .map(|(path, _)| path),
+        Some("src/app.ts".to_string())
+    );
+    cx.simulate_keystrokes("escape");
+    wait_for(&window, cx, "Esc leaves walk", |window| {
+        window.parts.reading().is_none()
+    });
+
+    // 3. Re-opening with features already stored: way 1 goes straight to B3.
+    open_again(&project, &window, cx);
+    assert!(shows_parts(&window, cx));
+    cx.simulate_keystrokes("1");
+    wait_for(
+        &window,
+        cx,
+        "stored features open directly on B3",
+        |window| window.ways_in.is_none() && window.parts.shows_by_feature(),
+    );
+    assert_eq!(step_of(&window, cx), None);
+
+    // 4. Second visit with nothing stored: starts running at once on the building.
+    let db = und_core::store::Store::default_path(&project.root);
+    let _ = std::fs::remove_file(&db);
+    open_again(&project, &window, cx);
+    assert!(!shows_parts(&window, cx));
+    cx.simulate_keystrokes("1");
+    wait_for(&window, cx, "the run starts at once", |window| {
+        window.ways_in.is_none() && window.parts.explain.is_some()
+    });
+    assert_eq!(step_of(&window, cx), Some(Step::Running));
+    wait_long(&window, cx, "the second run ends on B3", |window| {
+        window.parts.explain.is_none() && window.parts.shows_by_feature()
+    });
+    assert!(shows_parts(&window, cx));
+
+    // 5. Another agent asks again on the building; Esc dismisses without spending.
+    let _ = std::fs::remove_file(&db);
+    open_again(&project, &window, cx);
+    let mut other = words.clone();
+    other.push("--again".into());
+    cx.update(|_, cx| {
+        cx.global_mut::<ThemeStore>()
+            .set_agent(AgentChoice::Command(other));
+    });
+    cx.simulate_keystrokes("1");
+    wait_for(&window, cx, "the offer shows again on building", |window| {
+        window.ways_in.is_none() && window.parts.explain.is_some()
+    });
+    assert_eq!(step_of(&window, cx), Some(Step::Offer));
+    assert!(!shows_parts(&window, cx));
+    cx.simulate_keystrokes("escape");
+    step(cx);
+    assert_eq!(step_of(&window, cx), None);
+    assert!(!shows_parts(&window, cx));
+    assert_eq!(tab(&window, cx), ActiveTab::Map);
+
+    // 6. Failure on the building shows the failure overlay; switching agent
+    // refreshes to an offer and Esc dismisses cleanly.
+    open_again(&project, &window, cx);
+    cx.update(|_, cx| {
+        let store = cx.global_mut::<ThemeStore>();
+        store.set_agent(AgentChoice::Command(failing));
+        store.set_spend(SpendRule::GoAhead);
+    });
+    cx.simulate_keystrokes("1");
+    wait_long(
+        &window,
+        cx,
+        "failing agent shows error on building",
+        |window| {
+            matches!(
+                window.parts.explain.as_ref().map(|run| &run.step),
+                Some(Step::Failed(_))
+            )
+        },
+    );
+    assert!(!shows_parts(&window, cx));
+    step(cx);
+    assert!(cx.debug_bounds("explain-try-again-btn").is_some());
+    assert!(cx.debug_bounds("explain-show-map-btn").is_some());
+    cx.update(|_, cx| {
+        cx.global_mut::<ThemeStore>()
+            .set_agent(AgentChoice::Command(words));
+    });
+    step(cx);
+    assert_eq!(step_of(&window, cx), Some(Step::Offer));
+    cx.simulate_keystrokes("escape");
+    step(cx);
+    assert_eq!(step_of(&window, cx), None);
+
+    // 7. Stopping mid-run after Task A has stored features keeps the
+    // feature-only picture in by-feature mode (never clearing `by_feature`).
+    let _ = std::fs::remove_file(&db);
+    let hang_way_script = if cfg!(windows) {
+        let path = folder.join("hang-way.cmd");
+        let task_a = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../core/tests/explain/typescript-areas.json");
+        std::fs::write(
+            &path,
+            format!(
+                "@echo off\r\n\
+                 findstr /C:\"key: printing-a-circle\" \"%~1\" >nul && (ping -n 30 127.0.0.1 >nul & exit /b 0)\r\n\
+                 findstr /C:\"key: keeping-shapes-in-a-list\" \"%~1\" >nul && (ping -n 30 127.0.0.1 >nul & exit /b 0)\r\n\
+                 findstr /C:\"key: working-out-an-area\" \"%~1\" >nul && (ping -n 30 127.0.0.1 >nul & exit /b 0)\r\n\
+                 type \"{}\"\r\nexit /b 0\r\n",
+                task_a.display()
+            ),
+        )
+        .unwrap();
+        vec![path.to_str().unwrap().to_string(), "{task_file}".into()]
+    } else {
+        let path = folder.join("hang-way.sh");
+        let task_a = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../core/tests/explain/typescript-areas.json");
+        std::fs::write(
+            &path,
+            format!(
+                "task=$(cat)\ncase \"$task\" in\n  *\"key: printing-a-circle\"*|*\"key: keeping-shapes-in-a-list\"*|*\"key: working-out-an-area\"*) sleep 30 ;;\n  *) cat '{}' ;;\nesac\n",
+                task_a.display()
+            ),
+        )
+        .unwrap();
+        vec!["sh".into(), path.to_str().unwrap().to_string()]
+    };
+    open_again(&project, &window, cx);
+    cx.update(|_, cx| {
+        let store = cx.global_mut::<ThemeStore>();
+        store.set_agent(AgentChoice::Command(hang_way_script));
+        store.set_spend(SpendRule::GoAhead);
+    });
+    cx.simulate_keystrokes("1");
+    wait_long(
+        &window,
+        cx,
+        "Task A stores features and Task B starts",
+        |window| {
+            window.shows_parts()
+                && window.parts.shows_by_feature()
+                && window.parts.explain.is_some()
+        },
+    );
+    cx.simulate_keystrokes("escape");
+    wait_long(&window, cx, "Stop ends run cleanly", |window| {
+        window.parts.explain.is_none()
+    });
+    assert!(shows_parts(&window, cx));
+    assert!(
+        window.read_with(cx, |window, _| window.parts.shows_by_feature()),
+        "stopping after features are stored keeps feature-only picture in by-feature mode"
+    );
+
+    let _ = std::fs::remove_dir_all(&folder);
+}

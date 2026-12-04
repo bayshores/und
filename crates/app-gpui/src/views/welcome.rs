@@ -1903,6 +1903,9 @@ impl ShellWindow {
         if tab == ActiveTab::Map && self.parts_key(key, back, cx) {
             return;
         }
+        if tab == ActiveTab::Map && self.building_explain_key(key, cx) {
+            return;
+        }
 
         // Keys of every tab.
         match key {
@@ -1953,6 +1956,9 @@ impl ShellWindow {
             return;
         }
         if self.parts_escape(cx) {
+            return;
+        }
+        if self.building_explain_escape(cx) {
             return;
         }
         if self.foreign_fresh_asked {
@@ -3027,6 +3033,16 @@ impl ShellWindow {
         }
         let parts = self.parts_element(theme, window, cx);
         let shows_parts = parts.is_some();
+        if !shows_parts {
+            self.refresh_offer(cx);
+        }
+        let building_explain = !shows_parts && self.parts.explain.is_some();
+        let explain_running = building_explain
+            && self
+                .parts
+                .explain
+                .as_ref()
+                .is_some_and(|run| run.step == crate::canvas::parts_explain::Step::Running);
         self.refresh_cached_proof();
         let Some(proj) = &self.project else {
             return div().into_any_element();
@@ -3211,6 +3227,23 @@ impl ShellWindow {
                 window,
             )
         };
+        let building_overlay = if building_explain {
+            self.building_explain_overlay(theme, window, cx)
+        } else {
+            Vec::new()
+        };
+        let picture = if explain_running {
+            div()
+                .flex()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .opacity(0.45)
+                .child(picture)
+                .into_any_element()
+        } else {
+            picture
+        };
         let territory_el = div()
             .relative()
             .flex()
@@ -3218,7 +3251,8 @@ impl ShellWindow {
             .min_w_0()
             .h_full()
             .child(picture)
-            .children((!shows_parts).then_some(view_switch));
+            .children((!shows_parts && !building_explain).then_some(view_switch))
+            .children(building_overlay);
 
         let code_sheet_el = proj
             .selected_file_id
@@ -3332,44 +3366,43 @@ impl ShellWindow {
                 .into_any_element()
         });
 
-        let panel = code_sheet_animated.or_else(|| {
-            // The new picture takes the whole tab, as on its board; a
-            // followed way's code is in its tray (`parts_tray`).
-            if shows_parts {
-                return None;
-            }
-            let weak_pick = cx.weak_entity();
-            let (weak_start, weak_put_off) = (cx.weak_entity(), cx.weak_entity());
-            let offer = self.catch_up_offer.as_ref().map(|offer| OutlineOffer {
-                changed_files: offer.changed_files,
-                questions: offer.questions.len(),
-                put_off: self.catch_up_put_off,
-                on_start: Rc::new(move |_window, cx| {
-                    let _ = weak_start.update(cx, |this, cx| this.start_catch_up(cx));
-                }),
-                on_put_off: Rc::new(move |_window, cx| {
-                    let _ = weak_put_off.update(cx, |this, cx| {
-                        this.catch_up_put_off = true;
-                        cx.notify();
-                    });
-                }),
-            });
-            Some(render_outline_sheet(
-                OutlineSheetProps {
-                    scene: &scene,
-                    cursor: self.stack.cursor.as_deref().filter(|_| self.list_keys),
-                    scroll: &self.outline_scroll,
-                    agent: &self.agent.rows(agent::now_ms()),
-                    pinned: &pin_blocks(&self.pins, &scene),
-                    known: &known,
-                    offer,
-                    theme,
-                },
-                Rc::new(move |id, _window, cx| {
-                    let _ = weak_pick.update(cx, |this, cx| this.pick_block(id.clone(), cx));
-                }),
-            ))
-        });
+        let panel = if shows_parts || building_explain {
+            None
+        } else {
+            code_sheet_animated.or_else(|| {
+                let weak_pick = cx.weak_entity();
+                let (weak_start, weak_put_off) = (cx.weak_entity(), cx.weak_entity());
+                let offer = self.catch_up_offer.as_ref().map(|offer| OutlineOffer {
+                    changed_files: offer.changed_files,
+                    questions: offer.questions.len(),
+                    put_off: self.catch_up_put_off,
+                    on_start: Rc::new(move |_window, cx| {
+                        let _ = weak_start.update(cx, |this, cx| this.start_catch_up(cx));
+                    }),
+                    on_put_off: Rc::new(move |_window, cx| {
+                        let _ = weak_put_off.update(cx, |this, cx| {
+                            this.catch_up_put_off = true;
+                            cx.notify();
+                        });
+                    }),
+                });
+                Some(render_outline_sheet(
+                    OutlineSheetProps {
+                        scene: &scene,
+                        cursor: self.stack.cursor.as_deref().filter(|_| self.list_keys),
+                        scroll: &self.outline_scroll,
+                        agent: &self.agent.rows(agent::now_ms()),
+                        pinned: &pin_blocks(&self.pins, &scene),
+                        known: &known,
+                        offer,
+                        theme,
+                    },
+                    Rc::new(move |id, _window, cx| {
+                        let _ = weak_pick.update(cx, |this, cx| this.pick_block(id.clone(), cx));
+                    }),
+                ))
+            })
+        };
         workspace(theme, territory_el, panel)
     }
 
