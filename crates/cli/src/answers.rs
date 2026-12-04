@@ -441,7 +441,9 @@ pub fn pack_of(root: &Path, task: &str, db: Option<&Path>) -> Result<Pack> {
     let changed = changed_paths(root);
     // A pins file that cannot be read must not stop the answer.
     let options = PackOptions {
-        pinned: Pins::load(root).map(|pins| pins.list()).unwrap_or_default(),
+        pinned: Pins::load_for(root, db)
+            .map(|pins| pins.list())
+            .unwrap_or_default(),
         ..PackOptions::default()
     };
     Ok(index.pack(task, &changed, &options))

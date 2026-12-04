@@ -514,11 +514,15 @@ pub(crate) fn remove(path: &Path) -> Result<()> {
 /// map that is there is opened (as a scan would), a missing one is not
 /// made.
 pub fn map_if_mine(root: &Path) -> Result<Option<String>> {
-    let db = Store::default_path(root);
-    if std::fs::symlink_metadata(&db).is_err() {
+    map_if_mine_at(&Store::default_path(root))
+}
+
+/// Like `map_if_mine`, for a map at `db` instead of `<root>/.und/graph.db`.
+pub fn map_if_mine_at(db: &Path) -> Result<Option<String>> {
+    if std::fs::symlink_metadata(db).is_err() {
         return Ok(None);
     }
-    let store = match Store::open(&db) {
+    let store = match Store::open(db) {
         Ok(store) => store,
         Err(err) if crate::trust::is_read_only(&err) => return Ok(None),
         Err(err) => return Err(err),
@@ -535,13 +539,18 @@ pub(crate) fn own_map(root: &Path) -> Result<String> {
     if project_is_read_only(root)? {
         return Err(crate::trust::ReadOnlyMap::at(&Store::default_path(root)).into());
     }
-    if std::fs::symlink_metadata(Store::default_path(root)).is_err() {
+    own_map_at(&Store::default_path(root))
+}
+
+/// Like `own_map`, for a map at `db` instead of `<root>/.und/graph.db`.
+pub(crate) fn own_map_at(db: &Path) -> Result<String> {
+    if std::fs::symlink_metadata(db).is_err() {
         bail!("this project has no map yet. run `und scan` first");
     }
-    if let Some(id) = map_if_mine(root)? {
+    if let Some(id) = map_if_mine_at(db)? {
         return Ok(id);
     }
-    Err(Store::open(&Store::default_path(root))?.refusal())
+    Err(Store::open(db)?.refusal())
 }
 
 /// Base cache folder for und's private cached maps: `UND_CACHE_DIR` when
