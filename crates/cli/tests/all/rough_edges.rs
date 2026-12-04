@@ -155,3 +155,119 @@ fn a_shallow_clone_says_why_an_older_commit_is_missing() {
     );
     let _ = fs::remove_dir_all(&work);
 }
+
+#[test]
+fn beginner_aliases_pin_shorthand_no_args_diff_hint_and_corrupt_backup() {
+    let root = project("beginner");
+
+    // Bare `und` prints the 2-line "Start here" hint and exits cleanly.
+    let bare = und(&root, &[], "");
+    assert!(bare.status.success(), "{}", err(&bare));
+    let bare_out = String::from_utf8_lossy(&bare.stdout);
+    assert!(
+        bare_out.contains("Start here: `und scan` then `und map` (or `und serve`)"),
+        "{bare_out}"
+    );
+
+    // `und ask` routes to `pack`.
+    let asked = und(&root, &["ask", "create", "scan"], "");
+    assert!(asked.status.success(), "{}", err(&asked));
+    let asked_out = String::from_utf8_lossy(&asked.stdout);
+    assert!(asked_out.contains("scans.py"), "{asked_out}");
+
+    // `und pin <file>` works directly like `und pin add <file>`.
+    let pinned = und(&root, &["pin", "src/api.ts"], "");
+    assert!(pinned.status.success(), "{}", err(&pinned));
+    assert!(
+        String::from_utf8_lossy(&pinned.stdout).contains("Pinned src/api.ts."),
+        "{}",
+        String::from_utf8_lossy(&pinned.stdout)
+    );
+    let listed = und(&root, &["pin", "list"], "");
+    assert!(
+        String::from_utf8_lossy(&listed.stdout).contains("src/api.ts"),
+        "{}",
+        String::from_utf8_lossy(&listed.stdout)
+    );
+
+    // `und diff HEAD~1` suggests `--since HEAD~1`.
+    let diff = und(&root, &["diff", "HEAD~1"], "");
+    assert!(!diff.status.success());
+    assert!(
+        err(&diff).contains("und diff --since HEAD~1"),
+        "{}",
+        err(&diff)
+    );
+
+    // Corrupt DB error starts sentences with capital letters and `--fresh` backs it up as `graph.db.corrupt-*`.
+    let db = root.join(".und/graph.db");
+    fs::write(&db, "not a sqlite database").unwrap();
+    let broken = und(&root, &["scan", "."], "");
+    assert!(!broken.status.success());
+    let broken_err = err(&broken);
+    assert!(
+        broken_err.contains("The map of this project"),
+        "{broken_err}"
+    );
+    assert!(
+        broken_err.contains("A copy that stopped halfway"),
+        "{broken_err}"
+    );
+    assert!(
+        broken_err.contains("Run `und scan --fresh`"),
+        "{broken_err}"
+    );
+
+    let fresh = und(&root, &["scan", ".", "--fresh"], "");
+    assert!(fresh.status.success(), "{}", err(&fresh));
+    let names: Vec<String> = fs::read_dir(root.join(".und"))
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        names
+            .iter()
+            .any(|name| name.starts_with("graph.db.corrupt-")),
+        "expected graph.db.corrupt-* backup, got {names:?}"
+    );
+    assert!(
+        !names
+            .iter()
+            .any(|name| name.starts_with("graph.db.from-someone-")),
+        "corrupt DB should not use from-someone backup name: {names:?}"
+    );
+
+    // Truncated SQLite DB also gets backed up as `graph.db.corrupt-*`.
+    let bytes = fs::read(&db).unwrap();
+    fs::write(&db, &bytes[..bytes.len() / 3]).unwrap();
+    let fresh_cut = und(&root, &["scan", ".", "--fresh"], "");
+    assert!(fresh_cut.status.success(), "{}", err(&fresh_cut));
+    let corrupt_backups = fs::read_dir(root.join(".und"))
+        .unwrap()
+        .flatten()
+        .filter(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            name.starts_with("graph.db.corrupt-")
+                && !name.ends_with("-wal")
+                && !name.ends_with("-shm")
+        })
+        .count();
+    assert_eq!(corrupt_backups, 2, "expected 2 corrupt DB backups");
+
+    // Scanning an empty folder lists supported languages and does not leave behind `.und`.
+    let empty = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("und-rough-empty-folder");
+    let _ = fs::remove_dir_all(&empty);
+    fs::create_dir_all(&empty).unwrap();
+    let empty_scan = und(&empty, &["scan", "."], "");
+    assert!(empty_scan.status.success(), "{}", err(&empty_scan));
+    let empty_out = String::from_utf8_lossy(&empty_scan.stdout);
+    assert!(
+        empty_out.contains("TypeScript, JavaScript, Python, Rust, and Go"),
+        "{empty_out}"
+    );
+    assert!(!empty.join(".und").exists());
+
+    let _ = fs::remove_dir_all(&root);
+    let _ = fs::remove_dir_all(&empty);
+}

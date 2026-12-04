@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use anyhow::{bail, Context, Result};
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use und_core::enrich::{self, Plan};
 use und_core::impact::head_commit;
 use und_core::store::Store;
@@ -47,15 +47,20 @@ mod trail;
 use answers::{impact_of, impact_text, query_answer, QueryKind};
 use und_server::{ServeOptions, Server};
 
+const START_HERE: &str =
+    "Start here: `und scan` then `und map` (or `und serve`) to view the map in your browser.\n\
+Ask a question from the terminal with `und ask \"<question>\"` (or `und pack`).";
+
 #[derive(Parser)]
 #[command(
     name = "und",
     version,
-    about = "Scan a project into an exact map, read from the code. Then ask the map questions, or look at it in your browser."
+    about = "Scan a project into an exact map, read from the code. Then ask the map questions, or look at it in your browser.",
+    before_help = START_HERE
 )]
 struct Cli {
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 
 #[derive(Subcommand)]
@@ -79,13 +84,15 @@ enum Command {
         /// for finding gaps in the map.
         #[arg(long)]
         unlinked: bool,
-        /// Move the map that someone else made for this project aside (to
-        /// `.und/graph.db.from-someone-<time>`), and make your own. Use it
-        /// when und says someone else made the map.
+        /// Move an existing foreign or corrupt map aside (to
+        /// `.und/graph.db.from-someone-<time>` or `.und/graph.db.corrupt-<time>`)
+        /// and make a new one. Use it when und says someone else made the map
+        /// or the map is broken.
         #[arg(long)]
         fresh: bool,
     },
     /// Read the project, then show its map in your web browser.
+    #[command(visible_aliases = ["map", "open"])]
     Serve {
         /// The project folder. Defaults to the current folder.
         #[arg(default_value = ".")]
@@ -288,9 +295,11 @@ enum Command {
     /// List the files and functions that matter for a task, most
     /// relevant first, each with the reason it is listed. Made for a
     /// coding agent that starts a task and knows no names yet.
+    #[command(visible_alias = "ask")]
     Pack {
-        /// The task in plain words, in quotes: "fix the login redirect".
-        task: String,
+        /// The task or question in plain words, for example "fix the login redirect".
+        #[arg(required = true, num_args = 1..)]
+        task: Vec<String>,
         /// The project folder. Defaults to the current folder.
         #[arg(long, default_value = ".")]
         path: PathBuf,
@@ -324,9 +333,19 @@ enum Command {
     /// Pin files and folders as starting points. `und pack` lists a
     /// pinned file first for your agent. A pin is a hint, not a lock.
     /// Pins are kept in <path>/.und/pins.json.
+    #[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
     Pin {
         #[command(subcommand)]
-        command: PinCommand,
+        command: Option<PinCommand>,
+        /// Files or folders of the project to pin (shorthand for `und pin add`).
+        #[arg(required = true)]
+        files: Vec<String>,
+        /// The project folder. Defaults to the current folder.
+        #[arg(long)]
+        path: Option<PathBuf>,
+        /// Use this map file instead of <path>/.und/graph.db.
+        #[arg(long)]
+        db: Option<PathBuf>,
     },
     /// Show or delete the record of what a coding agent read, searched and
     /// edited in the project. The record is kept in <path>/.und/trail.db
@@ -483,7 +502,12 @@ fn main() -> ExitCode {
 
 fn command() -> ExitCode {
     let cli = Cli::parse();
-    let result = match cli.command {
+    let Some(cmd) = cli.command else {
+        let _ = Cli::command().print_help();
+        println!();
+        return ExitCode::SUCCESS;
+    };
+    let result = match cmd {
         Command::Scan {
             path,
             db,
@@ -504,8 +528,13 @@ fn command() -> ExitCode {
             db,
             tokens,
             json,
-        } => run_pack(&task, &path, db, tokens, json),
-        Command::Pin { command } => run_pin(command),
+        } => run_pack(&task.join(" "), &path, db, tokens, json),
+        Command::Pin {
+            command,
+            files,
+            path,
+            db,
+        } => run_pin(command, files, path, db),
         Command::Screenshot { command } => run_screenshot(command),
         Command::PromptPack { path, always } => {
             if always || prompt::is_on(std::env::var(prompt::SWITCH).ok().as_deref()) {
@@ -657,12 +686,14 @@ fn run_scan(
         println!();
     }
     print_report(&report);
-    let store = Store::open(&report.db_path)?;
-    if !store.is_mine() {
-        println!("\n{}", store.refusal());
-    }
-    if store.take_dropped_words()? {
-        println!("\n{}", und_core::trust::DROPPED_WORDS);
+    if report.db_path.exists() {
+        let store = Store::open(&report.db_path)?;
+        if !store.is_mine() {
+            println!("\n{}", store.refusal());
+        }
+        if store.take_dropped_words()? {
+            println!("\n{}", und_core::trust::DROPPED_WORDS);
+        }
     }
     screens::sweep_after_scan();
     Ok(())
@@ -677,8 +708,8 @@ fn run_serve(path: PathBuf, db: Option<PathBuf>, port: Option<u16>, no_open: boo
         force: false,
     })?;
     println!(
-        "Read {} files in {:.2} s ({} read again). {}.",
-        with_commas(report.files_total),
+        "Read {} in {:.2} s ({} parsed). {}.",
+        count_noun(report.files_total, "file", "files"),
         report.elapsed.as_secs_f64(),
         with_commas(report.reparsed),
         map_line(&report)
@@ -726,22 +757,38 @@ fn format_report(report: &ScanReport) -> String {
     use std::fmt::Write as _;
 
     let mut out = String::new();
-    let _ = writeln!(
-        out,
-        "Read {} files in {:.2} s: {} read again, {} unchanged, {} removed",
-        with_commas(report.files_total),
-        report.elapsed.as_secs_f64(),
-        with_commas(report.reparsed),
-        with_commas(report.unchanged),
-        with_commas(report.removed)
-    );
+    let other_files = report
+        .files_total
+        .saturating_sub(report.reparsed + report.unchanged + report.problems.len());
+    if other_files > 0 {
+        let _ = writeln!(
+            out,
+            "Read {} in {:.2} s: {} parsed, {} unchanged, {} non-code, {} removed",
+            count_noun(report.files_total, "file", "files"),
+            report.elapsed.as_secs_f64(),
+            with_commas(report.reparsed),
+            with_commas(report.unchanged),
+            with_commas(other_files),
+            with_commas(report.removed)
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "Read {} in {:.2} s: {} parsed, {} unchanged, {} removed",
+            count_noun(report.files_total, "file", "files"),
+            report.elapsed.as_secs_f64(),
+            with_commas(report.reparsed),
+            with_commas(report.unchanged),
+            with_commas(report.removed)
+        );
+    }
 
     for (language, stats) in &report.stats {
         let _ = writeln!(
             out,
-            "\n{language}: {} files, {} named pieces of code",
-            with_commas(stats.files),
-            with_commas(stats.symbols)
+            "\n{language}: {}, {}",
+            count_noun(stats.files, "file", "files"),
+            count_noun(stats.symbols, "named piece of code", "named pieces of code")
         );
         let _ = writeln!(
             out,
@@ -762,7 +809,11 @@ fn format_report(report: &ScanReport) -> String {
     }
 
     if !report.problems.is_empty() {
-        let _ = writeln!(out, "\n{} files could not be read:", report.problems.len());
+        let _ = writeln!(
+            out,
+            "\n{} could not be read:",
+            count_noun(report.problems.len(), "file", "files")
+        );
         for (path, reason) in &report.problems {
             let _ = writeln!(out, "  {}: {reason}", terminal::name(path));
         }
@@ -772,16 +823,30 @@ fn format_report(report: &ScanReport) -> String {
         let _ = writeln!(out, "\n{line}");
     }
 
-    if report.files.is_empty() && report.problems.is_empty() {
-        let _ = writeln!(out, "\nund found no code it reads in this folder.");
+    if let Some(line) = format_skipped_binary(&report.skipped_binary) {
+        let _ = writeln!(out, "\n{line}");
     }
 
-    let _ = writeln!(
-        out,
-        "\n{}, saved to {}",
-        map_line(report),
-        report.db_path.display()
-    );
+    if report.files.is_empty()
+        && report.problems.is_empty()
+        && report.skipped_large.is_empty()
+        && report.skipped_binary.is_empty()
+    {
+        let _ = writeln!(out, "\nund found no code it reads in this folder.");
+        let _ = writeln!(
+            out,
+            "Supported languages: TypeScript, JavaScript, Python, Rust, and Go."
+        );
+    }
+
+    if report.files_total > 0 || report.db_path.exists() {
+        let _ = writeln!(
+            out,
+            "\n{}, saved to {}",
+            map_line(report),
+            report.db_path.display()
+        );
+    }
     out
 }
 
@@ -789,6 +854,27 @@ fn format_skipped_large(paths: &[String]) -> Option<String> {
     if paths.is_empty() {
         return None;
     }
+    let list = format_path_preview(paths);
+    let noun = if paths.len() == 1 { "file" } else { "files" };
+    Some(format!(
+        "und left out {} {noun} over 1 MB: {list} (generated code and data dumps are usually this large)",
+        with_commas(paths.len()),
+    ))
+}
+
+fn format_skipped_binary(paths: &[String]) -> Option<String> {
+    if paths.is_empty() {
+        return None;
+    }
+    let list = format_path_preview(paths);
+    let noun = if paths.len() == 1 { "file" } else { "files" };
+    Some(format!(
+        "und skipped {} binary {noun}: {list} (not valid UTF-8 text)",
+        with_commas(paths.len()),
+    ))
+}
+
+fn format_path_preview(paths: &[String]) -> String {
     let shown: Vec<String> = paths
         .iter()
         .take(3)
@@ -799,21 +885,22 @@ fn format_skipped_large(paths: &[String]) -> Option<String> {
         let rest = paths.len() - 3;
         list.push_str(&format!(", and {} more", with_commas(rest)));
     }
-    let noun = if paths.len() == 1 { "file" } else { "files" };
-    Some(format!(
-        "und left out {} {noun} over 1 MB: {list} (generated code and data dumps are usually this large)",
-        with_commas(paths.len()),
-    ))
+    list
+}
+
+fn count_noun(count: usize, singular: &str, plural: &str) -> String {
+    let noun = if count == 1 { singular } else { plural };
+    format!("{} {noun}", with_commas(count))
 }
 
 /// "Map: 144 files, 2,093 named pieces of code, 4,936 links".
 fn map_line(report: &ScanReport) -> String {
     let pieces: usize = report.stats.values().map(|stats| stats.symbols).sum();
     format!(
-        "Map: {} files, {} named pieces of code, {} links",
-        with_commas(report.files_total),
-        with_commas(pieces),
-        with_commas(report.edges)
+        "Map: {}, {}, {}",
+        count_noun(report.files_total, "file", "files"),
+        count_noun(pieces, "named piece of code", "named pieces of code"),
+        count_noun(report.edges, "link", "links")
     )
 }
 
@@ -867,7 +954,17 @@ fn run_pack(
     Ok(())
 }
 
-fn run_pin(command: PinCommand) -> Result<()> {
+fn run_pin(
+    command: Option<PinCommand>,
+    files: Vec<String>,
+    path: Option<PathBuf>,
+    db: Option<PathBuf>,
+) -> Result<()> {
+    let command = command.unwrap_or_else(|| PinCommand::Add {
+        files,
+        path: path.unwrap_or_else(|| PathBuf::from(".")),
+        db,
+    });
     let said = match command {
         PinCommand::Add { files, path, db } => {
             pins::add(&mcp::project_root(&path)?, &files, db.as_deref())?
@@ -970,10 +1067,69 @@ fn run_agents_note(path: &std::path::Path, write: bool) -> Result<()> {
     Ok(())
 }
 
+fn looks_like_git_ref(arg: &str) -> bool {
+    if arg.is_empty()
+        || arg.starts_with('-')
+        || arg.starts_with('.')
+        || arg.starts_with('/')
+        || arg.contains('\\')
+    {
+        return false;
+    }
+    if arg == "HEAD"
+        || arg.starts_with("HEAD~")
+        || arg.starts_with("HEAD^")
+        || matches!(arg, "main" | "master" | "develop" | "dev")
+        || arg.starts_with("origin/")
+        || arg.starts_with("upstream/")
+        || arg.contains("..")
+        || arg.contains('~')
+        || arg.contains('^')
+    {
+        return true;
+    }
+    // Version tags like `v0.2.1` or `v1.0`.
+    if let Some(rest) = arg.strip_prefix('v') {
+        if rest.chars().next().is_some_and(|c| c.is_ascii_digit()) && !rest.contains('/') {
+            return true;
+        }
+    }
+    // Commit hashes (7 to 40 hex digits).
+    (7..=40).contains(&arg.len()) && arg.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn is_git_ref_in_cwd(arg: &str) -> bool {
+    if arg.is_empty() || arg.starts_with('-') {
+        return false;
+    }
+    std::process::Command::new("git")
+        .args([
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{arg}^{{commit}}"),
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+fn missing_diff_dir_message(path: &std::path::Path, since: &str) -> String {
+    let shown = path.display().to_string();
+    if since == "HEAD" && (looks_like_git_ref(&shown) || is_git_ref_in_cwd(&shown)) {
+        format!(
+            "the folder {shown} does not exist. If `{shown}` is a commit or branch, run `und diff --since {shown}`"
+        )
+    } else {
+        format!("the folder {shown} does not exist")
+    }
+}
+
 fn run_diff(path: PathBuf, since: &str, db: Option<PathBuf>, as_json: bool) -> Result<()> {
     let root = path
         .canonicalize()
-        .with_context(|| format!("the folder {} does not exist", path.display()))?;
+        .with_context(|| missing_diff_dir_message(&path, since))?;
     let impact = impact_of(&root, since, db.as_deref())?;
     if as_json {
         println!(
@@ -1458,8 +1614,13 @@ mod tests {
             text.contains("und found no code it reads in this folder."),
             "got:\n{text}"
         );
+        assert!(
+            text.contains("TypeScript, JavaScript, Python, Rust, and Go"),
+            "got:\n{text}"
+        );
+        assert!(!root.join(".und").exists());
 
-        // An empty folder gets the same message.
+        // An empty folder gets the same message and leaves no `.und` folder behind.
         let empty = std::env::temp_dir().join(format!("und-empty-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&empty);
         std::fs::create_dir_all(&empty).unwrap();
@@ -1469,10 +1630,202 @@ mod tests {
             force: false,
         })
         .unwrap();
-        assert!(format_report(&empty_report).contains("und found no code it reads in this folder."));
+        let empty_text = format_report(&empty_report);
+        assert!(empty_text.contains("und found no code it reads in this folder."));
+        assert!(empty_text.contains("TypeScript, JavaScript, Python, Rust, and Go"));
+        assert!(!empty_text.contains("saved to"));
+        assert!(!empty.join(".und").exists());
 
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&empty);
+    }
+
+    #[test]
+    fn aliases_map_open_and_ask_parse_cleanly() {
+        let map = Cli::try_parse_from(["und", "map", "--no-open"]).unwrap();
+        assert!(matches!(
+            map.command,
+            Some(Command::Serve { no_open: true, .. })
+        ));
+
+        let open = Cli::try_parse_from(["und", "open", ".", "--port", "4311"]).unwrap();
+        assert!(matches!(
+            open.command,
+            Some(Command::Serve {
+                port: Some(4311),
+                ..
+            })
+        ));
+
+        let ask_quoted = Cli::try_parse_from(["und", "ask", "how does auth work"]).unwrap();
+        match ask_quoted.command {
+            Some(Command::Pack { task, .. }) => assert_eq!(task.join(" "), "how does auth work"),
+            _ => panic!("expected Command::Pack"),
+        }
+
+        let ask_words = Cli::try_parse_from([
+            "und", "ask", "how", "does", "auth", "work", "--path", "repo",
+        ])
+        .unwrap();
+        match ask_words.command {
+            Some(Command::Pack { task, path, .. }) => {
+                assert_eq!(task.join(" "), "how does auth work");
+                assert_eq!(path, PathBuf::from("repo"));
+            }
+            _ => panic!("expected Command::Pack"),
+        }
+
+        let bare = Cli::try_parse_from(["und"]).unwrap();
+        assert!(bare.command.is_none());
+        let help = Cli::command().render_help().to_string();
+        assert!(
+            help.contains("Start here: `und scan` then `und map` (or `und serve`)"),
+            "got:\n{help}"
+        );
+    }
+
+    #[test]
+    fn pin_shorthand_and_subcommands_parse_cleanly() {
+        let direct = Cli::try_parse_from(["und", "pin", "src/api.ts"]).unwrap();
+        match direct.command {
+            Some(Command::Pin {
+                command: None,
+                files,
+                ..
+            }) => assert_eq!(files, vec!["src/api.ts"]),
+            _ => panic!("expected direct pin shorthand"),
+        }
+
+        let direct_multi = Cli::try_parse_from([
+            "und",
+            "pin",
+            "src/api.ts",
+            "src/client.ts",
+            "--path",
+            "repo",
+        ])
+        .unwrap();
+        match direct_multi.command {
+            Some(Command::Pin {
+                command: None,
+                files,
+                path,
+                ..
+            }) => {
+                assert_eq!(files, vec!["src/api.ts", "src/client.ts"]);
+                assert_eq!(path, Some(PathBuf::from("repo")));
+            }
+            _ => panic!("expected direct multi-file pin shorthand"),
+        }
+
+        let add = Cli::try_parse_from(["und", "pin", "add", "src/api.ts"]).unwrap();
+        assert!(matches!(
+            add.command,
+            Some(Command::Pin {
+                command: Some(PinCommand::Add { .. }),
+                ..
+            })
+        ));
+
+        let remove = Cli::try_parse_from(["und", "pin", "remove", "src/api.ts"]).unwrap();
+        assert!(matches!(
+            remove.command,
+            Some(Command::Pin {
+                command: Some(PinCommand::Remove { .. }),
+                ..
+            })
+        ));
+
+        let list = Cli::try_parse_from(["und", "pin", "list"]).unwrap();
+        assert!(matches!(
+            list.command,
+            Some(Command::Pin {
+                command: Some(PinCommand::List { .. }),
+                ..
+            })
+        ));
+
+        assert!(Cli::try_parse_from(["und", "pin"]).is_err());
+    }
+
+    #[test]
+    fn diff_missing_dir_suggests_since_for_git_refs() {
+        for git_ref in [
+            "HEAD~1",
+            "HEAD^",
+            "main",
+            "origin/main",
+            "a1b2c3d",
+            "v0.2.1",
+        ] {
+            let msg = missing_diff_dir_message(std::path::Path::new(git_ref), "HEAD");
+            assert!(
+                msg.contains(&format!("und diff --since {git_ref}")),
+                "expected --since hint for {git_ref}, got: {msg}"
+            );
+        }
+        let plain = missing_diff_dir_message(std::path::Path::new("no-such-folder-xyz"), "HEAD");
+        assert_eq!(plain, "the folder no-such-folder-xyz does not exist");
+    }
+
+    #[test]
+    fn scan_report_pluralizes_and_counts_non_code_and_binary_files() {
+        let root = std::env::temp_dir().join(format!("und-plural-report-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("one.ts"),
+            "export function alpha() { return 1; }\n",
+        )
+        .unwrap();
+
+        let single = scan(&ScanOptions {
+            root: root.clone(),
+            db_path: None,
+            force: false,
+        })
+        .unwrap();
+        let single_text = format_report(&single);
+        assert!(
+            single_text.contains("Read 1 file in "),
+            "got:\n{single_text}"
+        );
+        assert!(
+            single_text.contains("typescript: 1 file, 1 named piece of code"),
+            "got:\n{single_text}"
+        );
+        assert!(
+            single_text.contains("Map: 1 file, 1 named piece of code, "),
+            "got:\n{single_text}"
+        );
+        assert!(!single_text.contains("1 files"), "got:\n{single_text}");
+        assert!(
+            !single_text.contains("1 named pieces"),
+            "got:\n{single_text}"
+        );
+        assert_eq!(count_noun(1, "link", "links"), "1 link");
+        assert_eq!(count_noun(2, "link", "links"), "2 links");
+
+        // Adding a README and a binary `.py` file accounts for non-code files and reports binary skip.
+        std::fs::write(root.join("README.md"), "# Demo\n").unwrap();
+        std::fs::write(root.join("blob.py"), [0_u8, 1, 2, 0xff]).unwrap();
+        let mixed = scan(&ScanOptions {
+            root: root.clone(),
+            db_path: None,
+            force: false,
+        })
+        .unwrap();
+        let mixed_text = format_report(&mixed);
+        assert!(
+            mixed_text.contains("Read 2 files in ") && mixed_text.contains("1 non-code"),
+            "got:\n{mixed_text}"
+        );
+        assert!(
+            mixed_text.contains("und skipped 1 binary file: blob.py (not valid UTF-8 text)"),
+            "got:\n{mixed_text}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

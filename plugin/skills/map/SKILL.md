@@ -13,7 +13,7 @@ The scan reads the code itself. It uses no AI and takes seconds.
 3. Tell the user, in one line each:
    - The first time, the map opens on a few steps: what the project is, its parts, and where each program starts. **See it on the map** goes on with the tour on the map, to what happens when someone uses it, and ends with the project in one paragraph.
    - Click a box to see what it is. Click it again to go inside.
-   - **Show changes** marks what differs from the last commit and what uses it.
+   - **Changes** marks what differs from the last commit and what uses it.
 
 For facts in the terminal instead: `und scan` prints counts per language, `und tour` prints the tour.
 
