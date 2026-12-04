@@ -1089,6 +1089,21 @@ impl ShellWindow {
         )
     }
 
+    /// Starts the async git-diff scan once the project finishes scanning, and
+    /// returns `true` once `proj.changes.loaded` has settled.
+    pub(crate) fn ensure_project_changes_loaded(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(proj) = self.project.as_ref() else {
+            return false;
+        };
+        if proj.changes.loaded {
+            return true;
+        }
+        if !proj.changes.loading {
+            self.refresh_changes(None, cx);
+        }
+        false
+    }
+
     pub fn start_scan(&mut self, raw_path: PathBuf, cx: &mut Context<Self>) {
         if self.scanning.is_some() {
             return;

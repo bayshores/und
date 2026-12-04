@@ -686,13 +686,31 @@ mod macos {
                         }
                     }
 
-                    // Now open the webapp project once and capture all workspace screens & overlays.
+                    // Now open the webapp project once and wait for BOTH the project scan
+                    // and the async git-diff refresh triggered by Ways In to settle so
+                    // `ways_in-dark-1424x838.png` deterministically shows changed-file state.
                     let scan_path = webapp_for_closure.clone();
                     let _ = handle.update(cx, |view, _window, cx| {
                         view.start_scan(scan_path, cx);
                     });
+                    for _ in 0..80 {
+                        let loaded = handle
+                            .update(cx, |view, window, cx| {
+                                let done = view.ensure_project_changes_loaded(cx);
+                                window.refresh();
+                                done
+                            })
+                            .unwrap_or(false);
+                        if loaded {
+                            break;
+                        }
+                        cx.background_executor()
+                            .timer(Duration::from_millis(50))
+                            .await;
+                    }
+                    let _ = handle.update(cx, |_view, window, _cx| window.refresh());
                     cx.background_executor()
-                        .timer(Duration::from_millis(1200))
+                        .timer(Duration::from_millis(80))
                         .await;
 
                     // Capture Ways In before dismissing it.

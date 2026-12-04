@@ -16,8 +16,8 @@ use crate::assets::FONT_UI_FAMILY;
 use crate::theme::{AgentChoice, SpendRule, ThemeStore, ThemeTokens};
 use crate::views::agent_logo::{render_agent_logo_static, AgentBadgeState, AgentOverviewRow};
 use crate::views::glass::{
-    glass_card, glass_pill, glass_switch_pill, GlassPillStyle, CARD_RADIUS, PILL_HEIGHT_SWITCH,
-    SETTING_ROW_PX,
+    glass_card, glass_pill, glass_switch_pill, setting_row, GlassPillStyle, CARD_RADIUS,
+    PILL_HEIGHT_SWITCH, SETTING_ROW_PX,
 };
 use crate::views::welcome::agent_view;
 
@@ -75,7 +75,7 @@ pub(super) fn render_agents_section(
                 .text_size(px(14.5))
                 .font_weight(FontWeight::BOLD)
                 .text_color(rgb(theme.text_primary))
-                .child("ai & agents"),
+                .child("coding agents"),
         )
         .child(check_again_btn);
 
@@ -114,7 +114,9 @@ pub(super) fn render_agents_section(
     })
     .collect();
 
-    // Custom command + Off controls.
+    // Custom command + Turn AI off controls as two unambiguous standalone
+    // Liquid Glass action pills (avoiding an empty 0-of-2 segmented track
+    // whenever a built-in coding agent above is active).
     let custom_label = match &settings.agent {
         AgentChoice::Command(words) => words
             .first()
@@ -123,20 +125,55 @@ pub(super) fn render_agents_section(
         _ => "Choose…".to_string(),
     };
     let custom_selected = matches!(settings.agent, AgentChoice::Command(_));
-    let custom_pill =
-        SettingsPopover::pill("agent-custom-cmd", &custom_label, custom_selected, theme)
-            .debug_selector(|| "agent-custom-cmd".to_string())
-            .shadow(popover.ring(&Pick::Agent, theme))
-            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                this.pick(Pick::Agent, window, cx);
-            }));
+    let custom_pill = glass_pill(
+        "agent-custom-cmd",
+        custom_label,
+        if custom_selected {
+            GlassPillStyle::Chosen
+        } else {
+            GlassPillStyle::Quiet
+        },
+        PILL_HEIGHT_SWITCH,
+        theme.popover_bg,
+        theme,
+    )
+    .debug_selector(|| "agent-custom-cmd".to_string())
+    .shadow(popover.ring(&Pick::Agent, theme))
+    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+        this.pick(Pick::Agent, window, cx);
+    }));
 
-    let off_pill = SettingsPopover::pill("agent-off-btn", "Off", agent_is_off, theme)
-        .debug_selector(|| "agent-off-btn".to_string())
-        .shadow(popover.ring(&Pick::AgentOff, theme))
-        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-            this.pick(Pick::AgentOff, window, cx);
-        }));
+    let off_label = if agent_is_off {
+        "AI is off"
+    } else {
+        "Turn AI off"
+    };
+    let off_pill = glass_pill(
+        "agent-off-btn",
+        off_label,
+        if agent_is_off {
+            GlassPillStyle::Chosen
+        } else {
+            GlassPillStyle::Quiet
+        },
+        PILL_HEIGHT_SWITCH,
+        theme.popover_bg,
+        theme,
+    )
+    .debug_selector(|| "agent-off-btn".to_string())
+    .shadow(popover.ring(&Pick::AgentOff, theme))
+    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+        this.pick(Pick::AgentOff, window, cx);
+    }));
+
+    let agent_controls = div()
+        .debug_selector(|| "settings-switch-track-agent".to_string())
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .gap(px(8.0))
+        .child(custom_pill)
+        .child(off_pill);
 
     div()
         .flex()
@@ -162,11 +199,10 @@ pub(super) fn render_agents_section(
             spend_pills,
             theme,
         ))
-        .child(SettingsPopover::switch_row(
+        .child(setting_row(
             "settings-row-agent",
-            "settings-switch-track-agent",
-            "custom command".to_string(),
-            vec![custom_pill, off_pill],
+            "custom command",
+            agent_controls,
             theme,
         ))
         .into_any_element()
@@ -196,6 +232,11 @@ fn render_brand_row(
         "MCP"
     } else {
         "Set up"
+    };
+    let status_word = if action_label == "Set up" && row.state == AgentBadgeState::Ready {
+        "needs setup"
+    } else {
+        row.state.status_word()
     };
     let action_id = SharedString::from(format!("agent-brand-action-{}", brand.id()));
     let pill = glass_pill(
@@ -256,7 +297,7 @@ fn render_brand_row(
                         .font_family(FONT_UI_FAMILY)
                         .text_size(px(11.5))
                         .text_color(rgb(status_color(row.state, theme)))
-                        .child(row.state.status_word()),
+                        .child(status_word),
                 ),
         )
         .child(pill)

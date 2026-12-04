@@ -5,8 +5,8 @@
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    div, px, rgb, rgba, AnyElement, ClickEvent, Context, FontWeight, InteractiveElement,
-    IntoElement, ParentElement, StatefulInteractiveElement, Styled,
+    div, px, rgb, rgba, AnyElement, ClickEvent, Context, InteractiveElement, IntoElement,
+    ParentElement, StatefulInteractiveElement, Styled,
 };
 
 use crate::assets::{FONT_MONO_FAMILY, FONT_UI_FAMILY};
@@ -29,18 +29,7 @@ pub(super) fn render_general_section(
     div()
         .flex()
         .flex_col()
-        .child(
-            div()
-                .flex_shrink_0()
-                .px(px(SETTING_ROW_PX))
-                .pt(px(14.0))
-                .pb(px(10.0))
-                .font_family(FONT_UI_FAMILY)
-                .text_size(px(14.5))
-                .font_weight(FontWeight::BOLD)
-                .text_color(rgb(theme.text_primary))
-                .child("general"),
-        )
+        .pt(px(4.0))
         .child(render_sound_switch(popover, theme, cx))
         .child(render_editor_row(popover, theme, cx))
         .child(render_cli_tool(popover, theme, cx))
@@ -75,6 +64,7 @@ fn render_sound_switch(
         buttons,
         theme,
     )
+    .border_t_0()
     .into_any_element()
 }
 

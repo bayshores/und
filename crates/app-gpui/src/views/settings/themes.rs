@@ -73,7 +73,7 @@ pub(super) fn render_themes_section(
                         .text_size(px(14.5))
                         .font_weight(FontWeight::BOLD)
                         .text_color(rgb(theme.text_primary))
-                        .child("themes"),
+                        .child("appearance"),
                 )
                 .child(render_mode_switch(popover, theme, follows_system, cx)),
         )

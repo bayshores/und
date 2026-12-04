@@ -225,6 +225,8 @@ impl StorySheet {
                     .id(row_id)
                     // For a test: where this row is drawn.
                     .debug_selector(|| format!("story-stop-row-{idx}"))
+                    .relative()
+                    .overflow_hidden()
                     .w_full()
                     .rounded(px(8.0))
                     .px(px(10.0))
@@ -244,7 +246,9 @@ impl StorySheet {
                     }));
 
                 if is_active {
-                    row = row.bg(rgba(theme.control_active_bg));
+                    row = row
+                        .bg(rgba(theme.control_active_bg))
+                        .child(glass_surface_layer(8.0, theme.mode, GlassSurfaceTone::Card));
                 } else {
                     row = row.hover(|s| s.bg(rgba(theme.control_hover_bg)));
                 }
@@ -255,6 +259,7 @@ impl StorySheet {
                 row.child(
                     // Crisp left glacier-blue rail on the active stop only.
                     div()
+                        .relative()
                         .w(px(3.0))
                         .h(px(16.0))
                         .flex_shrink_0()
@@ -267,6 +272,7 @@ impl StorySheet {
                 )
                 .child(
                     div()
+                        .relative()
                         .min_w_0()
                         .flex_1()
                         .truncate()
@@ -372,12 +378,11 @@ impl StorySheet {
             div()
                 .w_full()
                 .flex()
-                .items_center()
-                .justify_between()
+                .flex_col()
+                .items_start()
                 .gap(px(8.0))
                 .child(
                     div()
-                        .flex_shrink_0()
                         .font_family(FONT_UI_FAMILY)
                         .text_size(px(12.5))
                         .font_weight(FontWeight::BOLD)
@@ -386,12 +391,11 @@ impl StorySheet {
                 )
                 .child(
                     div()
-                        .min_w_0()
-                        .flex_1()
+                        .w_full()
                         .flex()
                         .flex_wrap()
                         .items_center()
-                        .justify_end()
+                        .justify_start()
                         .gap(px(6.0))
                         .children(chips),
                 )

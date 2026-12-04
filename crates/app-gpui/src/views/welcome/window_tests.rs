@@ -9802,7 +9802,7 @@ fn themes_popover_cli_tool_states_and_clicks(cx: &mut TestAppContext) {
     // 1. NotInstalled -> renders status + Install button; clicking Install creates symlink.
     cx.update(|_, cx| {
         let cli = cx.global::<CliToolCenter>();
-        assert_eq!(cli.status_line(), "command line tool, not installed");
+        assert_eq!(cli.status_line(), "the command line tool is not installed");
         assert!(matches!(
             cli.state,
             CliState::NotInstalled { can_install: true }
@@ -9817,7 +9817,7 @@ fn themes_popover_cli_tool_states_and_clicks(cx: &mut TestAppContext) {
     assert_eq!(std::fs::read_link(&dest).unwrap(), bundled_cli);
     cx.update(|_, cx| {
         let cli = cx.global::<CliToolCenter>();
-        assert_eq!(cli.status_line(), "command line tool, up to date");
+        assert_eq!(cli.status_line(), "the command line tool is up to date");
         assert!(matches!(
             cli.state,
             CliState::UpToDate {
@@ -9856,7 +9856,7 @@ fn themes_popover_cli_tool_states_and_clicks(cx: &mut TestAppContext) {
         let cli = cx.global::<CliToolCenter>();
         assert_eq!(
             cli.status_line(),
-            "command line tool, 0.2.1 is older than 0.2.2"
+            "the command line tool is 0.2.1 and 0.2.2 is ready"
         );
         assert!(matches!(
             cli.state,
@@ -9872,7 +9872,7 @@ fn themes_popover_cli_tool_states_and_clicks(cx: &mut TestAppContext) {
     cx.update(|_, cx| {
         assert_eq!(
             cx.global::<CliToolCenter>().status_line(),
-            "command line tool, up to date"
+            "the command line tool is up to date"
         );
     });
     let _ = std::fs::remove_file(&dest);
@@ -9944,7 +9944,7 @@ fn themes_popover_cli_tool_protected_states_and_copy(cx: &mut TestAppContext) {
         let cli = cx.global::<CliToolCenter>();
         assert_eq!(
             cli.status_line(),
-            "command line tool, 0.2.1 is older than 0.2.2"
+            "the command line tool is 0.2.1 and 0.2.2 is ready"
         );
         assert!(matches!(
             cli.state,
@@ -10015,7 +10015,7 @@ fn themes_popover_cli_tool_protected_states_and_copy(cx: &mut TestAppContext) {
     wcx.update(|_, cx| {
         assert_eq!(
             cx.global::<CliToolCenter>().status_line(),
-            "command line tool, another program is named und"
+            "another program on your computer is already named und"
         );
     });
     assert!(wcx.debug_bounds("cli-tool-install").is_none());

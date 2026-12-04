@@ -10616,6 +10616,49 @@ fn draw_quiz_badges(
         return;
     }
 
+    // Collect label/pill rects already drawn on the scene so A/B/C/D badges
+    // never cover file names (`main.tsx`), block names (`get_scan`), or bridge
+    // route pills (`POST /scans`), even at compact 1100x720 viewports.
+    let label_obstacles: Vec<Bounds<f32>> = ops
+        .iter()
+        .filter(|op| {
+            matches!(
+                op.what(),
+                Thing::BlockName(_)
+                    | Thing::FileName(_)
+                    | Thing::GroundName(_)
+                    | Thing::Tag(_)
+                    | Thing::FeatureName(_)
+                    | Thing::Sign(_)
+            )
+        })
+        .filter_map(|op| op_bounds(op, measure))
+        .collect();
+
+    let disc_bounds = |c: Pt| Bounds {
+        origin: point(c.x - BADGE_RADIUS - 2.0, c.y - BADGE_RADIUS - 2.0),
+        size: size(2.0 * (BADGE_RADIUS + 2.0), 2.0 * (BADGE_RADIUS + 2.0)),
+    };
+
+    let overlap_area = |a: &Bounds<f32>, b: &Bounds<f32>, pad: f32| -> f32 {
+        let ax0 = a.origin.x - pad;
+        let ay0 = a.origin.y - pad;
+        let ax1 = a.origin.x + a.size.width + pad;
+        let ay1 = a.origin.y + a.size.height + pad;
+        let bx0 = b.origin.x;
+        let by0 = b.origin.y;
+        let bx1 = b.origin.x + b.size.width;
+        let by1 = b.origin.y + b.size.height;
+        let ox = (ax1.min(bx1) - ax0.max(bx0)).max(0.0);
+        let oy = (ay1.min(by1) - ay0.max(by0)).max(0.0);
+        ox * oy
+    };
+
+    let min_x = BADGE_RADIUS + 8.0;
+    let max_x = (room.0 - BADGE_RADIUS - 8.0).max(min_x);
+    let min_y = BADGE_RADIUS + 8.0;
+    let max_y = (room.1 - BADGE_RADIUS - 8.0).max(min_y);
+
     // Group choices that share the same anchor target so badges fan out
     // cleanly side by side instead of colliding.
     let mut group_counts: std::collections::HashMap<FocusTarget, usize> =
@@ -10651,49 +10694,87 @@ fn draw_quiz_badges(
         } else {
             0.0
         };
-        let foot = point(
-            (base_foot.x + spread_dx).clamp(
-                BADGE_RADIUS + 8.0,
-                (room.0 - BADGE_RADIUS - 8.0).max(BADGE_RADIUS + 8.0),
-            ),
-            base_foot.y,
-        );
-        // Step the pole upward if another badge disc is too close.
-        let mut pole = BADGE_POLE;
-        let mut center = point(
+        let foot = point((base_foot.x + spread_dx).clamp(min_x, max_x), base_foot.y);
+
+        // Search candidate offsets (straight up first, then angled poles and
+        // gentle downward/side escapes) to pick a clean spot clear of both
+        // previously placed badges and all scene text/pill labels.
+        let candidate_offsets: &[(f32, f32)] = &[
+            (0.0, -BADGE_POLE),
+            (0.0, -(BADGE_POLE + 16.0)),
+            (0.0, -(BADGE_POLE + 32.0)),
+            (-26.0, -(BADGE_POLE + 10.0)),
+            (26.0, -(BADGE_POLE + 10.0)),
+            (-36.0, -(BADGE_POLE + 28.0)),
+            (36.0, -(BADGE_POLE + 28.0)),
+            (0.0, -(BADGE_POLE + 52.0)),
+            (-48.0, -(BADGE_POLE + 44.0)),
+            (48.0, -(BADGE_POLE + 44.0)),
+            (0.0, -(BADGE_POLE + 74.0)),
+            (-32.0, BADGE_POLE + 16.0),
+            (32.0, BADGE_POLE + 16.0),
+            (0.0, BADGE_POLE + 28.0),
+            (-56.0, -(BADGE_POLE + 68.0)),
+            (56.0, -(BADGE_POLE + 68.0)),
+            (0.0, -(BADGE_POLE + 98.0)),
+        ];
+
+        let mut best_center = point(
             foot.x,
-            (foot.y - pole - BADGE_RADIUS).max(BADGE_RADIUS + 8.0),
+            (foot.y - BADGE_POLE - BADGE_RADIUS).clamp(min_y, max_y),
         );
-        for _ in 0..5 {
-            let disc = Bounds {
-                origin: point(center.x - BADGE_RADIUS - 2.0, center.y - BADGE_RADIUS - 2.0),
-                size: size(2.0 * (BADGE_RADIUS + 2.0), 2.0 * (BADGE_RADIUS + 2.0)),
+        let mut best_penalty = f32::INFINITY;
+        for &(dx, dy) in candidate_offsets {
+            let raw_y = if dy < 0.0 {
+                foot.y + dy - BADGE_RADIUS
+            } else {
+                foot.y + dy + BADGE_RADIUS
             };
-            if !placed_discs.iter().any(|other| overlaps(&disc, other, 2.0)) {
+            let cand = point((foot.x + dx).clamp(min_x, max_x), raw_y.clamp(min_y, max_y));
+            let disc = disc_bounds(cand);
+            let badge_hit: f32 = placed_discs
+                .iter()
+                .map(|other| overlap_area(&disc, other, 3.0))
+                .sum();
+            let label_hit: f32 = label_obstacles
+                .iter()
+                .map(|obs| overlap_area(&disc, obs, 2.5))
+                .sum();
+            let dist = ((cand.x - foot.x).powi(2) + (cand.y - foot.y).powi(2)).sqrt();
+            if badge_hit == 0.0 && label_hit == 0.0 {
+                best_center = cand;
                 break;
             }
-            pole += 26.0;
-            center = point(
-                foot.x,
-                (foot.y - pole - BADGE_RADIUS).max(BADGE_RADIUS + 8.0),
-            );
+            // Heavily penalize badge collisions and label overlaps; prefer closer poles.
+            let penalty = badge_hit * 100.0 + label_hit * 10.0 + dist * 0.2;
+            if penalty < best_penalty {
+                best_penalty = penalty;
+                best_center = cand;
+            }
         }
-        let hit_bounds = Bounds {
-            origin: point(center.x - BADGE_RADIUS - 2.0, center.y - BADGE_RADIUS - 2.0),
-            size: size(2.0 * (BADGE_RADIUS + 2.0), 2.0 * (BADGE_RADIUS + 2.0)),
-        };
+        let center = best_center;
+        let hit_bounds = disc_bounds(center);
         placed_discs.push(hit_bounds);
         let hovered = !quiz.answered && pointer.is_some_and(|at| contains(&hit_bounds, at));
         let what = Thing::QuizBadge(choice.index);
 
-        // Pole from anchor to disc bottom.
-        ops.push(DrawOp::Line {
-            from: foot,
-            to: point(center.x, center.y + BADGE_RADIUS),
-            width: 1.2,
-            color: colors.text.opacity(0.55),
-            what,
-        });
+        // Pole from anchor to nearest point on the badge ring.
+        let vx = foot.x - center.x;
+        let vy = foot.y - center.y;
+        let vlen = (vx * vx + vy * vy).sqrt();
+        if vlen > BADGE_RADIUS + 1.0 {
+            let rim = point(
+                center.x + vx / vlen * BADGE_RADIUS,
+                center.y + vy / vlen * BADGE_RADIUS,
+            );
+            ops.push(DrawOp::Line {
+                from: foot,
+                to: rim,
+                width: 1.2,
+                color: colors.text.opacity(0.55),
+                what,
+            });
+        }
 
         let (fill, ring, ink) = match choice.visual {
             ChoiceVisual::Correct => (colors.success, colors.success, colors.canvas),

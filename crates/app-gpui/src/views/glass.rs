@@ -69,7 +69,7 @@ impl GlassSurfaceTone {
             (Self::Sidebar, ThemeMode::Light) => (0.58, 0.22, 0.025),
             (Self::Popover, ThemeMode::Dark) => (0.76, 0.055, 0.06),
             (Self::Popover, ThemeMode::Light) => (0.82, 0.30, 0.03),
-            (Self::Card, ThemeMode::Dark) => (0.48, 0.036, 0.04),
+            (Self::Card, ThemeMode::Dark) => (0.66, 0.072, 0.055),
             (Self::Card, ThemeMode::Light) => (0.62, 0.24, 0.025),
             (Self::ToolbarCapsule, ThemeMode::Dark) => (0.52, 0.04, 0.035),
             (Self::ToolbarCapsule, ThemeMode::Light) => (0.64, 0.24, 0.025),
