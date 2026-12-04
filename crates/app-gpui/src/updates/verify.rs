@@ -197,10 +197,15 @@ impl MacTools for SystemMacTools {
     }
 
     fn extract_app(&self, dmg: &Path, into: &Path) -> Result<std::path::PathBuf, String> {
-        use std::process::Command;
+        use std::io::Write;
+        use std::process::{Command, Stdio};
         let mount = into.join("mount");
         std::fs::create_dir_all(&mount).map_err(|error| error.to_string())?;
-        let attach = Command::new("/usr/bin/hdiutil")
+        // Release disk images carry the license text, so `hdiutil attach` asks
+        // `Agree Y/N?` on standard input and refuses to mount when standard
+        // input is closed. Sending `Y\n` answers that prompt without affecting
+        // images that have no license.
+        let mut child = Command::new("/usr/bin/hdiutil")
             .args([
                 "attach",
                 "-nobrowse",
@@ -210,9 +215,19 @@ impl MacTools for SystemMacTools {
             ])
             .arg(&mount)
             .arg(dmg)
-            .output()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|error| error.to_string())?;
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(b"Y\n");
+        }
+        let attach = child
+            .wait_with_output()
             .map_err(|error| error.to_string())?;
         if !attach.status.success() {
+            let _ = std::fs::remove_dir(&mount);
             return Err("the disk image would not open".to_string());
         }
         let copied = into.join("und.app");
@@ -475,5 +490,120 @@ mod tests {
             check_app(&tools, new, running),
             Err(UpdateError::UnsignedHere)
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn extract_app_opens_disk_images_with_and_without_a_license() {
+        use std::process::{Command, Stdio};
+
+        let dir = temp("dmg-sla");
+        let src = dir.join("src");
+        std::fs::create_dir_all(src.join("und.app/Contents")).unwrap();
+        std::fs::write(src.join("und.app/Contents/marker"), "v0.2.3").unwrap();
+
+        let dmg = dir.join("und-test.dmg");
+        let created = Command::new("/usr/bin/hdiutil")
+            .args(["create", "-quiet", "-srcfolder"])
+            .arg(&src)
+            .args(["-format", "UDZO", "-volname", "und-test"])
+            .arg(&dmg)
+            .status()
+            .unwrap();
+        assert!(created.success(), "hdiutil create failed");
+
+        // Plain disk image (no license prompt).
+        let out_plain = dir.join("out-plain");
+        std::fs::create_dir_all(&out_plain).unwrap();
+        let extracted = SystemMacTools.extract_app(&dmg, &out_plain).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(extracted.join("Contents/marker")).unwrap(),
+            "v0.2.3"
+        );
+        assert!(!out_plain.join("mount").exists());
+
+        // Embed a license resource matching what cargo-packager puts in release DMGs.
+        let sla = dir.join("sla.xml");
+        std::fs::write(
+            &sla,
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>LPic</key>
+  <array>
+    <dict>
+      <key>Attributes</key><string>0x0000</string>
+      <key>Data</key><data>AAAAAgAAAAAAAAAAAAQAAA==</data>
+      <key>ID</key><string>5000</string>
+      <key>Name</key><string></string>
+    </dict>
+  </array>
+  <key>STR#</key>
+  <array>
+    <dict>
+      <key>Attributes</key><string>0x0000</string>
+      <key>Data</key><data>AAYNRW5nbGlzaCB0ZXN0MQVBZ3JlZQhEaXNhZ3JlZQVQcmludAdTYXZlLi4ueklmIHlvdSBhZ3JlZSB3aXRoIHRoZSB0ZXJtcyBvZiB0aGlzIGxpY2Vuc2UsIGNsaWNrICJBZ3JlZSIgdG8gYWNjZXNzIHRoZSBzb2Z0d2FyZS4gIElmIHlvdSBkbyBub3QgYWdyZWUsIHByZXNzICJEaXNhZ3JlZS4i</data>
+      <key>ID</key><string>5000</string>
+      <key>Name</key><string>English buttons</string>
+    </dict>
+  </array>
+  <key>TEXT</key>
+  <array>
+    <dict>
+      <key>Attributes</key><string>0x0000</string>
+      <key>Data</key><data>VGVzdCBsaWNlbnNlIHRleHQuCg==</data>
+      <key>ID</key><string>5000</string>
+      <key>Name</key><string>English</string>
+    </dict>
+  </array>
+</dict>
+</plist>
+"#,
+        )
+        .unwrap();
+        let embedded = Command::new("/usr/bin/hdiutil")
+            .arg("udifrez")
+            .arg(&dmg)
+            .arg("-xml")
+            .arg(&sla)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(embedded.success(), "hdiutil udifrez failed");
+
+        // Confirm the license prompt actually blocks a closed-stdin attach.
+        let closed_mount = dir.join("closed-mount");
+        std::fs::create_dir_all(&closed_mount).unwrap();
+        let closed = Command::new("/usr/bin/hdiutil")
+            .args([
+                "attach",
+                "-nobrowse",
+                "-readonly",
+                "-noautoopen",
+                "-mountpoint",
+            ])
+            .arg(&closed_mount)
+            .arg(&dmg)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(
+            !closed.status.success(),
+            "expected SLA prompt to cancel attach with closed stdin"
+        );
+
+        // Now verify SystemMacTools answers the license prompt and extracts und.app.
+        let out_sla = dir.join("out-sla");
+        std::fs::create_dir_all(&out_sla).unwrap();
+        let extracted_sla = SystemMacTools.extract_app(&dmg, &out_sla).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(extracted_sla.join("Contents/marker")).unwrap(),
+            "v0.2.3"
+        );
+        assert!(!out_sla.join("mount").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
