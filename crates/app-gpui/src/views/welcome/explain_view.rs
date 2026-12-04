@@ -417,6 +417,9 @@ impl ShellWindow {
             .as_ref()
             .is_some_and(ExplainRun::is_recipe);
         let polled = self.parts.poll_explain(&index, &name);
+        if polled.stored || polled.ended.is_some() {
+            self.sync_recent_explain_progress(cx);
+        }
         let mut recipe_error = None;
         if was_recipe {
             if polled.ended == Some(Ended::Stopped) {
@@ -682,6 +685,7 @@ impl ShellWindow {
             Step::Failed(error) => (StyledText::new(error.clone()), theme.accent_danger),
         };
 
+        let show_running_note = matches!(run.step, Step::Running) && run.saves_progress();
         let top = div()
             .id("building-explain-headline")
             .debug_selector(|| "building-explain-headline".to_string())
@@ -690,12 +694,29 @@ impl ShellWindow {
             .left(px(36.0))
             .right(px(36.0))
             .max_w(px(720.0))
-            .font_family(FONT_UI_FAMILY)
-            .text_size(px(26.0))
-            .line_height(px(32.5))
-            .font_weight(FontWeight::BOLD)
-            .text_color(rgb(headline_color))
-            .child(headline)
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .child(
+                div()
+                    .font_family(FONT_UI_FAMILY)
+                    .text_size(px(26.0))
+                    .line_height(px(32.5))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(headline_color))
+                    .child(headline),
+            )
+            .children(show_running_note.then(|| {
+                div()
+                    .id("building-explain-subline")
+                    .debug_selector(|| "building-explain-subline".to_string())
+                    .font_family(FONT_UI_FAMILY)
+                    .text_size(px(16.0))
+                    .line_height(px(22.0))
+                    .font_weight(FontWeight::NORMAL)
+                    .text_color(rgb(theme.text_muted))
+                    .child(crate::canvas::parts_features::RUNNING_SAVED_NOTE)
+            }))
             .into_any_element();
 
         let action_button = |id: &'static str,

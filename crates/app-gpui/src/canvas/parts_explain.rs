@@ -523,6 +523,18 @@ impl ExplainRun {
         matches!(self.kind, RunKind::Recipe { .. })
     }
 
+    /// `true` when this run saves feature progress incrementally to the
+    /// project store (`Explain`, `ContinueWays`, `Update`, `UpdateAll`).
+    pub fn saves_progress(&self) -> bool {
+        matches!(
+            self.kind,
+            RunKind::Explain
+                | RunKind::ContinueWays { .. }
+                | RunKind::Update { .. }
+                | RunKind::UpdateAll { .. }
+        )
+    }
+
     /// `true` when `agent` is the same command as this run's agent.
     pub fn same_agent(&self, agent: &AgentCommand) -> bool {
         same_command(agent, &self.agent)
@@ -924,11 +936,11 @@ impl RunNow {
         let target = match &self.kind {
             RunKind::Lesson { path } => RunTarget::Lesson(path),
             RunKind::Change { .. } => RunTarget::Change,
+            RunKind::Recipe { .. } => RunTarget::Recipe,
             RunKind::Explain
             | RunKind::ContinueWays { .. }
             | RunKind::Update { .. }
-            | RunKind::UpdateAll { .. }
-            | RunKind::Recipe { .. } => RunTarget::Project,
+            | RunKind::UpdateAll { .. } => RunTarget::Project,
         };
         Some(match &self.step {
             Step::Offer => RunRow::Offer {
@@ -1365,6 +1377,10 @@ mod tests {
             )
         );
         assert_eq!(keys(&frame), [ActionKey::Stop]);
+        assert_eq!(
+            texts(&frame, |what| what == Thing::Mark),
+            crate::canvas::parts_features::RUNNING_SAVED_NOTE
+        );
         assert!(
             texts(&frame, |what| what == Thing::KeyTail(ActionKey::Stop)).ends_with("tokens used")
         );
@@ -1390,6 +1406,10 @@ mod tests {
             assert!(now.features_known);
             seen.push(format!("reading, {} done", now.done.len()));
             let frame = frame_of(&state, &picture(&state, &root));
+            assert_eq!(
+                texts(&frame, |what| what == Thing::Mark),
+                crate::canvas::parts_features::RUNNING_SAVED_NOTE
+            );
             let tail = texts(&frame, |what| what == Thing::KeyTail(ActionKey::Stop));
             assert!(tail.ends_with("tokens used"), "{tail}");
             let feature_names = texts(&frame, |what| matches!(what, Thing::FeatureName(_)));
@@ -1414,8 +1434,11 @@ mod tests {
         // Board B3 with the lead feature: the agent's own words.
         assert!(state.shows_by_feature());
         let frame = frame_of(&state, &picture(&state, &root));
-        // Who wrote the words shows only on hover, by the pointer.
-        assert_eq!(texts(&frame, |what| what == Thing::Mark), "");
+        // Right after explain finishes cleanly, the quiet mark confirms it is saved.
+        assert_eq!(
+            texts(&frame, |what| what == Thing::Mark),
+            crate::canvas::parts_features::JUST_SAVED_NOTE
+        );
         assert!(keys(&frame).contains(&ActionKey::Walk));
         assert_eq!(
             seen,

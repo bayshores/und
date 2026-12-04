@@ -1545,6 +1545,9 @@ impl ShellWindow {
         match und_core::store::Store::start_fresh(&db) {
             Ok(store) => {
                 drop(store);
+                cx.update_global::<ThemeStore, _>(|store, _| {
+                    store.update_recent_explain_progress(root, crate::theme::ExplainProgress::None);
+                });
                 // The files are the same, so the map would read as
                 // unchanged: it is read again in any case.
                 self.map_print.clear();

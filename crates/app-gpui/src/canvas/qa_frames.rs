@@ -235,3 +235,201 @@ fn qa_writes_every_picture() {
         }
     }
 }
+
+/// Writes full-window SVG verification frames for saved-progress UI states
+/// (issue #598) at 1100x720 and 1424x838 into `UND_QA_OUT`.
+#[test]
+#[ignore]
+fn qa_writes_saved_progress_pictures() {
+    use crate::canvas::parts::sample;
+    use crate::canvas::parts_features::{ExplainedMode, Progress};
+    use crate::canvas::parts_frame::{PartsMode, RunRow, RunTarget};
+    use crate::canvas::ways_in::{build_ways_in, Changed, Lit, Small, WayOne, WayTwo, WaysInput};
+    use crate::theme::ThemeMode;
+    use und_core::layout_parts::SlabRef;
+
+    let Ok(out) = std::env::var("UND_QA_OUT") else {
+        eprintln!("UND_QA_OUT is not set: nothing to write");
+        return;
+    };
+    let out = PathBuf::from(out);
+    std::fs::create_dir_all(&out).unwrap();
+
+    let (_, picture) = sample::explained("qa-saved-progress", |_| {});
+    let features = picture.features.as_ref().expect("explained sample");
+    let theme = ThemeTokens::static_noir();
+    let colors = PartsColors::of(&theme);
+    let fonts = fonts_folder();
+    let measure = FontMeasure::new(&fonts);
+    let warning = picture.words.warning.as_ref().map(|w| w.spot.block);
+    let changed: Vec<Changed> = warning
+        .map(|at| {
+            Changed::Slab(SlabRef {
+                ground: at.ground,
+                slab: at.slab,
+            })
+        })
+        .into_iter()
+        .collect();
+    let lit: Vec<Lit> = picture
+        .words
+        .start
+        .iter()
+        .map(|spot| Lit::Block(spot.block))
+        .collect();
+
+    let write_svg = |name: &str, ops: &[crate::canvas::parts_frame::DrawOp], room: (f32, f32)| {
+        let svg = to_svg(ops, room.0, room.1, colors.canvas, &fonts);
+        std::fs::write(out.join(format!("{name}.svg")), svg).unwrap();
+    };
+
+    for room in [(1100.0, 720.0), (1424.0, 838.0)] {
+        let w = room.0 as u32;
+
+        // 1. ways_in states: unexplained, saved, stopped early, out of date.
+        for (label, way_one) in [
+            (
+                "ways-in-unexplained",
+                WayOne::Unexplained { minutes: Some(5) },
+            ),
+            ("ways-in-saved", WayOne::Saved { features: 3 }),
+            (
+                "ways-in-stopped-early",
+                WayOne::StoppedEarly {
+                    done: 1,
+                    missing: 2,
+                    can_continue: true,
+                },
+            ),
+            ("ways-in-out-of-date", WayOne::OutOfDate { count: 2 }),
+        ] {
+            let input = WaysInput {
+                small: Some(Small {
+                    picture: &picture,
+                    changed: &changed,
+                    lit: &lit,
+                }),
+                way_one,
+                changed: Some(WayTwo::Changed {
+                    files: 1,
+                    since_last_commit: true,
+                }),
+                colors: &colors,
+                mode: ThemeMode::Dark,
+                size: room,
+                t: 6.0,
+                reduce_motion: true,
+                chosen: 0,
+                was: None,
+                press: None,
+                buttons: &[],
+                typed: "",
+                typing: false,
+                typing_hovered: false,
+                nothing_found: false,
+            };
+            let frame = build_ways_in(&input, &measure);
+            write_svg(&format!("{label}-{w}"), &frame.ops, room);
+        }
+
+        // 2. Explain running (board B2) with quiet save-progress sub-line.
+        let done = vec![features.said.explained.features[0].key.clone()];
+        let reading_key = features.said.explained.features[1].key.as_str();
+        let running = build_frame(
+            &FrameInput {
+                scene: &features.scene,
+                words: &features.words,
+                camera: FIRST_CAMERA,
+                colors: &colors,
+                size: room,
+                t: 30.0,
+                reduce_motion: true,
+                pointer: None,
+                press: None,
+                follow: [None; 3],
+                mode: PartsMode {
+                    explained: Some(ExplainedMode {
+                        agent: "Claude Code",
+                        words: Some(&features.said),
+                        progress: Progress::Reading {
+                            key: reading_key,
+                            done: &done,
+                        },
+                    }),
+                    run: Some(RunRow::Working {
+                        agent: "Claude Code",
+                        used: 1900,
+                        estimate: 3000,
+                        target: RunTarget::Project,
+                    }),
+                    ..PartsMode::default()
+                },
+            },
+            &measure,
+        );
+        write_svg(&format!("explain-running-{w}"), &running.ops, room);
+
+        // 3. B3 right after explain finishes cleanly ("saved in this project").
+        let just_saved = build_frame(
+            &FrameInput {
+                scene: &features.scene,
+                words: &features.words,
+                camera: FIRST_CAMERA,
+                colors: &colors,
+                size: room,
+                t: 30.0,
+                reduce_motion: true,
+                pointer: None,
+                press: None,
+                follow: [None; 3],
+                mode: PartsMode {
+                    explained: Some(ExplainedMode {
+                        agent: "Claude Code",
+                        words: Some(&features.said),
+                        progress: Progress::Shown,
+                    }),
+                    walk: features
+                        .lead()
+                        .map(|lead| features.said.explained.features[lead].name.as_str()),
+                    can_follow: true,
+                    just_saved: true,
+                    ..PartsMode::default()
+                },
+            },
+            &measure,
+        );
+        write_svg(&format!("b3-just-saved-{w}"), &just_saved.ops, room);
+
+        // 4. B3 stopped early ("stopped early, 1 saved, 2 features left to read" + Continue).
+        let stopped_early = build_frame(
+            &FrameInput {
+                scene: &features.scene,
+                words: &features.words,
+                camera: FIRST_CAMERA,
+                colors: &colors,
+                size: room,
+                t: 30.0,
+                reduce_motion: true,
+                pointer: None,
+                press: None,
+                follow: [None; 3],
+                mode: PartsMode {
+                    explained: Some(ExplainedMode {
+                        agent: "Claude Code",
+                        words: Some(&features.said),
+                        progress: Progress::Shown,
+                    }),
+                    walk: features
+                        .lead()
+                        .map(|lead| features.said.explained.features[lead].name.as_str()),
+                    can_follow: true,
+                    stopped_missing: 2,
+                    can_continue: true,
+                    ..PartsMode::default()
+                },
+            },
+            &measure,
+        );
+        write_svg(&format!("b3-stopped-early-{w}"), &stopped_early.ops, room);
+    }
+}
