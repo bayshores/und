@@ -7,13 +7,15 @@
 //! lines of "Explain it in 30 seconds" with `Copy summary` at the last stop,
 //! and `Next stop` / `Back` at the bottom.
 
+use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
-    div, px, rgb, rgba, svg, AnimationExt, AnyElement, ClickEvent, ClipboardItem, Context, Entity,
-    FontWeight, InteractiveElement, IntoElement, ParentElement, Render, SharedString,
-    StatefulInteractiveElement, Styled, Subscription, Window,
+    div, linear_color_stop, linear_gradient, point, px, rgb, rgba, svg, AnimationExt, AnyElement,
+    ClickEvent, ClipboardItem, Context, Entity, FontWeight, InteractiveElement, IntoElement,
+    ParentElement, Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
+    Subscription, Window,
 };
 
 use crate::anim::{ease_out_anim, SHEET_TRANSITION_MS};
@@ -25,6 +27,8 @@ pub use crate::canvas::overview::{
 use crate::theme::{ThemeStore, ThemeTokens};
 use crate::views::frame::{actions_row, idle_pill, main_pill, quiet_pill};
 
+const MAX_KEY_FILE_CHIP_CHARS: usize = 28;
+
 /// Callback invoked when the user clicks `Jump to Map`, `Exit story`, or `Explore the Map`.
 pub type JumpToMapCallback = Rc<dyn Fn(&mut Window, &mut gpui::App)>;
 
@@ -35,6 +39,8 @@ pub struct StorySheet {
     /// "quiz me", the main button of the last stop.
     on_take_quiz: Option<JumpToMapCallback>,
     on_open_file: Option<FileOpenCallback>,
+    scroll_handle: ScrollHandle,
+    last_step: usize,
     _story_sub: Subscription,
 }
 
@@ -46,12 +52,15 @@ impl StorySheet {
         on_open_file: Option<FileOpenCallback>,
         cx: &mut Context<Self>,
     ) -> Self {
+        let initial_step = story.read(cx).current_step;
         let story_sub = cx.observe(&story, |_, _, cx| cx.notify());
         Self {
             story,
             on_jump_to_map,
             on_take_quiz,
             on_open_file,
+            scroll_handle: ScrollHandle::new(),
+            last_step: initial_step,
             _story_sub: story_sub,
         }
     }
@@ -84,50 +93,56 @@ impl StorySheet {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let is_first_step = state.current_step == 0;
+        let show_jump = show_header_jump_button(state.current_step, state.total_steps());
         let on_jump = self.on_jump_to_map.clone();
 
-        // Prominent satin-white skip button on Step 1; calm smoked glass on Steps 2..6.
-        let mut jump_btn = div()
-            .id("story-jump-to-map-btn")
-            .h(px(30.0))
-            .px(px(13.0))
-            .rounded_full()
-            .border_1()
-            .cursor_pointer()
-            .flex()
-            .items_center()
-            .justify_center()
-            .font_family(FONT_UI_FAMILY)
-            .text_size(px(12.5))
-            .font_weight(FontWeight::BOLD)
-            .on_click(cx.listener(move |_, _: &ClickEvent, window, cx| {
-                if let Some(cb) = &on_jump {
-                    cb(window, cx);
-                }
-            }))
-            .child("Just the map");
+        // Prominent satin-white skip button on Step 1; calm smoked glass on Steps 2..5.
+        // Hidden on Step 6 where the footer already offers "Go to the map".
+        let jump_btn = show_jump.then(|| {
+            let mut btn = div()
+                .id("story-jump-to-map-btn")
+                .h(px(30.0))
+                .px(px(13.0))
+                .rounded_full()
+                .border_1()
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .justify_center()
+                .font_family(FONT_UI_FAMILY)
+                .text_size(px(12.5))
+                .font_weight(FontWeight::BOLD)
+                .on_click(cx.listener(move |_, _: &ClickEvent, window, cx| {
+                    if let Some(cb) = &on_jump {
+                        cb(window, cx);
+                    }
+                }))
+                .child("Just the map");
 
-        if is_first_step {
-            jump_btn = jump_btn
-                .bg(rgb(theme.primary_cta_bg))
-                .border_color(rgba(theme.border_strong))
-                .text_color(rgb(theme.primary_cta_text));
-        } else {
-            jump_btn = jump_btn
-                .bg(rgba(theme.control_bg))
-                .border_color(rgba(theme.border_subtle))
-                .text_color(rgb(theme.text_primary))
-                .hover(|s| s.bg(rgba(theme.control_hover_bg)));
-        }
+            if is_first_step {
+                btn = btn
+                    .bg(rgb(theme.primary_cta_bg))
+                    .border_color(rgba(theme.border_strong))
+                    .text_color(rgb(theme.primary_cta_text));
+            } else {
+                btn = btn
+                    .bg(rgba(theme.control_bg))
+                    .border_color(rgba(theme.border_subtle))
+                    .text_color(rgb(theme.text_primary))
+                    .hover(|s| s.bg(rgba(theme.control_hover_bg)));
+            }
+            btn
+        });
 
-        // No "Step 1 of 6" here: the list under this row marks the step
-        // you are on, and its length is the number of steps.
+        // Fixed 30px height keeps the chapter list steady across all 6 steps even
+        // when "Just the map" hides on Step 6.
         div()
+            .h(px(30.0))
             .flex_shrink_0()
             .flex()
             .items_center()
             .justify_end()
-            .child(jump_btn)
+            .children(jump_btn)
             .into_any_element()
     }
 
@@ -146,12 +161,12 @@ impl StorySheet {
                     .w_full()
                     .flex()
                     .items_start()
-                    .gap(px(10.0))
+                    .gap(px(9.0))
                     .child(
                         div()
-                            .mt(px(4.0))
+                            .mt(px(3.0))
                             .w(px(3.0))
-                            .h(px(14.0))
+                            .h(px(13.0))
                             .flex_shrink_0()
                             .rounded_full()
                             .bg(rgb(theme.accent_outgoing)),
@@ -161,8 +176,8 @@ impl StorySheet {
                             .min_w_0()
                             .flex_1()
                             .font_family(FONT_UI_FAMILY)
-                            .text_size(px(13.0))
-                            .line_height(px(19.5))
+                            .text_size(px(12.5))
+                            .line_height(px(18.0))
                             .text_color(rgb(theme.text_primary))
                             .child(line.clone()),
                     )
@@ -178,22 +193,22 @@ impl StorySheet {
 
         div()
             .w_full()
-            .rounded(px(14.0))
+            .rounded(px(12.0))
             .bg(rgb(theme.surface_primary))
             .border_1()
             .border_color(rgba(theme.border_subtle))
-            .p(px(14.0))
+            .p(px(12.0))
             .flex()
             .flex_col()
-            .gap(px(12.0))
+            .gap(px(9.0))
             .children(bullet_rows)
             .child(
                 div().pt(px(2.0)).flex().items_center().justify_end().child(
                     div()
                         .id("story-copy-summary-btn")
-                        .h(px(34.0))
-                        .px(px(14.0))
-                        .rounded(px(9.0))
+                        .h(px(30.0))
+                        .px(px(12.0))
+                        .rounded(px(8.0))
                         .bg(rgb(theme.surface_elevated))
                         .border_1()
                         .border_color(rgba(theme.border_strong))
@@ -202,7 +217,7 @@ impl StorySheet {
                         .items_center()
                         .justify_center()
                         .font_family(FONT_UI_FAMILY)
-                        .text_size(px(12.5))
+                        .text_size(px(12.0))
                         .font_weight(FontWeight::BOLD)
                         .text_color(rgb(theme.text_primary))
                         .hover(|s| s.bg(rgba(theme.control_hover_bg)))
@@ -234,11 +249,12 @@ impl StorySheet {
                     // For a test: where this row is drawn.
                     .debug_selector(|| format!("story-stop-row-{idx}"))
                     .w_full()
-                    .rounded(px(9.0))
+                    .rounded(px(8.0))
                     .px(px(10.0))
-                    .py(px(6.0))
+                    .py(px(5.0))
                     .cursor_pointer()
                     .flex()
+                    .items_center()
                     .gap(px(10.0))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.story.update(cx, |s, cx| {
@@ -256,11 +272,14 @@ impl StorySheet {
                     row = row.hover(|s| s.bg(rgba(theme.control_hover_bg)));
                 }
 
+                // Compact single-line rows reclaim ~100px above the fold so Step 6's
+                // summary and Copy button fit cleanly, while keeping every row's height
+                // constant so nothing jumps when moving between steps.
                 row.child(
                     // Crisp left glacier-blue rail on the active stop only.
                     div()
                         .w(px(3.0))
-                        .min_h(px(26.0))
+                        .h(px(16.0))
                         .flex_shrink_0()
                         .rounded_full()
                         .bg(if is_active {
@@ -273,37 +292,20 @@ impl StorySheet {
                     div()
                         .min_w_0()
                         .flex_1()
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.0))
-                        .child(
-                            div()
-                                .w_full()
-                                .truncate()
-                                .font_family(FONT_UI_FAMILY)
-                                .text_size(px(13.0))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(if is_active {
-                                    rgb(theme.text_primary)
-                                } else {
-                                    rgb(theme.text_secondary)
-                                })
-                                .child(stop.title.clone()),
-                        )
-                        // Every row says in a few words what its stop is
-                        // about, also the stop you are at. So a row never
-                        // changes its height, and no row moves when you
-                        // go on. The full text of the stop you are at has
-                        // its own place under the list.
-                        .child(
-                            div()
-                                .w_full()
-                                .truncate()
-                                .font_family(FONT_UI_FAMILY)
-                                .text_size(px(11.5))
-                                .text_color(rgb(theme.text_muted))
-                                .child(stop.short_subtitle.clone()),
-                        ),
+                        .truncate()
+                        .font_family(FONT_UI_FAMILY)
+                        .text_size(px(13.0))
+                        .font_weight(if is_active {
+                            FontWeight::BOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .text_color(if is_active {
+                            rgb(theme.text_primary)
+                        } else {
+                            rgb(theme.text_secondary)
+                        })
+                        .child(stop.title.clone()),
                 )
                 .into_any_element()
             })
@@ -330,11 +332,13 @@ impl StorySheet {
         if files.is_empty() {
             return None;
         }
-        let chips: Vec<AnyElement> = files
+        let visible_files = &files[..files.len().min(3)];
+        let labels = story_key_file_labels(visible_files);
+        let chips: Vec<AnyElement> = visible_files
             .iter()
-            .take(3)
+            .zip(labels)
             .enumerate()
-            .map(|(idx, file)| {
+            .map(|(idx, (file, label))| {
                 let file_id = file.id.clone();
                 let on_open_file = self.on_open_file.clone();
                 let chip_id = SharedString::from(format!("story-key-file-{idx}"));
@@ -342,9 +346,8 @@ impl StorySheet {
                 div()
                     .id(chip_id)
                     .h(px(28.0))
-                    // Room for a name with its part behind it
-                    // ("App Entry · Web app"); the row wraps.
-                    .max_w(px(210.0))
+                    // Room for a disambiguated label ("view · app-gpui"); the row wraps.
+                    .max_w(px(230.0))
                     .px(px(9.0))
                     .rounded(px(8.0))
                     .bg(rgb(theme.surface_primary))
@@ -376,7 +379,7 @@ impl StorySheet {
                             .text_size(px(12.5))
                             .font_weight(FontWeight::NORMAL)
                             .text_color(rgb(theme.text_primary))
-                            .child(file.plain_role.clone()),
+                            .child(label),
                     )
                     .into_any_element()
             })
@@ -478,6 +481,9 @@ impl StorySheet {
 
         actions_row()
             .flex_shrink_0()
+            .pt(px(10.0))
+            .border_t_1()
+            .border_color(rgba(theme.border_subtle))
             .children(buttons)
             .into_any_element()
     }
@@ -490,6 +496,17 @@ impl Render for StorySheet {
         let stop = state.current_stop().clone();
         let is_step_six = state.current_step + 1 == state.total_steps();
 
+        // Reveal Step 6's summary and Copy button when switching to the last stop
+        // in shorter windows; return to the top of the list on earlier steps.
+        if state.current_step != self.last_step {
+            self.last_step = state.current_step;
+            if is_step_six {
+                self.scroll_handle.scroll_to_bottom();
+            } else {
+                self.scroll_handle.set_offset(point(px(0.0), px(0.0)));
+            }
+        }
+
         let summary_card = is_step_six.then(|| self.render_step_six_summary(&state, &theme, cx));
         let chapter_list = self.render_chapter_list(&state, &theme, cx);
         let key_files_section = self.render_key_files(&stop.key_files, &theme, cx);
@@ -501,17 +518,17 @@ impl Render for StorySheet {
         let stop_in_full = div()
             .debug_selector(|| "story-stop-in-full".to_string())
             .w_full()
-            .pt(px(14.0))
+            .pt(px(12.0))
             .border_t_1()
             .border_color(rgba(theme.border_subtle))
             .flex()
             .flex_col()
-            .gap(px(12.0))
+            .gap(px(10.0))
             .child(
                 div()
                     .font_family(FONT_UI_FAMILY)
                     .text_size(px(13.0))
-                    .line_height(px(19.5))
+                    .line_height(px(19.0))
                     .text_color(rgb(theme.text_primary))
                     .child(stop.explanation),
             )
@@ -522,6 +539,7 @@ impl Render for StorySheet {
                 ease_out_anim(SHEET_TRANSITION_MS),
                 |el, t| el.opacity(0.25 + 0.75 * t),
             );
+
         // As wide as the panel, whatever the text of a stop: without this
         // the list is only as wide as its longest line, and that changes
         // with the stop.
@@ -529,9 +547,21 @@ impl Render for StorySheet {
             .w_full()
             .flex()
             .flex_col()
-            .gap(px(14.0))
+            .gap(px(12.0))
             .child(chapter_list)
             .child(stop_in_full);
+
+        let bottom_fade = div()
+            .absolute()
+            .left_0()
+            .right_0()
+            .bottom_0()
+            .h(px(18.0))
+            .bg(linear_gradient(
+                180.0,
+                linear_color_stop(rgba(theme.surface_sheet << 8), 0.0),
+                linear_color_stop(rgb(theme.surface_sheet), 1.0),
+            ));
 
         div()
             .id("story-sheet-panel")
@@ -541,20 +571,222 @@ impl Render for StorySheet {
             .flex()
             .flex_col()
             .justify_between()
-            .gap(px(10.0))
+            .gap(px(8.0))
             .child(self.render_header(&state, &theme, cx))
             .child(
                 div()
-                    .id("story-sheet-scroll-body")
+                    .relative()
+                    .w_full()
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
-                    .pr(px(2.0))
-                    .pb(px(4.0))
-                    .child(body),
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .id("story-sheet-scroll-body")
+                            .w_full()
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.scroll_handle)
+                            .pr(px(2.0))
+                            .pb(px(18.0))
+                            .child(body),
+                    )
+                    .child(bottom_fade),
             )
             .child(self.render_footer(&state, &theme, cx))
     }
+}
+
+/// Returns whether the top-right "Just the map" button should show.
+/// Hidden on the final stop where the footer already offers "Go to the map".
+pub(crate) fn show_header_jump_button(current_step: usize, total_steps: usize) -> bool {
+    total_steps == 0 || current_step + 1 < total_steps
+}
+
+/// Builds disambiguated, cleanly truncated chip labels for `files to look at`.
+///
+/// When two files share the same display label (or carry a long raw path suffix
+/// from a prior fallback), distinguishes them using the shortest unique parent
+/// folder or filename segment (for example `view · app-gpui` vs `view · core`)
+/// and truncates long labels cleanly with `…`.
+pub(crate) fn story_key_file_labels(files: &[StoryKeyFile]) -> Vec<String> {
+    if files.is_empty() {
+        return Vec::new();
+    }
+
+    let base_roles: Vec<String> = files
+        .iter()
+        .map(|file| normalize_base_role(&file.plain_role))
+        .collect();
+
+    let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (idx, base) in base_roles.iter().enumerate() {
+        groups
+            .entry(base.to_ascii_lowercase())
+            .or_default()
+            .push(idx);
+    }
+
+    let mut labels: Vec<String> = base_roles.clone();
+    for indices in groups.values() {
+        if indices.len() < 2 {
+            continue;
+        }
+        let qualifiers = shortest_unique_file_qualifiers(
+            &indices
+                .iter()
+                .map(|&idx| (files[idx].id.as_str(), files[idx].part_name.as_str()))
+                .collect::<Vec<_>>(),
+        );
+        for (&idx, qualifier) in indices.iter().zip(qualifiers) {
+            if qualifier.is_empty() {
+                labels[idx] = base_roles[idx].clone();
+            } else {
+                labels[idx] = format!("{} · {}", base_roles[idx], qualifier);
+            }
+        }
+    }
+
+    labels
+        .into_iter()
+        .map(|label| truncate_chip_label(&label, MAX_KEY_FILE_CHIP_CHARS))
+        .collect()
+}
+
+/// Strips a raw slash-containing path suffix (`"view · crates/a/b/view.rs"` -> `"view"`)
+/// so the sheet can re-disambiguate with the shortest unique folder instead of clipping
+/// a long path prefix.
+fn normalize_base_role(plain_role: &str) -> String {
+    let trimmed = plain_role.trim();
+    if let Some((head, tail)) = trimmed.split_once(" · ") {
+        if tail.contains('/') {
+            return head.trim().to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
+/// Picks the shortest unique human-readable qualifier for each `(file_id, part_name)`
+/// in a colliding group.
+fn shortest_unique_file_qualifiers(items: &[(&str, &str)]) -> Vec<String> {
+    // 1. Distinct non-empty part names if they are short enough to read cleanly.
+    let parts: Vec<&str> = items.iter().map(|(_, part)| part.trim()).collect();
+    if parts
+        .iter()
+        .all(|p| !p.is_empty() && p.chars().count() <= 18)
+        && all_unique_ci(&parts)
+    {
+        return parts.into_iter().map(str::to_string).collect();
+    }
+
+    // 2. Distinct filenames (e.g. `main.tsx` vs `index.tsx`).
+    let file_names: Vec<&str> = items
+        .iter()
+        .map(|(id, _)| id.rsplit('/').next().unwrap_or(*id))
+        .collect();
+    if all_unique_ci(&file_names) {
+        return file_names.into_iter().map(str::to_string).collect();
+    }
+
+    // 3. Shortest differentiating ancestor folder walking right-to-left.
+    //    Try meaningful folders first (skipping generic directories like `src` or `lib`)
+    //    so `crates/core/src/view.rs` resolves to `core` rather than `src`.
+    let segments: Vec<Vec<&str>> = items
+        .iter()
+        .map(|(id, _)| id.split('/').filter(|s| !s.is_empty()).collect())
+        .collect();
+    let meaningful_dirs: Vec<Vec<&str>> = segments
+        .iter()
+        .map(|segs| {
+            let dirs = &segs[..segs.len().saturating_sub(1)];
+            let filtered: Vec<&str> = dirs
+                .iter()
+                .copied()
+                .filter(|d| !matches!(d.to_ascii_lowercase().as_str(), "src" | "lib"))
+                .collect();
+            if filtered.is_empty() {
+                dirs.to_vec()
+            } else {
+                filtered
+            }
+        })
+        .collect();
+    let max_meaningful = meaningful_dirs.iter().map(|s| s.len()).max().unwrap_or(0);
+    for up in 0..max_meaningful {
+        let candidates: Vec<&str> = meaningful_dirs
+            .iter()
+            .map(|dirs| {
+                if dirs.len() > up {
+                    dirs[dirs.len() - 1 - up]
+                } else {
+                    dirs.first().copied().unwrap_or("")
+                }
+            })
+            .collect();
+        if candidates.iter().all(|c| !c.is_empty()) && all_unique_ci(&candidates) {
+            return candidates.into_iter().map(str::to_string).collect();
+        }
+    }
+
+    let max_depth = segments.iter().map(|s| s.len()).max().unwrap_or(1);
+
+    // Try a single raw parent folder at distance `up` from the filename.
+    for up in 1..max_depth {
+        let candidates: Vec<&str> = segments
+            .iter()
+            .map(|segs| {
+                if segs.len() > up {
+                    segs[segs.len() - 1 - up]
+                } else {
+                    segs.first().copied().unwrap_or("")
+                }
+            })
+            .collect();
+        if candidates.iter().all(|c| !c.is_empty()) && all_unique_ci(&candidates) {
+            return candidates.into_iter().map(str::to_string).collect();
+        }
+    }
+
+    // 4. Shortest unique trailing `parent/file` suffix.
+    for take in 2..=max_depth {
+        let candidates: Vec<String> = segments
+            .iter()
+            .map(|segs| {
+                let start = segs.len().saturating_sub(take);
+                segs[start..].join("/")
+            })
+            .collect();
+        let refs: Vec<&str> = candidates.iter().map(String::as_str).collect();
+        if all_unique_ci(&refs) {
+            return candidates;
+        }
+    }
+
+    items.iter().map(|(id, _)| (*id).to_string()).collect()
+}
+
+fn all_unique_ci(values: &[&str]) -> bool {
+    let mut seen: Vec<String> = values.iter().map(|v| v.to_ascii_lowercase()).collect();
+    seen.sort();
+    seen.dedup();
+    seen.len() == values.len()
+}
+
+/// Truncates a long chip label cleanly on char boundaries with a single `…`.
+pub(crate) fn truncate_chip_label(label: &str, max_chars: usize) -> String {
+    if label.chars().count() <= max_chars {
+        return label.to_string();
+    }
+    let keep = max_chars.saturating_sub(1);
+    let cut = label
+        .char_indices()
+        .nth(keep)
+        .map(|(idx, _)| idx)
+        .unwrap_or(label.len());
+    format!("{}…", label[..cut].trim_end())
 }
 
 /// Buttons shown in the Story footer, in left-to-right slot order.
@@ -589,6 +821,16 @@ pub(crate) fn story_footer_buttons(is_first: bool, is_last: bool) -> Vec<StoryFo
 mod tests {
     use super::*;
 
+    fn key_file(id: &str, role: &str, part: &str) -> StoryKeyFile {
+        StoryKeyFile {
+            id: id.to_string(),
+            plain_role: role.to_string(),
+            file_name: id.rsplit('/').next().unwrap_or(id).to_string(),
+            part_name: part.to_string(),
+            icon_path: None,
+        }
+    }
+
     #[test]
     fn story_footer_keeps_back_in_slot_zero_left_of_forward_action() {
         let first = story_footer_buttons(true, false);
@@ -611,5 +853,53 @@ mod tests {
                 StoryFooterButton::GoToMap,
             ]
         );
+    }
+
+    #[test]
+    fn header_jump_button_hides_on_last_step_to_avoid_duplicate_map_exit() {
+        assert!(show_header_jump_button(0, 6));
+        assert!(show_header_jump_button(4, 6));
+        assert!(!show_header_jump_button(5, 6));
+    }
+
+    #[test]
+    fn disambiguates_duplicate_and_long_key_file_pills() {
+        let same_name_diff_crates = vec![
+            key_file("crates/app-gpui/src/view.rs", "view", ""),
+            key_file("crates/core/src/view.rs", "view", ""),
+            key_file("crates/cli/src/main.rs", "command line", ""),
+        ];
+        assert_eq!(
+            story_key_file_labels(&same_name_diff_crates),
+            vec!["view · app-gpui", "view · core", "command line"]
+        );
+
+        // Long raw path fallback from overview gets rewritten to the shortest unique folder.
+        let long_path_collision = vec![
+            key_file(
+                "target-gemini/tmp/sandbox/view.rs",
+                "view · target-gemini/tmp/sandbox/view.rs",
+                "Core",
+            ),
+            key_file(
+                "crates/core/src/view.rs",
+                "view · crates/core/src/view.rs",
+                "Core",
+            ),
+        ];
+        assert_eq!(
+            story_key_file_labels(&long_path_collision),
+            vec!["view · sandbox", "view · core"]
+        );
+    }
+
+    #[test]
+    fn truncates_long_chip_labels_with_ellipsis() {
+        let short = truncate_chip_label("view · app-gpui", 28);
+        assert_eq!(short, "view · app-gpui");
+
+        let long = truncate_chip_label("super-long-module-name · another-folder", 20);
+        assert!(long.ends_with('…'));
+        assert!(long.chars().count() <= 20);
     }
 }

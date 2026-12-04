@@ -16,9 +16,9 @@ use std::rc::Rc;
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    canvas, div, point, px, rgb, rgba, svg, AnimationExt, AnyElement, ClickEvent, FontWeight,
-    InteractiveElement, IntoElement, ParentElement, PathBuilder, SharedString,
-    StatefulInteractiveElement, Styled, Window,
+    canvas, div, linear_color_stop, linear_gradient, point, px, rgb, rgba, svg, AnimationExt,
+    AnyElement, ClickEvent, FontWeight, InteractiveElement, IntoElement, ParentElement,
+    PathBuilder, SharedString, StatefulInteractiveElement, Styled, Window,
 };
 use und_core::plain::{line_glosses, plain_role_for_file, LineGloss};
 use und_core::rehearse::{Choice, Question};
@@ -88,9 +88,10 @@ pub fn render_quiz_sheet(props: QuizSheetProps<'_>, actions: QuizSheetActions) -
     let is_correct = props.quiz.is_current_correct();
     // A wrong first pick that is not settled yet, and what that pick was.
     let second_try = props.quiz.second_try.filter(|_| !answered);
+    let choice_roles = disambiguated_choice_roles(props.index, &question.choices);
     let wrong_role = second_try
-        .and_then(|second_try| question.choices.get(second_try.wrong_choice()))
-        .map(|choice| display_role_for_file(props.index, &choice_file_id(props.index, choice)))
+        .and_then(|second_try| choice_roles.get(second_try.wrong_choice()))
+        .cloned()
         .unwrap_or_default();
     let is_last = props.quiz.question_index + 1 >= props.quiz.total_questions;
 
@@ -102,7 +103,10 @@ pub fn render_quiz_sheet(props: QuizSheetProps<'_>, actions: QuizSheetActions) -
                 .or_else(|| resolve_node_file_id(props.index, &c.id))
         })
         .unwrap_or_default();
-    let right_role = display_role_for_file(props.index, &right_file_id);
+    let right_role = choice_roles
+        .get(question.answer)
+        .cloned()
+        .unwrap_or_else(|| display_role_for_file(props.index, &right_file_id));
 
     let open_target = if answered && !right_file_id.is_empty() {
         right_file_id.clone()
@@ -123,59 +127,6 @@ pub fn render_quiz_sheet(props: QuizSheetProps<'_>, actions: QuizSheetActions) -
         None
     };
 
-    let progress_row = render_progress_header(
-        props.quiz.question_index,
-        props.quiz.total_questions,
-        &props.quiz.outcomes,
-        theme,
-    );
-
-    let body_section: AnyElement = if answered {
-        render_feedback_body(
-            answer_headline(props.quiz.current_outcome(), &right_role),
-            is_correct.unwrap_or(false),
-            &explanation_clean,
-            proof.as_ref(),
-            theme,
-        )
-    } else {
-        match second_try {
-            Some(QuizSecondTry::Offered(_)) => render_feedback_body(
-                format!("not quite, it isn't {wrong_role}"),
-                false,
-                "you get one more try",
-                None,
-                theme,
-            ),
-            Some(QuizSecondTry::Trying(wrong)) => div()
-                .flex()
-                .flex_col()
-                .gap(px(10.0))
-                .child(
-                    div()
-                        .font_family(FONT_UI_FAMILY)
-                        .text_size(px(12.5))
-                        .line_height(px(18.5))
-                        .text_color(rgb(theme.text_secondary))
-                        .child(format!("try again, without {wrong_role}")),
-                )
-                .child(render_choices_body_without(
-                    props.index,
-                    question,
-                    Some(wrong),
-                    theme,
-                    Rc::clone(&actions.on_pick_choice),
-                ))
-                .into_any_element(),
-            None => render_choices_body(
-                props.index,
-                question,
-                theme,
-                Rc::clone(&actions.on_pick_choice),
-            ),
-        }
-    };
-
     let on_try_again = Rc::clone(&actions.on_try_again);
     let on_show_answer = Rc::clone(&actions.on_show_answer);
     let on_next = Rc::clone(&actions.on_next);
@@ -183,8 +134,15 @@ pub fn render_quiz_sheet(props: QuizSheetProps<'_>, actions: QuizSheetActions) -
     let on_restart = Rc::clone(&actions.on_restart);
     let on_open_map = Rc::clone(&actions.on_open_in_map);
 
-    let (question_buttons, round_buttons) = quiz_footer_rows(answered, is_last, second_try);
-    let render_footer_button = |button: QuizFooterButton| match button {
+    let header_bar = render_quiz_header(
+        props.quiz.question_index,
+        props.quiz.total_questions,
+        &props.quiz.outcomes,
+        Rc::clone(&on_restart),
+        theme,
+    );
+
+    let render_button = |button: QuizFooterButton| match button {
         QuizFooterButton::Skip => {
             let on_skip = Rc::clone(&on_skip);
             quiet_pill("quiz-skip-btn", "Skip", theme)
@@ -237,28 +195,91 @@ pub fn render_quiz_sheet(props: QuizSheetProps<'_>, actions: QuizSheetActions) -
         }
     };
 
-    let footer_row = |buttons: Vec<QuizFooterButton>| {
-        div()
-            .w_full()
-            .h(px(34.0))
-            .flex()
-            .items_center()
-            .gap(px(6.0))
-            .children(buttons.into_iter().map(&render_footer_button))
+    let body_section: AnyElement = if answered {
+        render_feedback_body(
+            answer_headline(props.quiz.current_outcome(), &right_role),
+            is_correct.unwrap_or(false),
+            &explanation_clean,
+            proof.as_ref(),
+            theme,
+        )
+    } else {
+        match second_try {
+            Some(QuizSecondTry::Offered(_)) => {
+                let inline_buttons: Vec<AnyElement> = quiz_inline_retry_buttons(second_try)
+                    .into_iter()
+                    .map(&render_button)
+                    .collect();
+                render_retry_feedback_card(
+                    &wrong_role,
+                    "you get one more try",
+                    inline_buttons,
+                    theme,
+                )
+            }
+            Some(QuizSecondTry::Trying(wrong)) => {
+                let inline_buttons: Vec<AnyElement> = quiz_inline_retry_buttons(second_try)
+                    .into_iter()
+                    .map(&render_button)
+                    .collect();
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.0))
+                    .child(render_retry_feedback_card(
+                        &wrong_role,
+                        "pick another file below",
+                        inline_buttons,
+                        theme,
+                    ))
+                    .child(
+                        div()
+                            .font_family(FONT_UI_FAMILY)
+                            .text_size(px(12.5))
+                            .line_height(px(18.0))
+                            .text_color(rgb(theme.text_secondary))
+                            .child(format!("try again, without {wrong_role}")),
+                    )
+                    .child(render_choices_body_without(
+                        props.index,
+                        question,
+                        Some(wrong),
+                        theme,
+                        Rc::clone(&actions.on_pick_choice),
+                    ))
+                    .into_any_element()
+            }
+            None => render_choices_body(
+                props.index,
+                question,
+                theme,
+                Rc::clone(&actions.on_pick_choice),
+            ),
+        }
     };
 
-    let footer = div()
-        .id("quiz-footer-actions")
-        .w_full()
-        .flex_shrink_0()
-        .flex()
-        .flex_col()
-        .gap(px(6.0))
-        .px(px(22.0))
-        .pt(px(10.0))
-        .pb(px(16.0))
-        .child(footer_row(question_buttons))
-        .child(footer_row(round_buttons));
+    let footer_buttons = quiz_footer_buttons(answered, is_last, second_try);
+    let footer = (!footer_buttons.is_empty()).then(|| {
+        div()
+            .id("quiz-footer-actions")
+            .w_full()
+            .flex_shrink_0()
+            .px(px(22.0))
+            .pt(px(10.0))
+            .pb(px(14.0))
+            .border_t_1()
+            .border_color(rgba(theme.border_subtle))
+            .child(
+                div()
+                    .w_full()
+                    .h(px(34.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .children(footer_buttons.into_iter().map(&render_button)),
+            )
+    });
 
     let q_idx = props.quiz.question_index;
     // The body comes in again at each step of a question: asked, wrong
@@ -270,15 +291,16 @@ pub fn render_quiz_sheet(props: QuizSheetProps<'_>, actions: QuizSheetActions) -
         None => 0,
     };
     let animated_body = div()
+        .w_full()
         .flex()
         .flex_col()
-        .gap(px(16.0))
+        .gap(px(14.0))
         .child(
             div()
                 .font_family(FONT_UI_FAMILY)
-                .text_size(px(18.0))
+                .text_size(px(17.5))
                 .font_weight(FontWeight::BOLD)
-                .line_height(px(25.0))
+                .line_height(px(24.0))
                 .text_color(rgb(theme.text_primary))
                 .child(prompt_clean),
         )
@@ -289,27 +311,160 @@ pub fn render_quiz_sheet(props: QuizSheetProps<'_>, actions: QuizSheetActions) -
             |el, t| el.opacity(0.25 + 0.75 * t).mt(px((1.0 - t) * 7.0)),
         );
 
+    let bottom_fade = div()
+        .absolute()
+        .left_0()
+        .right_0()
+        .bottom_0()
+        .h(px(18.0))
+        .bg(linear_gradient(
+            180.0,
+            linear_color_stop(rgba(theme.surface_sheet << 8), 0.0),
+            linear_color_stop(rgb(theme.surface_sheet), 1.0),
+        ));
+
     div()
         .id("docked-quiz-sheet")
         .size_full()
         .flex()
         .flex_col()
+        .child(header_bar)
         .child(
             div()
-                .id("quiz-sheet-scroll")
+                .relative()
+                .w_full()
                 .flex_1()
                 .min_h_0()
-                .overflow_y_scroll()
-                .px(px(22.0))
-                .pt(px(22.0))
-                .pb(px(18.0))
+                .overflow_hidden()
                 .flex()
                 .flex_col()
-                .gap(px(16.0))
-                .child(progress_row)
-                .child(animated_body),
+                .child(
+                    div()
+                        .id("quiz-sheet-scroll")
+                        .w_full()
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .px(px(22.0))
+                        .pt(px(8.0))
+                        .pb(px(22.0))
+                        .child(animated_body),
+                )
+                .child(bottom_fade),
         )
-        .child(footer)
+        .children(footer)
+        .into_any_element()
+}
+
+/// Fixed top row of the Quiz sheet: the 5 progress segments on the left and the
+/// quiet "5 new questions" pill pinned on the right so it never shifts across
+/// question states and frees a full row in the bottom footer.
+fn render_quiz_header(
+    question_index: usize,
+    total_questions: usize,
+    outcomes: &[Option<QuizQuestionOutcome>],
+    on_restart: QuizUnitAction,
+    theme: &ThemeTokens,
+) -> AnyElement {
+    let progress = render_progress_header(question_index, total_questions, outcomes, theme);
+    let new_round_pill = div()
+        .id("quiz-new-round-btn")
+        .debug_selector(|| "quiz-new-round-btn".to_string())
+        .h(px(26.0))
+        .px(px(10.0))
+        .rounded_full()
+        .bg(rgba(theme.control_bg))
+        .border_1()
+        .border_color(rgba(theme.border_subtle))
+        .cursor_pointer()
+        .flex()
+        .items_center()
+        .justify_center()
+        .font_family(FONT_UI_FAMILY)
+        .text_size(px(11.5))
+        .font_weight(FontWeight::NORMAL)
+        .text_color(rgb(theme.text_secondary))
+        .hover(|s| {
+            s.bg(rgba(theme.control_hover_bg))
+                .text_color(rgb(theme.text_primary))
+        })
+        .active(|s| s.opacity(0.78))
+        .on_click(move |_: &ClickEvent, window, cx| on_restart(window, cx))
+        .child("5 new questions");
+
+    div()
+        .w_full()
+        .flex_shrink_0()
+        .px(px(22.0))
+        .pt(px(18.0))
+        .pb(px(10.0))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
+        .child(progress)
+        .child(new_round_pill)
+        .into_any_element()
+}
+
+/// Renders the retry feedback card with inline action buttons (`Show me the answer`
+/// in slot 0, and `Try again` in slot 1 while offered) right beside the feedback so
+/// there is zero empty vertical void and `Show me the answer` stays fixed in place
+/// after clicking `Try again`.
+fn render_retry_feedback_card(
+    wrong_role: &str,
+    subline: &'static str,
+    inline_buttons: Vec<AnyElement>,
+    theme: &ThemeTokens,
+) -> AnyElement {
+    div()
+        .w_full()
+        .rounded(px(12.0))
+        .bg(rgb(theme.surface_elevated))
+        .border_1()
+        .border_color(rgba(theme.border_subtle))
+        .px(px(14.0))
+        .py(px(12.0))
+        .flex()
+        .flex_col()
+        .gap(px(6.0))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(render_inline_mark(false, theme.accent_danger))
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .font_family(FONT_UI_FAMILY)
+                        .text_size(px(13.5))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(theme.text_primary))
+                        .child(format!("not quite, it isn't {wrong_role}")),
+                ),
+        )
+        .child(
+            div()
+                .h(px(19.0))
+                .truncate()
+                .font_family(FONT_UI_FAMILY)
+                .text_size(px(12.5))
+                .line_height(px(19.0))
+                .text_color(rgb(theme.text_secondary))
+                .child(subline),
+        )
+        .child(
+            div()
+                .pt(px(4.0))
+                .h(px(38.0))
+                .w_full()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .children(inline_buttons),
+        )
         .into_any_element()
 }
 
@@ -322,6 +477,7 @@ fn render_progress_header(
     outcomes: &[Option<QuizQuestionOutcome>],
     theme: &ThemeTokens,
 ) -> AnyElement {
+    let upcoming_track = mix(theme.text_muted, theme.surface_sheet, 0.58);
     let bars = (0..total_questions)
         .map(|idx| {
             let outcome = outcomes.get(idx).copied().flatten();
@@ -331,16 +487,16 @@ fn render_progress_header(
                 Some(QuizQuestionOutcome::Wrong(_)) => rgb(theme.accent_danger),
                 Some(QuizQuestionOutcome::Skipped) => rgb(theme.text_muted),
                 None if idx == question_index => rgb(theme.accent_outgoing),
-                None => rgba(theme.border_subtle),
+                None => rgb(upcoming_track),
             };
-            div().w(px(24.0)).h(px(4.5)).rounded_full().bg(color)
+            div().w(px(28.0)).h(px(5.0)).rounded_full().bg(color)
         })
         .collect::<Vec<_>>();
 
     div()
         .flex()
         .items_center()
-        .gap(px(5.0))
+        .gap(px(6.0))
         .children(bars)
         .into_any_element()
 }
@@ -403,9 +559,10 @@ fn summary_note(first_try_right: usize, questions: usize) -> &'static str {
 }
 
 /// The color of an answer that was right on the second try: the green of a
-/// right answer, half faded into the panel behind it.
+/// right answer, softened slightly toward the panel behind it so it remains
+/// clearly legible as green against the muted upcoming track.
 fn second_try_color(theme: &ThemeTokens) -> u32 {
-    mix(theme.accent_success, theme.surface_primary, 0.5)
+    mix(theme.accent_success, theme.surface_primary, 0.35)
 }
 
 /// Renders the 4 clickable choices (A through D) before the user answers.
@@ -428,6 +585,7 @@ fn render_choices_body_without(
     on_pick: QuizChoiceAction,
 ) -> AnyElement {
     const LETTERS: [&str; 4] = ["A", "B", "C", "D"];
+    let choice_roles = disambiguated_choice_roles(index, &question.choices);
 
     let rows = choices_shown(question.choices.len(), left_out)
         .into_iter()
@@ -435,13 +593,18 @@ fn render_choices_body_without(
             let choice = &question.choices[idx];
             let letter = LETTERS.get(idx).copied().unwrap_or("?");
             let file_id = choice_file_id(index, choice);
-            let role = display_role_for_file(index, &file_id);
+            let role = choice_roles
+                .get(idx)
+                .cloned()
+                .unwrap_or_else(|| display_role_for_file(index, &file_id));
             let icon = icon_for_card("file", &file_id);
-            let subtitle = if choice.label != file_id && choice.label != role {
-                format!("{} in {}", choice.label, file_id)
-            } else {
-                file_id.clone()
-            };
+            let already_named_in_role = role.ends_with(&format!(" · {}", choice.label));
+            let subtitle =
+                if choice.label != file_id && choice.label != role && !already_named_in_role {
+                    format!("{} in {}", choice.label, middle_truncate_path(&file_id, 34))
+                } else {
+                    middle_truncate_path(&file_id, 44)
+                };
             let cb = Rc::clone(&on_pick);
 
             div()
@@ -611,10 +774,13 @@ fn render_feedback_body(
         .into_any_element()
 }
 
+/// Number of focused source lines shown in the proof snippet around `proof_line`.
+const PROOF_WINDOW_LINES: usize = 6;
+
 /// Renders the syntax-highlighted `Proof in your code` snippet block.
 fn render_quiz_code_proof(proof: &QuizCodeProof, theme: &ThemeTokens) -> AnyElement {
     let total = proof.document.lines.len();
-    let window_size = 9usize;
+    let window_size = PROOF_WINDOW_LINES;
     let anchor = (proof.proof_line as usize).saturating_sub(1);
     let start = anchor
         .saturating_sub(2)
@@ -634,6 +800,14 @@ fn render_quiz_code_proof(proof: &QuizCodeProof, theme: &ThemeTokens) -> AnyElem
         ThemeMode::Dark => rgba((theme.accent_success << 8) | 0x26),
     };
 
+    // Keep the snippet crisp: always show the plain-English gloss beneath the
+    // proving line, and beneath other annotated lines when only a couple exist
+    // in the focused window.
+    let window_gloss_count = window_lines
+        .iter()
+        .filter(|l| proof.glosses_by_line.contains_key(&l.line_number))
+        .count();
+
     let code_rows = window_lines
         .iter()
         .map(|line| {
@@ -641,48 +815,59 @@ fn render_quiz_code_proof(proof: &QuizCodeProof, theme: &ThemeTokens) -> AnyElem
             let gloss = proof
                 .glosses_by_line
                 .get(&line.line_number)
-                .map(|g| truncate_gloss(&g.text, 22));
-            let max_chars = if gloss.is_some() { 26 } else { 46 };
+                .filter(|_| is_proof || window_gloss_count <= 2)
+                .map(|g| g.text.clone());
             let dedented = dedent_highlighted_line(line, min_indent);
-            let styled = dedented.styled_text_truncated(max_chars, theme);
+            // Full dedented code line across the full card width (scrollable
+            // horizontally for very long lines) so the proving symbol is never
+            // clipped by an inline right-side gloss.
+            let styled = dedented.styled_text(theme);
 
             div()
-                .w_full()
+                .min_w_full()
                 .px(px(10.0))
                 .py(px(3.0))
                 .flex()
-                .items_baseline()
-                .gap(px(9.0))
+                .flex_col()
+                .gap(px(2.0))
                 .when(is_proof, |row| row.bg(proof_band_bg))
                 .child(
                     div()
-                        .w(px(26.0))
-                        .flex_shrink_0()
-                        .font_family(FONT_MONO_FAMILY)
-                        .text_size(px(11.0))
-                        .text_color(if is_proof {
-                            rgb(theme.accent_success)
-                        } else {
-                            rgb(theme.text_muted)
-                        })
-                        .child(format!("{:>3}", line.line_number)),
-                )
-                .child(
-                    div()
-                        .min_w_0()
-                        .flex_1()
-                        .truncate()
-                        .font_family(FONT_MONO_FAMILY)
-                        .text_size(px(11.5))
-                        .line_height(px(18.0))
-                        .text_color(rgb(theme.syntax_code))
-                        .child(styled),
+                        .flex()
+                        .items_baseline()
+                        .gap(px(9.0))
+                        .child(
+                            div()
+                                .w(px(26.0))
+                                .flex_shrink_0()
+                                .font_family(FONT_MONO_FAMILY)
+                                .text_size(px(11.0))
+                                .text_color(if is_proof {
+                                    rgb(theme.accent_success)
+                                } else {
+                                    rgb(theme.text_muted)
+                                })
+                                .child(format!("{:>3}", line.line_number)),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
+                                .font_family(FONT_MONO_FAMILY)
+                                .text_size(px(11.5))
+                                .line_height(px(18.0))
+                                .text_color(rgb(theme.syntax_code))
+                                .child(styled),
+                        ),
                 )
                 .children(gloss.map(|g_text| {
                     div()
-                        .flex_shrink_0()
+                        .pl(px(35.0))
+                        .pb(px(2.0))
+                        .max_w(px(356.0))
                         .font_family(FONT_UI_FAMILY)
                         .text_size(px(11.0))
+                        .line_height(px(15.5))
                         .font_weight(if is_proof {
                             FontWeight::BOLD
                         } else {
@@ -710,6 +895,7 @@ fn render_quiz_code_proof(proof: &QuizCodeProof, theme: &ThemeTokens) -> AnyElem
                 .gap(px(8.0))
                 .child(
                     div()
+                        .flex_shrink_0()
                         .font_family(FONT_UI_FAMILY)
                         .text_size(px(13.0))
                         .font_weight(FontWeight::BOLD)
@@ -718,26 +904,25 @@ fn render_quiz_code_proof(proof: &QuizCodeProof, theme: &ThemeTokens) -> AnyElem
                 )
                 .child(
                     div()
-                        .max_w(px(220.0))
+                        .min_w_0()
                         .truncate()
                         .font_family(FONT_MONO_FAMILY)
                         .text_size(px(11.0))
                         .text_color(rgb(theme.text_muted))
-                        .child(proof.file_path.clone()),
+                        .child(middle_truncate_path(&proof.file_path, 34)),
                 ),
         )
         .child(
             div()
+                .id("quiz-proof-scroll-x")
                 .w_full()
                 .rounded(px(12.0))
                 .bg(rgb(theme.surface_code))
                 .border_1()
                 .border_color(rgba(theme.border_subtle))
                 .py(px(8.0))
-                .overflow_hidden()
-                .flex()
-                .flex_col()
-                .children(code_rows),
+                .overflow_x_scroll()
+                .child(div().min_w_full().flex().flex_col().children(code_rows)),
         )
         .into_any_element()
 }
@@ -828,7 +1013,7 @@ fn render_summary_quiz_sheet(
                                 .font_family(FONT_MONO_FAMILY)
                                 .text_size(px(11.0))
                                 .text_color(rgb(theme.text_muted))
-                                .child(right_file),
+                                .child(middle_truncate_path(&right_file, 44)),
                         ),
                 )
         })
@@ -1157,7 +1342,224 @@ pub fn display_role_for_file(index: &GraphIndex, file_id: &str) -> String {
     file_id.rsplit('/').next().unwrap_or(file_id).to_string()
 }
 
-/// Buttons shown in the Quiz footer across question states.
+/// Computes disambiguated display roles for every choice in a question so two
+/// choices never share the same title (and `"try again, without ..."` never
+/// names a role shared by another remaining choice).
+pub(crate) fn disambiguated_choice_roles(index: &GraphIndex, choices: &[Choice]) -> Vec<String> {
+    let entries: Vec<(String, String, String)> = choices
+        .iter()
+        .map(|choice| {
+            let file_id = choice_file_id(index, choice);
+            let base_role = display_role_for_file(index, &file_id);
+            (base_role, choice.label.clone(), file_id)
+        })
+        .collect();
+    disambiguate_choice_roles_from_parts(&entries)
+}
+
+/// Disambiguates colliding `(base_role, choice_label, file_id)` entries using
+/// distinct symbol names first, then the shortest unique filename or parent folder.
+pub(crate) fn disambiguate_choice_roles_from_parts(
+    entries: &[(String, String, String)],
+) -> Vec<String> {
+    let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (idx, (base_role, _, _)) in entries.iter().enumerate() {
+        groups
+            .entry(base_role.trim().to_ascii_lowercase())
+            .or_default()
+            .push(idx);
+    }
+
+    let mut out: Vec<String> = entries.iter().map(|(role, _, _)| role.clone()).collect();
+    for indices in groups.values() {
+        if indices.len() < 2 {
+            continue;
+        }
+
+        // 1. Prefer distinct symbol/choice labels when every colliding choice has a
+        //    meaningful non-path symbol name different from the base role.
+        let sym_candidates: Vec<&str> = indices
+            .iter()
+            .map(|&idx| {
+                let (role, label, file_id) = &entries[idx];
+                let trimmed = label.trim();
+                if !trimmed.is_empty()
+                    && trimmed != file_id
+                    && !trimmed.eq_ignore_ascii_case(role.trim())
+                    && !trimmed.contains('/')
+                {
+                    trimmed
+                } else {
+                    ""
+                }
+            })
+            .collect();
+        if sym_candidates.iter().all(|s| !s.is_empty()) && all_unique_ci(&sym_candidates) {
+            for (&idx, sym) in indices.iter().zip(sym_candidates) {
+                out[idx] = format!("{} · {}", entries[idx].0, sym);
+            }
+            continue;
+        }
+
+        // 2. Otherwise use the shortest unique filename or parent folder segment.
+        let file_ids: Vec<&str> = indices.iter().map(|&idx| entries[idx].2.as_str()).collect();
+        let qualifiers = shortest_unique_path_qualifiers(&file_ids);
+        for (&idx, qualifier) in indices.iter().zip(qualifiers) {
+            if !qualifier.is_empty() {
+                out[idx] = format!("{} · {}", entries[idx].0, qualifier);
+            }
+        }
+    }
+
+    out
+}
+
+fn shortest_unique_path_qualifiers(paths: &[&str]) -> Vec<String> {
+    let file_names: Vec<&str> = paths
+        .iter()
+        .map(|p| p.rsplit('/').next().unwrap_or(*p))
+        .collect();
+    if file_names.iter().all(|n| !n.is_empty()) && all_unique_ci(&file_names) {
+        return file_names.into_iter().map(str::to_string).collect();
+    }
+
+    let segments: Vec<Vec<&str>> = paths
+        .iter()
+        .map(|p| p.split('/').filter(|s| !s.is_empty()).collect())
+        .collect();
+    let meaningful_dirs: Vec<Vec<&str>> = segments
+        .iter()
+        .map(|segs| {
+            let dirs = &segs[..segs.len().saturating_sub(1)];
+            let filtered: Vec<&str> = dirs
+                .iter()
+                .copied()
+                .filter(|d| !matches!(d.to_ascii_lowercase().as_str(), "src" | "lib"))
+                .collect();
+            if filtered.is_empty() {
+                dirs.to_vec()
+            } else {
+                filtered
+            }
+        })
+        .collect();
+    let max_meaningful = meaningful_dirs.iter().map(|s| s.len()).max().unwrap_or(0);
+    for up in 0..max_meaningful {
+        let candidates: Vec<&str> = meaningful_dirs
+            .iter()
+            .map(|dirs| {
+                if dirs.len() > up {
+                    dirs[dirs.len() - 1 - up]
+                } else {
+                    dirs.first().copied().unwrap_or("")
+                }
+            })
+            .collect();
+        if candidates.iter().all(|c| !c.is_empty()) && all_unique_ci(&candidates) {
+            return candidates.into_iter().map(str::to_string).collect();
+        }
+    }
+
+    let max_depth = segments.iter().map(|s| s.len()).max().unwrap_or(1);
+
+    // Try a single differentiating raw ancestor folder walking right-to-left.
+    for up in 1..max_depth {
+        let candidates: Vec<&str> = segments
+            .iter()
+            .map(|segs| {
+                if segs.len() > up {
+                    segs[segs.len() - 1 - up]
+                } else {
+                    segs.first().copied().unwrap_or("")
+                }
+            })
+            .collect();
+        if candidates.iter().all(|c| !c.is_empty()) && all_unique_ci(&candidates) {
+            return candidates.into_iter().map(str::to_string).collect();
+        }
+    }
+
+    // Fall back to the shortest unique trailing path suffix.
+    for take in 2..=max_depth {
+        let candidates: Vec<String> = segments
+            .iter()
+            .map(|segs| {
+                let start = segs.len().saturating_sub(take);
+                segs[start..].join("/")
+            })
+            .collect();
+        let refs: Vec<&str> = candidates.iter().map(String::as_str).collect();
+        if all_unique_ci(&refs) {
+            return candidates;
+        }
+    }
+
+    paths.iter().map(|p| (*p).to_string()).collect()
+}
+
+fn all_unique_ci(values: &[&str]) -> bool {
+    let mut seen: Vec<String> = values.iter().map(|v| v.to_ascii_lowercase()).collect();
+    seen.sort();
+    seen.dedup();
+    seen.len() == values.len()
+}
+
+/// Middle-truncates a long file path so the filename and immediate parent folder
+/// stay readable instead of chopping the end off.
+pub(crate) fn middle_truncate_path(path: &str, max_chars: usize) -> String {
+    let total_chars = path.chars().count();
+    if total_chars <= max_chars || max_chars < 5 {
+        return path.to_string();
+    }
+
+    let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    if segments.len() >= 3 {
+        let tail_two = format!(
+            "{}/{}",
+            segments[segments.len() - 2],
+            segments[segments.len() - 1]
+        );
+        let tail_two_len = tail_two.chars().count();
+        if tail_two_len + 2 <= max_chars {
+            let prefix_budget = max_chars.saturating_sub(tail_two_len + 2);
+            let first = segments[0];
+            if prefix_budget > first.chars().count() {
+                return format!("{first}/…/{tail_two}");
+            }
+            return format!("…/{tail_two}");
+        }
+    }
+
+    if segments.len() >= 2 {
+        let file_name = segments[segments.len() - 1];
+        let file_len = file_name.chars().count();
+        if file_len + 2 <= max_chars {
+            let prefix_budget = max_chars.saturating_sub(file_len + 2);
+            let first = segments[0];
+            if prefix_budget > first.chars().count() {
+                return format!("{first}/…/{file_name}");
+            }
+            return format!("…/{file_name}");
+        }
+    }
+
+    // Even a single filename is longer than `max_chars`: keep both ends readable.
+    let tail_keep = (max_chars - 1) / 2;
+    let head_keep = (max_chars - 1).saturating_sub(tail_keep);
+    let head_end = path
+        .char_indices()
+        .nth(head_keep)
+        .map(|(idx, _)| idx)
+        .unwrap_or(path.len());
+    let tail_start = path
+        .char_indices()
+        .nth(total_chars.saturating_sub(tail_keep))
+        .map(|(idx, _)| idx)
+        .unwrap_or(0);
+    format!("{}…{}", &path[..head_end], &path[tail_start..])
+}
+
+/// Buttons shown in the Quiz footer and inline retry card across question states.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum QuizFooterButton {
     Skip,
@@ -1166,20 +1568,39 @@ pub(crate) enum QuizFooterButton {
     NextQuestion,
     SeeHowIDid,
     ShowOnMap,
+    #[allow(dead_code)]
     NewRound,
 }
 
-/// Returns `(question_row, round_row)` button slots for the current question state.
+/// Returns the buttons placed directly inside the retry feedback card during
+/// `QuizSecondTry::Offered` / `QuizSecondTry::Trying`.
 ///
-/// "Show me the answer" stays in the left slot where "Skip" sits, and "Try again"
-/// sits to its right when offered so clicking "Try again" never slides "Show me
-/// the answer" under the pointer. "5 new questions" keeps its own steady row below.
-pub(crate) fn quiz_footer_rows(
+/// "Show me the answer" holds slot 0 in both states and "Try again" sits to its
+/// right in slot 1 while offered, so clicking "Try again" never slides
+/// "Show me the answer" under the pointer.
+pub(crate) fn quiz_inline_retry_buttons(
+    second_try: Option<QuizSecondTry>,
+) -> Vec<QuizFooterButton> {
+    match second_try {
+        Some(QuizSecondTry::Offered(_)) => {
+            vec![QuizFooterButton::ShowAnswer, QuizFooterButton::TryAgain]
+        }
+        Some(QuizSecondTry::Trying(_)) => vec![QuizFooterButton::ShowAnswer],
+        None => Vec::new(),
+    }
+}
+
+/// Returns the single-row Quiz footer buttons for the current question state.
+///
+/// During `Offered` / `Trying`, retry controls live inline inside the feedback
+/// card so the bottom footer stays empty (no dead vertical chasm). "5 new
+/// questions" lives in the fixed top-right header pill beside the progress bar.
+pub(crate) fn quiz_footer_buttons(
     answered: bool,
     is_last: bool,
     second_try: Option<QuizSecondTry>,
-) -> (Vec<QuizFooterButton>, Vec<QuizFooterButton>) {
-    let question_row = if answered {
+) -> Vec<QuizFooterButton> {
+    if answered {
         vec![
             if is_last {
                 QuizFooterButton::SeeHowIDid
@@ -1188,16 +1609,11 @@ pub(crate) fn quiz_footer_rows(
             },
             QuizFooterButton::ShowOnMap,
         ]
-    } else if let Some(second_try) = second_try {
-        let mut row = vec![QuizFooterButton::ShowAnswer];
-        if matches!(second_try, QuizSecondTry::Offered(_)) {
-            row.push(QuizFooterButton::TryAgain);
-        }
-        row
+    } else if second_try.is_some() {
+        Vec::new()
     } else {
         vec![QuizFooterButton::Skip]
-    };
-    (question_row, vec![QuizFooterButton::NewRound])
+    }
 }
 
 #[cfg(test)]
@@ -1334,53 +1750,90 @@ mod tests {
     }
 
     #[test]
-    fn quiz_footer_slots_stay_steady_across_second_try_and_states() {
-        let asking = quiz_footer_rows(false, false, None);
-        let offered = quiz_footer_rows(false, false, Some(QuizSecondTry::Offered(0)));
-        let trying = quiz_footer_rows(false, false, Some(QuizSecondTry::Trying(0)));
-        let answered = quiz_footer_rows(true, false, None);
-        let answered_last = quiz_footer_rows(true, true, None);
+    fn quiz_footer_and_inline_retry_slots_stay_steady_across_states() {
+        let asking = quiz_footer_buttons(false, false, None);
+        let offered_footer = quiz_footer_buttons(false, false, Some(QuizSecondTry::Offered(0)));
+        let trying_footer = quiz_footer_buttons(false, false, Some(QuizSecondTry::Trying(0)));
+        let answered = quiz_footer_buttons(true, false, None);
+        let answered_last = quiz_footer_buttons(true, true, None);
 
-        assert_eq!(
-            asking,
-            (
-                vec![QuizFooterButton::Skip],
-                vec![QuizFooterButton::NewRound]
-            )
-        );
-        assert_eq!(
-            offered,
-            (
-                vec![QuizFooterButton::ShowAnswer, QuizFooterButton::TryAgain],
-                vec![QuizFooterButton::NewRound],
-            )
-        );
-        assert_eq!(
-            trying,
-            (
-                vec![QuizFooterButton::ShowAnswer],
-                vec![QuizFooterButton::NewRound],
-            )
-        );
-        // After clicking "Try again", "Show me the answer" keeps slot 0 and
-        // never slides into the slot where "Try again" (slot 1) just stood.
-        assert_eq!(offered.0[0], trying.0[0]);
-        assert_eq!(offered.0[1], QuizFooterButton::TryAgain);
-        assert_eq!(trying.0.get(1), None);
-
+        assert_eq!(asking, vec![QuizFooterButton::Skip]);
+        assert!(offered_footer.is_empty());
+        assert!(trying_footer.is_empty());
         assert_eq!(
             answered,
-            (
-                vec![QuizFooterButton::NextQuestion, QuizFooterButton::ShowOnMap],
-                vec![QuizFooterButton::NewRound],
-            )
+            vec![QuizFooterButton::NextQuestion, QuizFooterButton::ShowOnMap]
         );
         assert_eq!(
             answered_last,
-            (
-                vec![QuizFooterButton::SeeHowIDid, QuizFooterButton::ShowOnMap],
-                vec![QuizFooterButton::NewRound],
-            )
+            vec![QuizFooterButton::SeeHowIDid, QuizFooterButton::ShowOnMap]
         );
+
+        let offered_inline = quiz_inline_retry_buttons(Some(QuizSecondTry::Offered(0)));
+        let trying_inline = quiz_inline_retry_buttons(Some(QuizSecondTry::Trying(0)));
+        assert_eq!(
+            offered_inline,
+            vec![QuizFooterButton::ShowAnswer, QuizFooterButton::TryAgain]
+        );
+        assert_eq!(trying_inline, vec![QuizFooterButton::ShowAnswer]);
+        // After clicking "Try again", "Show me the answer" keeps slot 0 and
+        // never slides into the slot where "Try again" (slot 1) just stood.
+        assert_eq!(offered_inline[0], trying_inline[0]);
+        assert_eq!(offered_inline[1], QuizFooterButton::TryAgain);
+        assert_eq!(trying_inline.get(1), None);
+    }
+
+    #[test]
+    fn disambiguates_duplicate_choice_roles_for_rows_and_retry_copy() {
+        // Two choices sharing "scans" with distinct symbol names use the symbol name.
+        let by_symbol = disambiguate_choice_roles_from_parts(&[
+            (
+                "scans".to_string(),
+                "scan_repo".to_string(),
+                "crates/core/src/scan.rs".to_string(),
+            ),
+            (
+                "scans".to_string(),
+                "scan_diff".to_string(),
+                "crates/cli/src/scan.rs".to_string(),
+            ),
+            (
+                "data store".to_string(),
+                "Store".to_string(),
+                "crates/core/src/store.rs".to_string(),
+            ),
+        ]);
+        assert_eq!(
+            by_symbol,
+            vec!["scans · scan_repo", "scans · scan_diff", "data store"]
+        );
+
+        // Two choices sharing "scans" without distinct symbols use the shortest unique folder.
+        let by_folder = disambiguate_choice_roles_from_parts(&[
+            (
+                "scans".to_string(),
+                "crates/core/src/scan.rs".to_string(),
+                "crates/core/src/scan.rs".to_string(),
+            ),
+            (
+                "scans".to_string(),
+                "crates/cli/src/scan.rs".to_string(),
+                "crates/cli/src/scan.rs".to_string(),
+            ),
+        ]);
+        assert_eq!(by_folder, vec!["scans · core", "scans · cli"]);
+    }
+
+    #[test]
+    fn middle_truncates_long_paths_keeping_filename_and_parent() {
+        assert_eq!(
+            middle_truncate_path("src/app.rs", 34),
+            "src/app.rs".to_string()
+        );
+        let long = "crates/app-gpui/src/views/quiz_sheet.rs";
+        let shortened = middle_truncate_path(long, 30);
+        assert!(shortened.ends_with("views/quiz_sheet.rs"), "{shortened}");
+        assert!(shortened.contains('…'), "{shortened}");
+        assert!(shortened.chars().count() <= 30, "{shortened}");
     }
 }
