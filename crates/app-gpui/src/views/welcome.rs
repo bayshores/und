@@ -513,6 +513,7 @@ impl ShellWindow {
         sound::play(Moment::Press);
         self.themes_popover
             .update(cx, |panel, _| panel.forget_cursor());
+        crate::cli_tool::refresh(cx);
         self.themes_open = true;
         self.themes_closing = false;
         self.themes_open_gen = self.themes_open_gen.wrapping_add(1);

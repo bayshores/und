@@ -616,6 +616,10 @@ pub struct AppSettings {
     /// When und last looked for a newer version, in seconds since 1970.
     #[serde(default, deserialize_with = "lenient")]
     pub last_update_check: Option<u64>,
+    /// Whether the desktop app manages the installed `und` command line tool
+    /// (used to auto-sync the copied binary on Linux AppImage updates).
+    #[serde(default, deserialize_with = "lenient")]
+    pub cli_managed_by_app: bool,
     /// Keys this version does not know, perhaps written by a newer und.
     /// They are kept and written back on save, so nothing is lost.
     #[serde(flatten)]
@@ -818,6 +822,7 @@ impl Default for AppSettings {
             include_prereleases: false,
             skipped_update: None,
             last_update_check: None,
+            cli_managed_by_app: false,
             extra: serde_json::Map::new(),
             unknown_themes: Vec::new(),
         }
@@ -1076,6 +1081,11 @@ impl ThemeStore {
 
     pub fn set_last_update_check(&mut self, seconds: u64) {
         self.settings.last_update_check = Some(seconds);
+        let _ = self.settings.save();
+    }
+
+    pub fn set_cli_managed_by_app(&mut self, managed: bool) {
+        self.settings.cli_managed_by_app = managed;
         let _ = self.settings.save();
     }
 
@@ -1360,6 +1370,7 @@ mod tests {
         );
         assert_eq!(older.skipped_update, None);
         assert_eq!(older.last_update_check, None);
+        assert!(!older.cli_managed_by_app);
     }
 
     #[test]
@@ -1370,6 +1381,7 @@ mod tests {
             include_prereleases: true,
             skipped_update: Some("0.3.0".to_string()),
             last_update_check: Some(1_800_000_000),
+            cli_managed_by_app: true,
             ..AppSettings::default()
         };
         let saved = serde_json::to_string(&chosen).unwrap();
