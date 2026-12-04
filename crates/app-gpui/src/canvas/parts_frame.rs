@@ -312,6 +312,9 @@ pub enum ActionKey {
     ByFeature,
     /// While a feature is walked, G: back to the picture by feature.
     GotIt,
+    /// On the picture by feature after a stopped run, C: finishes only the
+    /// remaining missing ways (`Job::continue_ways`, issue #427).
+    Continue,
     /// On the offer, Enter: the agent explains the project.
     Explain,
     /// On the offer, Esc: the exact picture with its usual keys.
@@ -393,7 +396,7 @@ pub fn rising_count(scene: &PartsScene) -> usize {
 impl ActionKey {
     /// Every action, in the order they are declared.
     #[cfg(test)]
-    pub const ALL: [ActionKey; 50] = [
+    pub const ALL: [ActionKey; 51] = [
         ActionKey::Main,
         ActionKey::Open,
         ActionKey::FollowThis,
@@ -414,6 +417,7 @@ impl ActionKey {
         ActionKey::MakeYours,
         ActionKey::ByFeature,
         ActionKey::GotIt,
+        ActionKey::Continue,
         ActionKey::Explain,
         ActionKey::NotNow,
         ActionKey::OtherAgent,
@@ -471,7 +475,7 @@ impl ActionKey {
             | ActionKey::CancelScreen => Moment::View,
             ActionKey::Next | ActionKey::Back => Moment::WalkStep,
             ActionKey::Done => Moment::WalkDone,
-            ActionKey::Explain | ActionKey::TryAgain => Moment::AgentStart,
+            ActionKey::Explain | ActionKey::TryAgain | ActionKey::Continue => Moment::AgentStart,
             ActionKey::NotNow | ActionKey::ShowExact => Moment::View,
             ActionKey::Move => Moment::Lift,
             ActionKey::PutHere | ActionKey::PutBack | ActionKey::KeepScreen => Moment::Land,
@@ -506,7 +510,7 @@ impl ActionKey {
             | ActionKey::KeepSaid
             | ActionKey::PutHere
             | ActionKey::FollowCommand => "Enter",
-            ActionKey::CopySaid => "C",
+            ActionKey::CopySaid | ActionKey::Continue => "C",
             ActionKey::Lights | ActionKey::HideLights => "L",
             ActionKey::AddScreen => "S",
             ActionKey::ChooseScreenFile => "F",
@@ -568,6 +572,7 @@ impl ActionKey {
             ActionKey::Lights => "Show what I understand",
             ActionKey::HideLights => "Hide lights",
             ActionKey::KeepSaid => "Keep",
+            ActionKey::Continue => "Continue",
             ActionKey::Explain => "Explain it",
             ActionKey::NotNow => "Not now",
             ActionKey::OtherAgent => "Other agent",
@@ -600,6 +605,7 @@ impl ActionKey {
                 | ActionKey::NextCommand
                 | ActionKey::OpenFound
                 | ActionKey::Walk
+                | ActionKey::Continue
                 | ActionKey::Explain
                 | ActionKey::TryAgain
                 | ActionKey::WalkThis
@@ -1432,6 +1438,12 @@ pub struct PartsMode<'a> {
     /// Plain sentence shown in warning color next to the action row when a
     /// screenshot could not be added or removed (#275, #285).
     pub screen_warning: Option<&'a str>,
+    /// How many shown features still lack a way after an earlier explain
+    /// run stopped early (`und_core::explain::stopped_missing_ways`, #427).
+    pub stopped_missing: usize,
+    /// `Continue` can finish the missing ways (`stopped_missing > 0`, an
+    /// agent is chosen, and the map is ours).
+    pub can_continue: bool,
 }
 
 /// The selected feature as the frame draws it.
@@ -3970,6 +3982,17 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
     let mark = explained
         .filter(|_| following.is_none())
         .and_then(|ex| features::gone_pieces(&ex, colors));
+    // After a stopped explain run with features still missing ways: a short
+    // plain lowercase notice under the headline (issue #427).
+    let stopped_mark = explained
+        .filter(|ex| {
+            ex.progress == Progress::Shown
+                && following.is_none()
+                && found.is_none()
+                && !mode.foreign
+                && mode.run.is_none()
+        })
+        .and_then(|_| features::stopped_pieces(mode.stopped_missing, colors));
     // Under an agent's sentence for a step: its notes.
     let said_mark = following.as_ref().and_then(|following| {
         let stop = following.way.stops.get(following.stop)?;
@@ -4001,6 +4024,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         vec![Piece::plain(&said, colors.warning, NOTE_SIZE)]
     });
     let mark = mark
+        .or(stopped_mark)
         .or(said_mark)
         .or_else(|| {
             let left_out = commands.and_then(|said| said.left_out_pieces(colors, NOTE_SIZE));
@@ -4148,6 +4172,9 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
             keys.push(ActionKey::HideLights);
         }
         (None, _) if explained.is_some() => {
+            if mode.can_continue && mode.edit.is_none() && !foreign {
+                keys.push(ActionKey::Continue);
+            }
             if mode.walk.is_some() && mode.edit.is_none() {
                 keys.push(ActionKey::Walk);
             }
@@ -9311,6 +9338,8 @@ mod tests {
                 pending_screen: None,
                 candidate_picker: None,
                 screen_warning: None,
+                stopped_missing: 0,
+                can_continue: false,
             },
         };
         build_frame(&input, &CharMeasure)

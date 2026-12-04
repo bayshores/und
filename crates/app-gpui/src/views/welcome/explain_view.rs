@@ -9,7 +9,8 @@ use gpui::{HighlightStyle, StyledText};
 use super::*;
 use crate::canvas::parts::FeatureKey;
 use crate::canvas::parts_explain::{
-    agent_id, should_auto_update, start_for, update_estimate_for, Ended, ExplainRun, Start, Step,
+    agent_id, continue_estimate_for, should_auto_update, start_for, update_estimate_for, Ended,
+    ExplainRun, Start, Step,
 };
 use crate::canvas::parts_frame::{with_commas, ActionKey};
 use crate::sound::{self, Moment};
@@ -97,6 +98,43 @@ impl ShellWindow {
         };
         self.parts
             .begin_explain(ExplainRun::update(&root, None, agent, keys, estimate));
+        self.start_explain(cx);
+        true
+    }
+
+    /// Finishes only the missing task B ways after an earlier explain run
+    /// stopped early (`Job::continue_ways`, issue #427). `false` when nothing
+    /// is missing, a run is already going, no agent is chosen, or the map is
+    /// foreign.
+    pub(super) fn start_continue(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(proj) = self.project.as_ref() else {
+            return false;
+        };
+        if self.parts.explain.is_some() {
+            return false;
+        }
+        let root = proj.root.clone();
+        if proj.foreign
+            || self
+                .parts
+                .picture(&root)
+                .is_some_and(|picture| picture.foreign)
+        {
+            return false;
+        }
+        let keys = self.parts.stopped_missing_ways().to_vec();
+        if keys.is_empty() {
+            return false;
+        }
+        let found = agent_view::found_agents(cx).unwrap_or(&[]).to_vec();
+        let Some(agent) = crate::theme::chosen_agent(&cx.global::<ThemeStore>().settings, &found)
+        else {
+            return false;
+        };
+        let estimate = continue_estimate_for(&root, None, Some(&agent));
+        self.parts.begin_explain(ExplainRun::continue_ways(
+            &root, None, agent, keys, estimate,
+        ));
         self.start_explain(cx);
         true
     }

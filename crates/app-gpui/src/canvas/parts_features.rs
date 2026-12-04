@@ -244,6 +244,15 @@ pub enum Progress<'a> {
         reading: Option<&'a str>,
         done: &'a [String],
     },
+    /// The agent finishes task B only for `missing` features after an earlier
+    /// run stopped early: `reading` is being read now, `done` are finished,
+    /// the rest of `missing` wait (dim), and already-explained features stay
+    /// untouched.
+    Continuing {
+        missing: &'a [String],
+        reading: Option<&'a str>,
+        done: &'a [String],
+    },
 }
 
 /// The picture by feature, for the frame (`PartsMode::explained`).
@@ -289,6 +298,11 @@ impl<'a> ExplainedMode<'a> {
             }),
             Progress::Updating {
                 updating,
+                reading,
+                done,
+            }
+            | Progress::Continuing {
+                missing: updating,
                 reading,
                 done,
             } => match key {
@@ -397,7 +411,8 @@ impl<'a> ExplainedMode<'a> {
         let done = match self.progress {
             Progress::Reading { done, .. }
             | Progress::Done(done)
-            | Progress::Updating { done, .. } => done,
+            | Progress::Updating { done, .. }
+            | Progress::Continuing { done, .. } => done,
             Progress::Shown | Progress::Waiting | Progress::OutOfDate(_) | Progress::Lights(_) => {
                 return Vec::new()
             }
@@ -413,6 +428,9 @@ impl<'a> ExplainedMode<'a> {
             Progress::Reading { key, .. } => key,
             Progress::Updating {
                 reading: Some(key), ..
+            }
+            | Progress::Continuing {
+                reading: Some(key), ..
             } => key,
             _ => return None,
         };
@@ -425,7 +443,8 @@ impl<'a> ExplainedMode<'a> {
         let done = match self.progress {
             Progress::Reading { done, .. }
             | Progress::Done(done)
-            | Progress::Updating { done, .. } => done,
+            | Progress::Updating { done, .. }
+            | Progress::Continuing { done, .. } => done,
             Progress::Shown | Progress::Waiting | Progress::OutOfDate(_) | Progress::Lights(_) => {
                 return None
             }
@@ -754,6 +773,21 @@ pub fn gone_pieces(mode: &ExplainedMode, colors: &PartsColors) -> Option<Vec<Pie
         colors.warning,
         MARK_SIZE,
     )])
+}
+
+/// Under the headline of board B3 after an explain run stopped early:
+/// plain lowercase notice telling how many features still need to be read
+/// (issue #427).
+pub fn stopped_pieces(missing: usize, colors: &PartsColors) -> Option<Vec<Piece>> {
+    if missing == 0 {
+        return None;
+    }
+    let text = if missing == 1 {
+        "stopped early — 1 feature still needs to be read".to_string()
+    } else {
+        format!("stopped early — {missing} features still need to be read")
+    };
+    Some(vec![Piece::plain(&text, colors.warning, MARK_SIZE)])
 }
 
 /// After "update it" in the key row: "about **600** tokens".
@@ -2946,5 +2980,56 @@ mod tests {
         assert_eq!(waiting.feature_look(Some(UPLOAD)), Some(Look::Dim));
         assert_eq!(waiting.feature_look(Some(PAST)), Some(Look::Dim));
         assert_eq!(waiting.feature_look(Some(KEEP)), None);
+    }
+
+    #[test]
+    fn continuing_progress_dims_only_missing_features_and_stopped_pieces_formats_notice() {
+        let picture = webapp();
+        let colors = PartsColors::of(&ThemeTokens::static_noir());
+        let missing = vec![PAST.to_string(), KEEP.to_string()];
+        let done = vec![PAST.to_string()];
+        let mode = ExplainedMode {
+            agent: "Claude Code",
+            words: Some(&picture.said),
+            progress: Progress::Continuing {
+                missing: &missing,
+                reading: Some(KEEP),
+                done: &done,
+            },
+        };
+        assert!(!mode.is_update());
+        // Already-explained `UPLOAD` (not in `missing`) stays untouched (`None`),
+        // `PAST` (in `done`) gets `Look::Done` + check flag, `KEEP` (reading)
+        // gets `Look::Now` + reading block.
+        assert_eq!(mode.feature_look(Some(UPLOAD)), None);
+        assert_eq!(mode.feature_look(Some(PAST)), Some(Look::Done));
+        assert_eq!(mode.feature_look(Some(KEEP)), Some(Look::Now));
+        assert!(mode.reading_block(&picture.scene).is_some());
+        assert_eq!(mode.checked(&picture.scene).len(), 1);
+
+        let waiting = ExplainedMode {
+            agent: "Claude Code",
+            words: Some(&picture.said),
+            progress: Progress::Continuing {
+                missing: &missing,
+                reading: None,
+                done: &[],
+            },
+        };
+        assert_eq!(waiting.feature_look(Some(UPLOAD)), None);
+        assert_eq!(waiting.feature_look(Some(PAST)), Some(Look::Dim));
+        assert_eq!(waiting.feature_look(Some(KEEP)), Some(Look::Dim));
+
+        assert!(stopped_pieces(0, &colors).is_none());
+        let one = stopped_pieces(1, &colors).expect("1 missing");
+        assert_eq!(
+            one[0].text(),
+            "stopped early — 1 feature still needs to be read"
+        );
+        let two = stopped_pieces(2, &colors).expect("2 missing");
+        assert_eq!(
+            two[0].text(),
+            "stopped early — 2 features still need to be read"
+        );
     }
 }
