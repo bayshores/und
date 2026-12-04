@@ -14,6 +14,7 @@ mod cli_tool;
 mod clock;
 mod config;
 mod platform;
+mod qa;
 mod quit;
 mod sound;
 mod state;
@@ -59,6 +60,8 @@ struct LaunchArgs {
     open_themes: bool,
     theme_override: Option<ThemeId>,
     overrides: LaunchOverrides,
+    qa_capture_out: Option<PathBuf>,
+    qa_spike: bool,
 }
 
 fn parse_theme_arg(value: &str) -> Option<ThemeId> {
@@ -94,6 +97,12 @@ fn parse_launch_args() -> LaunchArgs {
             }
             "--select" => {
                 parsed.overrides.initial_select = args.next();
+            }
+            "--qa-capture" => {
+                parsed.qa_capture_out = args.next().map(PathBuf::from);
+            }
+            "--qa-spike" => {
+                parsed.qa_spike = true;
             }
             other if !other.starts_with("--") && parsed.project_path.is_none() => {
                 parsed.project_path = Some(PathBuf::from(other));
@@ -172,6 +181,10 @@ fn main() {
     // Judge each project's map with the person's own key (`trust`).
     und_core::trust::use_person_settings();
     let args = parse_launch_args();
+    if let Some(out_dir) = args.qa_capture_out {
+        qa::capture::run_cli(out_dir, args.qa_spike);
+        return;
+    }
     let glass = platform::detect_glass_support();
     let settings = AppSettings::load();
     sound::start(settings.sounds, settings.sound_loudness);
