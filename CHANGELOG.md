@@ -2,6 +2,15 @@
 
 All notable changes to und are listed here. The newest is at the top.
 
+## 0.2.4 (2026-12-04)
+
+This patch release fixes in-app updates on macOS.
+
+- Fixed the macOS desktop updater failing when opening release `.dmg` files
+  that carry the embedded license prompt (`Agree Y/N?`). The updater now
+  accepts the prompt automatically while mounting the disk image, with a macOS
+  regression test covering both plain and license-prompting disk images.
+
 ## 0.2.3 (2026-12-04)
 
 This version brings a unified Liquid Glass desktop interface, bespoke 3D polish
