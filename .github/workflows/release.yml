@@ -86,7 +86,7 @@ jobs:
           "$program" --version
           "$program" scan fixtures/python --db "$RUNNER_TEMP/try.db"
       - name: Name the program for release
-        if: startsWith(github.ref, 'refs/tags/') || inputs.sign
+        if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
         shell: bash
         run: cp "target/${{ matrix.target }}/release/und${{ matrix.ext }}" "${{ matrix.asset }}"
       - name: Sign and notarize (macOS)
@@ -122,7 +122,7 @@ jobs:
           security delete-keychain "$keychain"
           codesign --verify --strict --verbose=2 "$program"
       - uses: actions/upload-artifact@v4
-        if: startsWith(github.ref, 'refs/tags/') || inputs.sign
+        if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
         with:
           name: ${{ matrix.asset }}
           path: ${{ matrix.asset }}
@@ -137,8 +137,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: ubuntu-latest, formats: "deb,appimage" }
-          - { os: windows-latest, formats: wix }
+          - { os: ubuntu-latest, ext: "" }
+          - { os: windows-latest, ext: ".exe" }
     steps:
       - uses: actions/checkout@v4
       - name: Install GPUI system libraries (Linux)
@@ -168,13 +168,57 @@ jobs:
         with:
           key: gpui-release-${{ matrix.os }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      # Pinned prebuilt cargo-packager binary; only needed when packaging.
-      - uses: taiki-e/install-action@v2
+      - name: Build GPUI binary (Linux and Windows)
+        run: cargo build --release -p und-app-gpui
+      - uses: actions/upload-artifact@v4
         if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
+        with:
+          name: gpui-bin-${{ matrix.os }}
+          path: target/release/und-gpui${{ matrix.ext }}
+          if-no-files-found: error
+          retention-days: 1
+
+  # Packages Linux (.deb, .AppImage) and Windows (.msi) installers by combining
+  # the compiled GPUI binary with the `und` CLI binary already built in `cli`,
+  # avoiding duplicate CLI compilation in the GPUI build jobs.
+  app-gpui-package:
+    name: GPUI desktop app package (${{ matrix.os }})
+    if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
+    needs: [app-gpui, cli]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, formats: "deb,appimage", ext: "", cli_asset: und-cli-linux-x64 }
+          - { os: windows-latest, formats: wix, ext: ".exe", cli_asset: und-cli-windows-x64.exe }
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install GPUI runtime and packaging libraries (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libfontconfig1 \
+            libfreetype6 \
+            libx11-6 \
+            libx11-xcb1 \
+            libxcb1 \
+            libxcb-shape0 \
+            libxcb-xfixes0 \
+            libwayland-client0 \
+            libxkbcommon0 \
+            libxkbcommon-x11-0 \
+            libvulkan1 \
+            libasound2-dev \
+            dpkg-dev \
+            file
+      # Pinned prebuilt cargo-packager binary.
+      - uses: taiki-e/install-action@v2
         with:
           tool: cargo-packager@0.11.8
       - name: Verify cargo-packager architecture
-        if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
         shell: bash
         run: |
           tool_path=$(command -v cargo-packager)
@@ -188,7 +232,7 @@ jobs:
       # newest one that day, with one try. Here it is one fixed version,
       # downloaded with retries and checked against its checksum.
       - name: Download the AppImage runtime (Linux)
-        if: runner.os == 'Linux' && (startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch')
+        if: runner.os == 'Linux'
         env:
           RUNTIME_VERSION: "20251108"
           RUNTIME_SHA256: 2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d
@@ -207,7 +251,7 @@ jobs:
       # a helper only when the file is not there yet, so they are put there
       # here: fixed versions, checked, with mode 0755.
       - name: Download the AppImage helpers (Linux)
-        if: runner.os == 'Linux' && (startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch')
+        if: runner.os == 'Linux'
         run: |
           dir="$HOME/.cache/.cargo-packager/AppImage"
           mkdir -p "$dir"
@@ -223,23 +267,28 @@ jobs:
           LIST
           ls -l "$dir"
           "$dir/linuxdeploy-plugin-appimage.AppImage" --appimage-extract-and-run --plugin-version || true
-      - name: Build GPUI and CLI binaries (Linux and Windows)
-        # Build in separate commands so und-cli's dependencies do not change
-        # feature unification and invalidate the cached und-app-gpui build.
+      - uses: actions/download-artifact@v4
+        with:
+          name: gpui-bin-${{ matrix.os }}
+          path: target/release
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ matrix.cli_asset }}
+          path: target/cli-artifact
+      - name: Stage GPUI and CLI binaries
+        shell: bash
         run: |
-          cargo build --release -p und-app-gpui
-          cargo build --release -p und-cli
-      # On main, a run only compiles the program and fills the build cache.
-      # A tag makes the installers. A run started by hand makes the installers
-      # too, unpublished: that is how to test the packaging before a tag.
+          cp "target/cli-artifact/${{ matrix.cli_asset }}" "target/release/und${{ matrix.ext }}"
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            chmod +x target/release/und-gpui target/release/und
+          fi
+          ls -la target/release
       - name: Package GPUI installers
-        if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
         working-directory: crates/app-gpui
         # `--config` is needed: without it the tool skips a settings file
         # it cannot read and only says that it found none.
         run: cargo packager --release --config Packager.toml --formats ${{ matrix.formats }} --out-dir ../../target/gpui-bundle
       - name: Collect and name the GPUI installers
-        if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
         shell: bash
         run: |
           mkdir -p gpui-installers
@@ -268,7 +317,7 @@ jobs:
       # that cannot be installed never reaches a release. The app itself
       # is not opened: these computers have no screen.
       - name: Install the package once (Linux)
-        if: runner.os == 'Linux' && (startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch')
+        if: runner.os == 'Linux'
         run: |
           deb="gpui-installers/und-linux-x64.deb"
           sudo apt-get install -y --no-install-recommends "./$deb"
@@ -294,7 +343,7 @@ jobs:
           echo "AppImage CLI: $appimage_cli"
           "$appimage_cli" --version
       - name: Install the package once (Windows)
-        if: runner.os == 'Windows' && (startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch')
+        if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $msi = Resolve-Path "gpui-installers/und-windows-x64.msi"
@@ -311,7 +360,6 @@ jobs:
       # A run started by hand keeps the installers for 3 days, so that a
       # person can download one and open it.
       - uses: actions/upload-artifact@v4
-        if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
         with:
           name: app-gpui-${{ matrix.os }}
           path: gpui-installers/*
@@ -349,29 +397,23 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: gpui-release-macos-${{ matrix.target }}
-          save-if: ${{ github.ref == 'refs/heads/main' || (github.event_name == 'workflow_dispatch' && !startsWith(github.ref, 'refs/tags/')) }}
-      - name: Build GPUI and CLI binaries (${{ matrix.target }})
-        # Build in separate commands so und-cli's dependencies do not change
-        # feature unification and invalidate the cached und-app-gpui build.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Build GPUI binary (${{ matrix.target }})
         run: |
           cargo build --release -p und-app-gpui --target ${{ matrix.target }}
-          cargo build --release -p und-cli --target ${{ matrix.target }}
           file "target/${{ matrix.target }}/release/und-gpui"
-          file "target/${{ matrix.target }}/release/und"
       - uses: actions/upload-artifact@v4
         if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
         with:
           name: gpui-mac-bin-${{ matrix.target }}
-          path: |
-            target/${{ matrix.target }}/release/und-gpui
-            target/${{ matrix.target }}/release/und
+          path: target/${{ matrix.target }}/release/und-gpui
           if-no-files-found: error
           retention-days: 1
 
   app-gpui-mac-package:
     name: GPUI desktop app (macos-package)
     if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
-    needs: [app-gpui-mac-build]
+    needs: [app-gpui-mac-build, cli]
     runs-on: macos-latest
     timeout-minutes: 15
     steps:
@@ -397,12 +439,22 @@ jobs:
         with:
           name: gpui-mac-bin-x86_64-apple-darwin
           path: target/x86_64-apple-darwin/release
+      - uses: actions/download-artifact@v4
+        with:
+          name: und-cli-mac-apple-silicon
+          path: target/cli-arm64
+      - uses: actions/download-artifact@v4
+        with:
+          name: und-cli-mac-intel
+          path: target/cli-x64
       - name: Join universal GPUI and CLI binaries (macOS)
         run: |
           # The joined programs go to target/release: that is the folder
           # Packager.toml names, and the packaging tool takes the folder
           # from that file only, never from the command line.
           mkdir -p target/release
+          cp target/cli-arm64/und-cli-mac-apple-silicon target/aarch64-apple-darwin/release/und
+          cp target/cli-x64/und-cli-mac-intel target/x86_64-apple-darwin/release/und
           for bin in und-gpui und; do
             chmod +x \
               "target/aarch64-apple-darwin/release/$bin" \
@@ -554,7 +606,7 @@ jobs:
   publish:
     name: Draft release
     if: startsWith(github.ref, 'refs/tags/')
-    needs: [cli, app-gpui, app-gpui-mac-package]
+    needs: [cli, app-gpui-package, app-gpui-mac-package]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
