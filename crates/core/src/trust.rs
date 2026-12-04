@@ -34,7 +34,7 @@ use anyhow::{Context, Result};
 /// The sentence und says once after it sealed an older map of the person
 /// and deleted the words `und enrich` had written into it, or the trail,
 /// pins and marks next to it.
-pub const DROPPED_WORDS: &str = "this map was made by an older und. und kept the map and deleted what it could not check. that is the summaries, lessons and tour, your pins, the files you marked as understood and the agent trail. `und enrich-plan` writes the summaries, lessons and tour again";
+pub const DROPPED_WORDS: &str = "this map was made by an older und. und kept the map and deleted what it could not check. that is the summaries, lessons and tour, your pins, the files you marked as understood and the agent trail. `und enrich-plan` prints a work list for an AI, and `und enrich-apply` stores the descriptions again";
 /// The sentence und says about the person's own map that was made for
 /// the project in `folder`, another folder than this one: a `.und` folder
 /// copied from one project into another (`Store::made_for_folder`).
@@ -107,6 +107,46 @@ impl std::fmt::Display for NotYours {
 
 impl std::error::Error for NotYours {}
 
+/// The sentence und says once when it keeps a project's map in its own
+/// private cache folder because the project's `.und` folder cannot be
+/// written.
+pub const CACHED_MAP_NOTICE: &str = "und keeps this project's map in its own cache folder because it cannot write in the project, so pins and the agent trail are turned off here";
+
+/// The sentence und says when pins cannot be used because this project's
+/// `.und` folder is read-only.
+pub const PINS_OFF_READ_ONLY: &str =
+    "pins are turned off for this project because und cannot write in its .und folder";
+
+/// The sentence und says when the agent trail cannot be used because this
+/// project's `.und` folder is read-only.
+pub const TRAIL_OFF_READ_ONLY: &str =
+    "the agent trail is turned off for this project because und cannot write in its .und folder";
+
+/// The error of changing pins for a project whose `.und` folder is read-only.
+#[derive(Debug)]
+pub struct PinsOffReadOnly;
+
+impl std::fmt::Display for PinsOffReadOnly {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(PINS_OFF_READ_ONLY)
+    }
+}
+
+impl std::error::Error for PinsOffReadOnly {}
+
+/// The error of using the agent trail for a project whose `.und` folder is
+/// read-only.
+#[derive(Debug)]
+pub struct TrailOffReadOnly;
+
+impl std::fmt::Display for TrailOffReadOnly {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(TRAIL_OFF_READ_ONLY)
+    }
+}
+
+impl std::error::Error for TrailOffReadOnly {}
+
 /// The error of a map und cannot write because the project folder, its
 /// `.und` folder or the map file is read-only. Nothing was written.
 #[derive(Debug)]
@@ -162,7 +202,7 @@ pub fn is_read_only(error: &anyhow::Error) -> bool {
 
 /// The sentence und says when a project's map cannot be read as a map:
 /// a file that is not a database, or one that is cut short or damaged.
-pub const BROKEN_MAP: &str = "und's map of this project, in its .und folder, is broken, so und cannot read it. a copy that stopped halfway, a full disk or another program can do that. und can make a new map from the code, but the features, names and notes kept in the old one are lost";
+pub const BROKEN_MAP: &str = "The map of this project in its .und folder is broken, so und cannot read it. A copy that stopped halfway, a full disk, or another program can do that. Making a new map from the code will work, but the features, names, and notes kept in the old one are lost";
 
 /// The error of a map that cannot be read as a map (`BROKEN_MAP`).
 #[derive(Debug)]
@@ -170,7 +210,7 @@ pub struct BrokenMap;
 
 impl std::fmt::Display for BrokenMap {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{BROKEN_MAP}. run `{FRESH_COMMAND}` to make a new one")
+        write!(f, "{BROKEN_MAP}. Run `{FRESH_COMMAND}` to make a new one.")
     }
 }
 
@@ -220,6 +260,11 @@ static PERSON_SETTINGS: AtomicBool = AtomicBool::new(false);
 /// `UND_SETTINGS_DIR` replaces the folder in both cases.
 pub fn use_person_settings() {
     PERSON_SETTINGS.store(true, Ordering::SeqCst);
+}
+
+/// True once a program has called `use_person_settings`.
+pub(crate) fn using_person_settings() -> bool {
+    PERSON_SETTINGS.load(Ordering::SeqCst)
 }
 
 /// The error of a program that cannot use the person's key. Nothing was

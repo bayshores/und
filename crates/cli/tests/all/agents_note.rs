@@ -171,8 +171,6 @@ fn a_link_that_points_nowhere_is_refused_and_nothing_is_made_there() {
 #[test]
 fn an_export_does_not_write_through_a_link_under_its_own_name() {
     use std::os::unix::fs::symlink;
-    // Not "html": that page is made from the built web app, which a plain
-    // test build does not have. It is written by the same closure.
     for (format, name) in [("svg", "und-map.svg"), ("ua-json", "knowledge-graph.json")] {
         let root = project("export");
         let (target, text) = outside(&root);

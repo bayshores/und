@@ -3,7 +3,7 @@
 # programs of that release:
 #
 #   brew install bayshores/und/und   the formula in github.com/bayshores/homebrew-und
-#   cargo binstall und-cli           the crates und-core, und-server and und-cli on crates.io
+#   cargo binstall und-cli           the crates und-core and und-cli on crates.io
 #
 # Nothing is compiled here: both channels point at the files of the
 # release. The crates are published without a test build, because the
@@ -13,7 +13,7 @@
 #   HOMEBREW_TAP_KEY   repository secret: the private half of an SSH key
 #                      that is a deploy key with write access on
 #                      bayshores/homebrew-und
-#   crates.io          each of the three crates trusts this workflow
+#   crates.io          each of the two crates trusts this workflow
 #                      ("Trusted Publishing" in the crate's settings on
 #                      crates.io: owner bayshores, repository und, workflow
 #                      packages.yml). No crates.io token is stored.
@@ -84,20 +84,6 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ env.TAG }}
-      - uses: pnpm/action-setup@v4
-        with:
-          version: 12
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-          cache: pnpm
-          cache-dependency-path: ui/pnpm-lock.yaml
-      # The server crate packs the web UI. A published crate can only hold
-      # files from its own folder, so the built UI is copied into it.
-      - name: Build the web UI and copy it into the server crate
-        run: |
-          (cd ui && pnpm install --frozen-lockfile && pnpm build)
-          cp -R ui/dist crates/server/ui-dist
       - uses: dtolnay/rust-toolchain@stable
       - uses: rust-lang/crates-io-auth-action@v1
         id: auth
@@ -112,8 +98,8 @@ jobs:
             echo "The tag is $TAG, but Cargo.toml says $workspace. Change the version in Cargo.toml first."
             exit 1
           fi
-          # In this order, because each one needs the one before it.
-          for crate in und-core und-server und-cli; do
+          # In this order, because und-cli needs und-core.
+          for crate in und-core und-cli; do
             if curl --silent --fail --output /dev/null --user-agent "und release (github.com/bayshores/und)" \
               "https://crates.io/api/v1/crates/$crate/$version"; then
               echo "$crate $version is already on crates.io."

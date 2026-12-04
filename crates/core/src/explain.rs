@@ -26,6 +26,7 @@ use crate::store::{RunOutcome, Store};
 use crate::view::GraphIndex;
 
 mod job;
+mod lesson;
 mod lock;
 mod recipe;
 mod task;
@@ -33,17 +34,19 @@ mod update;
 mod way;
 
 pub use job::{
-    Job, JobEvent, JobReport, Kind, ALREADY_RUNNING, CHANGED_FILES, FEATURES_TIMEOUT,
-    RECIPE_TIMEOUT, STOPPED_FOR_CHANGED_FILES, WAYS_AT_ONCE, WAY_TIMEOUT,
+    continue_estimate, missing_ways, stopped_missing_ways, Job, JobEvent, JobReport, Kind,
+    ALREADY_RUNNING, CHANGED_FILES, FEATURES_TIMEOUT, LESSON_TIMEOUT, RECIPE_TIMEOUT,
+    STOPPED_FOR_CHANGED_FILES, WAYS_AT_ONCE, WAY_TIMEOUT,
 };
+pub use lesson::{lesson_estimate, lesson_task, LESSON_TASK};
 pub use lock::RunLock;
 pub use recipe::{
     apply_said_recipe, apply_said_recipe_in_run, recipe_task, SaidRecipe, RECIPE_TASK,
     SENTENCE_LIMIT,
 };
 pub use task::{
-    estimate, features_task, way_task, Estimate, Task, ESTIMATE_LEAVES_OUT, FEATURES_TASK,
-    FUNCTIONS_LISTED, FUNCTIONS_SHOWN, LINES_SHOWN, WAY_TASK,
+    estimate, features_task, features_task_within, way_task, Estimate, Task, ESTIMATE_LEAVES_OUT,
+    FEATURES_TASK, FUNCTIONS_LISTED, FUNCTIONS_SHOWN, LINES_SHOWN, TASK_CHAR_LIMIT, WAY_TASK,
 };
 pub use update::{
     apply_update, apply_update_in_run, gone_features, map_looks_different, update_estimate,
@@ -552,11 +555,11 @@ pub fn hand_in_text(
                 .map_or((0, 0), |f| (f.body.way.len(), f.body.notes.len()));
             if stops == 0 {
                 text.push_str(&format!(
-                    "Stored no way through {key}: a way needs at least 2 good stops.\n"
+                    "Stored no walk-through for {key}: a walk-through needs at least 2 good steps.\n"
                 ));
             } else {
                 text.push_str(&format!(
-                    "Stored the way through {key}: {stops} stops and {notes} notes.\n"
+                    "Stored the walk-through for {key}: {stops} steps and {notes} notes.\n"
                 ));
             }
         }
@@ -589,8 +592,8 @@ pub fn hand_in_text(
             "Next: run und explain --task --feature {key}, answer it, and hand the answer in with und explain --answer --feature {key}.\n",
             key = next.key
         )),
-        (None, Asker::Mcp) => text.push_str("Done: every feature that could get a way has one. Tell the person the project is explained in und.\n"),
-        (None, Asker::CommandLine) => text.push_str("Done: every feature that could get a way has one.\n"),
+        (None, Asker::Mcp) => text.push_str("Done: every feature that could get a walk-through has one. Tell the person the project is explained in und.\n"),
+        (None, Asker::CommandLine) => text.push_str("Done: every feature that could get a walk-through has one.\n"),
     }
     Ok(text)
 }
@@ -1432,7 +1435,7 @@ fn check_recipe(
 /// print it in many ways: inside their own JSON (`result` for Claude Code,
 /// `response` for Gemini CLI), as JSON lines (Amp, Codex), in a Markdown
 /// code fence, or with sentences around it. `Err` says why none was found.
-fn find_answer(text: &str, key: &str) -> Result<Map<String, Value>, String> {
+pub(crate) fn find_answer(text: &str, key: &str) -> Result<Map<String, Value>, String> {
     if text.len() > ANSWER_LIMIT {
         return Err(format!(
             "it has {} bytes; an answer has at most {ANSWER_LIMIT}",

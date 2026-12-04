@@ -265,6 +265,19 @@ fn run(
     lab: &Lab,
     launch_works: bool,
 ) -> Result<Done, UpdateError> {
+    run_with_busy(shop, platform, mac, lab, launch_works, &|| {
+        lab.working.get()
+    })
+}
+
+fn run_with_busy(
+    shop: &Shop,
+    platform: &Platform,
+    mac: &FakeMac,
+    lab: &Lab,
+    launch_works: bool,
+    busy_check: &dyn Fn() -> bool,
+) -> Result<Done, UpdateError> {
     let downloader = Downloader::new(shop.transport.clone());
     let launch = |launch: &Launch| {
         lab.launched.borrow_mut().push(launch.clone());
@@ -287,7 +300,7 @@ fn run(
             downloader: &downloader,
             platform,
             mac,
-            busy: &|| lab.working.get(),
+            busy: busy_check,
             launch: &launch,
             wait_for_start: &wait,
             system_root: Path::new("C:/Windows"),
@@ -603,6 +616,140 @@ fn nothing_is_installed_while_an_agent_or_a_scan_works() {
     assert_eq!(
         run(&shop, &mac_platform(&lab), &mac, &lab, true),
         Ok(Done::Restart)
+    );
+}
+
+const XPROC_ROLE_ENV: &str = "UND_UPDATES_XPROC_ROLE";
+const XPROC_PROJECT_ENV: &str = "UND_UPDATES_XPROC_PROJECT";
+
+#[test]
+#[ignore]
+fn xproc_worker_helper() {
+    if std::env::var(XPROC_ROLE_ENV).ok().as_deref() != Some("worker") {
+        return;
+    }
+    let project = PathBuf::from(std::env::var_os(XPROC_PROJECT_ENV).unwrap());
+    let paused = std::sync::Once::new();
+    und_core::scan_with_progress(
+        &und_core::ScanOptions {
+            root: project,
+            db_path: None,
+            force: false,
+        },
+        &|_| {
+            paused.call_once(|| {
+                use std::io::Write;
+                let mut stdout = std::io::stdout();
+                writeln!(stdout, "READY").unwrap();
+                stdout.flush().unwrap();
+                let mut line = String::new();
+                let _ = std::io::stdin().read_line(&mut line);
+            });
+        },
+    )
+    .unwrap();
+}
+
+#[test]
+#[ignore]
+fn xproc_updater_helper() {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+
+    if std::env::var(XPROC_ROLE_ENV).ok().as_deref() != Some("updater") {
+        return;
+    }
+    assert!(
+        !is_busy(),
+        "isolated updater process should start idle before the worker starts"
+    );
+
+    let exe = std::env::current_exe().unwrap();
+    let mut worker = Command::new(exe)
+        .args([
+            "--exact",
+            "updates::tests::xproc_worker_helper",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env(XPROC_ROLE_ENV, "worker")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .unwrap();
+
+    let worker_in = worker.stdin.take().unwrap();
+    let mut worker_out = BufReader::new(worker.stdout.take().unwrap());
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let read = worker_out.read_line(&mut line).unwrap();
+        assert!(read > 0, "worker exited before signaling READY");
+        if line.trim() == "READY" {
+            break;
+        }
+    }
+
+    let lab = lab("xproc-busy");
+    let shop = shop(&[(DMG, b"disk image")]);
+    let mac = FakeMac::good("TEAM123456");
+
+    assert!(
+        is_busy(),
+        "updater must see the scan running in the worker process"
+    );
+    let error = run_with_busy(&shop, &mac_platform(&lab), &mac, &lab, true, &is_busy).unwrap_err();
+    assert_eq!(error, UpdateError::Busy);
+    assert!(shop.transport.asked().is_empty(), "not even a download");
+    assert_eq!(marker(&lab.bundle), "old");
+
+    // Let the worker finish its scan and release the lock.
+    drop(worker_in);
+    let status = worker.wait().unwrap();
+    assert!(status.success(), "worker exited with {status}");
+
+    assert!(
+        !is_busy(),
+        "updater must see the worker process is no longer working"
+    );
+    assert_eq!(
+        run_with_busy(&shop, &mac_platform(&lab), &mac, &lab, true, &is_busy),
+        Ok(Done::Restart)
+    );
+    assert_eq!(marker(&lab.bundle), "new");
+    let _ = std::fs::remove_dir_all(&lab.root);
+}
+
+#[test]
+fn nothing_is_installed_while_another_process_works() {
+    let cache = temp("xproc-cache");
+    let project = temp("xproc-project");
+    std::fs::write(project.join("lib.rs"), "pub fn alpha() -> i32 { 1 }\n").unwrap();
+
+    let exe = std::env::current_exe().unwrap();
+    let output = std::process::Command::new(exe)
+        .args([
+            "--exact",
+            "updates::tests::xproc_updater_helper",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env(und_core::work_lock::CACHE_DIR_ENV, &cache)
+        .env(XPROC_ROLE_ENV, "updater")
+        .env(XPROC_PROJECT_ENV, &project)
+        .output()
+        .unwrap();
+
+    let _ = std::fs::remove_dir_all(&cache);
+    let _ = std::fs::remove_dir_all(&project);
+
+    assert!(
+        output.status.success(),
+        "cross-process updater test failed ({}):\nstdout:\n{}\nstderr:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
     );
 }
 
