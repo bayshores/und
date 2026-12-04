@@ -13,6 +13,7 @@ use und_core::trail::Trail;
 use und_core::view::GraphIndex;
 
 use crate::state::QuizSessionSlot;
+use crate::views::quiz_sheet::QuizCodeProof;
 
 /// What is read from the project's data folder for the catch-up.
 #[derive(Default)]
@@ -80,6 +81,8 @@ pub struct CatchUpRun {
     pub quiz: QuizSessionSlot,
     /// The files that got "You know this" in this catch-up.
     pub learned: Vec<String>,
+    /// Cached code proof for the currently answered question, cleared on page change.
+    pub cached_proof: Option<QuizCodeProof>,
 }
 
 impl CatchUpRun {
@@ -96,6 +99,7 @@ impl CatchUpRun {
             stop: 0,
             quiz,
             learned: Vec::new(),
+            cached_proof: None,
         }
     }
 
@@ -126,6 +130,7 @@ impl CatchUpRun {
             Page::Question(_) if self.quiz.is_current_answered() => self.quiz.next_question(index),
             Page::Question(_) | Page::End => return false,
         }
+        self.cached_proof = None;
         true
     }
 
@@ -137,6 +142,7 @@ impl CatchUpRun {
         let at_stop = self.stop < self.tour.stops.len();
         if self.stop > 0 && (at_stop || at_first_question) {
             self.stop -= 1;
+            self.cached_proof = None;
             return true;
         }
         false
@@ -146,6 +152,7 @@ impl CatchUpRun {
     pub fn skip(&mut self, index: &GraphIndex) -> bool {
         if matches!(self.page(), Page::Question(_)) && !self.quiz.is_current_answered() {
             self.quiz.skip_question(index);
+            self.cached_proof = None;
             return true;
         }
         false
@@ -178,14 +185,19 @@ pub fn known_blocks(
     scene: &StackScene,
 ) -> Vec<(String, Knows)> {
     let mut blocks: Vec<(String, Knows)> = Vec::new();
+    let mut positions: HashMap<String, usize> = HashMap::new();
     for (path, knows) in understood.marks(hashes) {
         let Some(block) = scene.block_id_of(&path) else {
             continue;
         };
-        match blocks.iter_mut().find(|(other, _)| *other == block) {
-            Some((_, mark)) if knows == Knows::Changed => *mark = Knows::Changed,
-            Some(_) => {}
-            None => blocks.push((block, knows)),
+        if let Some(&idx) = positions.get(&block) {
+            if knows == Knows::Changed {
+                blocks[idx].1 = Knows::Changed;
+            }
+        } else {
+            let idx = blocks.len();
+            positions.insert(block.clone(), idx);
+            blocks.push((block, knows));
         }
     }
     blocks
@@ -287,5 +299,33 @@ mod tests {
         let mut run = CatchUpRun::start(tour(1, 0), &index);
         run.next(&index);
         assert_eq!(run.page(), Page::End);
+    }
+
+    #[test]
+    fn page_navigation_clears_cached_proof() {
+        let index = index();
+        let mut run = CatchUpRun::start(tour(1, 2), &index);
+        run.next(&index);
+        assert_eq!(run.page(), Page::Question(0));
+        let dummy_proof = QuizCodeProof {
+            file_path: "src/0.ts".to_string(),
+            proof_line: 1,
+            document: crate::syntax::HighlightedDocument { lines: Vec::new() },
+            glosses_by_line: std::collections::BTreeMap::new(),
+        };
+        run.cached_proof = Some(dummy_proof.clone());
+        assert!(run.back());
+        assert!(run.cached_proof.is_none());
+
+        run.next(&index);
+        run.cached_proof = Some(dummy_proof.clone());
+        assert!(run.skip(&index));
+        assert!(run.cached_proof.is_none());
+
+        assert_eq!(run.page(), Page::Question(1));
+        run.answer(&index, 0);
+        run.cached_proof = Some(dummy_proof);
+        assert!(run.next(&index));
+        assert!(run.cached_proof.is_none());
     }
 }
