@@ -111,7 +111,7 @@ fn a_newer_version_is_found_with_what_is_new() {
     assert_eq!(found.version, Version::new(0, 3, 0));
     assert_eq!(
         release::whats_new(&found.notes, 5),
-        ["What is new", "Updates from settings"]
+        ["Updates from settings"]
     );
     // The only address asked is the list of releases.
     assert_eq!(shop.transport.asked(), [RELEASES_URL]);
@@ -218,7 +218,7 @@ fn the_choices_change_their_own_setting() {
 
 // The install on each kind of computer.
 
-const DMG: &str = "und_0.3.0_universal.dmg";
+const DMG: &str = "und-mac.dmg";
 
 struct Lab {
     root: PathBuf,
@@ -779,23 +779,32 @@ fn an_app_on_a_read_only_place_is_not_replaced() {
 fn a_deb_install_only_gets_the_command() {
     let _turn = turn();
     let lab = lab("deb");
-    let shop = shop(&[("und-gpui_0.3.0_amd64.deb", b"deb")]);
+    let shop = shop(&[("und-linux-x64.deb", b"deb")]);
     let mac = FakeMac::good("TEAM123456");
     assert_eq!(
         run(&shop, &Platform::Deb, &mac, &lab, true),
         Ok(Done::Command(
-            "sudo apt install ./und-gpui_0.3.0_amd64.deb".to_string()
+            "sudo apt install ./und-linux-x64.deb".to_string()
         ))
     );
     assert!(shop.transport.asked().is_empty(), "nothing is downloaded");
     assert!(lab.launched.borrow().is_empty());
+
+    // Older releases still get the matching legacy `.deb` filename.
+    let legacy = self::shop(&[("und-gpui_0.3.0_amd64.deb", b"deb")]);
+    assert_eq!(
+        run(&legacy, &Platform::Deb, &mac, &lab, true),
+        Ok(Done::Command(
+            "sudo apt install ./und-gpui_0.3.0_amd64.deb".to_string()
+        ))
+    );
 }
 
 #[test]
 fn windows_runs_the_checked_installer() {
     let _turn = turn();
     let lab = lab("windows");
-    let name = "und-gpui_0.3.0_x64_en-US.msi";
+    let name = "und-windows-x64.msi";
     let shop = shop(&[(name, b"msi")]);
     let mac = FakeMac::good("TEAM123456");
     assert_eq!(
@@ -836,7 +845,7 @@ fn an_appimage_replaces_itself_and_starts() {
         working: std::cell::Cell::new(false),
         crashes: std::cell::Cell::new(false),
     };
-    let name = "und-gpui_0.3.0_x86_64.AppImage";
+    let name = "und-linux-x64.AppImage";
     let shop = shop(&[(name, b"new image")]);
     let mac = FakeMac::good("TEAM123456");
     let platform = Platform::AppImage {
@@ -872,6 +881,33 @@ fn an_appimage_replaces_itself_and_starts() {
         Err(UpdateError::NotStarted)
     );
     assert_eq!(std::fs::read(&image).unwrap(), b"old");
+}
+
+#[test]
+fn legacy_release_asset_names_still_download_and_install() {
+    let _turn = turn();
+    // Mac legacy `.dmg`
+    let lab_mac = lab("legacy-mac");
+    let shop_mac = shop(&[("und_0.3.0_universal.dmg", b"dmg")]);
+    let mac = FakeMac::good("TEAM123456");
+    let platform = Platform::Mac {
+        bundle: lab_mac.bundle.clone(),
+    };
+    assert_eq!(
+        run(&shop_mac, &platform, &mac, &lab_mac, true),
+        Ok(Done::Restart)
+    );
+    assert_eq!(marker(&lab_mac.bundle), "new");
+
+    // Windows legacy `.msi`
+    let lab_win = lab("legacy-win");
+    let legacy_msi = "und-gpui_0.3.0_x64_en-US.msi";
+    let shop_win = shop(&[(legacy_msi, b"msi")]);
+    assert_eq!(
+        run(&shop_win, &Platform::Windows, &mac, &lab_win, true),
+        Ok(Done::Restart)
+    );
+    assert!(lab_win.launched.borrow()[0].args[1].ends_with(legacy_msi));
 }
 
 #[test]

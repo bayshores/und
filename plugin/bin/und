@@ -31,11 +31,41 @@ for built in "$here/../../target/release/und" "$here/../../target/release/und.ex
 done
 
 case "$(uname -s)-$(uname -m)" in
-  Darwin-arm64) target="aarch64-apple-darwin"; sum=$SUM_aarch64_apple_darwin; ext="" ;;
-  Darwin-x86_64) target="x86_64-apple-darwin"; sum=$SUM_x86_64_apple_darwin; ext="" ;;
-  Linux-x86_64) target="x86_64-unknown-linux-gnu"; sum=$SUM_x86_64_unknown_linux_gnu; ext="" ;;
-  Linux-aarch64 | Linux-arm64) target="aarch64-unknown-linux-gnu"; sum=$SUM_aarch64_unknown_linux_gnu; ext="" ;;
-  MINGW*-x86_64 | MSYS*-x86_64 | CYGWIN*-x86_64) target="x86_64-pc-windows-msvc"; sum=$SUM_x86_64_pc_windows_msvc; ext=".exe" ;;
+  Darwin-arm64)
+    target="aarch64-apple-darwin"
+    asset="und-cli-mac-apple-silicon"
+    legacy_asset="und-aarch64-apple-darwin"
+    sum=$SUM_aarch64_apple_darwin
+    ext=""
+    ;;
+  Darwin-x86_64)
+    target="x86_64-apple-darwin"
+    asset="und-cli-mac-intel"
+    legacy_asset="und-x86_64-apple-darwin"
+    sum=$SUM_x86_64_apple_darwin
+    ext=""
+    ;;
+  Linux-x86_64)
+    target="x86_64-unknown-linux-gnu"
+    asset="und-cli-linux-x64"
+    legacy_asset="und-x86_64-unknown-linux-gnu"
+    sum=$SUM_x86_64_unknown_linux_gnu
+    ext=""
+    ;;
+  Linux-aarch64 | Linux-arm64)
+    target="aarch64-unknown-linux-gnu"
+    asset="und-cli-linux-arm64"
+    legacy_asset="und-aarch64-unknown-linux-gnu"
+    sum=$SUM_aarch64_unknown_linux_gnu
+    ext=""
+    ;;
+  MINGW*-x86_64 | MSYS*-x86_64 | CYGWIN*-x86_64)
+    target="x86_64-pc-windows-msvc"
+    asset="und-cli-windows-x64.exe"
+    legacy_asset="und-x86_64-pc-windows-msvc.exe"
+    sum=$SUM_x86_64_pc_windows_msvc
+    ext=".exe"
+    ;;
   *)
     echo "und: there is no ready-made program for this computer ($(uname -s) $(uname -m))." >&2
     echo "Build it from source with 'cargo build --release', then set UND_BIN to the path of the built program." >&2
@@ -65,14 +95,19 @@ checksum() {
   fi
 }
 
-url="https://github.com/$REPO/releases/download/v$VERSION/und-$target$ext"
+base="https://github.com/$REPO/releases/download/v$VERSION"
+url="$base/$asset"
+legacy_url="$base/$legacy_asset"
 mkdir -p "$store"
 partial="$program.download.$$"
 trap 'rm -f "$partial"' EXIT
 echo "und: downloading version $VERSION (one time)..." >&2
-if ! curl --fail --silent --show-error --location --proto '=https' --output "$partial" "$url"; then
-  echo "und: the download from $url failed. Check your internet connection and try again." >&2
-  exit 1
+# Newer releases use plain `und-cli-*` names; older releases used target triples.
+if ! curl --fail --silent --location --proto '=https' --output "$partial" "$url"; then
+  if ! curl --fail --silent --show-error --location --proto '=https' --output "$partial" "$legacy_url"; then
+    echo "und: the download from $url failed. Check your internet connection and try again." >&2
+    exit 1
+  fi
 fi
 found=$(checksum "$partial")
 if [ "$found" != "$sum" ]; then

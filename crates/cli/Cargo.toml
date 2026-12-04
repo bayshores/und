@@ -13,8 +13,22 @@ categories = ["command-line-utilities", "development-tools", "visualization"]
 # `cargo binstall und-cli` downloads the ready-made program of the GitHub
 # release with the same version, instead of compiling it.
 [package.metadata.binstall]
-pkg-url = "{ repo }/releases/download/v{ version }/und-{ target }{ binary-ext }"
 pkg-fmt = "bin"
+
+[package.metadata.binstall.overrides.aarch64-apple-darwin]
+pkg-url = "{ repo }/releases/download/v{ version }/und-cli-mac-apple-silicon"
+
+[package.metadata.binstall.overrides.x86_64-apple-darwin]
+pkg-url = "{ repo }/releases/download/v{ version }/und-cli-mac-intel"
+
+[package.metadata.binstall.overrides.x86_64-unknown-linux-gnu]
+pkg-url = "{ repo }/releases/download/v{ version }/und-cli-linux-x64"
+
+[package.metadata.binstall.overrides.aarch64-unknown-linux-gnu]
+pkg-url = "{ repo }/releases/download/v{ version }/und-cli-linux-arm64"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-url = "{ repo }/releases/download/v{ version }/und-cli-windows-x64.exe"
 
 [[bin]]
 name = "und"

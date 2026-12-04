@@ -42,10 +42,16 @@ set_line VERSION "$version"
 set_line REPO "$repo"
 for target in aarch64-apple-darwin x86_64-apple-darwin x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu x86_64-pc-windows-msvc; do
   case $target in
-    *windows*) file="und-$target.exe" ;;
-    *) file="und-$target" ;;
+    aarch64-apple-darwin) file="und-cli-mac-apple-silicon"; legacy="und-$target" ;;
+    x86_64-apple-darwin) file="und-cli-mac-intel"; legacy="und-$target" ;;
+    x86_64-unknown-linux-gnu) file="und-cli-linux-x64"; legacy="und-$target" ;;
+    aarch64-unknown-linux-gnu) file="und-cli-linux-arm64"; legacy="und-$target" ;;
+    x86_64-pc-windows-msvc) file="und-cli-windows-x64.exe"; legacy="und-$target.exe" ;;
   esac
-  sum=$(awk -v file="$file" '$2 == file || $2 == "*" file { print $1 }' "$sums")
+  sum=$(awk -v file="$file" '$2 == file || $2 == "*" file { print $1; exit }' "$sums")
+  if [ -z "$sum" ]; then
+    sum=$(awk -v file="$legacy" '$2 == file || $2 == "*" file { print $1; exit }' "$sums")
+  fi
   if [ -z "$sum" ]; then
     echo "pin-release: SHA256SUMS has no line for $file" >&2
     exit 1

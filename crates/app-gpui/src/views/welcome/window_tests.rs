@@ -2089,7 +2089,7 @@ fn the_update_notice_and_rows_draw_in_every_state(cx: &mut TestAppContext) {
         Phase::Installing("9.9.9".to_string()),
         Phase::Command(
             "9.9.9".to_string(),
-            "sudo apt install ./und-gpui_9.9.9_amd64.deb".to_string(),
+            "sudo apt install ./und-linux-x64.deb".to_string(),
         ),
         Phase::Failed(
             "und could not reach GitHub, so check your internet and try again.".to_string(),

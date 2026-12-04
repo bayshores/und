@@ -15,10 +15,26 @@ set -eu
 repo="bayshores/und"
 
 case "$(uname -s)-$(uname -m)" in
-  Darwin-arm64) target="aarch64-apple-darwin" ;;
-  Darwin-x86_64) target="x86_64-apple-darwin" ;;
-  Linux-x86_64) target="x86_64-unknown-linux-gnu" ;;
-  Linux-aarch64 | Linux-arm64) target="aarch64-unknown-linux-gnu" ;;
+  Darwin-arm64)
+    file="und-cli-mac-apple-silicon"
+    legacy_file="und-aarch64-apple-darwin"
+    label="Mac (Apple Silicon)"
+    ;;
+  Darwin-x86_64)
+    file="und-cli-mac-intel"
+    legacy_file="und-x86_64-apple-darwin"
+    label="Mac (Intel)"
+    ;;
+  Linux-x86_64)
+    file="und-cli-linux-x64"
+    legacy_file="und-x86_64-unknown-linux-gnu"
+    label="Linux (x64)"
+    ;;
+  Linux-aarch64 | Linux-arm64)
+    file="und-cli-linux-arm64"
+    legacy_file="und-aarch64-unknown-linux-gnu"
+    label="Linux (arm64)"
+    ;;
   *)
     echo "und: there is no ready-made program for this computer ($(uname -s) $(uname -m))." >&2
     echo "Build it from source instead: https://github.com/$repo#build-it" >&2
@@ -44,27 +60,46 @@ if [ -z "$version" ]; then
 fi
 
 folder="${UND_INSTALL_DIR:-$HOME/.local/bin}"
-file="und-$target"
 base="https://github.com/$repo/releases/download/v$version"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
-echo "Downloading und $version for $target..."
+sum_for() {
+  awk -v file="$1" '$2 == file || $2 == "*" file { print $1; exit }' "$work/SHA256SUMS"
+}
+
+echo "Downloading und $version for $label..."
+if ! fetch --output "$work/SHA256SUMS" "$base/SHA256SUMS"; then
+  echo "und: the download of $base/SHA256SUMS failed. Check the version and your internet connection." >&2
+  exit 1
+fi
+
+# Newer releases use plain `und-cli-*` names; older releases used target triples.
+expected=$(sum_for "$file")
+if [ -z "$expected" ]; then
+  expected=$(sum_for "$legacy_file")
+  if [ -n "$expected" ]; then
+    file="$legacy_file"
+  fi
+fi
+if [ -z "$expected" ]; then
+  echo "und: release v$version has no checksum for $file. Nothing was installed." >&2
+  exit 1
+fi
+
 if ! fetch --output "$work/$file" "$base/$file"; then
   echo "und: the download of $base/$file failed. Check the version and your internet connection." >&2
   exit 1
 fi
-fetch --output "$work/SHA256SUMS" "$base/SHA256SUMS"
 
 # The file is only installed if its checksum is the one in the release's
 # list. This stops a broken download from ever being run.
-expected=$(awk -v file="$file" '$2 == file || $2 == "*" file { print $1 }' "$work/SHA256SUMS")
 if command -v sha256sum >/dev/null 2>&1; then
   found=$(sha256sum "$work/$file" | cut -d ' ' -f 1)
 else
   found=$(shasum -a 256 "$work/$file" | cut -d ' ' -f 1)
 fi
-if [ -z "$expected" ] || [ "$found" != "$expected" ]; then
+if [ "$found" != "$expected" ]; then
   echo "und: the downloaded file does not match the release's checksum. Nothing was installed." >&2
   exit 1
 fi

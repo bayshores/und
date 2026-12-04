@@ -123,28 +123,156 @@ pub fn newest(releases: &[Release], current: &Version, with_prereleases: bool) -
 /// The longest line of a release's text that the notice shows.
 const LONGEST_LINE: usize = 200;
 
-/// The first lines of a release's text, for the notice: at most `lines`
-/// non-empty lines, headings and list marks taken off, terminal escape
-/// codes and signs that change the direction of text taken out, and each
-/// line cut at `LONGEST_LINE` signs. The text comes from the internet.
-pub fn whats_new(notes: &str, lines: usize) -> Vec<String> {
-    und_core::explain::strip_controls(notes)
-        .lines()
-        .map(|line| {
-            let line = line
-                .trim()
-                .trim_start_matches('#')
-                .trim_start_matches(['-', '*'])
-                .trim()
-                .replace("**", "");
-            if line.chars().count() > LONGEST_LINE {
-                let kept: String = line.chars().take(LONGEST_LINE - 1).collect();
-                format!("{}…", kept.trim_end())
-            } else {
-                line
+/// Strips `[label](url)` Markdown links to `label` (and `![alt](url)` to
+/// `alt`), leaving plain brackets alone.
+fn strip_markdown_links(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let is_image = bytes[i] == b'!' && bytes.get(i + 1) == Some(&b'[');
+        let bracket_start = if is_image { i + 1 } else { i };
+        if bytes[bracket_start] == b'[' {
+            if let Some(close_bracket_rel) = input[bracket_start + 1..].find(']') {
+                let close_bracket = bracket_start + 1 + close_bracket_rel;
+                if bytes.get(close_bracket + 1) == Some(&b'(') {
+                    let mut depth = 1usize;
+                    let mut j = close_bracket + 2;
+                    while j < bytes.len() && depth > 0 {
+                        match bytes[j] {
+                            b'(' => depth += 1,
+                            b')' => depth -= 1,
+                            _ => {}
+                        }
+                        j += 1;
+                    }
+                    if depth == 0 {
+                        out.push_str(&input[bracket_start + 1..close_bracket]);
+                        i = j;
+                        continue;
+                    }
+                }
             }
-        })
-        .filter(|line| !line.is_empty())
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// ATX Markdown heading level (number of leading `#`) and heading text.
+fn heading(line: &str) -> Option<(usize, &str)> {
+    let trimmed = line.trim();
+    let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+    if hashes == 0 || hashes > 6 {
+        return None;
+    }
+    let rest = trimmed[hashes..].trim();
+    if rest.is_empty() {
+        return None;
+    }
+    Some((hashes, rest))
+}
+
+/// Whether a heading introduces the release's summary of changes.
+fn is_whats_new_heading(text: &str) -> bool {
+    let lower = text.to_lowercase().replace('\u{2019}', "'");
+    lower.starts_with("what's new")
+        || lower.starts_with("what is new")
+        || lower.starts_with("what's changed")
+        || lower.starts_with("what is changed")
+}
+
+/// Whether `trimmed` is a Markdown table row or alignment row.
+fn is_table_line(trimmed: &str) -> bool {
+    trimmed.starts_with('|')
+        || (trimmed.contains('|')
+            && trimmed
+                .chars()
+                .all(|c| matches!(c, '|' | '-' | ':' | ' ' | '\t')))
+}
+
+/// Whether `trimmed` is a Markdown horizontal rule (`---`, `***`, `___`).
+fn is_horizontal_rule(trimmed: &str) -> bool {
+    let non_space: Vec<char> = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
+    non_space.len() >= 3
+        && matches!(non_space[0], '-' | '*' | '_')
+        && non_space.iter().all(|&c| c == non_space[0])
+}
+
+/// Whether `trimmed` is a standalone HTML tag line like `<details>`.
+fn is_html_tag_line(trimmed: &str) -> bool {
+    trimmed.starts_with('<') && trimmed.ends_with('>') && !trimmed.contains('\n')
+}
+
+fn clean_summary_line(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || is_table_line(trimmed)
+        || is_horizontal_rule(trimmed)
+        || is_html_tag_line(trimmed)
+    {
+        return None;
+    }
+    let without_marks = trimmed
+        .trim_start_matches('#')
+        .trim_start_matches(['-', '*'])
+        .trim();
+    let line = strip_markdown_links(without_marks)
+        .replace("**", "")
+        .trim()
+        .to_string();
+    if line.is_empty() {
+        return None;
+    }
+    if line.chars().count() > LONGEST_LINE {
+        let kept: String = line.chars().take(LONGEST_LINE - 1).collect();
+        Some(format!("{}…", kept.trim_end()))
+    } else {
+        Some(line)
+    }
+}
+
+/// Summary lines of a release's text, for the notice: when a `## What's new`
+/// (or `## What is new`) section exists, takes at most `lines` plain lines
+/// from that section; otherwise falls back to the body. Markdown tables,
+/// horizontal rules, and `[label](url)` link URLs are stripped, terminal
+/// escape codes and direction-changing signs are removed, and each line is
+/// cut at `LONGEST_LINE` signs. The text comes from the internet.
+pub fn whats_new(notes: &str, lines: usize) -> Vec<String> {
+    if lines == 0 {
+        return Vec::new();
+    }
+    let clean = und_core::explain::strip_controls(notes);
+    let raw_lines: Vec<&str> = clean.lines().collect();
+
+    if let Some((start, level)) = raw_lines.iter().enumerate().find_map(|(idx, line)| {
+        let (lvl, text) = heading(line)?;
+        is_whats_new_heading(text).then_some((idx, lvl))
+    }) {
+        let mut section = Vec::new();
+        for &line in &raw_lines[start + 1..] {
+            if let Some((lvl, _)) = heading(line) {
+                if lvl <= level {
+                    break;
+                }
+            }
+            if let Some(summary) = clean_summary_line(line) {
+                section.push(summary);
+                if section.len() == lines {
+                    break;
+                }
+            }
+        }
+        if !section.is_empty() {
+            return section;
+        }
+    }
+
+    raw_lines
+        .into_iter()
+        .filter_map(clean_summary_line)
         .take(lines)
         .collect()
 }
@@ -289,8 +417,68 @@ mod tests {
         let notes = "## What is new\n\n- **A tray** for code\n- Updates from settings\n- More\n";
         assert_eq!(
             whats_new(notes, 3),
-            ["What is new", "A tray for code", "Updates from settings"]
+            ["A tray for code", "Updates from settings", "More"]
         );
         assert!(whats_new("", 3).is_empty());
+        assert!(whats_new(notes, 0).is_empty());
+    }
+
+    #[test]
+    fn a_download_table_at_the_top_is_skipped_in_favor_of_whats_new() {
+        let notes = "\
+Early alpha: und works, and parts of it will still change.
+
+## Download
+
+| Your computer | Download |
+|---|---|
+| Mac (Apple Silicon or Intel) | [und-mac.dmg](https://github.com/bayshores/und/releases/download/v0.2.2/und-mac.dmg) |
+| Windows (64-bit) | [und-windows-x64.msi](https://github.com/bayshores/und/releases/download/v0.2.2/und-windows-x64.msi) |
+| Linux (AppImage) | [und-linux-x64.AppImage](https://github.com/bayshores/und/releases/download/v0.2.2/und-linux-x64.AppImage) |
+| Linux (Ubuntu / Debian .deb) | [und-linux-x64.deb](https://github.com/bayshores/und/releases/download/v0.2.2/und-linux-x64.deb) |
+
+You only need one file for the desktop app. The `und-cli-*` files below are for the command line, and `SHA256SUMS` checks downloads.
+
+---
+
+## What's new
+
+- **Plain release files** for Mac, Windows, and Linux
+- Faster map layout on large repos
+- Full notes in the [changelog](https://github.com/bayshores/und/blob/main/CHANGELOG.md)
+
+## What to know before you try it
+
+- Ignored because it is in a later section
+";
+        let lines = whats_new(notes, 4);
+        assert_eq!(
+            lines,
+            [
+                "Plain release files for Mac, Windows, and Linux",
+                "Faster map layout on large repos",
+                "Full notes in the changelog",
+            ]
+        );
+        assert!(lines.iter().all(|l| !l.contains('|')));
+        assert!(lines.iter().all(|l| !l.contains("https://")));
+    }
+
+    #[test]
+    fn fallback_without_whats_new_still_drops_tables_rules_and_link_urls() {
+        let notes = "\
+| Your computer | Download |
+|---|---|
+| Mac | [und-mac.dmg](https://example.com/und-mac.dmg) |
+
+---
+
+- Fixed [startup crash](https://example.com/issues/1) on Windows
+- Added [Wiki](https://en.wikipedia.org/wiki/Rust_(programming_language)) link
+";
+        assert_eq!(
+            whats_new(notes, 4),
+            ["Fixed startup crash on Windows", "Added Wiki link",]
+        );
     }
 }

@@ -23,7 +23,8 @@
     # accepts nothing older.
     [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
     $repo = "bayshores/und"
-    $file = "und-x86_64-pc-windows-msvc.exe"
+    $file = "und-cli-windows-x64.exe"
+    $legacyFile = "und-x86_64-pc-windows-msvc.exe"
 
     if (-not [Environment]::Is64BitOperatingSystem) {
         throw "und: there is no ready-made program for 32-bit Windows. Build it from source instead: https://github.com/$repo#build-it"
@@ -51,20 +52,32 @@
 
     try {
         Write-Output "Downloading und $version for Windows..."
-        $download = Join-Path $work $file
-        Invoke-WebRequest -Uri "$base/$file" -OutFile $download -UseBasicParsing
         $sums = Join-Path $work "SHA256SUMS"
         Invoke-WebRequest -Uri "$base/SHA256SUMS" -OutFile $sums -UseBasicParsing
 
-        # The file is only installed if its checksum is the one in the
-        # release's list. This stops a broken download from ever being run.
-        $expected = $null
+        # Newer releases use plain `und-cli-*` names; older releases used target triples.
+        $sumsByName = @{}
         foreach ($line in Get-Content $sums) {
-            $parts = $line -split '\s+', 2
-            if ($parts.Count -eq 2 -and $parts[1].TrimStart('*') -eq $file) {
-                $expected = $parts[0]
+            if ([string]::IsNullOrWhiteSpace($line)) { continue }
+            $parts = $line.Trim() -split '\s+', 2
+            if ($parts.Count -eq 2) {
+                $sumsByName[$parts[1].TrimStart('*')] = $parts[0]
             }
         }
+        if ($sumsByName.ContainsKey($file)) {
+            $expected = $sumsByName[$file]
+        } elseif ($sumsByName.ContainsKey($legacyFile)) {
+            $file = $legacyFile
+            $expected = $sumsByName[$legacyFile]
+        } else {
+            throw "und: release v$version has no checksum for $file. Nothing was installed."
+        }
+
+        $download = Join-Path $work $file
+        Invoke-WebRequest -Uri "$base/$file" -OutFile $download -UseBasicParsing
+
+        # The file is only installed if its checksum is the one in the
+        # release's list. This stops a broken download from ever being run.
         $found = (Get-FileHash -Path $download -Algorithm SHA256).Hash
         if (-not $expected -or $found -ne $expected) {
             throw "und: the downloaded file does not match the release's checksum. Nothing was installed."

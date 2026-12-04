@@ -249,9 +249,8 @@ pub fn download(
     platform: &Platform,
     staging: &Path,
 ) -> Result<PathBuf, UpdateError> {
-    let version = release.version.to_string();
-    let name = platform.asset_name(&version).ok_or(UpdateError::NoFile)?;
-    let asset = release.asset(&name).ok_or(UpdateError::NoFile)?;
+    let asset = platform.asset_in(release).ok_or(UpdateError::NoFile)?;
+    let name = asset.name.clone();
     let sums_asset = release
         .asset("SHA256SUMS")
         .ok_or_else(|| UpdateError::NoChecksum(name.clone()))?;
@@ -278,11 +277,10 @@ pub fn download(
 /// The whole install of `release`: nothing happens while an agent or a
 /// scan works, and a `.deb` install only gets its command.
 pub fn install(world: &World, release: &Release) -> Result<Done, UpdateError> {
-    let version = release.version.to_string();
-    if let How::Command(command) = world.platform.how(&version) {
+    if let How::Command(command) = world.platform.how_for(release) {
         return Ok(Done::Command(command));
     }
-    if let How::Unavailable(why) = world.platform.how(&version) {
+    if let How::Unavailable(why) = world.platform.how_for(release) {
         return Err(UpdateError::Unavailable(why));
     }
     if (world.busy)() {
