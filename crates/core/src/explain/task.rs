@@ -32,6 +32,12 @@ use crate::view::GraphIndex;
 /// The most functions task A lists. The least used of the rest are left
 /// out and counted.
 pub const FUNCTIONS_LISTED: usize = 400;
+/// Maximum character length of a task returned by `features_task` or
+/// `way_task`, chosen to stay well below Claude Code's inline MCP output
+/// limit so the response is never rejected inline.
+pub const TASK_CHAR_LIMIT: usize = 55_000;
+/// Length of the `task <12-hex>\n\n` header added by `finish_task`.
+const TASK_HEADER_LEN: usize = "task 0123456789ab\n\n".len();
 /// The most lines of one function task B shows; longer ones are cut.
 pub const LINES_SHOWN: usize = 80;
 /// The most functions task B shows the code of; more are listed by id.
@@ -221,21 +227,34 @@ A valid answer for a different, made-up project (a to-do list app). Its ids are 
 /// Task A: find the features of the project in `index`, with its
 /// `requests` (`requests_in_store` with the same index). On a second run
 /// the stored features are listed, so the agent keeps their keys.
+/// The returned text is capped at `TASK_CHAR_LIMIT` characters by trimming
+/// the lowest-priority functions and noting how many remain.
 pub fn features_task(index: &GraphIndex, requests: &Requests, store: &Store) -> Result<Task> {
+    features_task_within(index, requests, store, TASK_CHAR_LIMIT)
+}
+
+/// Like `features_task`, capping the full task text to at most `max_chars`
+/// characters by trimming the function list in priority order.
+pub fn features_task_within(
+    index: &GraphIndex,
+    requests: &Requests,
+    store: &Store,
+    max_chars: usize,
+) -> Result<Task> {
     let ranked = ranked_functions(index, requests);
-    let listed = ranked.len().min(FUNCTIONS_LISTED);
+    let max_listed = ranked.len().min(FUNCTIONS_LISTED);
     let has_parts = build_parts(index, requests).is_ok();
 
-    let mut text = match store.words()? {
+    let mut prefix = match store.words()? {
         Words::Plain => FEATURES_TASK.to_string(),
         Words::Programmer => FEATURES_TASK.replace(PLAIN_ABOUT, PROGRAMMER_ABOUT),
     };
-    text.push('\n');
-    text.push_str(DATA_START);
-    text.push_str("\n# Project\n");
-    text.push_str(&format!("name: {}\n", data_line(&project_name(store)?, 80)));
+    prefix.push('\n');
+    prefix.push_str(DATA_START);
+    prefix.push_str("\n# Project\n");
+    prefix.push_str(&format!("name: {}\n", data_line(&project_name(store)?, 80)));
     if has_parts {
-        text.push_str("parts:\n");
+        prefix.push_str("parts:\n");
         for part in index.parts().iter().filter(|part| part.kind.is_program()) {
             let mut line = format!(
                 "- {} ({}",
@@ -249,8 +268,8 @@ pub fn features_task(index: &GraphIndex, requests: &Requests, store: &Store) -> 
             if !part.folder.is_empty() {
                 line.push_str(&format!(", in {}", data_line(&part.folder, 80)));
             }
-            text.push_str(&line);
-            text.push('\n');
+            prefix.push_str(&line);
+            prefix.push('\n');
         }
     }
     let starts: Vec<String> = index
@@ -259,18 +278,120 @@ pub fn features_task(index: &GraphIndex, requests: &Requests, store: &Store) -> 
         .map(|&file| data_line(&index.nodes()[file].id, 120))
         .collect();
     if !starts.is_empty() {
-        text.push_str(&format!("starts here: {}\n", starts.join(", ")));
+        prefix.push_str(&format!("starts here: {}\n", starts.join(", ")));
     }
 
-    if has_parts && !requests.requests.is_empty() {
-        text.push_str("\n# Requests\n");
-        for line in request_lines(index, requests, |_| true) {
-            text.push_str(&line);
-            text.push('\n');
+    let req_lines = if has_parts && !requests.requests.is_empty() {
+        request_lines(index, requests, |_| true)
+    } else {
+        Vec::new()
+    };
+
+    let mut suffix = String::new();
+    let current = store.features()?;
+    if !current.is_empty() {
+        suffix.push_str("\n# Current features\n");
+        for feature in &current {
+            // Only ids the map still has: a stored body is not trusted.
+            let ids: Vec<&str> = feature
+                .body
+                .functions
+                .iter()
+                .filter(|id| index.node_index(id).is_some_and(|at| listable(index, at)))
+                .map(String::as_str)
+                .collect();
+            // The person's changes win over any answer, but only while the
+            // agent gives the key back.
+            let renamed = feature.edited.iter().any(|field| field == "name");
+            let mark = match (renamed, feature.hidden) {
+                (true, true) => " (named and hidden by the person, give its key back)",
+                (true, false) => " (named by the person, give its key back)",
+                (false, true) => " (hidden by the person, give its key back)",
+                (false, false) => "",
+            };
+            suffix.push_str(&format!(
+                "{}  {}{mark}  {}\n",
+                data_line(&feature.key, 60),
+                data_line(&feature.name, 60),
+                data_line(&ids.join(" "), 4000)
+            ));
+        }
+    }
+    suffix.push_str(DATA_END);
+    suffix.push_str("\n\nAnswer now with the JSON object only.\n");
+
+    if !req_lines.is_empty() {
+        prefix.push_str("\n# Requests\n");
+        let fixed_other = TASK_HEADER_LEN + suffix.len() + "\n# Functions\n".len() + 64;
+        // Leave room for the functions list when there are many requests.
+        let req_cap = max_chars.saturating_sub(fixed_other);
+        let mut included = 0;
+        for line in &req_lines {
+            let needed = prefix.len() + line.len() + 1;
+            if included > 0 && needed > req_cap {
+                break;
+            }
+            prefix.push_str(line);
+            prefix.push('\n');
+            included += 1;
+        }
+        let omitted_reqs = req_lines.len() - included;
+        if omitted_reqs > 0 {
+            let s = if omitted_reqs == 1 { "" } else { "s" };
+            let are = if omitted_reqs == 1 { "is" } else { "are" };
+            prefix.push_str(&format!(
+                "\nand {omitted_reqs} more request{s} {are} not listed\n"
+            ));
         }
     }
 
-    text.push_str("\n# Functions\n");
+    prefix.push_str("\n# Functions\n");
+
+    let fits =
+        |section: &str| TASK_HEADER_LEN + prefix.len() + section.len() + suffix.len() <= max_chars;
+    let functions_section = {
+        let full = render_functions_section(index, has_parts, &ranked, max_listed);
+        if fits(&full) || max_listed == 0 {
+            full
+        } else {
+            // Binary search for the most top-ranked functions that fit within `max_chars`.
+            let mut lo = 0;
+            let mut hi = max_listed - 1;
+            let mut best = String::new();
+            while lo < hi {
+                let mid = (lo + hi).div_ceil(2);
+                let candidate = render_functions_section(index, has_parts, &ranked, mid);
+                if fits(&candidate) {
+                    lo = mid;
+                    best = candidate;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+            if lo == 0 {
+                render_functions_section(index, has_parts, &ranked, 0)
+            } else {
+                best
+            }
+        }
+    };
+
+    let mut text = String::with_capacity(prefix.len() + functions_section.len() + suffix.len());
+    text.push_str(&prefix);
+    text.push_str(&functions_section);
+    text.push_str(&suffix);
+    Ok(finish_task(text, FEATURE_ANSWER_TOKENS * FEATURES_ASSUMED))
+}
+
+/// Renders the `# Functions` body for the top `listed` functions in `ranked`,
+/// grouped by part (or folder) and file, plus the count of remaining functions.
+fn render_functions_section(
+    index: &GraphIndex,
+    has_parts: bool,
+    ranked: &[usize],
+    listed: usize,
+) -> String {
+    let mut text = String::new();
     // Grouped by part (or, without the parts picture, by folder), and in
     // a group by file, in the order of their first function in `ranked`.
     // (group, its files as (file, its functions)).
@@ -332,39 +453,7 @@ pub fn features_task(index: &GraphIndex, requests: &Requests, store: &Store) -> 
             "\nand {left_out} more function{s} {are} not listed\n"
         ));
     }
-
-    let current = store.features()?;
-    if !current.is_empty() {
-        text.push_str("\n# Current features\n");
-        for feature in &current {
-            // Only ids the map still has: a stored body is not trusted.
-            let ids: Vec<&str> = feature
-                .body
-                .functions
-                .iter()
-                .filter(|id| index.node_index(id).is_some_and(|at| listable(index, at)))
-                .map(String::as_str)
-                .collect();
-            // The person's changes win over any answer, but only while the
-            // agent gives the key back.
-            let renamed = feature.edited.iter().any(|field| field == "name");
-            let mark = match (renamed, feature.hidden) {
-                (true, true) => " (named and hidden by the person, give its key back)",
-                (true, false) => " (named by the person, give its key back)",
-                (false, true) => " (hidden by the person, give its key back)",
-                (false, false) => "",
-            };
-            text.push_str(&format!(
-                "{}  {}{mark}  {}\n",
-                data_line(&feature.key, 60),
-                data_line(&feature.name, 60),
-                data_line(&ids.join(" "), 4000)
-            ));
-        }
-    }
-    text.push_str(DATA_END);
-    text.push_str("\n\nAnswer now with the JSON object only.\n");
-    Ok(finish_task(text, FEATURE_ANSWER_TOKENS * FEATURES_ASSUMED))
+    text
 }
 
 /// The project's name: its top manifest's package name, else the name of
@@ -600,20 +689,36 @@ fn way_text(
     text.push_str(&format!("key: {}\n", data_line(key, 80)));
     text.push_str(&format!("name: {}\n", data_line(name, 80)));
     text.push_str(&format!("about: {}\n", data_line(about, 300)));
-    let (code, shown) = code_text(index, root, hashes, functions);
+    let tail = format!("{DATA_END}\n\nAnswer now with the JSON object only.\n");
+    // Reserve space for the task header, any requests section, and the closing lines.
+    let code_budget =
+        TASK_CHAR_LIMIT.saturating_sub(TASK_HEADER_LEN + text.len() + tail.len() + 2048);
+    let (code, shown) = code_text_within(index, root, hashes, functions, code_budget);
     text.push_str(&code);
     let between = request_lines(index, requests, |ends| {
         ends.iter().any(|node| shown.contains(node))
     });
     if !between.is_empty() {
         text.push_str("\n# Requests\n");
+        let req_limit = TASK_CHAR_LIMIT.saturating_sub(TASK_HEADER_LEN + tail.len() + 64);
+        let mut omitted = 0;
         for line in between {
+            if text.len() + line.len() + 1 > req_limit {
+                omitted += 1;
+                continue;
+            }
             text.push_str(&line);
             text.push('\n');
         }
+        if omitted > 0 {
+            let s = if omitted == 1 { "" } else { "s" };
+            let are = if omitted == 1 { "is" } else { "are" };
+            text.push_str(&format!(
+                "\nand {omitted} more request{s} {are} not listed\n"
+            ));
+        }
     }
-    text.push_str(DATA_END);
-    text.push_str("\n\nAnswer now with the JSON object only.\n");
+    text.push_str(&tail);
     text
 }
 
@@ -626,6 +731,16 @@ pub(super) fn code_text(
     root: &Path,
     hashes: &HashMap<String, String>,
     functions: &[String],
+) -> (String, BTreeSet<usize>) {
+    code_text_within(index, root, hashes, functions, usize::MAX)
+}
+
+fn code_text_within(
+    index: &GraphIndex,
+    root: &Path,
+    hashes: &HashMap<String, String>,
+    functions: &[String],
+    max_chars: usize,
 ) -> (String, BTreeSet<usize>) {
     let mut text = String::new();
     let mut files = SourceFiles::new(root, hashes);
@@ -666,26 +781,46 @@ pub(super) fn code_text(
                 continue;
             }
         };
-        shown.insert(at);
-        text.push_str(&format!(
-            "\n## {}  lines {start}-{end}\n",
-            data_line(&node.id, 200)
-        ));
+        let mut block = format!("\n## {}  lines {start}-{end}\n", data_line(&node.id, 200));
         let first = start.max(1) as usize;
         let last = (end as usize).min(lines.len());
         let width = last.to_string().len();
+        let remaining_budget = max_chars.saturating_sub(text.len());
         for number in first..=last {
             if number - first >= LINES_SHOWN {
                 let more = last - number + 1;
                 let s = if more == 1 { "" } else { "s" };
-                text.push_str(&format!("... {more} more line{s}\n"));
+                block.push_str(&format!("... {more} more line{s}\n"));
                 break;
             }
-            text.push_str(&format!(
+            let rendered = format!(
                 "{number:>width$} | {}\n",
                 data(&lines[number - 1].replace('\t', "    ")).trim_end()
-            ));
+            );
+            if !shown.is_empty() && block.len() + rendered.len() > remaining_budget {
+                block.clear();
+                break;
+            }
+            if shown.is_empty()
+                && number > first
+                && block.len() + rendered.len() + 32 > remaining_budget
+            {
+                let more = last - number + 1;
+                let s = if more == 1 { "" } else { "s" };
+                block.push_str(&format!("... {more} more line{s}\n"));
+                break;
+            }
+            block.push_str(&rendered);
         }
+        if block.is_empty() {
+            not_shown.push(format!(
+                "{}  left out to keep the task short; its code is not shown",
+                data_line(&node.id, 200)
+            ));
+            continue;
+        }
+        shown.insert(at);
+        text.push_str(&block);
     }
     if !not_shown.is_empty() {
         text.push_str("\n# Not shown\n");
