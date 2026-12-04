@@ -11,7 +11,7 @@
 //! the building into a place on screen. It draws nothing. The layout is a
 //! port of `docs/und-stack-scene.js`, which draws the design boards.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde::Serialize;
 
@@ -125,6 +125,9 @@ pub struct StackScene {
     /// settings. `files` and `left_out` together are every file that was
     /// read. 0 in the building of one part or one folder.
     pub left_out: usize,
+    /// `O(1)` lookup from block id to `(floor_index, block_index)` in `floors`.
+    #[serde(skip)]
+    block_index: HashMap<String, (usize, usize)>,
 }
 
 impl StackScene {
@@ -591,6 +594,14 @@ fn layout(rows: Vec<Row>, folder_levels: Option<usize>) -> StackScene {
         });
     }
 
+    let total_blocks: usize = floors.iter().map(|floor| floor.blocks.len()).sum();
+    let mut block_index = HashMap::with_capacity(total_blocks);
+    for (floor_idx, floor) in floors.iter().enumerate() {
+        for (block_idx, block) in floor.blocks.iter().enumerate() {
+            block_index.insert(block.id.clone(), (floor_idx, block_idx));
+        }
+    }
+
     StackScene {
         width,
         depth,
@@ -601,6 +612,7 @@ fn layout(rows: Vec<Row>, folder_levels: Option<usize>) -> StackScene {
         files,
         no_start,
         left_out: 0,
+        block_index,
     }
 }
 
@@ -777,27 +789,18 @@ impl StackScene {
 
     /// The floor number and the block number of the block with this id.
     pub fn find(&self, id: &str) -> Option<(usize, usize)> {
-        self.floors
-            .iter()
-            .enumerate()
-            .find_map(|(floor, on_floor)| {
-                on_floor
-                    .blocks
-                    .iter()
-                    .position(|block| block.id == id)
-                    .map(|block| (floor, block))
-            })
+        self.block_index.get(id).copied()
     }
 
     /// The id of the block that shows this file: the file's own block, or
     /// the folder block it is in.
     pub fn block_id_of(&self, file_path: &str) -> Option<String> {
-        let id = if self.grouped {
-            folder_id(file_path, self.folder_levels)
+        if self.grouped {
+            let id = folder_id(file_path, self.folder_levels);
+            self.find(&id).map(|_| id)
         } else {
-            file_path.to_string()
-        };
-        self.find(&id).map(|_| id)
+            self.find(file_path).map(|_| file_path.to_string())
+        }
     }
 
     /// The block seen at a place of the picture: its floor number and its
@@ -1541,6 +1544,18 @@ mod tests {
 
         // The outline lists every block once, the top floor first.
         assert_eq!(scene.outline().count(), scene.block_count());
+        // O(1) block_index matches every floor and block position exactly.
+        for (floor_idx, floor) in scene.floors.iter().enumerate() {
+            for (block_idx, block) in floor.blocks.iter().enumerate() {
+                assert_eq!(scene.find(&block.id), Some((floor_idx, block_idx)));
+                assert_eq!(
+                    scene.block_id_of(&block.id).as_deref(),
+                    Some(block.id.as_str())
+                );
+            }
+        }
+        assert_eq!(scene.find("missing/file.rs"), None);
+        assert_eq!(scene.block_id_of("missing/file.rs"), None);
         assert_eq!(scene.outline().next().unwrap().1.id, id(top, 0));
     }
 }

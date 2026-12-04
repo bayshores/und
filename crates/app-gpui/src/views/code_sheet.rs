@@ -8,15 +8,18 @@
 //! `Code proof` with inline `line_glosses`, and direct `Open in editor`,
 //! `Practice with Quiz`, and `Copy summary` actions.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::ops::Range;
 use std::path::Path;
 use std::rc::Rc;
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    div, px, rgb, rgba, svg, AnyElement, ClickEvent, FontWeight, InteractiveElement, IntoElement,
-    MouseButton, ParentElement, SharedString, StatefulInteractiveElement, Styled, Window,
+    div, px, rgb, rgba, svg, AnyElement, ClickEvent, FontWeight, HighlightStyle,
+    InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, StyledText, Window,
 };
 use und_core::plain::{
     line_glosses, plain_role_for_file, plain_summary_for_file, GlossKind, LineGloss,
@@ -27,8 +30,47 @@ use crate::views::frame::{actions_row, idle_pill, main_pill, quiet_pill};
 
 use crate::assets::{FONT_MONO_FAMILY, FONT_UI_FAMILY};
 use crate::canvas::territory::{icon_for_card, icon_tint};
-use crate::syntax::{highlight_source, HighlightedDocument};
-use crate::theme::{ThemeMode, ThemeTokens};
+use crate::syntax::{highlight_source, HighlightedDocument, HighlightedLine, SyntaxToken};
+use crate::theme::{ThemeId, ThemeMode, ThemeTokens};
+
+const CODE_LINE_MAX_CHARS: usize = 160;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ThemeSyntaxKey {
+    id: ThemeId,
+    keyword: u32,
+    string: u32,
+    function: u32,
+    ty: u32,
+    comment: u32,
+    code: u32,
+}
+
+impl ThemeSyntaxKey {
+    fn from_theme(theme: &ThemeTokens) -> Self {
+        Self {
+            id: theme.id.clone(),
+            keyword: theme.syntax_keyword,
+            string: theme.syntax_string,
+            function: theme.syntax_function,
+            ty: theme.syntax_type,
+            comment: theme.syntax_comment,
+            code: theme.syntax_code,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CachedStyledLine {
+    text: SharedString,
+    highlights: Vec<(Range<usize>, HighlightStyle)>,
+}
+
+#[derive(Debug, Clone)]
+struct CachedStyledRuns {
+    key: ThemeSyntaxKey,
+    lines: Vec<Option<CachedStyledLine>>,
+}
 
 /// Which neighbor drawer is currently expanded inside the Code Proof sheet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,12 +83,13 @@ pub enum NeighborListTab {
 #[derive(Debug, Clone)]
 pub struct CachedCodeProof {
     pub file_id: String,
-    pub document: HighlightedDocument,
+    pub document: Rc<HighlightedDocument>,
     pub glosses_by_line: BTreeMap<u32, LineGloss>,
     pub map_match_lines: BTreeSet<u32>,
     pub map_match_targets: BTreeMap<u32, String>,
     pub first_proof_line: Option<u32>,
     pub read_error: Option<String>,
+    styled_runs: RefCell<Option<CachedStyledRuns>>,
 }
 
 impl CachedCodeProof {
@@ -59,17 +102,18 @@ impl CachedCodeProof {
             Err(err) => {
                 return Self {
                     file_id: file_id.to_string(),
-                    document: HighlightedDocument { lines: Vec::new() },
+                    document: Rc::new(HighlightedDocument { lines: Vec::new() }),
                     glosses_by_line: BTreeMap::new(),
                     map_match_lines: BTreeSet::new(),
                     map_match_targets: BTreeMap::new(),
                     first_proof_line: None,
                     read_error: Some(format!("couldn't read this file. {err}")),
+                    styled_runs: RefCell::new(None),
                 };
             }
         };
 
-        let document = highlight_source(file_id, &source);
+        let document = Rc::new(highlight_source(file_id, &source));
         let mut glosses_by_line = BTreeMap::new();
         let mut map_match_lines = BTreeSet::new();
         let mut map_match_targets = BTreeMap::new();
@@ -112,8 +156,80 @@ impl CachedCodeProof {
             map_match_targets,
             first_proof_line,
             read_error: None,
+            styled_runs: RefCell::new(None),
         }
     }
+
+    /// Returns cached `StyledText` for `line_idx`, lazily building per-line runs
+    /// once per theme palette.
+    fn styled_line(&self, line_idx: usize, theme: &ThemeTokens) -> StyledText {
+        let key = ThemeSyntaxKey::from_theme(theme);
+        let mut cache = self.styled_runs.borrow_mut();
+        let needs_reset = cache.as_ref().is_none_or(|entry| entry.key != key);
+        if needs_reset {
+            *cache = Some(CachedStyledRuns {
+                key,
+                lines: vec![None; self.document.lines.len()],
+            });
+        }
+        let slot = &mut cache.as_mut().unwrap().lines[line_idx];
+        let cached = slot.get_or_insert_with(|| {
+            build_cached_styled_line(&self.document.lines[line_idx], CODE_LINE_MAX_CHARS, theme)
+        });
+        StyledText::new(cached.text.clone()).with_highlights(cached.highlights.clone())
+    }
+}
+
+fn build_cached_styled_line(
+    line: &HighlightedLine,
+    max_chars: usize,
+    theme: &ThemeTokens,
+) -> CachedStyledLine {
+    let (display_text, max_byte) = truncate_code_text(&line.text, max_chars);
+    let highlights: Vec<(Range<usize>, HighlightStyle)> = line
+        .spans
+        .iter()
+        .filter_map(|(range, token)| {
+            if *token == SyntaxToken::Plain || range.start >= max_byte {
+                return None;
+            }
+            let end = range.end.min(max_byte);
+            if range.start < end
+                && display_text.is_char_boundary(range.start)
+                && display_text.is_char_boundary(end)
+            {
+                Some((
+                    range.start..end,
+                    HighlightStyle {
+                        color: Some(rgb(token.color(theme)).into()),
+                        ..HighlightStyle::default()
+                    },
+                ))
+            } else {
+                None
+            }
+        })
+        .collect();
+    CachedStyledLine {
+        text: SharedString::from(display_text),
+        highlights,
+    }
+}
+
+fn truncate_code_text(text: &str, max_chars: usize) -> (String, usize) {
+    if max_chars == usize::MAX || text.chars().count() <= max_chars {
+        return (text.to_string(), text.len());
+    }
+    let keep = max_chars.saturating_sub(3);
+    let cut_byte = text
+        .char_indices()
+        .nth(keep)
+        .map(|(idx, _)| idx)
+        .unwrap_or(text.len());
+    let mut out = String::with_capacity(cut_byte + 3);
+    out.push_str(&text[..cut_byte]);
+    out.push_str("...");
+    (out, cut_byte)
 }
 
 fn resolve_target_file_id(index: &GraphIndex, target_id: &str) -> String {
@@ -719,15 +835,8 @@ fn render_code_proof_block(
     let total_lines = proof.document.lines.len();
     let (start_idx, end_idx) = select_proof_window(proof, show_full_file);
     let can_expand = total_lines > 14;
-    let visible_snippet: String = if proof.document.lines.is_empty() {
-        String::new()
-    } else {
-        proof.document.lines[start_idx..end_idx]
-            .iter()
-            .map(|l| l.text.as_str())
-            .collect::<Vec<_>>()
-            .join("\n")
-    };
+    let has_visible_snippet = end_idx > start_idx
+        && (end_idx - start_idx > 1 || !proof.document.lines[start_idx].text.is_empty());
 
     let match_caption = if match_count == 1 {
         "the highlighted line is on the map".to_string()
@@ -764,11 +873,12 @@ fn render_code_proof_block(
     } else {
         proof.document.lines[start_idx..end_idx]
             .iter()
-            .map(|line| {
+            .enumerate()
+            .map(|(offset, line)| {
                 let is_match = proof.map_match_lines.contains(&line.line_number);
                 let gloss = proof.glosses_by_line.get(&line.line_number);
                 let target_file = proof.map_match_targets.get(&line.line_number).cloned();
-                let styled = line.styled_text_truncated(160, theme);
+                let styled = proof.styled_line(start_idx + offset, theme);
 
                 let row_id = SharedString::from(format!("code-proof-line-{}", line.line_number));
                 let mut row = div()
@@ -875,8 +985,8 @@ fn render_code_proof_block(
                                 .text_color(rgb(theme.text_muted))
                                 .child(match_caption),
                         )
-                        .when(!visible_snippet.is_empty(), |row| {
-                            let snippet = visible_snippet.clone();
+                        .when(has_visible_snippet, |row| {
+                            let doc = Rc::clone(&proof.document);
                             let copy_cb = Rc::clone(&on_copy_code);
                             row.child(
                                 div()
@@ -895,7 +1005,12 @@ fn render_code_proof_block(
                                     .hover(|s| s.text_color(rgb(theme.text_primary)))
                                     .active(|s| s.opacity(0.78))
                                     .on_click(move |_: &ClickEvent, window, cx| {
-                                        copy_cb(snippet.clone(), window, cx);
+                                        let snippet = doc.lines[start_idx..end_idx]
+                                            .iter()
+                                            .map(|l| l.text.as_str())
+                                            .collect::<Vec<_>>()
+                                            .join("\n");
+                                        copy_cb(snippet, window, cx);
                                     })
                                     .child("Copy"),
                             )
@@ -1034,5 +1149,43 @@ mod tests {
         assert_eq!(neighbors_shown(3, false), 3);
         assert_eq!(neighbors_shown(9, false), NEIGHBORS_SHOWN);
         assert_eq!(neighbors_shown(9, true), 9);
+    }
+
+    #[test]
+    fn styled_line_cache_populates_lazily_and_invalidates_on_theme_change() {
+        let doc = highlight_source(
+            "src/example.rs",
+            "pub fn alpha() -> u32 { 1 }\npub fn beta() -> u32 { 2 }\n",
+        );
+        let proof = CachedCodeProof {
+            file_id: "src/example.rs".to_string(),
+            document: Rc::new(doc),
+            glosses_by_line: BTreeMap::new(),
+            map_match_lines: BTreeSet::new(),
+            map_match_targets: BTreeMap::new(),
+            first_proof_line: Some(1),
+            read_error: None,
+            styled_runs: RefCell::new(None),
+        };
+        let dark = ThemeTokens::builtin(&ThemeId::StaticNoir).expect("builtin dark");
+        let light = ThemeTokens::builtin(&ThemeId::AlpineMilk).expect("builtin light");
+
+        let _ = proof.styled_line(0, &dark);
+        {
+            let cache = proof.styled_runs.borrow();
+            let entry = cache.as_ref().expect("cache populated");
+            assert_eq!(entry.key.id, ThemeId::StaticNoir);
+            assert!(entry.lines[0].is_some());
+            assert!(entry.lines[1].is_none(), "unrendered line stays lazy");
+        }
+
+        let _ = proof.styled_line(1, &light);
+        {
+            let cache = proof.styled_runs.borrow();
+            let entry = cache.as_ref().expect("cache rebuilt on theme change");
+            assert_eq!(entry.key.id, ThemeId::AlpineMilk);
+            assert!(entry.lines[0].is_none());
+            assert!(entry.lines[1].is_some());
+        }
     }
 }

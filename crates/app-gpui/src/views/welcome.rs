@@ -3,7 +3,7 @@
 //! live Find search modal, and Rex-style Themes popover.
 
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,8 +14,8 @@ use gpui::{
     div, hsla, point, px, relative, rgb, rgba, svg, AnimationExt, AnyElement, App, AppContext,
     BorrowAppContext, BoxShadow, ClickEvent, ClipboardItem, Context, Entity, ExternalPaths,
     FocusHandle, FontWeight, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
-    ParentElement, PathPromptOptions, Pixels, Point, Render, ScrollHandle, SharedString,
-    StatefulInteractiveElement, Styled, Subscription, Window,
+    ParentElement, PathPromptOptions, Pixels, Point, Render, ScrollDelta, ScrollWheelEvent,
+    SharedString, StatefulInteractiveElement, Styled, Subscription, Window,
 };
 use und_core::catchup::{CatchUp, Knows, Understood};
 use und_core::layout_territory::TerritoryCard;
@@ -53,15 +53,18 @@ use crate::theme::{ExplainProgress, RecentProject, ThemeMode, ThemeStore, ThemeT
 use crate::views::catchup_sheet::{render_catch_up_sheet, CatchUpSheetActions, CatchUpSheetProps};
 use crate::views::changes::{
     load_recent_commits, render_changes_panel, ChangeKind, ChangesActions, ChangesCanvasProps,
+    ChangesListCache,
 };
 use crate::views::code_sheet::{
     render_code_sheet, CachedCodeProof, CodeSheetActions, CodeSheetProps, NeighborListTab,
 };
-use crate::views::diff_sheet::{render_diff_sheet, DiffSheetActions, DiffSheetProps};
+use crate::views::diff_sheet::{
+    diff_fingerprint, render_diff_sheet, CachedDiffProof, DiffSheetActions, DiffSheetProps,
+};
 use crate::views::frame::workspace;
 use crate::views::glass_button::glass_button;
 use crate::views::outline_sheet::{
-    outline_child_index, render_outline_sheet, OutlineOffer, OutlineSheetProps,
+    render_outline_sheet, OutlineCache, OutlineOffer, OutlineSheetProps,
 };
 use crate::views::quiz_sheet::{render_quiz_sheet, QuizSheetActions, QuizSheetProps};
 use crate::views::search_modal::{render_search_modal, SearchModalActions, SearchModalProps};
@@ -171,6 +174,8 @@ pub struct ShellWindow {
     story_sheet: Option<Entity<StorySheet>>,
     _story_sub: Option<Subscription>,
     cached_proof: Option<CachedCodeProof>,
+    cached_diff_proof: Option<CachedDiffProof>,
+    changes_list_cache: ChangesListCache,
     expanded_neighbors: Option<NeighborListTab>,
     show_full_file: bool,
     drag_last_pos: Option<Point<Pixels>>,
@@ -179,10 +184,17 @@ pub struct ShellWindow {
     tab_change_gen: u64,
     themes_open_gen: u64,
     search_open_gen: u64,
+    search_caret_visible: bool,
+    search_caret_gen: u64,
+    search_caret_pending: bool,
     sheet_anim_gen: u64,
     visual_camera: CameraState,
     last_target_camera: CameraState,
     camera_tween: Option<CameraTween>,
+    /// Bypasses the 220ms `CameraTween` for direct continuous trackpad pixel
+    /// scrolls and pinches while keeping smooth easing for discrete mouse wheels
+    /// (`ScrollDelta::Lines`) and Fit/+/- buttons.
+    snap_territory_camera: bool,
     root_focus: FocusHandle,
     search_focus: FocusHandle,
     launch_overrides: LaunchOverrides,
@@ -207,7 +219,7 @@ pub struct ShellWindow {
     /// The arrow keys walk the outline list (after the O key), and do
     /// not step from block to block in the building.
     list_keys: bool,
-    outline_scroll: ScrollHandle,
+    outline_cache: OutlineCache,
     /// The files and folders the person pinned as starting points for
     /// their agent (`.und/pins.json`).
     pins: Pins,
@@ -346,6 +358,8 @@ impl ShellWindow {
             story_sheet: None,
             _story_sub: None,
             cached_proof: None,
+            cached_diff_proof: None,
+            changes_list_cache: ChangesListCache::new(),
             expanded_neighbors: None,
             show_full_file: false,
             drag_last_pos: None,
@@ -354,10 +368,14 @@ impl ShellWindow {
             tab_change_gen: 0,
             themes_open_gen: 0,
             search_open_gen: 0,
+            search_caret_visible: true,
+            search_caret_gen: 0,
+            search_caret_pending: false,
             sheet_anim_gen: 0,
             visual_camera: CameraState::default(),
             last_target_camera: CameraState::default(),
             camera_tween: None,
+            snap_territory_camera: false,
             root_focus,
             search_focus,
             launch_overrides,
@@ -369,7 +387,7 @@ impl ShellWindow {
             agent_screen: None,
             make_yours: None,
             list_keys: false,
-            outline_scroll: ScrollHandle::new(),
+            outline_cache: OutlineCache::new(),
             pins: Pins::default(),
             understood: Understood::default(),
             file_hashes: HashMap::new(),
@@ -605,6 +623,12 @@ impl ShellWindow {
         .detach();
     }
 
+    fn reset_search_caret(&mut self) {
+        self.search_caret_visible = true;
+        self.search_caret_gen = self.search_caret_gen.wrapping_add(1);
+        self.search_caret_pending = false;
+    }
+
     pub fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(proj) = self.project.as_mut() else {
             return;
@@ -619,6 +643,7 @@ impl ShellWindow {
         proj.search_open = true;
         proj.search_query.clear();
         proj.search_selected_idx = 0;
+        self.reset_search_caret();
         window.focus(&self.search_focus);
         cx.notify();
     }
@@ -628,6 +653,7 @@ impl ShellWindow {
         if !is_open || self.search_closing {
             return;
         }
+        self.reset_search_caret();
         if platform::reduce_motion_enabled() {
             if let Some(proj) = self.project.as_mut() {
                 proj.search_open = false;
@@ -707,6 +733,7 @@ impl ShellWindow {
                 if let Some(proj) = self.project.as_mut() {
                     proj.search_query.pop();
                     proj.search_selected_idx = 0;
+                    self.reset_search_caret();
                     cx.notify();
                 }
                 return;
@@ -722,6 +749,7 @@ impl ShellWindow {
                 if let Some(proj) = self.project.as_mut() {
                     proj.search_query.push_str(ch);
                     proj.search_selected_idx = 0;
+                    self.reset_search_caret();
                     cx.notify();
                 }
             }
@@ -1097,6 +1125,8 @@ impl ShellWindow {
                         }
                         view.attach_story_views(&state, cx);
                         view.cached_proof = None;
+                        view.cached_diff_proof = None;
+                        view.changes_list_cache.invalidate();
                         view.expanded_neighbors = None;
                         view.show_full_file = false;
                         let initial_tab = state.active_tab;
@@ -1105,6 +1135,7 @@ impl ShellWindow {
                         view.visual_camera = state.camera;
                         view.last_target_camera = state.camera;
                         view.camera_tween = None;
+                        view.snap_territory_camera = false;
                         // Back into the folder that was open on the Stack.
                         // One that is gone is forgotten here.
                         view.stack.reopen(&state.index, &state.stack_folders);
@@ -1523,6 +1554,21 @@ impl ShellWindow {
                     view.play_lights_sound();
                 }
                 view.cached_proof = None;
+                view.cached_diff_proof = None;
+                view.changes_list_cache.invalidate();
+                if let (Some(proj), Some(run)) = (view.project.as_ref(), view.catch_up.as_mut()) {
+                    if run.quiz.is_current_answered() {
+                        if let catchup::Page::Question(number) = run.page() {
+                            run.cached_proof = run.tour.questions.get(number).and_then(|asked| {
+                                crate::views::quiz_sheet::build_quiz_code_proof(
+                                    &proj.root,
+                                    &proj.index,
+                                    &asked.question,
+                                )
+                            });
+                        }
+                    }
+                }
                 view.refresh_cached_proof();
                 view.log_after_save("the map was read again");
                 view.changes_follow(cx);
@@ -1621,6 +1667,15 @@ impl ShellWindow {
             sound::play(Moment::Cannot);
             return;
         };
+        if let catchup::Page::Question(number) = run.page() {
+            run.cached_proof = run.tour.questions.get(number).and_then(|asked| {
+                crate::views::quiz_sheet::build_quiz_code_proof(
+                    &proj.root,
+                    &proj.index,
+                    &asked.question,
+                )
+            });
+        }
         sound::play(Moment::Press);
         if let Some(file) = answer {
             if let Some(hash) = self.file_hashes.get(&file) {
@@ -1748,6 +1803,10 @@ impl ShellWindow {
         self.story_sheet = None;
         self._story_sub = None;
         self.cached_proof = None;
+        self.cached_diff_proof = None;
+        self.changes_list_cache.invalidate();
+        self.reset_search_caret();
+        self.snap_territory_camera = false;
         self.expanded_neighbors = None;
         self.show_full_file = false;
         self.error_message = None;
@@ -1779,6 +1838,42 @@ impl ShellWindow {
         self.cached_proof = Some(CachedCodeProof::load(&proj.root, &proj.index, selected));
         self.expanded_neighbors = None;
         self.show_full_file = false;
+    }
+
+    fn ensure_cached_diff_proof(&mut self) {
+        let Some(proj) = &self.project else {
+            self.cached_diff_proof = None;
+            return;
+        };
+        let Some(impact) = proj.changes.impact.as_ref() else {
+            self.cached_diff_proof = None;
+            return;
+        };
+        let Some(selected) = proj
+            .changes
+            .selected_file
+            .as_deref()
+            .and_then(|sel| impact.changed.iter().find(|f| f.path == sel))
+        else {
+            self.cached_diff_proof = None;
+            return;
+        };
+        let fingerprint = diff_fingerprint(impact, selected);
+        if self.cached_diff_proof.as_ref().is_some_and(|c| {
+            c.file_path == selected.path
+                && c.changes_gen == self.changes_gen
+                && c.diff_hash == fingerprint
+        }) {
+            return;
+        }
+        self.cached_diff_proof = Some(CachedDiffProof::build(
+            &proj.root,
+            &proj.index,
+            impact,
+            selected,
+            self.changes_gen,
+            fingerprint,
+        ));
     }
 
     fn activate_territory_card(&mut self, card: TerritoryCard, cx: &mut Context<Self>) {
@@ -1921,6 +2016,8 @@ impl ShellWindow {
         proj.changes.commit_picker_open = false;
         proj.changes.copied_notice = None;
         proj.changes.loading = true;
+        self.cached_diff_proof = None;
+        self.changes_list_cache.invalidate();
         cx.notify();
         self.load_changes(cx);
     }
@@ -1982,6 +2079,8 @@ impl ShellWindow {
                 if view.changes_gen != reading {
                     return;
                 }
+                view.cached_diff_proof = None;
+                view.changes_list_cache.invalidate();
                 if let Some(proj) = view.project.as_mut() {
                     match result {
                         Ok((impact, commits, diff_hash, explanation)) => {
@@ -2093,7 +2192,8 @@ impl ShellWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> CameraState {
-        if self.drag_last_pos.is_some() || platform::reduce_motion_enabled() {
+        let snap = std::mem::take(&mut self.snap_territory_camera);
+        if snap || self.drag_last_pos.is_some() || platform::reduce_motion_enabled() {
             self.visual_camera = target;
             self.last_target_camera = target;
             self.camera_tween = None;
@@ -2452,9 +2552,13 @@ impl ShellWindow {
     }
 
     /// Puts the keyboard cursor on a block and brings its row into view.
-    fn move_cursor(&mut self, to: Option<String>, scene: &StackScene) {
-        if let Some(child) = to.as_deref().and_then(|id| outline_child_index(scene, id)) {
-            self.outline_scroll.scroll_to_item(child);
+    fn move_cursor(&mut self, to: Option<String>, scene: &Rc<StackScene>) {
+        self.outline_cache.ensure(scene);
+        if let Some(child) = to
+            .as_deref()
+            .and_then(|id| self.outline_cache.child_index(id))
+        {
+            self.outline_cache.reveal_item(child);
         }
         self.stack.cursor = to;
     }
@@ -3356,7 +3460,7 @@ impl ShellWindow {
                             * WELCOME_SPIN_SPEED
                 };
                 let tilt = self.welcome_stack.tilt;
-                if !reduce_motion && !self.welcome_tick_pending {
+                if !reduce_motion && window.is_window_active() && !self.welcome_tick_pending {
                     // 30 pictures a second is smooth for a slow turn and
                     // costs half of drawing every frame.
                     self.welcome_tick_pending = true;
@@ -3366,7 +3470,9 @@ impl ShellWindow {
                             .await;
                         let _ = this.update(cx, |view, cx| {
                             view.welcome_tick_pending = false;
-                            cx.notify();
+                            if view.project.is_none() {
+                                cx.notify();
+                            }
                         });
                     })
                     .detach();
@@ -3476,12 +3582,18 @@ impl ShellWindow {
         if let Some(screen) = self.ways_in_element(theme, window, cx) {
             return workspace(theme, screen, None);
         }
-        let parts = self.parts_element(theme, window, cx);
-        let shows_parts = parts.is_some();
-        if !shows_parts {
-            self.refresh_offer(cx);
+        if let Some(parts) = self.parts_element(theme, window, cx) {
+            let territory_el = div()
+                .relative()
+                .flex()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .child(parts);
+            return workspace(theme, territory_el, None);
         }
-        let building_explain = !shows_parts && self.parts.explain.is_some();
+        self.refresh_offer(cx);
+        let building_explain = self.parts.explain.is_some();
         let explain_running = building_explain
             && self
                 .parts
@@ -3494,151 +3606,155 @@ impl ShellWindow {
         };
         let scene = self.stack.scene_for(&proj.root, &proj.index);
         let known = catchup::known_blocks(&self.understood, &self.file_hashes, &scene);
-
-        let weak_card = cx.weak_entity();
-        let weak_hover_card = cx.weak_entity();
-        let weak_clear = cx.weak_entity();
-        let weak_neighbor = cx.weak_entity();
-        let weak_mode = cx.weak_entity();
-        let weak_zi = cx.weak_entity();
-        let weak_zo = cx.weak_entity();
-        let weak_fit = cx.weak_entity();
-        let weak_pan = cx.weak_entity();
-        let weak_wheel_zoom = cx.weak_entity();
-        let weak_drag_start = cx.weak_entity();
-        let weak_drag_move = cx.weak_entity();
-        let weak_drag_end = cx.weak_entity();
-
-        let territory_callbacks = TerritoryCallbacks {
-            on_click_card: Rc::new(move |card, _window, cx| {
-                let _ = weak_card.update(cx, |this, cx| {
-                    this.hovered_card_id = None;
-                    this.activate_territory_card(card.clone(), cx);
-                });
-            }),
-            on_hover_card: Rc::new(move |card_id, _window, cx| {
-                let _ = weak_hover_card.update(cx, |this, cx| {
-                    if this.hovered_card_id != card_id {
-                        this.hovered_card_id = card_id.clone();
-                        cx.notify();
-                    }
-                });
-            }),
-            on_clear_selection: Rc::new(move |_window, cx| {
-                let _ = weak_clear.update(cx, |this, cx| {
-                    if this.drag_moved {
-                        this.drag_moved = false;
-                        return;
-                    }
-                    if let Some(proj) = this.project.as_mut() {
-                        proj.clear_selection();
-                    }
-                    this.cached_proof = None;
-                    this.expanded_neighbors = None;
-                    cx.notify();
-                });
-            }),
-            on_select_neighbor_part: Rc::new(move |view_id, _window, cx| {
-                let _ = weak_neighbor.update(cx, |this, cx| {
-                    if let Some(proj) = this.project.as_mut() {
-                        proj.navigate_to_view(view_id.clone(), None);
-                    }
-                    this.cached_proof = None;
-                    this.expanded_neighbors = None;
-                    cx.notify();
-                });
-            }),
-            on_toggle_label_mode: Rc::new(move |mode: LabelMode, _window, cx| {
-                let _ = weak_mode.update(cx, |this, cx| {
-                    if let Some(proj) = this.project.as_mut() {
-                        proj.set_label_mode(mode);
-                        cx.notify();
-                    }
-                });
-            }),
-            on_zoom_in: Rc::new(move |_window, cx| {
-                let _ = weak_zi.update(cx, |this, cx| {
-                    if let Some(proj) = this.project.as_mut() {
-                        proj.camera.zoom_in();
-                        cx.notify();
-                    }
-                });
-            }),
-            on_zoom_out: Rc::new(move |_window, cx| {
-                let _ = weak_zo.update(cx, |this, cx| {
-                    if let Some(proj) = this.project.as_mut() {
-                        proj.camera.zoom_out();
-                        cx.notify();
-                    }
-                });
-            }),
-            on_fit_camera: Rc::new(move |_window, cx| {
-                let _ = weak_fit.update(cx, |this, cx| {
-                    if let Some(proj) = this.project.as_mut() {
-                        proj.camera.reset_fit();
-                        cx.notify();
-                    }
-                });
-            }),
-            on_pan_delta: Rc::new(move |dx, dy, _window, cx| {
-                let _ = weak_pan.update(cx, |this, cx| {
-                    if let Some(proj) = this.project.as_mut() {
-                        proj.camera.pan_by(dx, dy);
-                        cx.notify();
-                    }
-                });
-            }),
-            on_wheel_zoom: Rc::new(move |step, _window, cx| {
-                let _ = weak_wheel_zoom.update(cx, |this, cx| {
-                    if let Some(proj) = this.project.as_mut() {
-                        proj.camera.set_zoom(proj.camera.zoom + step);
-                        cx.notify();
-                    }
-                });
-            }),
-            on_drag_start: Rc::new(move |pos, _window, cx| {
-                let _ = weak_drag_start.update(cx, |this, _| {
-                    this.drag_last_pos = Some(pos);
-                    this.drag_moved = false;
-                });
-            }),
-            on_drag_move: Rc::new(move |pos, _window, cx| {
-                let _ = weak_drag_move.update(cx, |this, cx| {
-                    if let Some(prev) = this.drag_last_pos {
-                        let dx = f32::from(pos.x - prev.x);
-                        let dy = f32::from(pos.y - prev.y);
-                        if dx.abs() + dy.abs() > 2.0 {
-                            this.drag_moved = true;
-                            if let Some(proj) = this.project.as_mut() {
-                                proj.camera.pan_by(dx, dy);
-                            }
-                            this.drag_last_pos = Some(pos);
-                            cx.notify();
-                        }
-                    }
-                });
-            }),
-            on_drag_end: Rc::new(move |_window, cx| {
-                let _ = weak_drag_end.update(cx, |this, _| {
-                    this.drag_last_pos = None;
-                });
-            }),
-        };
+        let pinned_blocks = pin_blocks(&self.pins, &scene);
 
         let weak_switch = cx.weak_entity();
-        let view_switch = render_view_switch(
-            self.map_flat,
-            theme,
-            Rc::new(move |flat, _window, cx| {
-                let _ = weak_switch.update(cx, |this, cx| {
-                    this.map_flat = flat;
-                    cx.notify();
-                });
-            }),
-        );
-        let picture = if let Some(parts) = parts {
-            parts
-        } else if self.map_flat {
+        let view_switch = (!building_explain).then(|| {
+            render_view_switch(
+                self.map_flat,
+                theme,
+                Rc::new(move |flat, _window, cx| {
+                    let _ = weak_switch.update(cx, |this, cx| {
+                        this.map_flat = flat;
+                        cx.notify();
+                    });
+                }),
+            )
+        });
+        let picture = if self.map_flat {
+            let weak_card = cx.weak_entity();
+            let weak_hover_card = cx.weak_entity();
+            let weak_clear = cx.weak_entity();
+            let weak_neighbor = cx.weak_entity();
+            let weak_mode = cx.weak_entity();
+            let weak_zi = cx.weak_entity();
+            let weak_zo = cx.weak_entity();
+            let weak_fit = cx.weak_entity();
+            let weak_pan = cx.weak_entity();
+            let weak_wheel_zoom = cx.weak_entity();
+            let weak_drag_start = cx.weak_entity();
+            let weak_drag_move = cx.weak_entity();
+            let weak_drag_end = cx.weak_entity();
+
+            let territory_callbacks = TerritoryCallbacks {
+                on_click_card: Rc::new(move |card, _window, cx| {
+                    let _ = weak_card.update(cx, |this, cx| {
+                        this.hovered_card_id = None;
+                        this.activate_territory_card(card.clone(), cx);
+                    });
+                }),
+                on_hover_card: Rc::new(move |card_id, _window, cx| {
+                    let _ = weak_hover_card.update(cx, |this, cx| {
+                        if this.hovered_card_id != card_id {
+                            this.hovered_card_id = card_id.clone();
+                            cx.notify();
+                        }
+                    });
+                }),
+                on_clear_selection: Rc::new(move |_window, cx| {
+                    let _ = weak_clear.update(cx, |this, cx| {
+                        if this.drag_moved {
+                            this.drag_moved = false;
+                            return;
+                        }
+                        if let Some(proj) = this.project.as_mut() {
+                            proj.clear_selection();
+                        }
+                        this.cached_proof = None;
+                        this.expanded_neighbors = None;
+                        cx.notify();
+                    });
+                }),
+                on_select_neighbor_part: Rc::new(move |view_id, _window, cx| {
+                    let _ = weak_neighbor.update(cx, |this, cx| {
+                        if let Some(proj) = this.project.as_mut() {
+                            proj.navigate_to_view(view_id.clone(), None);
+                        }
+                        this.cached_proof = None;
+                        this.expanded_neighbors = None;
+                        cx.notify();
+                    });
+                }),
+                on_toggle_label_mode: Rc::new(move |mode: LabelMode, _window, cx| {
+                    let _ = weak_mode.update(cx, |this, cx| {
+                        if let Some(proj) = this.project.as_mut() {
+                            proj.set_label_mode(mode);
+                            cx.notify();
+                        }
+                    });
+                }),
+                on_zoom_in: Rc::new(move |_window, cx| {
+                    let _ = weak_zi.update(cx, |this, cx| {
+                        this.snap_territory_camera = false;
+                        if let Some(proj) = this.project.as_mut() {
+                            proj.camera.zoom_in();
+                            cx.notify();
+                        }
+                    });
+                }),
+                on_zoom_out: Rc::new(move |_window, cx| {
+                    let _ = weak_zo.update(cx, |this, cx| {
+                        this.snap_territory_camera = false;
+                        if let Some(proj) = this.project.as_mut() {
+                            proj.camera.zoom_out();
+                            cx.notify();
+                        }
+                    });
+                }),
+                on_fit_camera: Rc::new(move |_window, cx| {
+                    let _ = weak_fit.update(cx, |this, cx| {
+                        this.snap_territory_camera = false;
+                        if let Some(proj) = this.project.as_mut() {
+                            proj.camera.reset_fit();
+                            cx.notify();
+                        }
+                    });
+                }),
+                on_pan_delta: Rc::new(move |dx, dy, _window, cx| {
+                    let _ = weak_pan.update(cx, |this, cx| {
+                        if let Some(proj) = this.project.as_mut() {
+                            proj.camera.pan_by(dx, dy);
+                            cx.notify();
+                        }
+                    });
+                }),
+                on_wheel_zoom: Rc::new(move |step, _window, cx| {
+                    let _ = weak_wheel_zoom.update(cx, |this, cx| {
+                        if let Some(proj) = this.project.as_mut() {
+                            proj.camera.set_zoom(proj.camera.zoom + step);
+                            cx.notify();
+                        }
+                    });
+                }),
+                on_drag_start: Rc::new(move |pos, _window, cx| {
+                    let _ = weak_drag_start.update(cx, |this, _| {
+                        this.drag_last_pos = Some(pos);
+                        this.drag_moved = false;
+                    });
+                }),
+                on_drag_move: Rc::new(move |pos, _window, cx| {
+                    let _ = weak_drag_move.update(cx, |this, cx| {
+                        if let Some(prev) = this.drag_last_pos {
+                            let dx = f32::from(pos.x - prev.x);
+                            let dy = f32::from(pos.y - prev.y);
+                            if dx.abs() + dy.abs() > 2.0 {
+                                this.drag_moved = true;
+                                if let Some(proj) = this.project.as_mut() {
+                                    proj.camera.pan_by(dx, dy);
+                                }
+                                this.drag_last_pos = Some(pos);
+                                cx.notify();
+                            }
+                        }
+                    });
+                }),
+                on_drag_end: Rc::new(move |_window, cx| {
+                    let _ = weak_drag_end.update(cx, |this, _| {
+                        this.drag_last_pos = None;
+                    });
+                }),
+            };
+
             render_territory_canvas(
                 TerritoryCanvasProps {
                     index: &proj.index,
@@ -3665,7 +3781,7 @@ impl ShellWindow {
                     agent_did: &self
                         .agent
                         .marks(agent::now_ms(), !platform::reduce_motion_enabled()),
-                    pins: Some(&self.pins),
+                    pinned: &pinned_blocks,
                     known: &known,
                 },
                 cx.weak_entity(),
@@ -3689,17 +3805,28 @@ impl ShellWindow {
         } else {
             picture
         };
+        let weak_wheel_kind = cx.weak_entity();
         let territory_el = div()
             .relative()
             .flex()
             .flex_1()
             .min_w_0()
             .h_full()
+            .when(self.map_flat, |el| {
+                el.on_scroll_wheel(move |event: &ScrollWheelEvent, _window, cx| {
+                    // Bypass the 220ms CameraTween only for continuous trackpad
+                    // pixel scrolls; discrete mouse wheels (`Lines`) keep smooth easing.
+                    let is_pixels = matches!(event.delta, ScrollDelta::Pixels(_));
+                    let _ = weak_wheel_kind.update(cx, |this, _| {
+                        this.snap_territory_camera = is_pixels;
+                    });
+                })
+            })
             .child(picture)
-            .children((!shows_parts && !building_explain).then_some(view_switch))
+            .children(view_switch)
             .children(building_overlay);
 
-        let code_sheet_el = (!shows_parts || self.parts_code_sheet)
+        let code_sheet_el = (!building_explain)
             .then_some(proj.selected_file_id.as_deref())
             .flatten()
             .and_then(|id| proj.index.node_detail(id))
@@ -3813,10 +3940,11 @@ impl ShellWindow {
                 .into_any_element()
         });
 
-        let panel = if shows_parts || building_explain {
+        let panel = if building_explain {
             None
         } else {
             code_sheet_animated.or_else(|| {
+                self.outline_cache.ensure(&scene);
                 let weak_pick = cx.weak_entity();
                 let (weak_start, weak_put_off) = (cx.weak_entity(), cx.weak_entity());
                 let offer = self.catch_up_offer.as_ref().map(|offer| OutlineOffer {
@@ -3837,9 +3965,9 @@ impl ShellWindow {
                     OutlineSheetProps {
                         scene: &scene,
                         cursor: self.stack.cursor.as_deref().filter(|_| self.list_keys),
-                        scroll: &self.outline_scroll,
+                        cache: &self.outline_cache,
                         agent: &self.agent.rows(agent::now_ms()),
-                        pinned: &pin_blocks(&self.pins, &scene),
+                        pinned: &pinned_blocks,
                         known: &known,
                         offer,
                         theme,
@@ -3903,7 +4031,6 @@ impl ShellWindow {
         );
         let sheet = render_catch_up_sheet(
             CatchUpSheetProps {
-                project_root: &proj.root,
                 index: &proj.index,
                 run,
                 marks: &marks,
@@ -3969,6 +4096,7 @@ impl ShellWindow {
         if on_parts {
             self.parts.zoom_by(step, false);
         } else if proj.active_tab == ActiveTab::Map && self.map_flat {
+            self.snap_territory_camera = true;
             proj.camera.zoom_by(step);
         } else {
             self.stack.zoom_by(step, false);
@@ -3988,6 +4116,7 @@ impl ShellWindow {
         };
         let glides = !platform::reduce_motion_enabled();
         if proj.active_tab == ActiveTab::Map && self.map_flat {
+            self.snap_territory_camera = false;
             match by {
                 Some(by) if by > 0.0 => proj.camera.zoom_in(),
                 Some(_) => proj.camera.zoom_out(),
@@ -4229,29 +4358,11 @@ impl ShellWindow {
             self.refresh_changes(None, cx);
         }
 
+        self.ensure_cached_diff_proof();
+
         let Some(proj) = &self.project else {
             return div().into_any_element();
         };
-
-        let weak_select = cx.weak_entity();
-        let weak_inspect = cx.weak_entity();
-        let weak_copy_test = cx.weak_entity();
-        let weak_refresh = cx.weak_entity();
-        let weak_picker = cx.weak_entity();
-        let weak_commit = cx.weak_entity();
-        let weak_back = cx.weak_entity();
-        let weak_walk = cx.weak_entity();
-        let weak_explain = cx.weak_entity();
-        let weak_confirm = cx.weak_entity();
-        let weak_retry = cx.weak_entity();
-        let weak_dismiss = cx.weak_entity();
-        let weak_stop = cx.weak_entity();
-        let weak_other_agent = cx.weak_entity();
-        let can_walk_change = self.parts.shows(&proj.root);
-        let found = agent_view::found_agents(cx).unwrap_or(&[]);
-        let can_explain_change = !proj.foreign
-            && crate::theme::chosen_agent(&cx.global::<ThemeStore>().settings, found).is_some();
-        let change_run_now = self.change_run.as_ref().map(|run| run.now());
 
         let picture = stack_element(
             &mut self.stack,
@@ -4268,127 +4379,26 @@ impl ShellWindow {
             window,
         );
 
-        // The panel: the list of all changes, until one file is opened.
-        let changes_list = render_changes_panel(
-            ChangesCanvasProps {
-                project_root: &proj.root,
-                index: &proj.index,
-                state: &proj.changes,
-                editing: &self.agent.editing(agent::now_ms()),
-                can_walk_change,
-                can_explain_change,
-                change_run: change_run_now.as_ref(),
-                theme,
-            },
-            ChangesActions {
-                on_select_changed_file: Rc::new(move |path, _window, cx| {
-                    let _ = weak_select.update(cx, |this, cx| {
-                        let changed = this.project.as_ref().is_some_and(|p| {
-                            p.changes.selected_file.as_deref() != Some(path.as_str())
-                        });
-                        if let Some(proj) = this.project.as_mut() {
-                            proj.changes.selected_file = Some(path.clone());
-                            proj.changes.copied_notice = None;
-                        }
-                        if changed {
-                            sound::play(Moment::Select);
-                            this.sheet_anim_gen = this.sheet_anim_gen.wrapping_add(1);
-                        }
-                        cx.notify();
-                    });
-                }),
-                on_inspect_link: Rc::new(move |file_id, window, cx| {
-                    let _ = weak_inspect.update(cx, |this, cx| {
-                        this.jump_to_file(file_id.clone(), window, cx);
-                    });
-                }),
-                on_copy_test: Rc::new(move |cmd, _window, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(cmd.clone()));
-                    let _ = weak_copy_test.update(cx, |this, cx| {
-                        if let Some(proj) = this.project.as_mut() {
-                            sound::play(Moment::Press);
-                            proj.changes.copied_notice = Some(format!("copied {cmd}"));
-                            cx.notify();
-                        }
-                    });
-                }),
-                on_refresh: Rc::new(move |_window, cx| {
-                    let _ = weak_refresh.update(cx, |this, cx| {
-                        this.refresh_changes(None, cx);
-                    });
-                }),
-                on_toggle_commit_picker: Rc::new(move |_window, cx| {
-                    let _ = weak_picker.update(cx, |this, cx| {
-                        if let Some(proj) = this.project.as_mut() {
-                            proj.changes.commit_picker_open = !proj.changes.commit_picker_open;
-                            cx.notify();
-                        }
-                    });
-                }),
-                on_select_commit: Rc::new(move |rev, _window, cx| {
-                    let _ = weak_commit.update(cx, |this, cx| {
-                        this.refresh_changes(Some(rev.clone()), cx);
-                    });
-                }),
-                on_return_to_map: Rc::new(move |_window, cx| {
-                    let _ = weak_back.update(cx, |this, cx| {
-                        this.select_tab(ActiveTab::Map, cx);
-                    });
-                }),
-                on_walk_change: Rc::new(move |_window, cx| {
-                    let _ = weak_walk.update(cx, |this, cx| {
-                        this.walk_current_change(cx);
-                    });
-                }),
-                on_explain_change: Rc::new(move |_window, cx| {
-                    let _ = weak_explain.update(cx, |this, cx| {
-                        this.begin_change_explain(cx);
-                    });
-                }),
-                on_confirm_explain_change: Rc::new(move |_window, cx| {
-                    let _ = weak_confirm.update(cx, |this, cx| {
-                        this.confirm_change_explain(cx);
-                    });
-                }),
-                on_retry_explain_change: Rc::new(move |_window, cx| {
-                    let _ = weak_retry.update(cx, |this, cx| {
-                        this.retry_change_explain(cx);
-                    });
-                }),
-                on_dismiss_explain_change: Rc::new(move |_window, cx| {
-                    let _ = weak_dismiss.update(cx, |this, cx| {
-                        this.dismiss_change_explain(cx);
-                    });
-                }),
-                on_stop_explain_change: Rc::new(move |_window, cx| {
-                    let _ = weak_stop.update(cx, |this, cx| {
-                        this.stop_change_explain_run(cx);
-                    });
-                }),
-                on_other_agent: Rc::new(move |_window, cx| {
-                    let _ = weak_other_agent.update(cx, |this, cx| {
-                        this.open_agent_screen(cx);
-                    });
-                }),
-            },
-        );
-
-        // The agent a copied note is for: the one that explained this
-        // project, else the one chosen in the settings.
-        let explained_by = self.parts.picture(&proj.root).and_then(|picture| {
-            picture
-                .features
-                .as_ref()
-                .map(|features| features.said.explained.agent.clone())
-        });
-        let note_agent =
-            crate::theme::note_agent(explained_by.as_deref(), &cx.global::<ThemeStore>().settings);
         let diff_sheet_el = proj.changes.impact.as_ref().and_then(|impact| {
             let selected = proj
                 .changes
                 .selected_file
                 .as_deref()
                 .and_then(|sel| impact.changed.iter().find(|f| f.path == sel))?;
+            let proof = self.cached_diff_proof.as_ref()?;
+
+            // The agent a copied note is for: the one that explained this
+            // project, else the one chosen in the settings.
+            let explained_by = self.parts.picture(&proj.root).and_then(|picture| {
+                picture
+                    .features
+                    .as_ref()
+                    .map(|features| features.said.explained.agent.clone())
+            });
+            let note_agent = crate::theme::note_agent(
+                explained_by.as_deref(),
+                &cx.global::<ThemeStore>().settings,
+            );
 
             let weak_copy = cx.weak_entity();
             let copied_into = note_agent.clone();
@@ -4398,10 +4408,8 @@ impl ShellWindow {
 
             Some(render_diff_sheet(
                 DiffSheetProps {
-                    project_root: &proj.root,
-                    index: &proj.index,
-                    impact,
                     selected,
+                    proof,
                     copied_notice: proj.changes.copied_notice.as_deref(),
                     agent: &note_agent,
                     theme,
@@ -4434,6 +4442,7 @@ impl ShellWindow {
                                 proj.changes.selected_file = None;
                                 proj.changes.copied_notice = None;
                             }
+                            this.cached_diff_proof = None;
                             cx.notify();
                         });
                     }),
@@ -4454,7 +4463,143 @@ impl ShellWindow {
                 .into_any_element()
         });
 
-        workspace(theme, picture, diff_sheet_animated.or(Some(changes_list)))
+        // Lazy-build the Changes list only when no diff sheet is open.
+        let panel = diff_sheet_animated.or_else(|| {
+            let can_walk_change = self.parts.shows(&proj.root);
+            let found = agent_view::found_agents(cx).unwrap_or(&[]);
+            let can_explain_change = !proj.foreign
+                && crate::theme::chosen_agent(&cx.global::<ThemeStore>().settings, found).is_some();
+            let change_run_now = self.change_run.as_ref().map(|run| run.now());
+            let editing = self.agent.editing(agent::now_ms());
+            self.changes_list_cache.ensure(
+                &proj.index,
+                self.changes_gen,
+                &proj.changes,
+                &editing,
+                change_run_now.as_ref(),
+            );
+
+            let weak_select = cx.weak_entity();
+            let weak_inspect = cx.weak_entity();
+            let weak_copy_test = cx.weak_entity();
+            let weak_refresh = cx.weak_entity();
+            let weak_picker = cx.weak_entity();
+            let weak_commit = cx.weak_entity();
+            let weak_back = cx.weak_entity();
+            let weak_walk = cx.weak_entity();
+            let weak_explain = cx.weak_entity();
+            let weak_confirm = cx.weak_entity();
+            let weak_retry = cx.weak_entity();
+            let weak_dismiss = cx.weak_entity();
+            let weak_stop = cx.weak_entity();
+            let weak_other_agent = cx.weak_entity();
+
+            Some(render_changes_panel(
+                ChangesCanvasProps {
+                    project_root: &proj.root,
+                    state: &proj.changes,
+                    cache: &self.changes_list_cache,
+                    can_walk_change,
+                    can_explain_change,
+                    change_run: change_run_now.as_ref(),
+                    theme,
+                },
+                ChangesActions {
+                    on_select_changed_file: Rc::new(move |path, _window, cx| {
+                        let _ = weak_select.update(cx, |this, cx| {
+                            let changed = this.project.as_ref().is_some_and(|p| {
+                                p.changes.selected_file.as_deref() != Some(path.as_str())
+                            });
+                            if let Some(proj) = this.project.as_mut() {
+                                proj.changes.selected_file = Some(path.clone());
+                                proj.changes.copied_notice = None;
+                            }
+                            if changed {
+                                this.cached_diff_proof = None;
+                                sound::play(Moment::Select);
+                                this.sheet_anim_gen = this.sheet_anim_gen.wrapping_add(1);
+                            }
+                            cx.notify();
+                        });
+                    }),
+                    on_inspect_link: Rc::new(move |file_id, window, cx| {
+                        let _ = weak_inspect.update(cx, |this, cx| {
+                            this.jump_to_file(file_id.clone(), window, cx);
+                        });
+                    }),
+                    on_copy_test: Rc::new(move |cmd, _window, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(cmd.clone()));
+                        let _ = weak_copy_test.update(cx, |this, cx| {
+                            if let Some(proj) = this.project.as_mut() {
+                                sound::play(Moment::Press);
+                                proj.changes.copied_notice = Some(format!("copied {cmd}"));
+                                cx.notify();
+                            }
+                        });
+                    }),
+                    on_refresh: Rc::new(move |_window, cx| {
+                        let _ = weak_refresh.update(cx, |this, cx| {
+                            this.refresh_changes(None, cx);
+                        });
+                    }),
+                    on_toggle_commit_picker: Rc::new(move |_window, cx| {
+                        let _ = weak_picker.update(cx, |this, cx| {
+                            if let Some(proj) = this.project.as_mut() {
+                                proj.changes.commit_picker_open = !proj.changes.commit_picker_open;
+                                cx.notify();
+                            }
+                        });
+                    }),
+                    on_select_commit: Rc::new(move |rev, _window, cx| {
+                        let _ = weak_commit.update(cx, |this, cx| {
+                            this.refresh_changes(Some(rev.clone()), cx);
+                        });
+                    }),
+                    on_return_to_map: Rc::new(move |_window, cx| {
+                        let _ = weak_back.update(cx, |this, cx| {
+                            this.select_tab(ActiveTab::Map, cx);
+                        });
+                    }),
+                    on_walk_change: Rc::new(move |_window, cx| {
+                        let _ = weak_walk.update(cx, |this, cx| {
+                            this.walk_current_change(cx);
+                        });
+                    }),
+                    on_explain_change: Rc::new(move |_window, cx| {
+                        let _ = weak_explain.update(cx, |this, cx| {
+                            this.begin_change_explain(cx);
+                        });
+                    }),
+                    on_confirm_explain_change: Rc::new(move |_window, cx| {
+                        let _ = weak_confirm.update(cx, |this, cx| {
+                            this.confirm_change_explain(cx);
+                        });
+                    }),
+                    on_retry_explain_change: Rc::new(move |_window, cx| {
+                        let _ = weak_retry.update(cx, |this, cx| {
+                            this.retry_change_explain(cx);
+                        });
+                    }),
+                    on_dismiss_explain_change: Rc::new(move |_window, cx| {
+                        let _ = weak_dismiss.update(cx, |this, cx| {
+                            this.dismiss_change_explain(cx);
+                        });
+                    }),
+                    on_stop_explain_change: Rc::new(move |_window, cx| {
+                        let _ = weak_stop.update(cx, |this, cx| {
+                            this.stop_change_explain_run(cx);
+                        });
+                    }),
+                    on_other_agent: Rc::new(move |_window, cx| {
+                        let _ = weak_other_agent.update(cx, |this, cx| {
+                            this.open_agent_screen(cx);
+                        });
+                    }),
+                },
+            ))
+        });
+
+        workspace(theme, picture, panel)
     }
 }
 
@@ -4491,7 +4636,11 @@ impl Render for ShellWindow {
         let store = cx.global::<ThemeStore>();
         let theme = store.active.clone();
         let use_glass = store.use_glass;
-        let recent_projects = store.settings.recent_projects.clone();
+        let recent_projects = if self.project.is_none() || self.projects_open {
+            store.settings.recent_projects.clone()
+        } else {
+            Vec::new()
+        };
         let window_width = f32::from(window.viewport_size().width);
         let compact_width = window_width < RESPONSIVE_STACK_WIDTH;
 
@@ -4735,25 +4884,58 @@ impl Render for ShellWindow {
             .child(body);
 
         // Live Find search modal overlay.
-        if let Some(proj) = self.project.as_mut() {
-            if proj.search_open {
+        if self.project.as_ref().is_some_and(|p| p.search_open) {
+            let reduce_motion = platform::reduce_motion_enabled();
+            let caret_visible =
+                if reduce_motion || !window.is_window_active() || self.search_closing {
+                    true
+                } else {
+                    if !self.search_caret_pending {
+                        self.search_caret_pending = true;
+                        let gen = self.search_caret_gen;
+                        cx.spawn(async move |this, cx| {
+                            cx.background_executor()
+                                .timer(Duration::from_millis(550))
+                                .await;
+                            let _ = this.update(cx, |view, cx| {
+                                if view.search_caret_gen != gen {
+                                    return;
+                                }
+                                view.search_caret_pending = false;
+                                if view.project.as_ref().is_some_and(|p| p.search_open)
+                                    && !view.search_closing
+                                    && !platform::reduce_motion_enabled()
+                                {
+                                    view.search_caret_visible = !view.search_caret_visible;
+                                    cx.notify();
+                                }
+                            });
+                        })
+                        .detach();
+                    }
+                    self.search_caret_visible
+                };
+            if let Some(proj) = self.project.as_mut() {
+                let ProjectState {
+                    index,
+                    search_query,
+                    search_results,
+                    search_selected_idx,
+                    ..
+                } = proj;
                 // Searched once per typed word, not at each drawing.
-                let matches = proj
-                    .search_results
-                    .get(&proj.index, &proj.search_query)
-                    .to_vec();
-                let clamped_idx = proj
-                    .search_selected_idx
-                    .min(matches.len().saturating_sub(1));
+                let matches = search_results.get(index, search_query);
+                let clamped_idx = (*search_selected_idx).min(matches.len().saturating_sub(1));
                 let weak_close = cx.weak_entity();
                 let weak_select = cx.weak_entity();
                 let weak_key = cx.weak_entity();
 
                 root = root.child(render_search_modal(
                     SearchModalProps {
-                        query: &proj.search_query,
-                        matches: &matches,
+                        query: search_query,
+                        matches,
                         selected_idx: clamped_idx,
+                        caret_visible,
                         open_gen: self.search_open_gen,
                         closing: self.search_closing,
                         close_gen: self.search_close_gen,
@@ -5294,9 +5476,10 @@ fn changes_marks(
     scene: &StackScene,
 ) -> StackMarks {
     let mut flags: Vec<StackFlag> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
     let mut add = |path: &str, sign: FlagSign| {
         if let Some(block) = scene.block_id_of(path) {
-            if flags.iter().all(|flag| flag.block != block) {
+            if seen.insert(block.clone()) {
                 flags.push(StackFlag { block, sign });
             }
         }
@@ -5336,8 +5519,9 @@ const PIN_NOTICE: &str = "pinned. your agent sees this file first, but it can st
 /// the blocks of the files in it. Each block once.
 fn pin_blocks(pins: &Pins, scene: &StackScene) -> Vec<String> {
     let mut blocks: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
     let mut add = |block: String| {
-        if !blocks.contains(&block) {
+        if seen.insert(block.clone()) {
             blocks.push(block);
         }
     };
@@ -5445,8 +5629,8 @@ fn story_marks(
 struct Beside<'a> {
     /// What a coding agent just read, searched or edited.
     agent_did: &'a [AgentMark],
-    /// The starting points the person pinned, where the tab shows them.
-    pins: Option<&'a Pins>,
+    /// The starting points the person pinned, already resolved to block ids.
+    pinned: &'a [String],
     /// The blocks with a mark of the understood map.
     known: &'a [(String, Knows)],
 }
@@ -5462,7 +5646,7 @@ fn stack_element(
 ) -> AnyElement {
     let Beside {
         agent_did,
-        pins,
+        pinned,
         known,
     } = beside;
     let reduce_motion = platform::reduce_motion_enabled();
@@ -5515,11 +5699,10 @@ fn stack_element(
         .flags
         .extend(known_as(Knows::Changed, FlagSign::KnownChanged));
     // A pin is a quiet sign too: any sign of a tab or of the agent wins.
-    if let Some(pins) = pins {
-        let pinned = pin_blocks(pins, &scene);
+    if !pinned.is_empty() {
         marks
             .flags
-            .extend(pinned.into_iter().map(|block| StackFlag {
+            .extend(pinned.iter().cloned().map(|block| StackFlag {
                 block,
                 sign: FlagSign::Pinned,
             }));

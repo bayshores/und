@@ -4,13 +4,16 @@
 //! "New" and "Might be affected", then the tests to run. A click on an
 //! edited or new file opens what changed in it (`diff_sheet`).
 
-use std::path::Path;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::rc::Rc;
 
+use gpui::prelude::FluentBuilder;
 use gpui::{
-    div, px, rgb, rgba, AnyElement, ClickEvent, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, SharedString, StatefulInteractiveElement, Styled, Window,
+    div, list, px, rgb, rgba, AnyElement, ClickEvent, FontWeight, InteractiveElement, IntoElement,
+    ListAlignment, ListState, ParentElement, SharedString, StatefulInteractiveElement, Styled,
+    Window,
 };
 use und_core::impact::{
     AffectedFile, ChangeStatus, ChangedFile, Impact, COMMIT_EXAMPLES, GIT_DID_NOT_RUN,
@@ -123,14 +126,357 @@ pub struct ChangesActions {
     pub on_other_agent: ChangesUnitAction,
 }
 
+/// Cached flattened model and GPUI `ListState` for the virtualized Changes list.
+pub struct ChangesListCache {
+    list_state: ListState,
+    key: Option<ChangesListKey>,
+    entries: Rc<Vec<ChangesListEntry>>,
+}
+
+impl Default for ChangesListCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ChangesListCache {
+    pub fn new() -> Self {
+        Self {
+            list_state: ListState::new(0, ListAlignment::Top, px(200.0)),
+            key: None,
+            entries: Rc::new(Vec::new()),
+        }
+    }
+
+    pub fn invalidate(&mut self) {
+        self.key = None;
+    }
+
+    /// Rebuilds the flattened Changes list model only when inputs affecting
+    /// rows, ordering, or section headers change.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ensure(
+        &mut self,
+        index: &GraphIndex,
+        changes_gen: u64,
+        state: &ChangesStateSlot,
+        editing: &[String],
+        change_run: Option<&RunNow>,
+    ) {
+        let Some(impact) = state.impact.as_ref() else {
+            if !self.entries.is_empty() || self.key.is_some() {
+                self.entries = Rc::new(Vec::new());
+                self.list_state.reset(0);
+                self.key = None;
+            }
+            return;
+        };
+        let change_run_kind = change_run
+            .and_then(|r| r.row())
+            .map_or(0u8, |row| match row {
+                RunRow::Offer { .. } => 1,
+                RunRow::Working { .. } => 2,
+                RunRow::Failed { .. } => 3,
+            });
+        let new_key = ChangesListKey {
+            index_ptr: index as *const GraphIndex as usize,
+            changes_gen,
+            since: impact.since.clone(),
+            changed_len: impact.changed.len(),
+            affected_len: impact.affected.len(),
+            tests_len: impact.tests.len(),
+            first_changed: impact
+                .changed
+                .first()
+                .map(|f| (f.path.clone(), f.added_lines, f.deleted_lines)),
+            editing: editing.to_vec(),
+            commit_picker_open: state.commit_picker_open,
+            recent_commits_len: state.recent_commits.len(),
+            change_run_kind,
+            has_explanation: state.explanation.is_some(),
+            explanation_len: state.explanation.as_ref().map_or(0, |e| e.summary.len()),
+            has_copied_notice: state.copied_notice.is_some(),
+        };
+        if self.key.as_ref() == Some(&new_key) {
+            return;
+        }
+
+        let entries = build_changes_entries(
+            index,
+            impact,
+            editing,
+            state.commit_picker_open,
+            change_run_kind != 0,
+            state.explanation.is_some(),
+            state.copied_notice.is_some(),
+        );
+
+        let old_len = self.entries.len();
+        let new_len = entries.len();
+        let tail_only_toggle = self.key.as_ref().is_some_and(|prev| {
+            prev.index_ptr == new_key.index_ptr
+                && prev.changes_gen == new_key.changes_gen
+                && prev.since == new_key.since
+                && prev.changed_len == new_key.changed_len
+                && prev.affected_len == new_key.affected_len
+                && prev.tests_len == new_key.tests_len
+                && prev.first_changed == new_key.first_changed
+                && prev.editing == new_key.editing
+                && prev.commit_picker_open == new_key.commit_picker_open
+                && prev.recent_commits_len == new_key.recent_commits_len
+                && prev.change_run_kind == new_key.change_run_kind
+                && prev.has_explanation == new_key.has_explanation
+                && prev.explanation_len == new_key.explanation_len
+                && prev.has_copied_notice != new_key.has_copied_notice
+        });
+
+        if tail_only_toggle {
+            if new_len > old_len {
+                self.list_state.splice(old_len..old_len, new_len - old_len);
+            } else {
+                self.list_state.splice(new_len..old_len, 0);
+            }
+        } else {
+            self.list_state.reset(new_len);
+        }
+
+        self.entries = Rc::new(entries);
+        self.key = Some(new_key);
+    }
+
+    fn list_state(&self) -> ListState {
+        self.list_state.clone()
+    }
+
+    fn entries(&self) -> Rc<Vec<ChangesListEntry>> {
+        Rc::clone(&self.entries)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ChangesListKey {
+    index_ptr: usize,
+    changes_gen: u64,
+    since: String,
+    changed_len: usize,
+    affected_len: usize,
+    tests_len: usize,
+    first_changed: Option<(String, u32, u32)>,
+    editing: Vec<String>,
+    commit_picker_open: bool,
+    recent_commits_len: usize,
+    change_run_kind: u8,
+    has_explanation: bool,
+    explanation_len: usize,
+    has_copied_notice: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SectionSignKind {
+    Edited,
+    New,
+    Deleted,
+    Ring,
+    RingWithDot,
+}
+
+#[derive(Debug, Clone)]
+enum ChangesListEntry {
+    CommitPicker,
+    ExplainRun,
+    ExplainSummary,
+    SectionHeader {
+        name: &'static str,
+        sign: SectionSignKind,
+    },
+    ChangedRow {
+        row_idx: usize,
+        path: String,
+        role: String,
+        second: Option<String>,
+        added_lines: u32,
+        deleted_lines: u32,
+    },
+    AffectedRow {
+        row_idx: usize,
+        path: String,
+        role: String,
+        second: Option<String>,
+    },
+    TestRow {
+        row_idx: usize,
+        path: String,
+        role: String,
+        second: Option<String>,
+    },
+    CopiedNotice,
+}
+
+#[derive(Debug, Clone)]
+enum OwnedRunRow {
+    Offer {
+        agent: String,
+        estimate: usize,
+    },
+    Working {
+        agent: String,
+        used: usize,
+        estimate: usize,
+    },
+    Failed {
+        error: String,
+    },
+}
+
+impl OwnedRunRow {
+    fn from_run(run: &RunNow) -> Option<Self> {
+        match run.row()? {
+            RunRow::Offer {
+                agent, estimate, ..
+            } => Some(Self::Offer {
+                agent: agent.to_string(),
+                estimate,
+            }),
+            RunRow::Working {
+                agent,
+                used,
+                estimate,
+                ..
+            } => Some(Self::Working {
+                agent: agent.to_string(),
+                used,
+                estimate,
+            }),
+            RunRow::Failed { error } => Some(Self::Failed {
+                error: error.to_string(),
+            }),
+        }
+    }
+}
+
+fn split_role_and_second(index: &GraphIndex, path: &str) -> (String, Option<String>) {
+    let role = file_role_label(index, path);
+    let file_name = path.rsplit('/').next().unwrap_or(path).to_string();
+    let second = if role == file_name {
+        path_line(&role, path)
+    } else {
+        Some(file_name)
+    };
+    (role, second)
+}
+
+fn build_changes_entries(
+    index: &GraphIndex,
+    impact: &Impact,
+    editing: &[String],
+    commit_picker_open: bool,
+    has_change_run: bool,
+    has_explanation: bool,
+    has_copied_notice: bool,
+) -> Vec<ChangesListEntry> {
+    let mut entries = Vec::new();
+    if commit_picker_open {
+        entries.push(ChangesListEntry::CommitPicker);
+    }
+    if has_change_run {
+        entries.push(ChangesListEntry::ExplainRun);
+    }
+    if has_explanation {
+        entries.push(ChangesListEntry::ExplainSummary);
+    }
+
+    // Partition changed files in a single pass with O(1) `editing` lookup.
+    let editing_set: HashSet<&str> = editing.iter().map(String::as_str).collect();
+    let mut editing_now = Vec::new();
+    let mut edited = Vec::new();
+    let mut added = Vec::new();
+    let mut deleted = Vec::new();
+
+    for (number, file) in impact.changed.iter().enumerate() {
+        let kind = ChangeKind::of(file.status);
+        let is_editing = kind != ChangeKind::Deleted && editing_set.contains(file.path.as_str());
+        let (role, second) = split_role_and_second(index, &file.path);
+        let row = ChangesListEntry::ChangedRow {
+            row_idx: number,
+            path: file.path.clone(),
+            role,
+            second,
+            added_lines: file.added_lines,
+            deleted_lines: file.deleted_lines,
+        };
+        if is_editing {
+            editing_now.push(row);
+        } else {
+            match kind {
+                ChangeKind::Edited => edited.push(row),
+                ChangeKind::New => added.push(row),
+                ChangeKind::Deleted => deleted.push(row),
+            }
+        }
+    }
+
+    for (name, sign, bucket) in [
+        (EDITED_NOW, SectionSignKind::RingWithDot, editing_now),
+        ("changed", SectionSignKind::Edited, edited),
+        ("new", SectionSignKind::New, added),
+        ("deleted", SectionSignKind::Deleted, deleted),
+    ] {
+        if !bucket.is_empty() {
+            entries.push(ChangesListEntry::SectionHeader { name, sign });
+            entries.extend(bucket);
+        }
+    }
+
+    let mut affected_rows = Vec::new();
+    for (number, file) in impact
+        .affected
+        .iter()
+        .filter(|file| !is_test_path(&file.path))
+        .enumerate()
+    {
+        let (role, second) = split_role_and_second(index, &file.path);
+        affected_rows.push(ChangesListEntry::AffectedRow {
+            row_idx: number,
+            path: file.path.clone(),
+            role,
+            second,
+        });
+    }
+    if !affected_rows.is_empty() {
+        entries.push(ChangesListEntry::SectionHeader {
+            name: "might be affected",
+            sign: SectionSignKind::Ring,
+        });
+        entries.extend(affected_rows);
+    }
+
+    if !impact.tests.is_empty() {
+        entries.push(ChangesListEntry::SectionHeader {
+            name: "tests to run",
+            sign: SectionSignKind::Ring,
+        });
+        for (number, path) in impact.tests.iter().enumerate() {
+            let (role, second) = split_role_and_second(index, path);
+            entries.push(ChangesListEntry::TestRow {
+                row_idx: number,
+                path: path.clone(),
+                role,
+                second,
+            });
+        }
+    }
+
+    if has_copied_notice {
+        entries.push(ChangesListEntry::CopiedNotice);
+    }
+    entries
+}
+
 /// Inputs required to render one frame of the Changes main canvas.
 pub struct ChangesCanvasProps<'a> {
     pub project_root: &'a Path,
-    pub index: &'a GraphIndex,
     pub state: &'a ChangesStateSlot,
-    /// The files that were saved a moment ago. The list names them
-    /// first, under "someone is changing this now".
-    pub editing: &'a [String],
+    pub cache: &'a ChangesListCache,
     /// `true` when the parts picture shows for this project (`PartsState::shows`),
     /// so "Walk this change" can walk hunks on the map.
     pub can_walk_change: bool,
@@ -244,9 +590,8 @@ pub fn render_changes_panel(props: ChangesCanvasProps<'_>, actions: ChangesActio
             };
             render_changes_list(
                 props.project_root,
-                props.index,
                 props.state,
-                props.editing,
+                props.cache,
                 props.can_walk_change,
                 props.can_explain_change,
                 props.change_run,
@@ -282,9 +627,8 @@ pub fn should_show_explain_change(
 )]
 fn render_changes_list(
     project_root: &Path,
-    index: &GraphIndex,
     state: &ChangesStateSlot,
-    editing: &[String],
+    cache: &ChangesListCache,
     can_walk_change: bool,
     can_explain_change: bool,
     change_run: Option<&RunNow>,
@@ -292,6 +636,7 @@ fn render_changes_list(
     theme: &ThemeTokens,
     actions: ChangesActions,
 ) -> AnyElement {
+    let actions = Rc::new(actions);
     let on_refresh = Rc::clone(&actions.on_refresh);
     let on_toggle_picker = Rc::clone(&actions.on_toggle_commit_picker);
     let on_walk_change = Rc::clone(&actions.on_walk_change);
@@ -353,105 +698,146 @@ fn render_changes_list(
                 ),
         );
 
-    let commit_picker = state.commit_picker_open.then(|| {
-        render_commit_picker(
-            &state.recent_commits,
-            &state.since,
-            theme,
-            Rc::clone(&actions.on_select_commit),
-        )
-    });
+    let entries = cache.entries();
+    let commits_data: Option<(Vec<GitCommitOption>, String)> = state
+        .commit_picker_open
+        .then(|| (state.recent_commits.clone(), state.since.clone()));
+    let owned_run_row = change_run.and_then(OwnedRunRow::from_run);
+    let explanation_summary = state.explanation.as_ref().map(|e| e.summary.clone());
+    let copied_notice = state.copied_notice.clone();
+    let root_owned: PathBuf = project_root.to_path_buf();
+    let theme_owned = theme.clone();
 
-    let explain_row = change_run.map(|run| render_change_run_row(run, theme, &actions));
-
-    let summary_block = state.explanation.as_ref().map(|explanation| {
-        div()
-            .id("changes-explain-summary")
-            .debug_selector(|| "changes-explain-summary".to_string())
-            .w_full()
-            .rounded(px(12.0))
-            .bg(rgb(theme.surface_primary))
-            .border_1()
-            .border_color(rgba(theme.border_subtle))
-            .px(px(14.0))
-            .py(px(12.0))
-            .font_family(FONT_UI_FAMILY)
-            .text_size(px(13.0))
-            .line_height(px(19.5))
-            .text_color(rgb(theme.text_primary))
-            .child(explanation.summary.clone())
-    });
-
-    let mut sections: Vec<AnyElement> = Vec::new();
-    // A file that was saved a moment ago stands first, with the sign
-    // its block has on the Stack. Ten seconds after its last save it
-    // goes to "Edited" or "New". No file is in the list twice.
-    let kinds = [
-        (None, EDITED_NOW),
-        (Some(ChangeKind::Edited), "changed"),
-        (Some(ChangeKind::New), "new"),
-        (Some(ChangeKind::Deleted), "deleted"),
-    ];
-    for (kind, name) in kinds {
-        let rows: Vec<AnyElement> = impact
-            .changed
-            .iter()
-            .enumerate()
-            .filter(|(_, file)| section_of(&file.path, file.status, editing) == kind)
-            .map(|(number, file)| {
-                let on_select = Rc::clone(&actions.on_select_changed_file);
-                let target = file.path.clone();
-                list_row(("changes-file-row", number), index, &file.path, theme)
-                    .child(line_counts(file, theme))
-                    .on_click(move |_: &ClickEvent, window, cx| {
-                        on_select(target.clone(), window, cx);
-                    })
+    let virtual_list = list(cache.list_state(), move |ix, _window, _cx| {
+        let Some(entry) = entries.get(ix) else {
+            return div().into_any_element();
+        };
+        let theme = &theme_owned;
+        let top_gap = ix > 0;
+        match entry {
+            ChangesListEntry::CommitPicker => {
+                let content = commits_data.as_ref().map(|(commits, active_since)| {
+                    render_commit_picker(
+                        commits,
+                        active_since,
+                        theme,
+                        Rc::clone(&actions.on_select_commit),
+                    )
+                });
+                div()
+                    .w_full()
+                    .when(top_gap, |el| el.pt(px(20.0)))
+                    .children(content)
                     .into_any_element()
-            })
-            .collect();
-        if !rows.is_empty() {
-            let sign = match kind {
-                Some(kind) => SectionSign::Square(kind.color(theme)),
-                None => SectionSign::RingWithDot(ChangeKind::Edited.color(theme)),
-            };
-            sections.push(list_section(name, sign, rows, theme));
-        }
-    }
-
-    // A file that was not touched but uses something that changed. Tests
-    // are listed apart, so that no file is there twice.
-    let affected: Vec<AnyElement> = impact
-        .affected
-        .iter()
-        .filter(|file| !is_test_path(&file.path))
-        .enumerate()
-        .map(|(number, file)| {
-            let on_inspect = Rc::clone(&actions.on_inspect_link);
-            let target = file.path.clone();
-            list_row(("changes-affected-row", number), index, &file.path, theme)
+            }
+            ChangesListEntry::ExplainRun => {
+                let content = owned_run_row
+                    .as_ref()
+                    .map(|row| render_change_run_row(row, theme, &actions));
+                div()
+                    .w_full()
+                    .when(top_gap, |el| el.pt(px(20.0)))
+                    .children(content)
+                    .into_any_element()
+            }
+            ChangesListEntry::ExplainSummary => {
+                let content = explanation_summary.as_ref().map(|summary| {
+                    div()
+                        .id("changes-explain-summary")
+                        .debug_selector(|| "changes-explain-summary".to_string())
+                        .w_full()
+                        .rounded(px(12.0))
+                        .bg(rgb(theme.surface_primary))
+                        .border_1()
+                        .border_color(rgba(theme.border_subtle))
+                        .px(px(14.0))
+                        .py(px(12.0))
+                        .font_family(FONT_UI_FAMILY)
+                        .text_size(px(13.0))
+                        .line_height(px(19.5))
+                        .text_color(rgb(theme.text_primary))
+                        .child(summary.clone())
+                });
+                div()
+                    .w_full()
+                    .when(top_gap, |el| el.pt(px(20.0)))
+                    .children(content)
+                    .into_any_element()
+            }
+            ChangesListEntry::SectionHeader { name, sign } => {
+                let sign = match sign {
+                    SectionSignKind::Edited => SectionSign::Square(ChangeKind::Edited.color(theme)),
+                    SectionSignKind::New => SectionSign::Square(ChangeKind::New.color(theme)),
+                    SectionSignKind::Deleted => {
+                        SectionSign::Square(ChangeKind::Deleted.color(theme))
+                    }
+                    SectionSignKind::Ring => SectionSign::Ring,
+                    SectionSignKind::RingWithDot => {
+                        SectionSign::RingWithDot(ChangeKind::Edited.color(theme))
+                    }
+                };
+                div()
+                    .w_full()
+                    .when(top_gap, |el| el.pt(px(20.0)))
+                    .child(section_header_el(name, sign, theme))
+                    .into_any_element()
+            }
+            ChangesListEntry::ChangedRow {
+                row_idx,
+                path,
+                role,
+                second,
+                added_lines,
+                deleted_lines,
+            } => {
+                let on_select = Rc::clone(&actions.on_select_changed_file);
+                let target = path.clone();
+                list_row_cached(
+                    ("changes-file-row", *row_idx),
+                    role,
+                    second.as_deref(),
+                    theme,
+                )
+                .child(line_counts_values(*added_lines, *deleted_lines, theme))
+                .on_click(move |_: &ClickEvent, window, cx| {
+                    on_select(target.clone(), window, cx);
+                })
+                .into_any_element()
+            }
+            ChangesListEntry::AffectedRow {
+                row_idx,
+                path,
+                role,
+                second,
+            } => {
+                let on_inspect = Rc::clone(&actions.on_inspect_link);
+                let target = path.clone();
+                list_row_cached(
+                    ("changes-affected-row", *row_idx),
+                    role,
+                    second.as_deref(),
+                    theme,
+                )
                 .on_click(move |_: &ClickEvent, window, cx| {
                     on_inspect(target.clone(), window, cx);
                 })
                 .into_any_element()
-        })
-        .collect();
-    if !affected.is_empty() {
-        sections.push(list_section(
-            "might be affected",
-            SectionSign::Ring,
-            affected,
-            theme,
-        ));
-    }
-
-    let tests: Vec<AnyElement> = impact
-        .tests
-        .iter()
-        .enumerate()
-        .map(|(number, path)| {
-            let on_copy = Rc::clone(&actions.on_copy_test);
-            let command = suggested_test_command(project_root, path);
-            list_row(("changes-test-row", number), index, path, theme)
+            }
+            ChangesListEntry::TestRow {
+                row_idx,
+                path,
+                role,
+                second,
+            } => {
+                let on_copy = Rc::clone(&actions.on_copy_test);
+                let root = root_owned.clone();
+                let test_path = path.clone();
+                list_row_cached(
+                    ("changes-test-row", *row_idx),
+                    role,
+                    second.as_deref(),
+                    theme,
+                )
                 .child(
                     div()
                         .flex_shrink_0()
@@ -461,27 +847,28 @@ fn render_changes_list(
                         .child("Copy command"),
                 )
                 .on_click(move |_: &ClickEvent, window, cx| {
-                    on_copy(command.clone(), window, cx);
+                    let command = suggested_test_command(&root, &test_path);
+                    on_copy(command, window, cx);
                 })
                 .into_any_element()
-        })
-        .collect();
-    if !tests.is_empty() {
-        sections.push(list_section(
-            "tests to run",
-            SectionSign::Ring,
-            tests,
-            theme,
-        ));
-    }
-
-    let notice = state.copied_notice.clone().map(|text| {
-        div()
-            .font_family(FONT_UI_FAMILY)
-            .text_size(px(12.0))
-            .text_color(rgb(theme.accent_success))
-            .child(text)
-    });
+            }
+            ChangesListEntry::CopiedNotice => div()
+                .w_full()
+                .when(top_gap, |el| el.pt(px(20.0)))
+                .children(copied_notice.as_ref().map(|text| {
+                    div()
+                        .font_family(FONT_UI_FAMILY)
+                        .text_size(px(12.0))
+                        .text_color(rgb(theme.accent_success))
+                        .child(text.clone())
+                }))
+                .into_any_element(),
+        }
+    })
+    .size_full()
+    .px(px(22.0))
+    .pt(px(16.0))
+    .pb(px(18.0));
 
     div()
         .id("changes-list-panel")
@@ -494,18 +881,8 @@ fn render_changes_list(
                 .id("changes-list-scroll")
                 .flex_1()
                 .min_h_0()
-                .overflow_y_scroll()
-                .px(px(22.0))
-                .pt(px(16.0))
-                .pb(px(18.0))
-                .flex()
-                .flex_col()
-                .gap(px(20.0))
-                .children(commit_picker)
-                .children(explain_row)
-                .children(summary_block)
-                .children(sections)
-                .children(notice),
+                .w_full()
+                .child(virtual_list),
         )
         .into_any_element()
 }
@@ -513,7 +890,7 @@ fn render_changes_list(
 /// Renders the offer, working, or failed row for an active change-explanation
 /// run on the Changes tab, driven by `RunNow::row` (`RunRow`).
 fn render_change_run_row(
-    run: &RunNow,
+    row: &OwnedRunRow,
     theme: &ThemeTokens,
     actions: &ChangesActions,
 ) -> AnyElement {
@@ -531,13 +908,9 @@ fn render_change_run_row(
         .flex_col()
         .gap(px(10.0));
 
-    let Some(row) = run.row() else {
-        return div().into_any_element();
-    };
     match row {
-        RunRow::Offer {
-            agent, estimate, ..
-        } => {
+        OwnedRunRow::Offer { agent, estimate } => {
+            let estimate = *estimate;
             let on_confirm = Rc::clone(&actions.on_confirm_explain_change);
             let on_dismiss = Rc::clone(&actions.on_dismiss_explain_change);
             let on_other = Rc::clone(&actions.on_other_agent);
@@ -577,12 +950,12 @@ fn render_change_run_row(
             )
             .into_any_element()
         }
-        RunRow::Working {
+        OwnedRunRow::Working {
             agent,
             used,
             estimate,
-            ..
         } => {
+            let (used, estimate) = (*used, *estimate);
             let on_stop = Rc::clone(&actions.on_stop_explain_change);
             let detail = if estimate > 0 {
                 format!(
@@ -615,7 +988,7 @@ fn render_change_run_row(
             )
             .into_any_element()
         }
-        RunRow::Failed { error } => {
+        OwnedRunRow::Failed { error } => {
             let on_retry = Rc::clone(&actions.on_retry_explain_change);
             let on_dismiss = Rc::clone(&actions.on_dismiss_explain_change);
             card.child(
@@ -624,7 +997,7 @@ fn render_change_run_row(
                     .text_size(px(13.0))
                     .line_height(px(19.0))
                     .text_color(rgb(theme.accent_danger))
-                    .child(error.to_string()),
+                    .child(error.clone()),
             )
             .child(
                 actions_row()
@@ -680,6 +1053,7 @@ pub const EDITED_NOW: &str = "someone is changing this now";
 
 /// The section a changed file is listed in: `None` for "someone is changing
 /// now", else its kind. A deleted file is not being edited.
+#[cfg(test)]
 fn section_of(path: &str, status: ChangeStatus, editing: &[String]) -> Option<ChangeKind> {
     let kind = ChangeKind::of(status);
     let edited_now = kind != ChangeKind::Deleted && editing.iter().any(|file| file == path);
@@ -697,12 +1071,7 @@ enum SectionSign {
     RingWithDot(u32),
 }
 
-fn list_section(
-    name: &'static str,
-    sign: SectionSign,
-    rows: Vec<AnyElement>,
-    theme: &ThemeTokens,
-) -> AnyElement {
+fn section_header_el(name: &'static str, sign: SectionSign, theme: &ThemeTokens) -> AnyElement {
     let sign = match sign {
         SectionSign::Square(color) => div()
             .size(px(10.0))
@@ -726,52 +1095,39 @@ fn list_section(
             .child(div().size(px(4.0)).rounded_full().bg(rgb(color))),
     };
     div()
+        .pb(px(6.0))
         .flex()
-        .flex_col()
+        .items_center()
+        .gap(px(8.0))
+        .child(sign.flex_shrink_0())
         .child(
             div()
-                .pb(px(6.0))
-                .flex()
-                .items_center()
-                .gap(px(8.0))
-                .child(sign.flex_shrink_0())
-                .child(
-                    div()
-                        .font_family(FONT_UI_FAMILY)
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::NORMAL)
-                        .text_color(rgb(theme.text_muted))
-                        .child(name),
-                ),
+                .font_family(FONT_UI_FAMILY)
+                .text_size(px(12.0))
+                .font_weight(FontWeight::NORMAL)
+                .text_color(rgb(theme.text_muted))
+                .child(name),
         )
-        .children(rows)
         .into_any_element()
 }
 
 /// One file of the list: what it is, then its file name. The caller adds
 /// what stands at the right, and the click.
-fn list_row(
+fn list_row_cached(
     id: (&'static str, usize),
-    index: &GraphIndex,
-    path: &str,
+    role: &str,
+    second: Option<&str>,
     theme: &ThemeTokens,
 ) -> gpui::Stateful<gpui::Div> {
-    let role = file_role_label(index, path);
-    let file_name = path.rsplit('/').next().unwrap_or(path).to_string();
-    // A file whose name is all there is to say about it: its folder says
-    // which one it is.
-    let second = if role == file_name {
-        path_line(&role, path)
-    } else {
-        Some(file_name)
-    };
+    let hover_bg = rgba(theme.control_hover_bg);
     div()
         .id(id)
+        .w_full()
         .h(px(38.0))
         .border_t_1()
         .border_color(rgba(theme.border_subtle))
         .cursor_pointer()
-        .hover(|s| s.bg(rgba(theme.control_hover_bg)))
+        .hover(move |s| s.bg(hover_bg))
         .flex()
         .items_center()
         .gap(px(10.0))
@@ -784,7 +1140,7 @@ fn list_row(
                 .text_size(px(13.0))
                 .font_weight(FontWeight::NORMAL)
                 .text_color(rgb(theme.text_primary))
-                .child(role),
+                .child(role.to_string()),
         )
         .child(
             div()
@@ -794,12 +1150,12 @@ fn list_row(
                 .font_family(FONT_MONO_FAMILY)
                 .text_size(px(11.5))
                 .text_color(rgb(theme.text_muted))
-                .children(second),
+                .children(second.map(str::to_string)),
         )
 }
 
 /// "+12 -4": the lines added and taken out of a changed file.
-fn line_counts(file: &ChangedFile, theme: &ThemeTokens) -> gpui::Div {
+fn line_counts_values(added_lines: u32, deleted_lines: u32, theme: &ThemeTokens) -> gpui::Div {
     let count = |text: String, color: u32| {
         div()
             .font_family(FONT_MONO_FAMILY)
@@ -812,13 +1168,9 @@ fn line_counts(file: &ChangedFile, theme: &ThemeTokens) -> gpui::Div {
         .flex()
         .items_center()
         .gap(px(8.0))
+        .children((added_lines > 0).then(|| count(format!("+{added_lines}"), theme.accent_success)))
         .children(
-            (file.added_lines > 0)
-                .then(|| count(format!("+{}", file.added_lines), theme.accent_success)),
-        )
-        .children(
-            (file.deleted_lines > 0)
-                .then(|| count(format!("-{}", file.deleted_lines), theme.accent_danger)),
+            (deleted_lines > 0).then(|| count(format!("-{deleted_lines}"), theme.accent_danger)),
         )
 }
 
@@ -1569,5 +1921,59 @@ mod tests {
             parts: vec![Some("Defines x.".to_string())],
         });
         assert!(!should_show_explain_change(true, &impact, &slot, false));
+    }
+
+    #[test]
+    fn changes_list_cache_reuses_entries_and_invalidates_on_editing_change() {
+        let index = GraphIndex::new(und_core::model::Graph::default());
+        let slot = ChangesStateSlot {
+            impact: Some(Impact {
+                since: "HEAD".to_string(),
+                changed: vec![
+                    ChangedFile {
+                        path: "src/a.rs".to_string(),
+                        status: ChangeStatus::Modified,
+                        layer: None,
+                        in_map: true,
+                        symbols: Vec::new(),
+                        whole_file: false,
+                        added_lines: 3,
+                        deleted_lines: 1,
+                        diff_hunks: Vec::new(),
+                    },
+                    ChangedFile {
+                        path: "src/b.rs".to_string(),
+                        status: ChangeStatus::Added,
+                        layer: None,
+                        in_map: true,
+                        symbols: Vec::new(),
+                        whole_file: false,
+                        added_lines: 10,
+                        deleted_lines: 0,
+                        diff_hunks: Vec::new(),
+                    },
+                ],
+                affected: Vec::new(),
+                tests: vec!["crates/core/tests/t.rs".to_string()],
+            }),
+            ..ChangesStateSlot::default()
+        };
+
+        let mut cache = ChangesListCache::new();
+        cache.ensure(&index, 1, &slot, &[], None);
+        let first_ptr = Rc::as_ptr(&cache.entries());
+        assert_eq!(cache.entries().len(), 6);
+
+        // Same inputs -> exact same Rc allocation reused.
+        cache.ensure(&index, 1, &slot, &[], None);
+        assert_eq!(Rc::as_ptr(&cache.entries()), first_ptr);
+
+        // Active editing list changes -> rebuilds with EDITED_NOW header first.
+        cache.ensure(&index, 1, &slot, &["src/a.rs".to_string()], None);
+        assert_ne!(Rc::as_ptr(&cache.entries()), first_ptr);
+        assert!(matches!(
+            cache.entries().first(),
+            Some(ChangesListEntry::SectionHeader { name, .. }) if *name == EDITED_NOW
+        ));
     }
 }
