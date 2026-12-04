@@ -5156,3 +5156,176 @@ fn explaining_a_file_from_its_code_tray_saves_lesson_and_auto_starts_walk(cx: &m
     drop(window);
     let _ = std::fs::remove_dir_all(&folder);
 }
+
+#[gpui::test]
+fn walking_a_change_from_changes_tab_steps_on_map_and_returns_to_changes(cx: &mut TestAppContext) {
+    use crate::canvas::parts::WayAt;
+    use crate::canvas::parts_frame::{ActionKey, Target};
+
+    let has_button = |window: &ShellWindow, key: ActionKey| {
+        window
+            .parts
+            .memo
+            .borrow()
+            .hits
+            .iter()
+            .any(|hit| hit.target == Target::Key(key))
+    };
+
+    let _config = TestConfigFolder::new();
+    let project = SampleProject::web_app_and_server("walk-change-tab");
+
+    // Put the project in git with one initial commit, then edit two files so
+    // the change walk has two stops.
+    let git = |args: &[&str]| {
+        let done = Command::new("git")
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .current_dir(project.path())
+            .output()
+            .expect("git is installed");
+        assert!(
+            done.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&done.stderr)
+        );
+    };
+    git(&["init", "-q"]);
+    git(&["add", "-A"]);
+    git(&["commit", "-q", "-m", "Initial commit"]);
+
+    let api_file = project.path().join("src/api.ts");
+    let api_before = std::fs::read_to_string(&api_file).expect("read src/api.ts");
+    std::fs::write(
+        &api_file,
+        format!("{api_before}\nexport const apiRev = 2;\n"),
+    )
+    .expect("edit src/api.ts");
+
+    let client_file = project.path().join("src/client.ts");
+    let client_before = std::fs::read_to_string(&client_file).expect("read src/client.ts");
+    std::fs::write(
+        &client_file,
+        format!("{client_before}\nexport const clientRev = 2;\n"),
+    )
+    .expect("edit src/client.ts");
+
+    let (window, cx) = open_window(&project, true, cx);
+    // Start in building view (!PartsState::shows) before opening the Changes
+    // tab, so we can verify "Walk this change" is never drawn when the parts
+    // picture is not shown.
+    window.update(cx, |window, cx| {
+        let root = window.project.as_ref().unwrap().root.clone();
+        assert!(window.parts.switch(&root));
+        window.select_tab(ActiveTab::Changes, cx);
+    });
+    wait_for(&window, cx, "changes loaded with 2 files", |window| {
+        window.project.as_ref().is_some_and(|proj| {
+            proj.active_tab == ActiveTab::Changes
+                && proj
+                    .changes
+                    .impact
+                    .as_ref()
+                    .is_some_and(|impact| impact.changed.len() >= 2)
+        })
+    });
+    step(cx);
+    cx.update(|window, cx| window.draw(cx).clear());
+    assert!(!shows_parts(&window, cx));
+    assert!(
+        cx.debug_bounds("changes-walk-btn").is_none(),
+        "Walk this change must not show when PartsState::shows is false"
+    );
+    assert!(
+        !window.update(cx, |window, cx| window.walk_current_change(cx)),
+        "walk_current_change refuses to start when PartsState::shows is false"
+    );
+
+    // Switch back to the parts picture: "Walk this change" appears.
+    window.update(cx, |window, cx| {
+        let root = window.project.as_ref().unwrap().root.clone();
+        assert!(window.parts.switch(&root));
+        cx.notify();
+    });
+    step(cx);
+    cx.update(|window, cx| window.draw(cx).clear());
+    assert!(shows_parts(&window, cx));
+    let walk_bounds = cx
+        .debug_bounds("changes-walk-btn")
+        .expect("Walk this change pill appears when parts picture shows");
+
+    // Click "Walk this change" -> switches to Map tab and starts WayAt::Change at stop 0.
+    cx.simulate_click(walk_bounds.center(), Modifiers::none());
+    wait_for(&window, cx, "change walk starts on Map tab", |window| {
+        window
+            .project
+            .as_ref()
+            .is_some_and(|proj| proj.active_tab == ActiveTab::Map)
+            && window
+                .parts
+                .follow
+                .is_some_and(|f| f.way == WayAt::Change && f.stop == 0)
+    });
+
+    // Right steps to stop 1 (last stop), where Done is offered.
+    cx.simulate_keystrokes("right");
+    wait_for(
+        &window,
+        cx,
+        "change walk reaches last stop with Done",
+        |window| {
+            window
+                .parts
+                .follow
+                .is_some_and(|f| f.way == WayAt::Change && f.stop == 1)
+                && has_button(window, ActionKey::Done)
+        },
+    );
+
+    // Enter (Done) ends the change walk and returns to the Changes tab.
+    cx.simulate_keystrokes("enter");
+    wait_for(&window, cx, "Done returns to Changes tab", |window| {
+        window.parts.follow.is_none()
+            && window.parts.change.is_none()
+            && window
+                .project
+                .as_ref()
+                .is_some_and(|proj| proj.active_tab == ActiveTab::Changes)
+    });
+
+    // Clicking "Walk this change" again and pressing Esc also returns to Changes.
+    step(cx);
+    cx.update(|window, cx| window.draw(cx).clear());
+    let walk_bounds = cx
+        .debug_bounds("changes-walk-btn")
+        .expect("Walk this change pill returns on Changes tab");
+    cx.simulate_click(walk_bounds.center(), Modifiers::none());
+    wait_for(&window, cx, "change walk restarts", |window| {
+        window
+            .project
+            .as_ref()
+            .is_some_and(|proj| proj.active_tab == ActiveTab::Map)
+            && window
+                .parts
+                .follow
+                .is_some_and(|f| f.way == WayAt::Change && f.stop == 0)
+    });
+    cx.simulate_keystrokes("escape");
+    wait_for(&window, cx, "Esc returns to Changes tab", |window| {
+        window.parts.follow.is_none()
+            && window.parts.change.is_none()
+            && window
+                .project
+                .as_ref()
+                .is_some_and(|proj| proj.active_tab == ActiveTab::Changes)
+    });
+
+    drop(window);
+}

@@ -1069,6 +1069,9 @@ pub struct PartsColors {
     pub white: Hsla,
     /// A stop already passed while following a request.
     pub success: Hsla,
+    /// Diff row tint bands in the walk tray, matching `views/diff_sheet.rs`.
+    pub diff_added: Hsla,
+    pub diff_deleted: Hsla,
     pub buttons: ButtonColors,
     /// The colors of code in the tray of a walked step.
     pub code: crate::canvas::parts_tray::CodeColors,
@@ -1199,6 +1202,20 @@ impl PartsColors {
             light: mix(bridge_word, white, 0.7),
             white,
             success: color(theme.accent_success),
+            diff_added: {
+                let alpha = match mode {
+                    ThemeMode::Dark => 0x22 as f32 / 255.0,
+                    ThemeMode::Light => 0x1A as f32 / 255.0,
+                };
+                color(theme.accent_success).opacity(alpha)
+            },
+            diff_deleted: {
+                let alpha = match mode {
+                    ThemeMode::Dark => 0x22 as f32 / 255.0,
+                    ThemeMode::Light => 0x1A as f32 / 255.0,
+                };
+                color(theme.accent_danger).opacity(alpha)
+            },
             buttons,
             code: crate::canvas::parts_tray::CodeColors::of(theme),
         }
@@ -3539,6 +3556,7 @@ fn tray_now<'a>(
         || matches!(
             way.source,
             crate::canvas::parts_follow::WaySource::Lesson(_)
+                | crate::canvas::parts_follow::WaySource::Change
         ) {
         let done_row = ButtonPlan::plain(ActionKey::Back, measure).width
             + BUTTON_GAP
@@ -5769,12 +5787,13 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         };
         // The disc last drawn on each place, for the flags that share it.
         let mut last_on: Vec<(StopOn, Bounds<f32>)> = Vec::new();
-        let lesson = matches!(
+        let one_flag = matches!(
             following.way.source,
             crate::canvas::parts_follow::WaySource::Lesson(_)
+                | crate::canvas::parts_follow::WaySource::Change
         );
         for number in 0..following.way.stops.len() {
-            if lesson && number != following.stop {
+            if one_flag && number != following.stop {
                 continue;
             }
             // A stop with no place of its own borrows a neighbor's, so no

@@ -148,3 +148,155 @@ fn changed_code_and_the_files_that_use_it() {
 
     fs::remove_dir_all(&work).unwrap();
 }
+
+#[test]
+fn changed_parts_orders_like_changes_list_and_finds_innermost_function() {
+    use und_core::impact::{changed_parts, DiffLineKind};
+
+    let work = crate::own_file::own_path("changed-parts");
+    let _ = fs::remove_dir_all(&work);
+    let project = work.join("app");
+    fs::create_dir_all(project.join("src")).unwrap();
+
+    // A TypeScript file with:
+    // - top-level import (file-level, outside every function)
+    // - outer function `outerWork` containing nested inner function `innerStep`
+    // - a separate function `tailWork` far enough below to form a second hunk
+    let initial_main = "\
+import { helper } from './helper';
+
+const VERSION = 1;
+const FLAG_A = true;
+const FLAG_B = false;
+const FLAG_C = 'ok';
+const FLAG_D = 0;
+
+export function outerWork(x: number): number {
+  const prep = x + 1;
+  function innerStep(v: number): number {
+    return v * 2;
+  }
+  const mid = innerStep(prep);
+  const a = mid + 1;
+  const b = a + 1;
+  const c = b + 1;
+  return c + VERSION + FLAG_D + (FLAG_A && !FLAG_B ? FLAG_C.length : 0);
+}
+
+export function tailWork(y: number): number {
+  return helper(y);
+}
+";
+    let initial_helper = "export function helper(n: number): number {\n  return n + 1;\n}\n";
+    let initial_gone = "export function obsolete(): number {\n  return 42;\n}\n";
+
+    fs::write(project.join("src/main.ts"), initial_main).unwrap();
+    fs::write(project.join("src/helper.ts"), initial_helper).unwrap();
+    fs::write(project.join("src/gone.ts"), initial_gone).unwrap();
+
+    git(&project, &["init", "--quiet"]);
+    git(&project, &["add", "."]);
+    git(&project, &["commit", "--quiet", "-m", "initial"]);
+
+    // 1. Modify src/main.ts in 3 separate hunks:
+    //    - hunk 1: file-level edit (const VERSION)
+    //    - hunk 2: edit inside innerStep (nested inside outerWork)
+    //    - hunk 3: edit inside tailWork
+    let updated_main = "\
+import { helper } from './helper';
+
+const VERSION = 2;
+const FLAG_A = true;
+const FLAG_B = false;
+const FLAG_C = 'ok';
+const FLAG_D = 0;
+
+export function outerWork(x: number): number {
+  const prep = x + 1;
+  function innerStep(v: number): number {
+    const doubled = v * 2;
+    return doubled;
+  }
+  const mid = innerStep(prep);
+  const a = mid + 1;
+  const b = a + 1;
+  const c = b + 1;
+  return c + VERSION + FLAG_D + (FLAG_A && !FLAG_B ? FLAG_C.length : 0);
+}
+
+export function tailWork(y: number): number {
+  return helper(y) + 10;
+}
+";
+    fs::write(project.join("src/main.ts"), updated_main).unwrap();
+
+    // 2. Add a brand new file (alphabetically BEFORE src/main.ts, to verify
+    //    Changes-list ordering puts Modified before Added!).
+    fs::write(
+        project.join("src/aaa_new.ts"),
+        "export function addedFn(): number {\n  return 7;\n}\n",
+    )
+    .unwrap();
+
+    // 3. Delete src/gone.ts (alphabetically BEFORE src/main.ts, to verify
+    //    Deleted comes AFTER Modified and Added!).
+    fs::remove_file(project.join("src/gone.ts")).unwrap();
+
+    let changes = changes_since(&project, "HEAD").unwrap();
+    let db_path = work.join("graph.db");
+    scan(&ScanOptions {
+        root: project.clone(),
+        db_path: Some(db_path.clone()),
+        force: true,
+    })
+    .unwrap();
+    let index = GraphIndex::new(Store::open(&db_path).unwrap().load_graph().unwrap());
+    let impact = index.impact("HEAD", &changes);
+
+    let parts = changed_parts(&impact, &index);
+    // Expected order:
+    //   Modified: src/main.ts (3 hunks, top to bottom)
+    //   Added:    src/aaa_new.ts (1 hunk)
+    //   Deleted:  src/gone.ts (1 hunk)
+    let summary: Vec<(&str, ChangeStatus, Option<&str>)> = parts
+        .iter()
+        .map(|p| {
+            (
+                p.path.as_str(),
+                p.status,
+                p.function.as_ref().map(|s| s.name.as_str()),
+            )
+        })
+        .collect();
+    assert_eq!(
+        summary,
+        vec![
+            ("src/main.ts", ChangeStatus::Modified, None),
+            (
+                "src/main.ts",
+                ChangeStatus::Modified,
+                Some("outerWork.innerStep")
+            ),
+            ("src/main.ts", ChangeStatus::Modified, Some("tailWork")),
+            ("src/aaa_new.ts", ChangeStatus::Added, Some("addedFn")),
+            ("src/gone.ts", ChangeStatus::Deleted, None),
+        ]
+    );
+
+    // Check line counts & kinds on the nested-function hunk.
+    let inner = &parts[1];
+    assert_eq!(inner.added_lines, 2);
+    assert_eq!(inner.deleted_lines, 1);
+    assert!(inner.from <= inner.to);
+    assert!(inner.lines.iter().any(|l| l.kind == DiffLineKind::Added));
+    assert!(inner.lines.iter().any(|l| l.kind == DiffLineKind::Deleted));
+    assert!(inner.lines.iter().any(|l| l.kind == DiffLineKind::Context));
+
+    // Check deleted file hunk.
+    let gone = &parts[4];
+    assert_eq!(gone.added_lines, 0);
+    assert_eq!(gone.deleted_lines, 3);
+    assert!(gone.lines.iter().all(|l| l.kind == DiffLineKind::Deleted));
+
+    fs::remove_dir_all(&work).unwrap();
+}

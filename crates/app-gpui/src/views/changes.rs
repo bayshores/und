@@ -112,6 +112,7 @@ pub struct ChangesActions {
     pub on_toggle_commit_picker: ChangesUnitAction,
     pub on_select_commit: ChangesStringAction,
     pub on_return_to_map: ChangesUnitAction,
+    pub on_walk_change: ChangesUnitAction,
 }
 
 /// Inputs required to render one frame of the Changes main canvas.
@@ -122,6 +123,9 @@ pub struct ChangesCanvasProps<'a> {
     /// The files that were saved a moment ago. The list names them
     /// first, under "someone is changing this now".
     pub editing: &'a [String],
+    /// `true` when the parts picture shows for this project (`PartsState::shows`),
+    /// so "Walk this change" can walk hunks on the map.
+    pub can_walk_change: bool,
     pub theme: &'a ThemeTokens,
 }
 
@@ -209,6 +213,7 @@ pub fn render_changes_panel(props: ChangesCanvasProps<'_>, actions: ChangesActio
                 props.index,
                 props.state,
                 props.editing,
+                props.can_walk_change,
                 impact,
                 theme,
                 actions,
@@ -219,17 +224,28 @@ pub fn render_changes_panel(props: ChangesCanvasProps<'_>, actions: ChangesActio
 
 /// The list of all changes, in the panel: the same files the Stack marks,
 /// under the same three names, then the tests to run.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "inputs to render the changes list"
+)]
 fn render_changes_list(
     project_root: &Path,
     index: &GraphIndex,
     state: &ChangesStateSlot,
     editing: &[String],
+    can_walk_change: bool,
     impact: &Impact,
     theme: &ThemeTokens,
     actions: ChangesActions,
 ) -> AnyElement {
     let on_refresh = Rc::clone(&actions.on_refresh);
     let on_toggle_picker = Rc::clone(&actions.on_toggle_commit_picker);
+    let on_walk_change = Rc::clone(&actions.on_walk_change);
+    let show_walk = can_walk_change
+        && impact
+            .changed
+            .iter()
+            .any(|file| !file.diff_hunks.is_empty());
 
     let header = div()
         .flex_shrink_0()
@@ -251,6 +267,11 @@ fn render_changes_list(
                 .text_color(rgb(theme.text_primary))
                 .child(comparison_title(&impact.since)),
         )
+        .children(show_walk.then(|| {
+            quiet_pill("changes-walk-btn", "Walk this change", theme)
+                .debug_selector(|| "changes-walk-btn".to_string())
+                .on_click(move |_: &ClickEvent, window, cx| on_walk_change(window, cx))
+        }))
         .child(
             quiet_pill("changes-commit-picker-btn", "Pick a commit", theme)
                 .on_click(move |_: &ClickEvent, window, cx| on_toggle_picker(window, cx)),

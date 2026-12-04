@@ -28,7 +28,8 @@ use crate::canvas::parts_commands::{
 use crate::canvas::parts_explain::{Ended, ExplainRun, Polled, RunNow, Step};
 use crate::canvas::parts_features::{ExplainedMode, FeatureWords, Progress};
 use crate::canvas::parts_follow::{
-    command_ways, glide_width, lesson_way, walks_of, ways_of, Following, StopOn, Way, WayStop,
+    change_way, command_ways, glide_width, lesson_way, walks_of, ways_of, Following, StopOn, Way,
+    WayStop,
 };
 use crate::canvas::parts_found::{FoundPlace, FoundState};
 use crate::canvas::parts_frame::{
@@ -364,7 +365,7 @@ impl PartsPicture {
         match at {
             WayAt::Request(bridge) => self.ways.get(bridge)?.as_ref(),
             WayAt::Feature(feature) => self.features.as_ref()?.walks.get(feature),
-            WayAt::Lesson => None,
+            WayAt::Lesson | WayAt::Change => None,
         }
     }
 
@@ -375,12 +376,13 @@ impl PartsPicture {
 }
 
 /// Which way is followed: a request's, by bridge, a feature's, by its
-/// place in `Explained::features`, or a file's stored lesson.
+/// place in `Explained::features`, a file's stored lesson, or a git change.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WayAt {
     Request(usize),
     Feature(usize),
     Lesson,
+    Change,
 }
 
 /// What a key does on the screens of the picture by feature.
@@ -406,6 +408,8 @@ pub struct ModeNow {
     pub follow_scroll: usize,
     /// The file lesson way being walked (`WayAt::Lesson`), when active.
     pub lesson_way: Option<Rc<Way>>,
+    /// The change way being walked (`WayAt::Change`), when active.
+    pub change_way: Option<Rc<Way>>,
     /// The action for the currently open block's file (such as `WalkFile`),
     /// placed leftmost in the key row.
     pub file_key: Option<ActionKey>,
@@ -534,6 +538,7 @@ impl ModeNow {
         let way_of = |at: WayAt| -> Option<&'a Way> {
             match at {
                 WayAt::Lesson => self.lesson_way.as_deref(),
+                WayAt::Change => self.change_way.as_deref(),
                 _ => picture.way(at),
             }
         };
@@ -1174,6 +1179,8 @@ pub struct PartsState {
     /// The file lesson currently being walked (`WayAt::Lesson`), with its
     /// in-memory text and the block code snapshot to return to.
     pub lesson: Option<LessonWalk>,
+    /// The change walk currently being walked (`WayAt::Change`).
+    pub change: Option<Rc<Way>>,
     /// Lookup state for a stored lesson on the currently open block's file.
     pub file_lesson: Option<FileLesson>,
     /// Monotonic token to reject stale background lesson lookups.
@@ -1289,6 +1296,7 @@ impl PartsState {
             activation: None,
             follow: None,
             lesson: None,
+            change: None,
             file_lesson: None,
             lesson_lookup_seq: 0,
             walk_left: None,
@@ -1337,6 +1345,7 @@ impl PartsState {
         self.buttons = ButtonTracker::new();
         self.follow = None;
         self.lesson = None;
+        self.change = None;
         self.file_lesson = None;
         self.lesson_lookup_seq = self.lesson_lookup_seq.wrapping_add(1);
         self.tour = false;
@@ -1460,6 +1469,9 @@ impl PartsState {
         self.follow = kept;
         if self.follow.is_none_or(|follow| follow.way != WayAt::Lesson) {
             self.lesson = None;
+        }
+        if self.follow.is_none_or(|follow| follow.way != WayAt::Change) {
+            self.change = None;
         }
         if lesson_changed {
             self.file_lesson = None;
@@ -1764,6 +1776,7 @@ impl PartsState {
         self.picture = Some((root.to_path_buf(), Rc::new(paged)));
         self.follow = None;
         self.lesson = None;
+        self.change = None;
         self.file_lesson = None;
         self.lesson_lookup_seq = self.lesson_lookup_seq.wrapping_add(1);
         self.dismiss_idle_lesson_run();
@@ -1788,6 +1801,7 @@ impl PartsState {
         self.press = None;
         self.follow = None;
         self.lesson = None;
+        self.change = None;
         self.file_lesson = None;
         self.lesson_lookup_seq = self.lesson_lookup_seq.wrapping_add(1);
         self.dismiss_idle_lesson_run();
@@ -1928,6 +1942,9 @@ impl PartsState {
         if at != WayAt::Lesson {
             self.lesson = None;
         }
+        if at != WayAt::Change {
+            self.change = None;
+        }
         self.walk_left = None;
         // A block's code makes room for the walk's.
         self.block_code = None;
@@ -1969,6 +1986,7 @@ impl PartsState {
         }
         self.follow = None;
         self.lesson = None;
+        self.change = None;
         self.file_lesson = None;
         self.lesson_lookup_seq = self.lesson_lookup_seq.wrapping_add(1);
         self.dismiss_idle_lesson_run();
@@ -2001,6 +2019,7 @@ impl PartsState {
         }
         self.follow = None;
         self.lesson = None;
+        self.change = None;
         self.file_lesson = None;
         self.lesson_lookup_seq = self.lesson_lookup_seq.wrapping_add(1);
         self.dismiss_idle_lesson_run();
@@ -2253,6 +2272,7 @@ impl PartsState {
             self.tray_left = None;
         }
         self.lesson = None;
+        self.change = None;
         self.file_lesson = None;
         self.lesson_lookup_seq = self.lesson_lookup_seq.wrapping_add(1);
         self.dismiss_idle_lesson_run();
@@ -2443,6 +2463,53 @@ impl PartsState {
         true
     }
 
+    /// Starts walking the changed hunks in `parts` on the active picture,
+    /// using `said` sentences when provided (or und's own plain sentences when
+    /// omitted). Returns `false` when no picture is loaded or `parts` is empty.
+    pub fn start_change_walk(
+        &mut self,
+        index: &GraphIndex,
+        parts: &[und_core::impact::ChangedPart],
+        said: &[Option<String>],
+    ) -> bool {
+        let Some((_, picture)) = self.picture.as_ref() else {
+            return false;
+        };
+        let scene = match picture.features.as_ref() {
+            Some(features) if self.by_feature == Some(true) => &features.scene,
+            _ => &picture.scene,
+        };
+        let way = change_way(index, scene, parts, said);
+        if way.stops.is_empty() {
+            return false;
+        }
+        self.tour = false;
+        self.found = None;
+        self.change = Some(Rc::new(way));
+        self.begin(WayAt::Change);
+        true
+    }
+
+    /// Ends an active change walk (Done or Esc). Returns `true` when a change
+    /// walk was active so the caller can return to the Changes tab.
+    pub fn end_change_walk(&mut self, glides: bool) -> bool {
+        if !self
+            .follow
+            .is_some_and(|follow| follow.way == WayAt::Change)
+        {
+            return false;
+        }
+        let Some(follow) = self.follow.take() else {
+            return false;
+        };
+        self.tour = false;
+        self.tray_left = None;
+        self.change = None;
+        self.start_reframe();
+        self.move_camera(follow.camera_before, glides);
+        true
+    }
+
     /// Esc or a click on empty canvas: the block's code flows back into
     /// it. `false` when no code shows.
     pub fn close_block_code(&mut self) -> bool {
@@ -2604,7 +2671,8 @@ impl PartsState {
             return false;
         };
         self.lesson = None;
-        if follow.way == WayAt::Lesson {
+        self.change = None;
+        if matches!(follow.way, WayAt::Lesson | WayAt::Change) {
             self.tray_left = None;
         } else {
             self.tray_left = Some((follow.way, follow.stop, crate::clock::now()));
@@ -2635,6 +2703,7 @@ impl PartsState {
         }
         self.follow = None;
         self.lesson = None;
+        self.change = None;
         self.file_lesson = None;
         self.lesson_lookup_seq = self.lesson_lookup_seq.wrapping_add(1);
         self.dismiss_idle_lesson_run();
@@ -2687,6 +2756,9 @@ impl PartsState {
         let follow = self.follow?;
         if follow.way == WayAt::Lesson {
             return self.lesson.as_ref().map(|walk| walk.way.as_ref());
+        }
+        if follow.way == WayAt::Change {
+            return self.change.as_deref();
         }
         let (_, picture) = self.picture.as_ref()?;
         picture.way(follow.way)
@@ -2791,6 +2863,7 @@ impl PartsState {
     pub fn begin_explain(&mut self, run: ExplainRun) {
         self.follow = None;
         self.lesson = None;
+        self.change = None;
         self.file_lesson = None;
         self.lesson_lookup_seq = self.lesson_lookup_seq.wrapping_add(1);
         self.lesson_run = None;
@@ -2975,6 +3048,7 @@ impl PartsState {
             }),
             follow_scroll: self.follow.map_or(0, |follow| follow.scroll),
             lesson_way: self.lesson.as_ref().map(|walk| walk.way.clone()),
+            change_way: self.change.clone(),
             file_key: self.file_key(),
             walk_changed: self.follow.and_then(|follow| follow.changed),
             reframe: self.reframe_share(),
@@ -3410,11 +3484,7 @@ impl PartsState {
         if !tray::is_part_stop(way, stop) {
             return None;
         }
-        let total = stop
-            .code
-            .iter()
-            .filter(|(n, _)| *n >= stop.line && *n <= stop.last)
-            .count();
+        let total = tray::part_stop_line_count(way, stop);
         if total <= rows {
             return None;
         }
@@ -5532,6 +5602,93 @@ mod feature_screens {
         )));
         assert!(state.close_block_code());
         assert!(state.lesson_run.is_none());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn change_walk_state_steps_scrolls_ends_and_clears_on_read_again() {
+        use und_core::impact::{ChangeStatus, ChangedPart, DiffLine, DiffLineKind, Symbol};
+
+        let (root, picture, index) = sample::picture_and_index("change-state", &[sample::FILES]);
+        let mut long_lines = Vec::new();
+        for i in 1..=25_u32 {
+            long_lines.push(DiffLine {
+                kind: DiffLineKind::Added,
+                old_line: None,
+                new_line: Some(i),
+                text: format!("const x{i} = {i};"),
+            });
+        }
+        let parts = vec![
+            ChangedPart {
+                path: "src/api.ts".to_string(),
+                status: ChangeStatus::Modified,
+                from: 1,
+                to: 25,
+                function: Some(Symbol {
+                    id: "src/api.ts#createScan".to_string(),
+                    name: "createScan".to_string(),
+                }),
+                added_lines: 25,
+                deleted_lines: 0,
+                lines: long_lines,
+            },
+            ChangedPart {
+                path: "src/gone.ts".to_string(),
+                status: ChangeStatus::Deleted,
+                from: 1,
+                to: 1,
+                function: None,
+                added_lines: 0,
+                deleted_lines: 1,
+                lines: vec![DiffLine {
+                    kind: DiffLineKind::Deleted,
+                    old_line: Some(1),
+                    new_line: None,
+                    text: "export const gone = true;".to_string(),
+                }],
+            },
+        ];
+
+        let mut state = PartsState::new();
+        state.open(&root, Some(picture.clone()));
+        state.memo.borrow_mut().room = Some((1280.0, 800.0));
+
+        // Empty parts refuses to start.
+        assert!(!state.start_change_walk(&index, &[], &[]));
+        assert!(state.follow.is_none());
+
+        // Start change walk -> WayAt::Change at stop 0.
+        assert!(state.start_change_walk(&index, &parts, &[]));
+        assert_eq!(state.follow.unwrap().way, WayAt::Change);
+        assert_eq!(state.follow.unwrap().stop, 0);
+        assert!(state.change.is_some());
+        assert_eq!(state.way().unwrap().stops.len(), 2);
+
+        // Scroll long hunk, then step Next resets scroll, step Back returns to 0.
+        assert!(state.scroll_follow(3));
+        assert_eq!(state.follow.unwrap().scroll, 3);
+        assert!(state.step(1));
+        assert_eq!(state.follow.unwrap().stop, 1);
+        assert_eq!(state.follow.unwrap().scroll, 0);
+        assert!(!state.step(1));
+        assert!(state.step(-1));
+        assert_eq!(state.follow.unwrap().stop, 0);
+        assert!(!state.step(-1));
+
+        // end_change_walk clears follow and change and returns true once.
+        assert!(state.end_change_walk(false));
+        assert!(state.follow.is_none());
+        assert!(state.change.is_none());
+        assert!(!state.end_change_walk(false));
+
+        // Restart and verify read_again ENDS the change walk (unlike lesson walk).
+        assert!(state.start_change_walk(&index, &parts, &[]));
+        assert_eq!(state.follow.unwrap().way, WayAt::Change);
+        state.read_again(&root, Some(picture));
+        assert!(state.follow.is_none(), "read_again must end a change walk");
+        assert!(state.change.is_none());
 
         let _ = std::fs::remove_dir_all(&root);
     }

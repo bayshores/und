@@ -1806,6 +1806,29 @@ impl ShellWindow {
         cx.notify();
     }
 
+    /// Starts walking the current Changes tab diff on the Map tab.
+    pub(super) fn walk_current_change(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(proj) = self.project.as_ref() else {
+            return false;
+        };
+        if !self.parts.shows(&proj.root) {
+            return false;
+        }
+        let Some(impact) = proj.changes.impact.as_ref() else {
+            return false;
+        };
+        let parts = und_core::impact::changed_parts(impact, &proj.index);
+        if parts.is_empty() {
+            return false;
+        }
+        if !self.parts.start_change_walk(&proj.index, &parts, &[]) {
+            return false;
+        }
+        self.ways_in = None;
+        self.select_tab(ActiveTab::Map, cx);
+        true
+    }
+
     fn step_territory_camera(
         &mut self,
         target: CameraState,
@@ -3765,6 +3788,8 @@ impl ShellWindow {
         let weak_picker = cx.weak_entity();
         let weak_commit = cx.weak_entity();
         let weak_back = cx.weak_entity();
+        let weak_walk = cx.weak_entity();
+        let can_walk_change = self.parts.shows(&proj.root);
 
         let picture = stack_element(
             &mut self.stack,
@@ -3788,6 +3813,7 @@ impl ShellWindow {
                 index: &proj.index,
                 state: &proj.changes,
                 editing: &self.agent.editing(agent::now_ms()),
+                can_walk_change,
                 theme,
             },
             ChangesActions {
@@ -3843,6 +3869,11 @@ impl ShellWindow {
                 on_return_to_map: Rc::new(move |_window, cx| {
                     let _ = weak_back.update(cx, |this, cx| {
                         this.select_tab(ActiveTab::Map, cx);
+                    });
+                }),
+                on_walk_change: Rc::new(move |_window, cx| {
+                    let _ = weak_walk.update(cx, |this, cx| {
+                        this.walk_current_change(cx);
                     });
                 }),
             },

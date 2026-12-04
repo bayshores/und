@@ -789,6 +789,177 @@ impl GraphIndex {
     }
 }
 
+/// One changed hunk of a project's diff, paired with the innermost function
+/// it touches when the file is on the graph.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ChangedPart {
+    pub path: String,
+    pub status: ChangeStatus,
+    /// First line of the hunk (1-based, new side; old side for a deleted file).
+    pub from: u32,
+    /// Last line of the hunk (1-based, new side; old side for a deleted file).
+    pub to: u32,
+    /// The innermost function or method touched by this hunk, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub function: Option<Symbol>,
+    /// Number of added lines in this hunk.
+    pub added_lines: u32,
+    /// Number of deleted lines in this hunk.
+    pub deleted_lines: u32,
+    /// The hunk's lines (context, added, deleted) with 1-based line numbers.
+    pub lines: Vec<DiffLine>,
+}
+
+fn change_status_order(status: ChangeStatus) -> u8 {
+    match status {
+        ChangeStatus::Modified | ChangeStatus::Renamed => 0,
+        ChangeStatus::Added => 1,
+        ChangeStatus::Deleted => 2,
+    }
+}
+
+fn hunk_range(hunk: &DiffHunk) -> (u32, u32) {
+    if hunk.new_count > 0 {
+        let from = hunk.new_start.max(1);
+        (from, from + hunk.new_count - 1)
+    } else if hunk.new_start > 0 {
+        (hunk.new_start, hunk.new_start)
+    } else if hunk.old_count > 0 {
+        let from = hunk.old_start.max(1);
+        (from, from + hunk.old_count - 1)
+    } else {
+        let from = hunk.old_start.max(1);
+        (from, from)
+    }
+}
+
+/// The changed new-side line range inside `hunk`, ignoring surrounding context
+/// lines so edits near a boundary do not falsely match a neighboring function.
+fn changed_line_range(hunk: &DiffHunk, fallback: (u32, u32)) -> (u32, u32) {
+    let mut added_min: Option<u32> = None;
+    let mut added_max: Option<u32> = None;
+    for line in &hunk.lines {
+        if line.kind == DiffLineKind::Added {
+            if let Some(n) = line.new_line {
+                added_min = Some(added_min.map_or(n, |m| m.min(n)));
+                added_max = Some(added_max.map_or(n, |m| m.max(n)));
+            }
+        }
+    }
+    if let (Some(a), Some(b)) = (added_min, added_max) {
+        return (a, b);
+    }
+
+    let mut del_min: Option<u32> = None;
+    let mut del_max: Option<u32> = None;
+    let mut push = |n: u32| {
+        del_min = Some(del_min.map_or(n, |m| m.min(n)));
+        del_max = Some(del_max.map_or(n, |m| m.max(n)));
+    };
+    for (i, line) in hunk.lines.iter().enumerate() {
+        if line.kind == DiffLineKind::Deleted {
+            if let Some(prev) = hunk.lines[..i].iter().rev().find_map(|l| l.new_line) {
+                push(prev);
+            }
+            if let Some(next) = hunk.lines[i + 1..].iter().find_map(|l| l.new_line) {
+                push(next);
+            }
+        }
+    }
+    if let (Some(a), Some(b)) = (del_min, del_max) {
+        return (a, b);
+    }
+
+    fallback
+}
+
+/// The innermost function or method of `file` whose `start_line..=end_line`
+/// intersects `first..=last`.
+fn innermost_function(index: &GraphIndex, file: usize, first: u32, last: u32) -> Option<Symbol> {
+    let nodes = index.nodes();
+    index
+        .symbols_of_file(file)
+        .into_iter()
+        .enumerate()
+        .filter(|&(_, node)| nodes[node].kind == NodeKind::Function)
+        .filter_map(|(order, node)| {
+            let start = nodes[node].start_line?;
+            let end = nodes[node].end_line.unwrap_or(start).max(start);
+            (start <= last && first <= end).then_some((end - start, std::cmp::Reverse(order), node))
+        })
+        .min_by_key(|&(span, order, _)| (span, order))
+        .map(|(_, _, node)| index.symbol(node))
+}
+
+/// One changed part per diff hunk across `impact.changed`, ordered to match
+/// the Changes list (edited/renamed files first, then new files, then deleted
+/// files; within each file, hunks in file order).
+pub fn changed_parts(impact: &Impact, index: &GraphIndex) -> Vec<ChangedPart> {
+    let mut files: Vec<&ChangedFile> = impact.changed.iter().collect();
+    files.sort_by_key(|file| change_status_order(file.status));
+
+    let nodes = index.nodes();
+    let mut parts = Vec::new();
+    for file in files {
+        if file.diff_hunks.is_empty() {
+            continue;
+        }
+        let file_node = (file.status != ChangeStatus::Deleted)
+            .then(|| {
+                index
+                    .node_index(&file.path)
+                    .filter(|&idx| index.file_of(idx) == Some(idx))
+                    .or_else(|| {
+                        nodes
+                            .iter()
+                            .enumerate()
+                            .find(|(idx, node)| {
+                                index.file_of(*idx) == Some(*idx)
+                                    && node.path.as_deref() == Some(file.path.as_str())
+                            })
+                            .map(|(idx, _)| idx)
+                    })
+            })
+            .flatten();
+
+        for hunk in &file.diff_hunks {
+            let (from, to) = hunk_range(hunk);
+            let (hit_from, hit_to) = changed_line_range(hunk, (from, to));
+            let function =
+                file_node.and_then(|node| innermost_function(index, node, hit_from, hit_to));
+            let mut added_lines = hunk
+                .lines
+                .iter()
+                .filter(|line| line.kind == DiffLineKind::Added)
+                .count() as u32;
+            let deleted_lines = hunk
+                .lines
+                .iter()
+                .filter(|line| line.kind == DiffLineKind::Deleted)
+                .count() as u32;
+            // For an untracked new file whose preview hunk was capped, keep
+            // the full added line count reported by `hunk.new_count`.
+            if file.status == ChangeStatus::Added
+                && deleted_lines == 0
+                && file.diff_hunks.len() == 1
+            {
+                added_lines = added_lines.max(hunk.new_count);
+            }
+            parts.push(ChangedPart {
+                path: file.path.clone(),
+                status: file.status,
+                from,
+                to,
+                function,
+                added_lines,
+                deleted_lines,
+                lines: hunk.lines.clone(),
+            });
+        }
+    }
+    parts
+}
+
 /// Format a crisp, read-only plain-English warning note ready to paste into
 /// Claude or another coding assistant before committing.
 ///

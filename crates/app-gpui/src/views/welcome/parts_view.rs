@@ -253,6 +253,13 @@ impl ShellWindow {
         }
         if self
             .parts
+            .end_change_walk(!platform::reduce_motion_enabled())
+        {
+            self.select_tab(ActiveTab::Changes, cx);
+            return true;
+        }
+        if self
+            .parts
             .end_lesson_walk(!platform::reduce_motion_enabled())
         {
             sound::play(Moment::View);
@@ -968,10 +975,14 @@ impl ShellWindow {
             }
             ActionKey::Done => {
                 let glides = !platform::reduce_motion_enabled();
-                if !self.parts.end_lesson_walk(glides) {
-                    self.parts.leave(glides);
+                if self.parts.end_change_walk(glides) {
+                    self.select_tab(ActiveTab::Changes, cx);
+                } else {
+                    if !self.parts.end_lesson_walk(glides) {
+                        self.parts.leave(glides);
+                    }
+                    cx.notify();
                 }
-                cx.notify();
             }
             ActionKey::WalkFile => {
                 let started = self

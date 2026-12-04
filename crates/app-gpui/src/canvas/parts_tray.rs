@@ -13,6 +13,7 @@
 //! commands, like `parts_frame.rs`.
 
 use gpui::{point, size, Bounds, FontWeight, Hsla};
+use und_core::impact::DiffLineKind;
 
 use crate::canvas::draw::shape::Pt;
 use crate::canvas::parts_follow::{Way, WaySource, WayStop};
@@ -86,13 +87,14 @@ impl CodeColors {
     }
 }
 
-/// One line of the code in the tray: its colored runs, and whether it is
-/// the step's line.
+/// One line of the code in the tray: its colored runs, whether it is
+/// the step's line, and (for a change walk) its diff line kind.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CodeLine {
     pub number: u32,
     pub runs: Vec<(String, SyntaxToken)>,
     pub lit: bool,
+    pub kind: Option<DiffLineKind>,
 }
 
 impl CodeLine {
@@ -183,7 +185,7 @@ pub fn code_lines(path: &str, code: &[(u32, String)], line: u32) -> Vec<CodeLine
         .filter(|(number, _)| *number + AROUND >= line && *number <= line + AROUND)
         .cloned()
         .collect();
-    let mut lines = colored(path, &chosen, Some(line));
+    let mut lines = colored(path, &chosen, Some(line), None);
     let empty = |l: &CodeLine| !l.lit && l.text().trim().is_empty();
     while lines.first().is_some_and(empty) {
         lines.remove(0);
@@ -195,8 +197,14 @@ pub fn code_lines(path: &str, code: &[(u32, String)], line: u32) -> Vec<CodeLine
 }
 
 /// `code` colored as the file's language, the common indent taken off,
-/// long lines cut with an ellipsis; `lit` is the step's line.
-fn colored(path: &str, code: &[(u32, String)], lit: Option<u32>) -> Vec<CodeLine> {
+/// long lines cut with an ellipsis; `lit` is the step's line, and `kinds`
+/// carries per-line diff kinds for a change walk stop.
+fn colored(
+    path: &str,
+    code: &[(u32, String)],
+    lit: Option<u32>,
+    kinds: Option<&[DiffLineKind]>,
+) -> Vec<CodeLine> {
     let source: String = code
         .iter()
         .map(|(_, text)| text.as_str())
@@ -234,6 +242,7 @@ fn colored(path: &str, code: &[(u32, String)], lit: Option<u32>) -> Vec<CodeLine
                 number: *number,
                 runs: cut(dedent(runs, indent), MOST_CHARS),
                 lit: Some(*number) == lit,
+                kind: kinds.and_then(|list| list.get(k).copied()),
             }
         })
         .collect()
@@ -320,10 +329,23 @@ pub fn content(
     }
 }
 
-/// True when `stop` of `way` shows a line range (such as a file lesson part)
-/// at full strength rather than a single lit line with surrounding context.
+/// True when `stop` of `way` shows a line range (a file lesson part or a
+/// change hunk) at full strength rather than a single lit line with
+/// surrounding context.
 pub fn is_part_stop(way: &Way, stop: &WayStop) -> bool {
-    matches!(way.source, WaySource::Lesson(_)) || stop.last > stop.line
+    matches!(way.source, WaySource::Lesson(_) | WaySource::Change) || stop.last > stop.line
+}
+
+/// How many code lines a part stop displays before scrolling.
+pub fn part_stop_line_count(way: &Way, stop: &WayStop) -> usize {
+    if way.source == WaySource::Change {
+        stop.code.len()
+    } else {
+        stop.code
+            .iter()
+            .filter(|(n, _)| *n >= stop.line && *n <= stop.last)
+            .count()
+    }
 }
 
 /// How far a stop's line range can scroll in the walk tray, in rows.
@@ -334,16 +356,12 @@ pub fn stop_scroll_most(way: &Way, stop: usize, room: (f32, f32)) -> usize {
     if !is_part_stop(way, s) {
         return 0;
     }
-    let total = s
-        .code
-        .iter()
-        .filter(|(n, _)| *n >= s.line && *n <= s.last)
-        .count();
+    let total = part_stop_line_count(way, s);
     total.saturating_sub(block_rows(room))
 }
 
 /// What the tray shows for stop `stop` of `way` at `scroll` rows: for a
-/// lesson/range stop, renders `from..=to` at full strength with a `ScrollView`
+/// lesson/change/range stop, renders at full strength with a `ScrollView`
 /// capped at `block_rows(room)`; for a single-line stop, delegates to
 /// `content`.
 #[allow(clippy::too_many_arguments, reason = "what a stop's tray needs")]
@@ -360,21 +378,27 @@ pub fn stop_content(
     if !is_part_stop(way, s) {
         return content(way, stop, buttons, colors, measure);
     }
-    let chosen: Vec<(u32, String)> = s
-        .code
-        .iter()
-        .filter(|(number, _)| *number >= s.line && *number <= s.last)
-        .cloned()
-        .collect();
-    let all: Vec<CodeLine> = code_lines_all(&s.path, &chosen);
+    let all: Vec<CodeLine> = if way.source == WaySource::Change {
+        colored(&s.path, &s.code, None, Some(&s.diff_kinds))
+    } else {
+        let chosen: Vec<(u32, String)> = s
+            .code
+            .iter()
+            .filter(|(number, _)| *number >= s.line && *number <= s.last)
+            .cloned()
+            .collect();
+        code_lines_all(&s.path, &chosen)
+    };
     let total = all.len();
     let max_rows = block_rows(room);
     let rows = max_rows.min(total.max(1));
     let scroll = scroll.min(total.saturating_sub(rows));
     let place = if s.last > s.line {
         format!("{}:{}-{}", s.path, s.line, s.last)
-    } else {
+    } else if s.line > 0 {
         format!("{}:{}", s.path, s.line)
+    } else {
+        s.path.clone()
     };
     let place_w = measure.width(&place, PLACE_SIZE, FontWeight::NORMAL, true);
     let code_w = all
@@ -529,7 +553,7 @@ pub fn block_content(
 /// All the lines of `code`, colored, the common indent taken off, long
 /// lines cut; none of them lit.
 pub fn code_lines_all(path: &str, code: &[(u32, String)]) -> Vec<CodeLine> {
-    colored(path, code, None)
+    colored(path, code, None, None)
 }
 
 /// The trimmed, dedented, cut lines of one stop, without syntax highlighting,
@@ -570,12 +594,13 @@ fn stop_lines_text(code: &[(u32, String)], line: u32) -> Vec<String> {
     lines.into_iter().map(|(_, text)| text).collect()
 }
 
-/// The dedented, cut lines of a range stop (`from..=to`), without syntax
-/// highlighting, so `steady_size` can scan every stop cheaply.
-fn part_lines_text(code: &[(u32, String)], from: u32, to: u32) -> Vec<String> {
+/// The dedented, cut lines of a range stop (`from..=to`), or all lines of a
+/// change hunk (`all_lines == true`), without syntax highlighting, so
+/// `steady_size` can scan every stop cheaply.
+fn part_lines_text(code: &[(u32, String)], from: u32, to: u32, all_lines: bool) -> Vec<String> {
     let chosen: Vec<&str> = code
         .iter()
-        .filter(|(number, _)| *number >= from && *number <= to)
+        .filter(|(number, _)| all_lines || (*number >= from && *number <= to))
         .map(|(_, text)| text.as_str())
         .collect();
     let indent = chosen
@@ -633,7 +658,12 @@ pub fn steady_size(
                 widest_place = place;
             }
             let lines = if part {
-                part_lines_text(&stop.code, stop.line, stop.last)
+                part_lines_text(
+                    &stop.code,
+                    stop.line,
+                    stop.last,
+                    w.source == WaySource::Change,
+                )
             } else {
                 any_bold = true;
                 stop_lines_text(&stop.code, stop.line)
@@ -766,9 +796,33 @@ pub fn inside_ops(
     let numbers = number_width(measure);
     let x0 = well.origin.x + WELL_PAD + numbers + 14.0;
     let top = well.origin.y + WELL_PAD + PLACE_ROW;
+    let band_width = (well.size.width
+        - 8.0
+        - if content.scroll.is_some() {
+            BAR_ROOM
+        } else {
+            0.0
+        })
+    .max(0.0);
     for (n, line) in content.lines.iter().enumerate() {
         let y = top + n as f32 * CODE_ROW;
-        if content.numbers && !line.lit {
+        if let Some(fill) = match line.kind {
+            Some(DiffLineKind::Added) => Some(colors.diff_added),
+            Some(DiffLineKind::Deleted) => Some(colors.diff_deleted),
+            Some(DiffLineKind::Context) | None => None,
+        } {
+            ops.push(DrawOp::Rect {
+                bounds: Bounds {
+                    origin: point(well.origin.x + 4.0, y),
+                    size: size(band_width, CODE_ROW),
+                },
+                radius: 4.0,
+                fill: a(fill),
+                border: None,
+                what: Thing::PanelBand,
+            });
+        }
+        if content.numbers && !line.lit && line.number > 0 {
             let number = line.number.to_string();
             let w = measure.width(&number, CODE_SIZE, FontWeight::NORMAL, true);
             ops.push(DrawOp::Text {
@@ -2385,6 +2439,313 @@ mod tests {
             drawn_box(&frame_scrolled, |w| w == Thing::Tray, &measure),
             "scrolling keeps tray bounds steady"
         );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn change_walk_frame_draws_diff_tints_one_flag_zero_on_nowhere_and_scrolls_long_hunk() {
+        use crate::canvas::parts::sample;
+        use crate::canvas::parts_follow::{change_way, Following, StopOn};
+        use crate::canvas::parts_frame::{
+            build_frame, ActionKey, FrameInput, PartsColors, PartsMode, FIRST_CAMERA,
+        };
+        use crate::theme::ThemeTokens;
+        use und_core::impact::{ChangeStatus, ChangedPart, DiffLine, Symbol};
+
+        let measure = FontMeasure::new(&fonts_folder());
+        let dark_colors = PartsColors::of(&ThemeTokens::static_noir());
+        let light_colors = PartsColors::of(&ThemeTokens::alpine_milk());
+        let (root, picture, index) = sample::picture_and_index("change-frame", &[sample::FILES]);
+
+        // Stop 0: mapped function with added, deleted (shifted old_line), and context lines.
+        let stop0 = ChangedPart {
+            path: "src/api.ts".to_string(),
+            status: ChangeStatus::Modified,
+            from: 3,
+            to: 6,
+            function: Some(Symbol {
+                id: "src/api.ts#createScan".to_string(),
+                name: "createScan".to_string(),
+            }),
+            added_lines: 2,
+            deleted_lines: 1,
+            lines: vec![
+                DiffLine {
+                    kind: DiffLineKind::Context,
+                    old_line: Some(30),
+                    new_line: Some(3),
+                    text: "export function createScan(name: string) {".to_string(),
+                },
+                DiffLine {
+                    kind: DiffLineKind::Deleted,
+                    old_line: Some(31),
+                    new_line: None,
+                    text: "  return post('/old', { name });".to_string(),
+                },
+                DiffLine {
+                    kind: DiffLineKind::Added,
+                    old_line: None,
+                    new_line: Some(4),
+                    text: "  const payload = { name };".to_string(),
+                },
+                DiffLine {
+                    kind: DiffLineKind::Added,
+                    old_line: None,
+                    new_line: Some(5),
+                    text: "  return post('/scans', payload);".to_string(),
+                },
+            ],
+        };
+
+        // Stop 1: deleted file (StopOn::Nowhere) with a long hunk (> block_rows)
+        // and a >240-char sentence override to exercise smaller title sizing & scrolling.
+        let mut long_lines = Vec::new();
+        for i in 1..=30_u32 {
+            long_lines.push(DiffLine {
+                kind: DiffLineKind::Deleted,
+                old_line: Some(i),
+                new_line: None,
+                text: format!("export const removed{i} = {i};"),
+            });
+        }
+        let stop1 = ChangedPart {
+            path: "src/gone.ts".to_string(),
+            status: ChangeStatus::Deleted,
+            from: 1,
+            to: 30,
+            function: None,
+            added_lines: 0,
+            deleted_lines: 30,
+            lines: long_lines,
+        };
+
+        let long_said = "This deleted module previously held thirty legacy configuration constants used by the old ingestion pipeline before the project switched to the unified scan runner, so removing it cleans up dead exports across the repository without affecting any active requests.";
+        assert!(long_said.chars().count() > 240);
+
+        let way = change_way(
+            &index,
+            &picture.scene,
+            &[stop0, stop1],
+            &[None, Some(long_said.to_string())],
+        );
+        assert!(matches!(way.stops[0].on, StopOn::Block(_)));
+        assert_eq!(way.stops[1].on, StopOn::Nowhere);
+
+        let room = (1280.0_f32, 800.0_f32);
+        let build = |stop: usize, scroll: usize, palette: &PartsColors| {
+            build_frame(
+                &FrameInput {
+                    scene: &picture.scene,
+                    words: &picture.words,
+                    camera: FIRST_CAMERA,
+                    colors: palette,
+                    size: room,
+                    t: 30.0,
+                    reduce_motion: true,
+                    pointer: None,
+                    press: None,
+                    follow: [None; 3],
+                    mode: PartsMode {
+                        can_follow: true,
+                        following: Some(Following {
+                            way: &way,
+                            stop,
+                            since: 30.0,
+                            came_from: None,
+                        }),
+                        tray: TrayMode {
+                            since_begin: Some(30.0),
+                            scroll,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                },
+                &measure,
+            )
+        };
+
+        // Check dark & light tint bands in stop 0.
+        for palette in [&dark_colors, &light_colors] {
+            let content0 = stop_content(&way, 0, 0, room, BUTTONS_WIDTH, palette, &measure);
+            assert!(content0.part);
+            assert_eq!(content0.lines.len(), 4);
+            assert_eq!(content0.lines[0].kind, Some(DiffLineKind::Context));
+            assert_eq!(content0.lines[1].kind, Some(DiffLineKind::Deleted));
+            assert_eq!(content0.lines[1].number, 31);
+            assert_eq!(content0.lines[2].kind, Some(DiffLineKind::Added));
+            assert_eq!(content0.lines[3].kind, Some(DiffLineKind::Added));
+
+            let frame0 = build(0, 0, palette);
+            let added_bands = frame0
+                .ops
+                .iter()
+                .filter(|op| {
+                    matches!(
+                        op,
+                        DrawOp::Rect {
+                            fill,
+                            what: Thing::PanelBand,
+                            ..
+                        } if *fill == palette.diff_added
+                    )
+                })
+                .count();
+            let deleted_bands = frame0
+                .ops
+                .iter()
+                .filter(|op| {
+                    matches!(
+                        op,
+                        DrawOp::Rect {
+                            fill,
+                            what: Thing::PanelBand,
+                            ..
+                        } if *fill == palette.diff_deleted
+                    )
+                })
+                .count();
+            assert_eq!(added_bands, 2, "two added lines get green tint bands");
+            assert_eq!(deleted_bands, 1, "one deleted line gets red tint band");
+        }
+
+        let mut title_sizes = Vec::new();
+        for stop in 0..way.stops.len() {
+            let frame = build(stop, 0, &dark_colors);
+            let place = format!("change stop {stop}");
+
+            // Single flag on mapped block (stop 0); zero flags on StopOn::Nowhere (stop 1).
+            let flags: std::collections::BTreeSet<usize> = frame
+                .ops
+                .iter()
+                .filter_map(|op| match op.what() {
+                    Thing::Flag(n) => Some(n),
+                    _ => None,
+                })
+                .collect();
+            if stop == 0 {
+                assert_eq!(flags, std::collections::BTreeSet::from([0]), "{place}");
+            } else {
+                assert!(flags.is_empty(), "{place}: StopOn::Nowhere draws no flag");
+            }
+
+            // No "part X of Y" counter text anywhere.
+            let all_text: String = frame
+                .ops
+                .iter()
+                .filter_map(|op| match op {
+                    DrawOp::Text { text, .. } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_lowercase();
+            assert!(
+                !all_text.contains(&format!("part {} of", stop + 1))
+                    && !all_text.contains(&format!("of {}", way.stops.len())),
+                "{place}: no counter text: {all_text}"
+            );
+
+            // Back / Next on stop 0; Back / Done on stop 1.
+            let buttons: Vec<(ActionKey, Bounds<f32>)> = frame
+                .ops
+                .iter()
+                .filter_map(|op| match op {
+                    DrawOp::Button {
+                        drawing,
+                        what: Thing::Key(key),
+                    } => Some((*key, drawing.ring.bounds)),
+                    _ => None,
+                })
+                .collect();
+            let expected = if stop == 0 {
+                vec![ActionKey::Back, ActionKey::Next]
+            } else {
+                vec![ActionKey::Back, ActionKey::Done]
+            };
+            assert_eq!(
+                buttons.iter().map(|(k, _)| *k).collect::<Vec<_>>(),
+                expected,
+                "{place}"
+            );
+
+            // Tray stays capped, holds buttons, and never overlaps picture or title elements.
+            let tray = drawn_box(&frame, |what| what == Thing::Tray, &measure).expect("tray");
+            assert!(
+                tray.size.height <= room.1 / 3.0 + 0.5,
+                "{place}: tray too tall: {tray:?}"
+            );
+            for (key, b) in &buttons {
+                assert!(inside(b, &tray), "{place}: {key:?} out of tray");
+            }
+            for op in &frame.ops {
+                if !matches!(
+                    op.what(),
+                    Thing::Block(_)
+                        | Thing::BlockName(_)
+                        | Thing::FileName(_)
+                        | Thing::GroundName(_)
+                        | Thing::Flag(_)
+                        | Thing::TopLine
+                ) {
+                    continue;
+                }
+                let b = match op {
+                    DrawOp::Polygon { points, .. } => {
+                        let (mut lo, mut hi) = (points[0], points[0]);
+                        for p in points {
+                            lo = point(lo.x.min(p.x), lo.y.min(p.y));
+                            hi = point(hi.x.max(p.x), hi.y.max(p.y));
+                        }
+                        Bounds {
+                            origin: lo,
+                            size: size(hi.x - lo.x, hi.y - lo.y),
+                        }
+                    }
+                    DrawOp::Ellipse { center, rx, ry, .. } => Bounds {
+                        origin: point(center.x - rx, center.y - ry),
+                        size: size(2.0 * rx, 2.0 * ry),
+                    },
+                    _ => match text_box(op, &measure) {
+                        Some(b) => b,
+                        None => continue,
+                    },
+                };
+                assert!(!meet(&tray, &b), "{place}: tray overlaps {:?}", op.what());
+            }
+
+            let title_size = frame
+                .ops
+                .iter()
+                .find_map(|op| match op {
+                    DrawOp::Text {
+                        size,
+                        what: Thing::TopLine,
+                        ..
+                    } => Some(*size),
+                    _ => None,
+                })
+                .expect("title drawn");
+            title_sizes.push(title_size);
+        }
+
+        // Long sentence (>240 chars) uses smaller title font size than short sentence.
+        assert!(title_sizes[1] < title_sizes[0]);
+
+        // Long hunk on stop 1 scrolls via ScrollView capped at block_rows without height shift.
+        let rows = block_rows(room);
+        let top_content = stop_content(&way, 1, 0, room, BUTTONS_WIDTH, &dark_colors, &measure);
+        assert_eq!(top_content.lines.len(), rows);
+        assert_eq!(top_content.lines[0].number, 1);
+        let sv = top_content.scroll.expect("long hunk scrolls");
+        assert_eq!(sv.total, 30);
+        assert_eq!(sv.shown, rows);
+        assert_eq!(sv.at, 0);
+
+        let scrolled = stop_content(&way, 1, 5, room, BUTTONS_WIDTH, &dark_colors, &measure);
+        assert_eq!(scrolled.lines[0].number, 6);
+        assert_eq!(scrolled.height, top_content.height);
 
         let _ = std::fs::remove_dir_all(&root);
     }

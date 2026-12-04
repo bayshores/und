@@ -1270,6 +1270,7 @@ mod tests {
                 }),
                 follow_scroll: 0,
                 lesson_way: None,
+                change_way: None,
                 file_key: None,
                 walk_changed: None,
                 reframe: reframe
@@ -1440,6 +1441,7 @@ mod tests {
                 }),
                 follow_scroll: 0,
                 lesson_way: None,
+                change_way: None,
                 file_key: None,
                 walk_changed: None,
                 reframe: reframe
@@ -1700,6 +1702,7 @@ mod tests {
                 }),
                 follow_scroll: 0,
                 lesson_way: None,
+                change_way: None,
                 file_key: None,
                 walk_changed: None,
                 reframe: reframe
