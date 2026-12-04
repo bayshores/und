@@ -6339,20 +6339,21 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 }
             }
         }
-        let shown = |slab: usize| {
+        let shown = |slab: usize| -> (f32, f32) {
             if left_out.get(slab).copied().unwrap_or(false) {
-                return 0.0;
+                return (0.0, 0.0);
             }
             let (_, raw) = rise(PartsItem::Block(BlockRef {
                 ground: 0,
                 slab,
                 block: 0,
             }));
-            let alpha = ((raw - 0.55) / 0.45).clamp(0.0, 1.0);
-            match lit_slab {
-                Some(lit) if lit != slab => alpha * SIGN_DIM,
-                _ => alpha,
-            }
+            let come_in = ((raw - 0.55) / 0.45).clamp(0.0, 1.0);
+            let alpha = match lit_slab {
+                Some(lit) if lit != slab => come_in * SIGN_DIM,
+                _ => come_in,
+            };
+            (alpha, come_in)
         };
         let places =
             crate::canvas::parts_commands::sign_ops(&mut ops, places, said, colors, &shown);
@@ -6361,7 +6362,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
             .enumerate()
             .map(|(slab, place)| {
                 place
-                    .filter(|_| shown(slab) > 0.0)
+                    .filter(|_| shown(slab).0 > 0.0)
                     .map(|place| point(place.top.x, place.bounds.origin.y))
             })
             .collect();

@@ -350,18 +350,20 @@ pub fn parts_words(index: &GraphIndex, scene: &PartsScene, project: &str) -> Par
 
 /// The white signs of the commands, each on a post above the far end of
 /// its block, at `places` (from `sign_places`). Returns where they stand,
-/// for the clicks. `shown` says how far the sign of each slab has come in
-/// (0 to 1): it comes in with its block.
+/// for the clicks. `shown` returns `(alpha, rise)` for each slab (both
+/// `0..=1`): `alpha` is the opacity (dimmed signs stay low-alpha), and
+/// `rise` is how far the sign has come in with its block so dimming a
+/// settled sign does not shift it down into a neighbor.
 pub fn sign_ops(
     ops: &mut Vec<DrawOp>,
     places: Vec<Option<SignPlace>>,
     words: &CommandWords,
     colors: &PartsColors,
-    shown: &dyn Fn(usize) -> f32,
+    shown: &dyn Fn(usize) -> (f32, f32),
 ) -> Vec<Option<SignPlace>> {
     let mut posts = ops.len();
     for (slab, text) in words.signs.iter().enumerate() {
-        let alpha = shown(slab);
+        let (alpha, rise) = shown(slab);
         if alpha <= 0.0 {
             continue;
         }
@@ -375,7 +377,7 @@ pub fn sign_ops(
             pad: SIGN_PAD * scale,
             radius: SIGN_RADIUS * scale,
         };
-        let lift = (1.0 - alpha) * 4.0;
+        let lift = (1.0 - rise) * 4.0;
         let mut bounds = place.bounds;
         bounds.origin.y += lift;
         // The posts go under every sign, so no post crosses a sign.
@@ -1520,7 +1522,7 @@ func main() {
         let places = sign_places(&picture.scene, view, &commands.pages[0].said, &measure);
         let mut ops = Vec::new();
         sign_ops(&mut ops, places, &commands.pages[0].said, &colors, &|_| {
-            0.25
+            (0.25, 1.0)
         });
         let text_color = ops
             .iter()
