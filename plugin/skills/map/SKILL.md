@@ -1,19 +1,18 @@
 ---
 name: map
-description: Scan the current project and open its map in the browser - its parts (each program, its tests and documents), files, functions and what uses what. Use when the user wants to see, explore or understand how a codebase is put together, or asks for a project overview, architecture picture or guided tour.
+description: Scan the current project and show the user how to open its map in the und desktop app - its parts (each program, its tests and documents), files, functions and what uses what. Use when the user wants to see, explore or understand how a codebase is put together, or asks for a project overview, architecture picture or guided tour.
 ---
 
 # Open the map
 
 The scan reads the code itself. It uses no AI and takes seconds.
 
-1. Start the map in the background (Bash with `run_in_background`), from the project folder:
-   `und serve`
-2. Read the line `The map is at http://127.0.0.1:<port>/` from its output and give the user that address. Their browser opens by itself.
+1. Run `und scan` from the project folder. It builds the map, or brings it up to date.
+2. Tell the user to open the project in the und desktop app: on its start screen, pick the project from the recent projects, or press "Open a folder" and choose the project folder. If they do not have the app yet, it is on the release page: https://github.com/bayshores/und/releases
 3. Tell the user, in one line each:
-   - The first time, the map opens on a few steps: what the project is, its parts, and where each program starts. **See it on the map** goes on with the tour on the map, to what happens when someone uses it, and ends with the project in one paragraph.
-   - Click a box to see what it is. Click it again to go inside.
-   - **Changes** marks what differs from the last commit and what uses it.
+   - The **Map** tab draws the project by its parts. Click a block to see its code.
+   - The **Story** tab is a guided tour in six short stops.
+   - The **Quiz** tab asks questions about the project, and the **Changes** tab shows what differs from the last commit and what uses it.
 
 For facts in the terminal instead: `und scan` prints counts per language, `und tour` prints the tour.
 

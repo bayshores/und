@@ -45,17 +45,16 @@ mod testing;
 mod trail;
 
 use answers::{impact_of, impact_text, query_answer, QueryKind};
-use und_server::{ServeOptions, Server};
 
 const START_HERE: &str =
-    "Start here: `und scan` then `und map` (or `und serve`) to view the map in your browser.\n\
+    "Start here: `und scan` builds the map. To see it, open the project in the und desktop app.\n\
 Ask a question from the terminal with `und ask \"<question>\"` (or `und pack`).";
 
 #[derive(Parser)]
 #[command(
     name = "und",
     version,
-    about = "Scan a project into an exact map, read from the code. Then ask the map questions, or look at it in your browser.",
+    about = "Scan a project into an exact map, read from the code. Then ask the map questions.",
     before_help = START_HERE
 )]
 struct Cli {
@@ -90,23 +89,6 @@ enum Command {
         /// or the map is broken.
         #[arg(long)]
         fresh: bool,
-    },
-    /// Read the project, then show its map in your web browser.
-    #[command(visible_aliases = ["map", "open"])]
-    Serve {
-        /// The project folder. Defaults to the current folder.
-        #[arg(default_value = ".")]
-        path: PathBuf,
-        /// Use this map file instead of <path>/.und/graph.db.
-        #[arg(long)]
-        db: Option<PathBuf>,
-        /// The port to listen on. Defaults to 4310. If that port is busy,
-        /// und uses a free one.
-        #[arg(long)]
-        port: Option<u16>,
-        /// Do not open the browser.
-        #[arg(long)]
-        no_open: bool,
     },
     /// Show what changed since a commit, and what else uses the changed code.
     Diff {
@@ -481,9 +463,6 @@ enum TrailCommand {
 
 #[derive(Clone, Copy, ValueEnum)]
 enum ExportFormat {
-    /// One web page with the whole map inside. It opens in any browser,
-    /// even without internet. Written to und-map.html.
-    Html,
     /// A picture of the map for a README. Written to und-map.svg.
     Svg,
     /// The same picture as a Mermaid diagram, which GitHub draws by
@@ -616,12 +595,6 @@ fn command() -> ExitCode {
             out,
             db,
         } => run_export(path, format, out, db),
-        Command::Serve {
-            path,
-            db,
-            port,
-            no_open,
-        } => run_serve(path, db, port, no_open),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -697,56 +670,6 @@ fn run_scan(
     }
     screens::sweep_after_scan();
     Ok(())
-}
-
-fn run_serve(path: PathBuf, db: Option<PathBuf>, port: Option<u16>, no_open: bool) -> Result<()> {
-    // A scan only re-reads changed files, so doing it first is cheap and
-    // means the map is never out of date when it opens.
-    let report = scan(&ScanOptions {
-        root: path.clone(),
-        db_path: db.clone(),
-        force: false,
-    })?;
-    println!(
-        "Read {} in {:.2} s ({} parsed). {}.",
-        count_noun(report.files_total, "file", "files"),
-        report.elapsed.as_secs_f64(),
-        with_commas(report.reparsed),
-        map_line(&report)
-    );
-
-    let server = Server::bind(ServeOptions {
-        root: path,
-        db_path: report.db_path,
-        port,
-    })?;
-    let url = server.url();
-    println!("\nThe map is at {url}");
-    println!("Press Ctrl+C to stop.");
-    if !no_open {
-        open_in_browser(&url);
-    }
-    server.run()
-}
-
-/// Ask the operating system to open a web address. If that fails the user
-/// can still copy the address printed above, so the error is ignored.
-fn open_in_browser(url: &str) {
-    use std::process::{Command as Process, Stdio};
-    let mut command = if cfg!(target_os = "macos") {
-        let mut c = Process::new("open");
-        c.arg(url);
-        c
-    } else if cfg!(target_os = "windows") {
-        let mut c = Process::new("cmd");
-        c.args(["/C", "start", "", url]);
-        c
-    } else {
-        let mut c = Process::new("xdg-open");
-        c.arg(url);
-        c
-    };
-    let _ = command.stdout(Stdio::null()).stderr(Stdio::null()).spawn();
 }
 
 fn print_report(report: &ScanReport) {
@@ -1519,26 +1442,6 @@ fn run_export(
     };
 
     match format {
-        ExportFormat::Html => {
-            let read = |file: &str| {
-                if index.has_file(file) {
-                    std::fs::read_to_string(root.join(file)).ok()
-                } else {
-                    None
-                }
-            };
-            let bundle = serde_json::to_string(&index.bundle(&store, &name, &read)?)?;
-            let page = und_server::export_html(&bundle, &name)?;
-            let file = out.unwrap_or_else(|| root.join("und-map.html"));
-            write(&file, &page)?;
-            println!(
-                "Wrote {} ({:.1} MB).",
-                file.display(),
-                page.len() as f64 / 1_000_000.0
-            );
-            println!("It opens in any browser, even without internet, and holds the whole map.");
-            println!("It does not hold your source code: only names, descriptions and links.");
-        }
         ExportFormat::Svg => {
             let file = out.unwrap_or_else(|| root.join("und-map.svg"));
             write(&file, &index.svg(&name))?;
@@ -1641,22 +1544,7 @@ mod tests {
     }
 
     #[test]
-    fn aliases_map_open_and_ask_parse_cleanly() {
-        let map = Cli::try_parse_from(["und", "map", "--no-open"]).unwrap();
-        assert!(matches!(
-            map.command,
-            Some(Command::Serve { no_open: true, .. })
-        ));
-
-        let open = Cli::try_parse_from(["und", "open", ".", "--port", "4311"]).unwrap();
-        assert!(matches!(
-            open.command,
-            Some(Command::Serve {
-                port: Some(4311),
-                ..
-            })
-        ));
-
+    fn the_ask_alias_parses_cleanly() {
         let ask_quoted = Cli::try_parse_from(["und", "ask", "how does auth work"]).unwrap();
         match ask_quoted.command {
             Some(Command::Pack { task, .. }) => assert_eq!(task.join(" "), "how does auth work"),
@@ -1679,7 +1567,7 @@ mod tests {
         assert!(bare.command.is_none());
         let help = Cli::command().render_help().to_string();
         assert!(
-            help.contains("Start here: `und scan` then `und map` (or `und serve`)"),
+            help.contains("Start here: `und scan` builds the map."),
             "got:\n{help}"
         );
     }

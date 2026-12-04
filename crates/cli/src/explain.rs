@@ -762,7 +762,7 @@ mod tests {
         let mut names = 0;
         let mut reads = 0;
         let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-        for folder in ["cli/src", "core/src", "server/src", "app-gpui/src"] {
+        for folder in ["cli/src", "core/src", "app-gpui/src"] {
             let mut stack = vec![crates.join(folder)];
             while let Some(dir) = stack.pop() {
                 for entry in std::fs::read_dir(&dir).unwrap() {

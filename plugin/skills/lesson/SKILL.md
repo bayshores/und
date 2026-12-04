@@ -12,6 +12,6 @@ argument-hint: <file path>
 4. Save the answer to a file in this shape. Parts are in order, do not overlap, and use the real line numbers:
    `{"lessons":[{"path":"<file>","segments":[{"from":1,"to":12,"text":"..."}]}]}`
 5. Run `und enrich-apply --file <answer file>`. It prints `Stored 1 lesson.` or the reason it refused. Fix and apply again if refused.
-6. Tell the user: open the file in the browser map (`und serve`, then search for its name). The walk-through is under the heading **Walk-through** in the browser map.
+6. Give the user the walk-through in your answer too, part by part, each part with its line numbers.
 
 The lesson is thrown away when the file changes, because its line numbers would no longer fit.

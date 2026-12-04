@@ -165,7 +165,7 @@ fn beginner_aliases_pin_shorthand_no_args_diff_hint_and_corrupt_backup() {
     assert!(bare.status.success(), "{}", err(&bare));
     let bare_out = String::from_utf8_lossy(&bare.stdout);
     assert!(
-        bare_out.contains("Start here: `und scan` then `und map` (or `und serve`)"),
+        bare_out.contains("Start here: `und scan` builds the map."),
         "{bare_out}"
     );
 
