@@ -85,8 +85,8 @@
         $newPath = if ($userPath) { "$userPath;$folder" } else { $folder }
         [Environment]::SetEnvironmentVariable("Path", $newPath, "User")
         Write-Output "Added $folder to the PATH of your user account."
-        Write-Output "Open a new terminal, then try it: und serve my-project"
+        Write-Output "Open a new terminal, then try it: und scan my-project"
     } else {
-        Write-Output "Try it: und serve my-project"
+        Write-Output "Try it: und scan my-project"
     }
 }

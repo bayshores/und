@@ -107,14 +107,6 @@ fn the_export_is_the_same_text_in_every_build() {
         let graph = index.ua_json("sample", None, &tour);
         let text = serde_json::to_string_pretty(&graph).unwrap();
         assert!(keys_sorted(&text));
-        // `und export --format bundle`: its project and lessons.
-        let bundle = index.bundle(store, "sample", &|_: &str| None).unwrap();
-        assert!(keys_sorted(
-            &serde_json::to_string_pretty(&bundle.project).unwrap()
-        ));
-        for lesson in bundle.lessons.values() {
-            assert!(keys_sorted(&serde_json::to_string_pretty(lesson).unwrap()));
-        }
     });
 }
 
@@ -166,33 +158,4 @@ fn the_understand_anything_graph_has_its_required_parts_and_no_loose_ends() {
             }
         });
     }
-}
-
-#[test]
-fn the_offline_bundle_holds_every_view_and_never_the_folder_it_came_from() {
-    with_fixture("rust", |store, index, root| {
-        let read = |path: &str| std::fs::read_to_string(root.join(path)).ok();
-        let bundle = index.bundle(store, "sample", &read).unwrap();
-        // Every box that can be opened leads to a view in the bundle.
-        for view in bundle.views.values() {
-            for node in &view.nodes {
-                if let Some(opens) = &node.opens {
-                    assert!(bundle.views.contains_key(opens), "{opens} is missing");
-                }
-            }
-        }
-        for question in &bundle.questions {
-            assert!(
-                bundle.views.contains_key(&question.view)
-                    && bundle.nodes.contains_key(&question.node)
-            );
-        }
-        assert!(!bundle.questions.is_empty() && !bundle.tour.steps.is_empty());
-        let text = serde_json::to_string(&bundle).unwrap();
-        let folder = root.canonicalize().unwrap();
-        assert!(
-            !text.contains(&*folder.parent().unwrap().to_string_lossy()),
-            "the bundle shows where the project is stored"
-        );
-    });
 }

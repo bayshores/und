@@ -15,7 +15,7 @@
 //! person's map.
 
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Context, Result};
 use rusqlite::config::DbConfig;
@@ -509,7 +509,8 @@ pub(crate) fn remove(path: &Path) -> Result<()> {
 }
 
 /// The id of the map of the project in `root` when it is the person's
-/// own; `None` when the project has no map or someone else made it. A
+/// own; `None` when the project has no map, its `.und` folder or map is
+/// read-only (kept in und's cache instead), or someone else made it. A
 /// map that is there is opened (as a scan would), a missing one is not
 /// made.
 pub fn map_if_mine(root: &Path) -> Result<Option<String>> {
@@ -517,7 +518,11 @@ pub fn map_if_mine(root: &Path) -> Result<Option<String>> {
     if std::fs::symlink_metadata(&db).is_err() {
         return Ok(None);
     }
-    let store = Store::open(&db)?;
+    let store = match Store::open(&db) {
+        Ok(store) => store,
+        Err(err) if crate::trust::is_read_only(&err) => return Ok(None),
+        Err(err) => return Err(err),
+    };
     if !store.is_mine() {
         return Ok(None);
     }
@@ -527,6 +532,9 @@ pub fn map_if_mine(root: &Path) -> Result<Option<String>> {
 /// Like `map_if_mine`, for a write: an error when there is no map of the
 /// person's own to keep it with.
 pub(crate) fn own_map(root: &Path) -> Result<String> {
+    if project_is_read_only(root)? {
+        return Err(crate::trust::ReadOnlyMap::at(&Store::default_path(root)).into());
+    }
     if std::fs::symlink_metadata(Store::default_path(root)).is_err() {
         bail!("this project has no map yet. run `und scan` first");
     }
@@ -534,4 +542,179 @@ pub(crate) fn own_map(root: &Path) -> Result<String> {
         return Ok(id);
     }
     Err(Store::open(&Store::default_path(root))?.refusal())
+}
+
+/// Base cache folder for und's private cached maps: `UND_CACHE_DIR` when
+/// set to an absolute path, else the user's cache folder once a program
+/// called `trust::use_person_settings`, else `None` so library tests do
+/// not write outside what the caller names.
+fn cache_base() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os(crate::work_lock::CACHE_DIR_ENV) {
+        let dir = PathBuf::from(dir);
+        return dir.is_absolute().then_some(dir);
+    }
+    if !crate::trust::using_person_settings() {
+        return None;
+    }
+    let home = || std::env::var_os("HOME").map(PathBuf::from);
+    if cfg!(windows) {
+        std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
+    } else if cfg!(target_os = "macos") {
+        home().map(|home| home.join("Library").join("Caches"))
+    } else {
+        std::env::var_os("XDG_CACHE_HOME")
+            .map(PathBuf::from)
+            .filter(|dir| dir.is_absolute())
+            .or_else(|| home().map(|home| home.join(".cache")))
+    }
+    .filter(|dir| dir.is_absolute())
+}
+
+fn refuse_linked_dir(dir: &Path) -> Result<()> {
+    if let Ok(meta) = std::fs::symlink_metadata(dir) {
+        if !meta.is_dir() {
+            return Err(LinkedMap.into());
+        }
+    }
+    Ok(())
+}
+
+/// `<cache>/und/maps`, created with `0o700` permissions on Unix when
+/// `create` is true. Refuses symlinks at `und` or `maps`.
+fn cache_maps_root(create: bool) -> Result<Option<PathBuf>> {
+    let Some(base) = cache_base() else {
+        return Ok(None);
+    };
+    let und_dir = base.join("und");
+    let maps_dir = und_dir.join("maps");
+    refuse_linked_dir(&und_dir)?;
+    refuse_linked_dir(&maps_dir)?;
+    if create {
+        std::fs::create_dir_all(&maps_dir)
+            .with_context(|| format!("could not create the folder {}", maps_dir.display()))?;
+        refuse_linked_dir(&und_dir)?;
+        refuse_linked_dir(&maps_dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&maps_dir, std::fs::Permissions::from_mode(0o700))
+                .with_context(|| format!("could not secure the folder {}", maps_dir.display()))?;
+        }
+    }
+    Ok(Some(maps_dir))
+}
+
+/// `<cache>/und/maps/<32-hex-hash>/graph.db` for the project in `root`.
+/// When `create_dir` is true, creates the private directory (`0o700` on
+/// Unix). Refuses symlinks along `und/maps/<hash>`.
+pub(crate) fn cache_map_path(root: &Path, create_dir: bool) -> Result<Option<PathBuf>> {
+    let Some(maps_dir) = cache_maps_root(create_dir)? else {
+        return Ok(None);
+    };
+    let canonical = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let hash = blake3::hash(canonical.as_os_str().as_encoded_bytes());
+    let project_dir = maps_dir.join(&hash.to_hex()[..32]);
+    refuse_linked_dir(&project_dir)?;
+    if create_dir {
+        std::fs::create_dir_all(&project_dir)
+            .with_context(|| format!("could not create the folder {}", project_dir.display()))?;
+        refuse_linked_dir(&project_dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&project_dir, std::fs::Permissions::from_mode(0o700))
+                .with_context(|| {
+                    format!("could not secure the folder {}", project_dir.display())
+                })?;
+        }
+    }
+    Ok(Some(project_dir.join("graph.db")))
+}
+
+/// Where und keeps the cached map of `root` when its `.und` folder cannot
+/// be written (`<cache>/und/maps/<hash>/graph.db`), without creating any
+/// folder. `None` when no cache folder is configured for this process.
+pub fn cache_map_path_for(root: &Path) -> Result<Option<PathBuf>> {
+    cache_map_path(root, false)
+}
+
+/// True when `db_path` lies inside und's private maps cache folder
+/// (`<cache>/und/maps/<32-hex>/graph.db`).
+pub(crate) fn is_cache_map_path(db_path: &Path) -> bool {
+    if db_path.file_name().and_then(|n| n.to_str()) != Some("graph.db") {
+        return false;
+    }
+    let Some(project_dir) = db_path.parent() else {
+        return false;
+    };
+    let Some(hash_name) = project_dir.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if hash_name.len() != 32
+        || !hash_name
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return false;
+    }
+    let Some(maps_parent) = project_dir.parent() else {
+        return false;
+    };
+    let Ok(Some(maps_root)) = cache_maps_root(false) else {
+        return false;
+    };
+    if maps_parent == maps_root {
+        return true;
+    }
+    match (maps_parent.canonicalize(), maps_root.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// True when `dir` cannot be written by this user, without touching the
+/// filesystem.
+fn dir_is_read_only(dir: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(c_path) = CString::new(dir.as_os_str().as_bytes()) else {
+            return false;
+        };
+        if unsafe { libc::access(c_path.as_ptr(), libc::W_OK) } != 0 {
+            let err = std::io::Error::last_os_error();
+            return err.kind() == std::io::ErrorKind::PermissionDenied
+                || err.raw_os_error() == Some(libc::EROFS);
+        }
+        false
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::metadata(dir).is_ok_and(|meta| meta.permissions().readonly())
+    }
+}
+
+/// True when the project's `.und` folder (or its map file) cannot be
+/// written, so und keeps its map in the private cache folder instead and
+/// turns off pins and the agent trail. Never writes into the project, and
+/// still refuses symlinks with `trust::LinkedMap`.
+pub fn project_is_read_only(root: &Path) -> Result<bool> {
+    let db = Store::default_path(root);
+    refuse_links(&db)?;
+    let data = root.join(DATA_DIR);
+    if std::fs::symlink_metadata(&db).is_ok() {
+        return match Store::open(&db) {
+            Ok(_) => Ok(false),
+            Err(err) if crate::trust::is_read_only(&err) => Ok(true),
+            // A broken map was opened read-write before SQLite rejected its
+            // contents, so the `.und` folder itself is writable.
+            Err(err) if crate::trust::is_broken_map(&err) => Ok(false),
+            Err(err) => Err(err),
+        };
+    }
+    if std::fs::symlink_metadata(&data).is_ok() {
+        return Ok(dir_is_read_only(&data));
+    }
+    Ok(dir_is_read_only(root))
 }

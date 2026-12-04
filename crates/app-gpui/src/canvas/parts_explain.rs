@@ -9,13 +9,122 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 use und_core::agents::{AgentCommand, Found};
-use und_core::explain::{estimate, strip_controls, Job, JobEvent};
+use und_core::explain::{
+    continue_estimate, estimate, recipe_task, strip_controls, update_estimate, Explained, Job,
+    JobEvent, SaidRecipe,
+};
 use und_core::store::Store;
 use und_core::view::GraphIndex;
 
-use crate::canvas::parts_features::Progress;
+use crate::canvas::parts_features::{OutOfDate, Progress};
 use crate::canvas::parts_frame::RunRow;
 use crate::theme::{chosen_agent, AppSettings, SpendRule};
+
+/// How long the project must be quiet after a file save before
+/// `SpendRule::GoAhead` starts an update on its own (60 seconds).
+pub const AUTO_UPDATE_QUIET_MS: i64 = 60_000;
+
+/// Under `SpendRule::GoAhead`, an out-of-date picture updates by itself
+/// when opened if no file was saved in the last 60 seconds (or no save
+/// was heard yet in this session). Never under the "ask" rules, and
+/// never while files keep changing.
+pub fn should_auto_update(spend: SpendRule, now_ms: i64, last_save_ms: Option<i64>) -> bool {
+    if spend != SpendRule::GoAhead {
+        return false;
+    }
+    match last_save_ms {
+        None => true,
+        Some(saved) => now_ms.saturating_sub(saved) >= AUTO_UPDATE_QUIET_MS,
+    }
+}
+
+/// The agent's per-call instruction overhead in tokens (0 for custom
+/// commands or when no agent is chosen).
+pub fn agent_overhead(agent: Option<&AgentCommand>) -> usize {
+    match agent {
+        Some(AgentCommand::Known { agent, .. }) => agent.overhead_tokens,
+        Some(AgentCommand::Other(_)) | None => 0,
+    }
+}
+
+/// und's estimate of the tokens `agent` spends finishing the missing ways
+/// of a stopped run (`explain::continue_estimate`). 0 when nothing is
+/// missing or the map cannot be read.
+pub fn continue_estimate_for(
+    root: &Path,
+    db: Option<&Path>,
+    agent: Option<&AgentCommand>,
+) -> usize {
+    let overhead = agent_overhead(agent);
+    let db = db.map_or_else(|| Store::default_path(root), Path::to_path_buf);
+    let counted = (|| {
+        let store = Store::open(&db).ok()?;
+        let index = GraphIndex::new(store.load_graph().ok()?);
+        continue_estimate(&index, &store, root, overhead).ok()
+    })();
+    counted.map_or(0, |estimate| estimate.total)
+}
+
+/// und's estimate of the tokens `agent` spends updating `keys`. 0 when
+/// nothing needs asking or the map cannot be read.
+pub fn update_estimate_for(
+    root: &Path,
+    db: Option<&Path>,
+    agent: Option<&AgentCommand>,
+    keys: &[String],
+) -> u64 {
+    if keys.is_empty() {
+        return 0;
+    }
+    let overhead = agent_overhead(agent);
+    let db = db.map_or_else(|| Store::default_path(root), Path::to_path_buf);
+    let counted = (|| {
+        let store = Store::open(&db).ok()?;
+        let index = GraphIndex::new(store.load_graph().ok()?);
+        update_estimate(&index, &store, root, keys, overhead).ok()
+    })();
+    counted.map_or(0, |estimate| estimate.total as u64)
+}
+
+/// und's estimate of the tokens `agent` spends turning `sentence` into a
+/// recipe. 0 when the sentence is empty or the map cannot be read.
+pub fn recipe_estimate_for(
+    root: &Path,
+    db: Option<&Path>,
+    agent: Option<&AgentCommand>,
+    sentence: &str,
+) -> u64 {
+    if sentence.trim().is_empty() {
+        return 0;
+    }
+    let overhead = agent_overhead(agent);
+    let db = db.map_or_else(|| Store::default_path(root), Path::to_path_buf);
+    let counted = (|| {
+        let store = Store::open(&db).ok()?;
+        let task = recipe_task(&store, sentence).ok()?;
+        Some((task.input_tokens + task.answer_tokens + overhead) as u64)
+    })();
+    counted.unwrap_or(0)
+}
+
+/// Board B6's out-of-date summary from `explained`, with its token
+/// estimate worked out from `store`. `None` when nothing shown changed.
+pub fn out_of_date_from_store(
+    index: &GraphIndex,
+    store: &Store,
+    root: &Path,
+    explained: &Explained,
+    overhead: usize,
+) -> Option<OutOfDate> {
+    let mut out = OutOfDate::of(explained, 0)?;
+    if !out.features.is_empty() {
+        let keys: Vec<String> = out.features.iter().map(|(key, _)| key.clone()).collect();
+        if let Ok(estimate) = update_estimate(index, store, root, &keys, overhead) {
+            out.estimate = estimate.total as u64;
+        }
+    }
+    Some(out)
+}
 
 /// What way 1 does for a project with no stored features.
 #[derive(Debug, Clone)]
@@ -91,12 +200,33 @@ pub enum Step {
 }
 
 /// What changed when the job's events were read.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Polled {
     /// Features or a way were stored: the picture is read again.
     pub stored: bool,
+    /// Features whose code is gone, reported by `JobEvent::Gone`.
+    pub gone: Vec<String>,
+    /// In a recipe run, what the person's words changed and und's own
+    /// sentence about it.
+    pub said: Option<SaidRecipe>,
     /// The run ended.
     pub ended: Option<Ended>,
+}
+
+/// What the agent is asked to do in this run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunKind {
+    /// Explain the whole project (`Job::new`).
+    Explain,
+    /// Finish task B only for stored features still missing a way after an
+    /// earlier run stopped early (`Job::continue_ways`).
+    ContinueWays { keys: Vec<String> },
+    /// Update only these out-of-date features (`Job::update`).
+    Update { keys: Vec<String> },
+    /// Update every shown feature after a words change (`Job::update_all`).
+    UpdateAll { keys: Vec<String> },
+    /// Turn the person's own words into a recipe (`Job::recipe`).
+    Recipe { sentence: String },
 }
 
 /// How a run ended.
@@ -128,7 +258,7 @@ impl Drop for RunThread {
 /// The agent's name as the picture says it: a known agent's own name,
 /// and "your command" for another command, whose program (often `sh` or
 /// `python`) would say nothing to the person.
-fn shown_name(agent: &AgentCommand) -> String {
+pub(crate) fn shown_name(agent: &AgentCommand) -> String {
     match agent {
         AgentCommand::Other(_) => "your command".to_string(),
         AgentCommand::Known { .. } => strip_controls(&agent.name()),
@@ -137,6 +267,7 @@ fn shown_name(agent: &AgentCommand) -> String {
 
 /// An agent's run over one project, from the offer to its end.
 pub struct ExplainRun {
+    pub kind: RunKind,
     pub root: PathBuf,
     /// The project's map, when it is not in the default place.
     pub db: Option<PathBuf>,
@@ -146,7 +277,8 @@ pub struct ExplainRun {
     /// und's estimate before the run.
     pub estimate: usize,
     pub step: Step,
-    /// The features' keys, once task A's answer is stored.
+    /// The features' keys, once task A's answer is stored (or for an
+    /// update, the targeted stale keys).
     pub features: Option<Vec<String>>,
     /// The features whose way is being read, in the order they started.
     pub reading: Vec<String>,
@@ -162,6 +294,7 @@ impl ExplainRun {
     pub fn offer(root: &Path, db: Option<&Path>, agent: AgentCommand) -> Self {
         let estimate = estimate_for(root, db, &agent);
         Self {
+            kind: RunKind::Explain,
             root: root.to_path_buf(),
             db: db.map(Path::to_path_buf),
             agent_name: shown_name(&agent),
@@ -176,13 +309,167 @@ impl ExplainRun {
         }
     }
 
+    /// Finish task B only for the stored features `keys` still missing a way
+    /// after an earlier run stopped early (`Job::continue_ways`).
+    pub fn continue_ways(
+        root: &Path,
+        db: Option<&Path>,
+        agent: AgentCommand,
+        keys: Vec<String>,
+        estimate: usize,
+    ) -> Self {
+        Self {
+            kind: RunKind::ContinueWays { keys },
+            root: root.to_path_buf(),
+            db: db.map(Path::to_path_buf),
+            agent_name: shown_name(&agent),
+            agent,
+            estimate,
+            step: Step::Offer,
+            features: None,
+            reading: Vec::new(),
+            done: Vec::new(),
+            used: 0,
+            thread: None,
+        }
+    }
+
+    /// An update of the out-of-date features `keys` with `agent`.
+    pub fn update(
+        root: &Path,
+        db: Option<&Path>,
+        agent: AgentCommand,
+        keys: Vec<String>,
+        estimate: usize,
+    ) -> Self {
+        Self {
+            kind: RunKind::Update { keys },
+            root: root.to_path_buf(),
+            db: db.map(Path::to_path_buf),
+            agent_name: shown_name(&agent),
+            agent,
+            estimate,
+            step: Step::Offer,
+            features: None,
+            reading: Vec::new(),
+            done: Vec::new(),
+            used: 0,
+            thread: None,
+        }
+    }
+
+    /// An update of every shown feature `keys` with `agent` (after a words change).
+    pub fn update_all(
+        root: &Path,
+        db: Option<&Path>,
+        agent: AgentCommand,
+        keys: Vec<String>,
+        estimate: usize,
+    ) -> Self {
+        Self {
+            kind: RunKind::UpdateAll { keys },
+            root: root.to_path_buf(),
+            db: db.map(Path::to_path_buf),
+            agent_name: shown_name(&agent),
+            agent,
+            estimate,
+            step: Step::Offer,
+            features: None,
+            reading: Vec::new(),
+            done: Vec::new(),
+            used: 0,
+            thread: None,
+        }
+    }
+
+    /// A recipe run for the person's `sentence` with `agent`.
+    pub fn recipe(
+        root: &Path,
+        db: Option<&Path>,
+        agent: AgentCommand,
+        sentence: String,
+        estimate: usize,
+    ) -> Self {
+        Self {
+            kind: RunKind::Recipe { sentence },
+            root: root.to_path_buf(),
+            db: db.map(Path::to_path_buf),
+            agent_name: shown_name(&agent),
+            agent,
+            estimate,
+            step: Step::Offer,
+            features: None,
+            reading: Vec::new(),
+            done: Vec::new(),
+            used: 0,
+            thread: None,
+        }
+    }
+
+    /// `true` when this run is finishing missing ways after a stopped run
+    /// (`RunKind::ContinueWays`).
+    pub fn is_continue(&self) -> bool {
+        matches!(self.kind, RunKind::ContinueWays { .. })
+    }
+
+    /// `true` when this run is updating features (`RunKind::Update` or `RunKind::UpdateAll`).
+    pub fn is_update(&self) -> bool {
+        matches!(
+            self.kind,
+            RunKind::Update { .. } | RunKind::UpdateAll { .. }
+        )
+    }
+
+    /// `true` when this run is turning the person's words into a recipe (`RunKind::Recipe`).
+    pub fn is_recipe(&self) -> bool {
+        matches!(self.kind, RunKind::Recipe { .. })
+    }
+
+    /// `true` when `agent` is the same command as this run's agent.
+    pub fn same_agent(&self, agent: &AgentCommand) -> bool {
+        same_command(agent, &self.agent)
+    }
+
     /// Another agent was chosen while the offer or a failed run shows: the
     /// offer names it, so "try again" never runs the agent that failed
     /// when the person chose another one since. A run that works keeps
     /// its agent.
     pub fn change_agent(&mut self, agent: AgentCommand) {
         if self.step != Step::Running && !same_command(&agent, &self.agent) {
-            *self = Self::offer(&self.root, self.db.as_deref(), agent);
+            match &self.kind {
+                RunKind::Explain => *self = Self::offer(&self.root, self.db.as_deref(), agent),
+                RunKind::ContinueWays { keys } => {
+                    let keys = keys.clone();
+                    let estimate =
+                        continue_estimate_for(&self.root, self.db.as_deref(), Some(&agent));
+                    *self =
+                        Self::continue_ways(&self.root, self.db.as_deref(), agent, keys, estimate);
+                }
+                RunKind::Update { keys } => {
+                    let keys = keys.clone();
+                    let estimate =
+                        update_estimate_for(&self.root, self.db.as_deref(), Some(&agent), &keys)
+                            as usize;
+                    *self = Self::update(&self.root, self.db.as_deref(), agent, keys, estimate);
+                }
+                RunKind::UpdateAll { keys } => {
+                    let keys = keys.clone();
+                    let estimate =
+                        update_estimate_for(&self.root, self.db.as_deref(), Some(&agent), &keys)
+                            as usize;
+                    *self = Self::update_all(&self.root, self.db.as_deref(), agent, keys, estimate);
+                }
+                RunKind::Recipe { sentence } => {
+                    let sentence = sentence.clone();
+                    let estimate = recipe_estimate_for(
+                        &self.root,
+                        self.db.as_deref(),
+                        Some(&agent),
+                        &sentence,
+                    ) as usize;
+                    *self = Self::recipe(&self.root, self.db.as_deref(), agent, sentence, estimate);
+                }
+            }
         }
     }
 
@@ -193,18 +480,52 @@ impl ExplainRun {
             return false;
         }
         self.step = Step::Running;
-        self.features = None;
+        self.features = match &self.kind {
+            RunKind::Explain | RunKind::Recipe { .. } => None,
+            RunKind::ContinueWays { keys }
+            | RunKind::Update { keys }
+            | RunKind::UpdateAll { keys } => Some(keys.clone()),
+        };
         self.reading.clear();
         self.done.clear();
         self.used = 0;
         let cancel = Arc::new(AtomicBool::new(false));
         let events = Arc::new(Mutex::new(Vec::new()));
-        let job = Job::new(
-            &self.root,
-            self.db.as_deref(),
-            self.agent.clone(),
-            self.estimate,
-        );
+        let job = match &self.kind {
+            RunKind::Explain => Job::new(
+                &self.root,
+                self.db.as_deref(),
+                self.agent.clone(),
+                self.estimate,
+            ),
+            RunKind::ContinueWays { .. } => Job::continue_ways(
+                &self.root,
+                self.db.as_deref(),
+                self.agent.clone(),
+                self.estimate,
+            ),
+            RunKind::Update { keys } => Job::update(
+                &self.root,
+                self.db.as_deref(),
+                self.agent.clone(),
+                keys.clone(),
+                self.estimate,
+            ),
+            RunKind::UpdateAll { keys } => Job::update_all(
+                &self.root,
+                self.db.as_deref(),
+                self.agent.clone(),
+                keys.clone(),
+                self.estimate,
+            ),
+            RunKind::Recipe { sentence } => Job::recipe(
+                &self.root,
+                self.db.as_deref(),
+                self.agent.clone(),
+                sentence,
+                self.estimate,
+            ),
+        };
         let (stop, heard) = (cancel.clone(), events.clone());
         let working = crate::updates::busy();
         let thread = std::thread::Builder::new()
@@ -262,9 +583,10 @@ impl ExplainRun {
                     self.features = Some(keys);
                     polled.stored = true;
                 }
-                // Only an update sends it, and the picture leaves those
-                // features out on its own.
-                JobEvent::Gone(_) => {}
+                JobEvent::Gone(keys) => {
+                    polled.gone.extend(keys);
+                    polled.stored = true;
+                }
                 JobEvent::Reading(key) => self.reading.push(key),
                 JobEvent::WayStored(key) => {
                     self.reading.retain(|k| *k != key);
@@ -275,15 +597,35 @@ impl ExplainRun {
                 JobEvent::Tokens { used, .. } => self.used = used,
                 JobEvent::Done(report) => {
                     self.used = report.used;
-                    polled.ended = Some(Ended::Features);
+                    if let Some(said) = report.said {
+                        polled.said = Some(*said);
+                        polled.stored = true;
+                    }
+                    if (self.is_update() || self.is_continue())
+                        && !report.stopped
+                        && report.ways.is_empty()
+                        && !report.failed.is_empty()
+                    {
+                        self.step = Step::Failed(strip_controls(&report.failed[0].1));
+                        polled.ended = Some(Ended::Failed);
+                    } else {
+                        polled.ended = Some(Ended::Features);
+                    }
                 }
                 JobEvent::Failed(why) => {
-                    polled.ended = Some(if stopped && self.features.is_none() {
-                        Ended::Stopped
-                    } else {
-                        self.step = Step::Failed(strip_controls(&why));
-                        Ended::Failed
-                    });
+                    polled.ended = Some(
+                        if stopped
+                            && (self.features.is_none()
+                                || self.is_update()
+                                || self.is_continue()
+                                || self.is_recipe())
+                        {
+                            Ended::Stopped
+                        } else {
+                            self.step = Step::Failed(strip_controls(&why));
+                            Ended::Failed
+                        },
+                    );
                 }
             }
         }
@@ -312,37 +654,93 @@ impl ExplainRun {
 
     /// The run as it is now, for the painter: it holds no borrow.
     pub fn now(&self) -> RunNow {
+        let updating = match &self.kind {
+            RunKind::Explain | RunKind::Recipe { .. } => Vec::new(),
+            RunKind::ContinueWays { keys }
+            | RunKind::Update { keys }
+            | RunKind::UpdateAll { keys } => keys.clone(),
+        };
         RunNow {
             agent_name: self.agent_name.clone(),
             estimate: self.estimate,
             used: self.used,
             step: self.step.clone(),
-            features_known: self.features.is_some(),
+            features_known: self.features.is_some() || self.is_update() || self.is_continue(),
             reading: self.reading.last().cloned(),
             done: self.done.clone(),
+            is_update: self.is_update(),
+            is_continue: self.is_continue(),
+            updating,
+            out_of_date: None,
         }
     }
 }
 
-/// A run at one moment (`ExplainRun::now`).
+/// A run at one moment (`ExplainRun::now`), or board B6's out-of-date
+/// prompt (`RunNow::out_of_date`) when no run is active.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunNow {
     pub agent_name: String,
     pub estimate: usize,
     pub used: usize,
     pub step: Step,
-    /// Task A's answer is stored: the picture by feature shows.
+    /// Task A's answer is stored (or this is an update of stored features):
+    /// the picture by feature shows.
     pub features_known: bool,
     /// The feature whose way is being read, the latest one started.
     pub reading: Option<String>,
     pub done: Vec<String>,
+    /// `true` while updating out-of-date features (`RunKind::Update`).
+    pub is_update: bool,
+    /// `true` while finishing missing ways after a stopped run (`RunKind::ContinueWays`).
+    pub is_continue: bool,
+    /// The stale or missing features being read, so only these dim or mark
+    /// while unchanged or already-explained features keep their own look.
+    pub updating: Vec<String>,
+    /// Board B6's out-of-date state when no agent run is active.
+    pub out_of_date: Option<OutOfDate>,
 }
 
 impl RunNow {
+    /// Board B6's out-of-date state carried into the frame without an
+    /// active run.
+    pub fn out_of_date(out: OutOfDate) -> Self {
+        Self {
+            agent_name: String::new(),
+            estimate: out.estimate as usize,
+            used: 0,
+            step: Step::Offer,
+            features_known: true,
+            reading: None,
+            done: Vec::new(),
+            is_update: false,
+            is_continue: false,
+            updating: Vec::new(),
+            out_of_date: Some(out),
+        }
+    }
+
     /// The picture's progress, while the agent works.
     pub fn progress(&self) -> Option<Progress<'_>> {
+        if let Some(out) = &self.out_of_date {
+            return Some(Progress::OutOfDate(out));
+        }
         if self.step != Step::Running {
             return None;
+        }
+        if self.is_update {
+            return Some(Progress::Updating {
+                updating: &self.updating,
+                reading: self.reading.as_deref(),
+                done: &self.done,
+            });
+        }
+        if self.is_continue {
+            return Some(Progress::Continuing {
+                missing: &self.updating,
+                reading: self.reading.as_deref(),
+                done: &self.done,
+            });
         }
         Some(match (self.features_known, &self.reading) {
             (false, _) => Progress::Waiting,
@@ -354,9 +752,13 @@ impl RunNow {
         })
     }
 
-    /// The key row of the run.
-    pub fn row(&self) -> RunRow<'_> {
-        match &self.step {
+    /// The key row of the run (`None` for board B6, which draws its own
+    /// Update / Later row from `Progress::OutOfDate`).
+    pub fn row(&self) -> Option<RunRow<'_>> {
+        if self.out_of_date.is_some() {
+            return None;
+        }
+        Some(match &self.step {
             Step::Offer => RunRow::Offer {
                 agent: &self.agent_name,
                 estimate: self.estimate,
@@ -366,7 +768,7 @@ impl RunNow {
                 estimate: self.estimate,
             },
             Step::Failed(error) => RunRow::Failed { error },
-        }
+        })
     }
 }
 
@@ -393,6 +795,12 @@ pub(crate) mod fake {
         /// Prints the canned answer `good.json` (task A) or
         /// `way-<key>.json`.
         Answer,
+        /// Prints the canned update answer `update-<key>.json`.
+        Update,
+        /// Prints the canned recipe fixture file (e.g. `recipe-subway.json`).
+        Recipe(&'static str),
+        /// Appends the matched feature key (or "task-a") to this file.
+        Log(PathBuf),
         /// Waits 30 seconds.
         Hang,
         /// Waits until this file exists.
@@ -422,6 +830,12 @@ pub(crate) mod fake {
                 None => "good.json".to_string(),
             })
         };
+        let update_answer = |key: Option<&str>| {
+            answers().join(match key {
+                Some(key) => format!("update-{key}.json"),
+                None => "good.json".to_string(),
+            })
+        };
         let all: Vec<(&str, Vec<Step>)> = KEYS
             .iter()
             .map(|key| {
@@ -439,6 +853,17 @@ pub(crate) mod fake {
                 for step in steps {
                     match step {
                         Step::Answer => lines.push(format!("type \"{}\"", text(&answer(key)))),
+                        Step::Update => {
+                            lines.push(format!("type \"{}\"", text(&update_answer(key))))
+                        }
+                        Step::Recipe(file) => {
+                            lines.push(format!("type \"{}\"", text(&answers().join(file))))
+                        }
+                        Step::Log(file) => lines.push(format!(
+                            "echo {}>> \"{}\"",
+                            key.unwrap_or("task-a"),
+                            text(file)
+                        )),
                         Step::Hang => lines.push("ping -n 30 127.0.0.1 >nul".to_string()),
                         Step::WaitFor(file) => {
                             label += 1;
@@ -479,6 +904,11 @@ pub(crate) mod fake {
                 for step in steps {
                     lines.push(match step {
                         Step::Answer => format!("cat '{}'", text(&answer(key))),
+                        Step::Update => format!("cat '{}'", text(&update_answer(key))),
+                        Step::Recipe(file) => format!("cat '{}'", text(&answers().join(file))),
+                        Step::Log(file) => {
+                            format!("echo '{}' >> '{}'", key.unwrap_or("task-a"), text(file))
+                        }
                         Step::Hang => "sleep 30".to_string(),
                         Step::WaitFor(file) => {
                             format!("while [ ! -e '{}' ]; do sleep 0.02; done", text(file))
@@ -504,6 +934,16 @@ pub(crate) mod fake {
             AgentCommand::Other(vec!["sh".into(), text(&path)])
         }
     }
+}
+
+/// A frame of `state`'s open picture for `root`, for window tests.
+#[cfg(test)]
+pub(crate) fn tests_frame_for_window(
+    state: &crate::canvas::parts::PartsState,
+    root: &Path,
+) -> crate::canvas::parts_frame::Frame {
+    let picture = state.picture(root).expect("picture loaded");
+    tests::frame_of(state, &picture)
 }
 
 #[cfg(test)]
@@ -905,5 +1345,40 @@ mod tests {
         assert!(state.explain.is_none() && !state.shows_by_feature());
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn should_auto_update_respects_spend_rule_and_60s_quiet_threshold() {
+        let now = 1_000_000_i64;
+        // Ask rules never auto-update, no matter how old the last save is.
+        for spend in [SpendRule::AskOncePerProject, SpendRule::AskEveryTime] {
+            assert!(!should_auto_update(spend, now, None));
+            assert!(!should_auto_update(spend, now, Some(now - 120_000)));
+            assert!(!should_auto_update(spend, now, Some(now - 10_000)));
+        }
+        // GoAhead auto-updates when no save was heard or the last save is >= 60s ago.
+        assert!(should_auto_update(SpendRule::GoAhead, now, None));
+        assert!(should_auto_update(
+            SpendRule::GoAhead,
+            now,
+            Some(now - AUTO_UPDATE_QUIET_MS)
+        ));
+        assert!(should_auto_update(
+            SpendRule::GoAhead,
+            now,
+            Some(now - AUTO_UPDATE_QUIET_MS - 1)
+        ));
+        // Not while files were saved less than 60s ago (or in the future).
+        assert!(!should_auto_update(
+            SpendRule::GoAhead,
+            now,
+            Some(now - AUTO_UPDATE_QUIET_MS + 1)
+        ));
+        assert!(!should_auto_update(SpendRule::GoAhead, now, Some(now)));
+        assert!(!should_auto_update(
+            SpendRule::GoAhead,
+            now,
+            Some(now + 5_000)
+        ));
     }
 }

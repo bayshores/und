@@ -466,4 +466,46 @@ mod tests {
             "it asks first by default"
         );
     }
+
+    #[gpui::test]
+    fn updates_wait_when_busy(cx: &mut TestAppContext) {
+        let _lock = crate::platform::motion_switch_lock();
+        let _working = super::super::busy();
+        let newer = format!("v{}", Version::new(current_major(), 99, 0));
+        let (c, fake) = center(
+            &[(RELEASES_URL, Reply::Body(list(&newer)))],
+            Platform::Mac {
+                bundle: std::path::PathBuf::from("/Applications/und.app"),
+            },
+        );
+        cx.update(|cx| {
+            let settings = crate::theme::AppSettings {
+                auto_install_updates: true,
+                ..crate::theme::AppSettings::default()
+            };
+            cx.set_global(ThemeStore::new(
+                settings,
+                crate::theme::ThemeMode::Dark,
+                false,
+            ));
+            cx.set_global(c);
+        });
+        cx.update(|cx| check(cx, false));
+        cx.run_until_parked();
+        assert!(
+            matches!(phase(cx), Phase::Available(_)),
+            "auto-install defers while busy: {:?}",
+            phase(cx)
+        );
+        cx.update(install_now);
+        assert_eq!(
+            phase(cx),
+            Phase::InstallFailed(UpdateError::Busy.sentence())
+        );
+        assert_eq!(
+            fake.asked(),
+            [RELEASES_URL],
+            "nothing is downloaded while busy"
+        );
+    }
 }

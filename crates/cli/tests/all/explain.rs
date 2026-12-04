@@ -31,9 +31,9 @@ fn copy_folder(from: &Path, to: &Path) {
     }
 }
 
-/// A new folder for one test with a copy of `fixtures/webapp` in
+/// A new folder for one test with a copy of `fixtures/<fixture>` in
 /// `project`.
-fn work_folder(name: &str) -> PathBuf {
+fn fixture_folder(name: &str, fixture: &str) -> PathBuf {
     static COUNT: AtomicU64 = AtomicU64::new(0);
     let folder = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
         "und-explain-{name}-{}-{}",
@@ -42,10 +42,18 @@ fn work_folder(name: &str) -> PathBuf {
     ));
     let _ = fs::remove_dir_all(&folder);
     copy_folder(
-        &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/webapp"),
+        &Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures")
+            .join(fixture),
         &folder.join("project"),
     );
     folder
+}
+
+/// A new folder for one test with a copy of `fixtures/webapp` in
+/// `project`.
+fn work_folder(name: &str) -> PathBuf {
+    fixture_folder(name, "webapp")
 }
 
 /// The canned answers of und-core's tests.
@@ -168,7 +176,7 @@ fn the_copy_and_paste_way_stores_features_and_a_way() {
     let way = fs::read_to_string(answers().join(format!("way-{}.json", KEYS[0]))).unwrap();
     let said = ok(und(&[project, "--answer", "--feature", KEYS[0]], &way));
     assert!(
-        said.starts_with(&format!("Stored the way through {}: 3 stops", KEYS[0])),
+        said.starts_with(&format!("Stored the walk-through for {}: 3 steps", KEYS[0])),
         "{said}"
     );
 
@@ -176,7 +184,7 @@ fn the_copy_and_paste_way_stores_features_and_a_way() {
     let features = value["features"].as_array().unwrap();
     assert_eq!(features.len(), 3);
     assert_eq!(features[0]["stops"], 3);
-    assert_eq!(features[0]["agent"], "your AI");
+    assert_eq!(features[0]["agent"], "an AI you pasted in");
 
     // A refused answer is an error with its reason.
     let refused = und(&[project, "--answer"], "this is not an answer");
@@ -201,7 +209,7 @@ fn a_run_stores_features_and_ways_with_one_line_per_feature() {
         assert_eq!(said.matches(&line).count(), 1, "{said}");
     }
     assert!(
-        said.contains("Stored 3 features, 3 with their way."),
+        said.contains("Stored 3 features, 3 with a walk-through."),
         "{said}"
     );
 
@@ -789,4 +797,176 @@ fn an_update_on_a_map_without_functions_asks_nothing_and_deletes_nothing() {
     );
     assert!(!ran.exists(), "no agent was asked");
     assert_eq!(stored(path)["features"].as_array().unwrap().len(), 3);
+}
+
+/// Writes a fake agent into `folder` that prints `task_a` for task A and
+/// each feature's file in `ways` for its task B.
+fn fake_fixture_agent(folder: &Path, task_a: &Path, ways: &[(&str, PathBuf)]) -> String {
+    let text = |p: &Path| p.to_str().unwrap().to_string();
+    if cfg!(windows) {
+        let mut script = String::from("@echo off\r\n");
+        for (key, way) in ways {
+            script.push_str(&format!(
+                "findstr /C:\"key: {key}\" \"%~1\" >nul && (type \"{}\" & exit /b 0)\r\n",
+                text(way)
+            ));
+        }
+        script.push_str(&format!("type \"{}\"\r\n", text(task_a)));
+        let path = folder.join("fake-fixture.cmd");
+        fs::write(&path, script).unwrap();
+        format!("\"{}\" {{task_file}}", text(&path))
+    } else {
+        let mut script = String::from("task=$(cat)\ncase \"$task\" in\n");
+        for (key, way) in ways {
+            script.push_str(&format!("  *\"key: {key}\"*) cat '{}' ;;\n", text(way)));
+        }
+        script.push_str(&format!("  *) cat '{}' ;;\nesac\n", text(task_a)));
+        let path = folder.join("fake-fixture.sh");
+        fs::write(&path, script).unwrap();
+        format!("sh '{}'", text(&path))
+    }
+}
+
+#[test]
+fn a_run_works_on_typescript_and_rust_projects_without_a_server() {
+    // TypeScript project without a server (`fixtures/typescript`).
+    {
+        let folder = fixture_folder("run-ts", "typescript");
+        let project = folder.join("project");
+        let keep_way = folder.join("way-keep.json");
+        fs::write(
+            &keep_way,
+            r#"{
+  "key": "keeping-shapes-in-a-list",
+  "way": [
+    {"at": "src/app.ts#main", "line": 8, "text": "main makes a store for the shapes"},
+    {"at": "src/store.ts#Store.keep", "line": 7, "text": "keep adds the circle to the list"},
+    {"at": "src/store.ts#Store.report", "line": 12, "text": "report asks the newest shape to show itself"}
+  ],
+  "notes": []
+}"#,
+        )
+        .unwrap();
+        let area_way = folder.join("way-area.json");
+        fs::write(
+            &area_way,
+            r#"{
+  "key": "working-out-an-area",
+  "way": [
+    {"at": "src/lib/shapes.ts#Shape.area", "line": 4, "text": "a base shape starts with area zero"},
+    {"at": "src/lib/shapes.ts#Circle.area", "line": 18, "text": "a circle works out its own area"}
+  ],
+  "notes": []
+}"#,
+        )
+        .unwrap();
+        let command = fake_fixture_agent(
+            &folder,
+            &answers().join("typescript-areas.json"),
+            &[
+                ("printing-a-circle", answers().join("typescript-way.json")),
+                ("keeping-shapes-in-a-list", keep_way),
+                ("working-out-an-area", area_way),
+            ],
+        );
+        let path = project.to_str().unwrap();
+
+        let said = ok(und(&[path, "--run", "--command", &command, "--yes"], ""));
+        for name in [
+            "printing a circle",
+            "keeping shapes in a list",
+            "working out an area",
+        ] {
+            let line = format!("Done: \"{name}\".");
+            assert_eq!(said.matches(&line).count(), 1, "{said}");
+        }
+        assert!(
+            said.contains("Stored 3 features, 3 with a walk-through."),
+            "{said}"
+        );
+
+        let value = stored(path);
+        let features = value["features"].as_array().unwrap();
+        assert_eq!(features.len(), 3);
+        // The bogus Square.area stop in `typescript-way.json` was dropped,
+        // leaving 6 valid stops for the lead feature.
+        assert_eq!(features[0]["key"], "printing-a-circle");
+        assert_eq!(features[0]["stops"], 6);
+        assert!(features.iter().all(|f| f["stops"].as_u64().unwrap() >= 2));
+
+        let summary = ok(und(&[path], ""));
+        assert!(summary.starts_with("3 features are shown"), "{summary}");
+    }
+
+    // Rust library project without a server (`fixtures/rust`).
+    {
+        let folder = fixture_folder("run-rust", "rust");
+        let project = folder.join("project");
+        let describe_way = folder.join("way-describe.json");
+        fs::write(
+            &describe_way,
+            r#"{
+  "key": "describing-items",
+  "way": [
+    {"at": "src/model.rs#Describe.describe", "line": 4, "text": "describe asks the item for its name"},
+    {"at": "src/model.rs#Item.name", "line": 21, "text": "an item hands back its name"}
+  ],
+  "notes": []
+}"#,
+        )
+        .unwrap();
+        let test_way = folder.join("way-test.json");
+        fs::write(
+            &test_way,
+            r#"{
+  "key": "testing-the-store",
+  "way": [
+    {"at": "tests/it.rs#opens", "line": 4, "text": "the test opens a store and saves it"},
+    {"at": "src/store.rs#Store.open", "line": 11, "text": "open makes a store with one item"},
+    {"at": "src/store.rs#Store.save", "line": 15, "text": "save flushes the store and describes its item"}
+  ],
+  "notes": []
+}"#,
+        )
+        .unwrap();
+        let command = fake_fixture_agent(
+            &folder,
+            &answers().join("rust-areas.json"),
+            &[
+                (
+                    "opening-and-saving-a-store",
+                    answers().join("rust-way.json"),
+                ),
+                ("describing-items", describe_way),
+                ("testing-the-store", test_way),
+            ],
+        );
+        let path = project.to_str().unwrap();
+
+        let said = ok(und(&[path, "--run", "--command", &command, "--yes"], ""));
+        for name in [
+            "opening and saving a store",
+            "describing items",
+            "testing the store",
+        ] {
+            let line = format!("Done: \"{name}\".");
+            assert_eq!(said.matches(&line).count(), 1, "{said}");
+        }
+        assert!(
+            said.contains("Stored 3 features, 3 with a walk-through."),
+            "{said}"
+        );
+
+        let value = stored(path);
+        let features = value["features"].as_array().unwrap();
+        assert_eq!(features.len(), 3);
+        // The bogus Store.load stop in `rust-way.json` was dropped,
+        // leaving 6 valid stops for the lead feature.
+        assert_eq!(features[0]["key"], "opening-and-saving-a-store");
+        assert_eq!(features[0]["stops"], 6);
+        assert!(features.iter().all(|f| f["stops"].as_u64().unwrap() >= 2));
+
+        let summary = ok(und(&[path], ""));
+        assert!(summary.starts_with("3 features are shown"), "{summary}");
+    }
 }

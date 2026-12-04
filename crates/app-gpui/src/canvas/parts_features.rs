@@ -50,9 +50,9 @@ pub struct SaidWarning {
 }
 
 impl SaidWarning {
-    /// "src/api.ts:24".
+    /// "line 24 of src/api.ts".
     pub fn said(&self) -> String {
-        format!("{}:{}", self.path, self.line)
+        format!("line {} of {}", self.line, self.path)
     }
 }
 
@@ -236,6 +236,23 @@ pub enum Progress<'a> {
     /// The features are shown with what the person explained lit (board
     /// C2, `canvas::lights`).
     Lights(&'a crate::canvas::lights::LightsView),
+    /// The agent updates only `updating` (out-of-date features): `reading`
+    /// is being read now, `done` are updated, the rest of `updating` wait
+    /// (dim), and features not in `updating` stay as they are.
+    Updating {
+        updating: &'a [String],
+        reading: Option<&'a str>,
+        done: &'a [String],
+    },
+    /// The agent finishes task B only for `missing` features after an earlier
+    /// run stopped early: `reading` is being read now, `done` are finished,
+    /// the rest of `missing` wait (dim), and already-explained features stay
+    /// untouched.
+    Continuing {
+        missing: &'a [String],
+        reading: Option<&'a str>,
+        done: &'a [String],
+    },
 }
 
 /// The picture by feature, for the frame (`PartsMode::explained`).
@@ -249,6 +266,11 @@ pub struct ExplainedMode<'a> {
 }
 
 impl<'a> ExplainedMode<'a> {
+    /// `true` while an update of out-of-date features is running.
+    pub fn is_update(&self) -> bool {
+        matches!(self.progress, Progress::Updating { .. })
+    }
+
     /// The key of the feature of ground `g`, on a feature ground.
     fn key_of(&self, scene: &PartsScene, g: usize) -> Option<&'a str> {
         let feature = scene.grounds.get(g)?.feature?;
@@ -274,6 +296,21 @@ impl<'a> ExplainedMode<'a> {
                 Some(key) if done.iter().any(|d| d == key) => Look::Done,
                 _ => Look::Dim,
             }),
+            Progress::Updating {
+                updating,
+                reading,
+                done,
+            }
+            | Progress::Continuing {
+                missing: updating,
+                reading,
+                done,
+            } => match key {
+                Some(key) if reading == Some(key) => Some(Look::Now),
+                Some(key) if done.iter().any(|d| d == key) => Some(Look::Done),
+                Some(key) if updating.iter().any(|u| u == key) => Some(Look::Dim),
+                _ => None,
+            },
         }
     }
 
@@ -372,7 +409,10 @@ impl<'a> ExplainedMode<'a> {
     /// The first block of each done feature, for its check flag.
     pub fn checked(&self, scene: &PartsScene) -> Vec<BlockRef> {
         let done = match self.progress {
-            Progress::Reading { done, .. } | Progress::Done(done) => done,
+            Progress::Reading { done, .. }
+            | Progress::Done(done)
+            | Progress::Updating { done, .. }
+            | Progress::Continuing { done, .. } => done,
             Progress::Shown | Progress::Waiting | Progress::OutOfDate(_) | Progress::Lights(_) => {
                 return Vec::new()
             }
@@ -384,8 +424,15 @@ impl<'a> ExplainedMode<'a> {
 
     /// The block the "reading this now" note stands on.
     pub fn reading_block(&self, scene: &PartsScene) -> Option<BlockRef> {
-        let Progress::Reading { key, .. } = self.progress else {
-            return None;
+        let key = match self.progress {
+            Progress::Reading { key, .. } => key,
+            Progress::Updating {
+                reading: Some(key), ..
+            }
+            | Progress::Continuing {
+                reading: Some(key), ..
+            } => key,
+            _ => return None,
         };
         self.feature_blocks(scene, key).first().copied()
     }
@@ -394,7 +441,10 @@ impl<'a> ExplainedMode<'a> {
     /// of its strip nearest the gap.
     pub fn last_done(&self, scene: &PartsScene) -> Option<(String, BlockRef)> {
         let done = match self.progress {
-            Progress::Reading { done, .. } | Progress::Done(done) => done,
+            Progress::Reading { done, .. }
+            | Progress::Done(done)
+            | Progress::Updating { done, .. }
+            | Progress::Continuing { done, .. } => done,
             Progress::Shown | Progress::Waiting | Progress::OutOfDate(_) | Progress::Lights(_) => {
                 return None
             }
@@ -571,11 +621,15 @@ pub fn top_line_pieces(
     let agent = mode.agent;
     match (mode.progress, mode.words) {
         (Progress::Lights(_), _) => vec![Piece::plain(
-            "a lit feature is one you explained in your own words",
+            "a lit feature is one you walked and explained in your own words",
             colors.text,
             size,
         )
         .bold()],
+        (Progress::Updating { .. }, _) => vec![
+            Piece::plain(agent, colors.accent, size).bold(),
+            Piece::plain("is reading what changed", colors.text, size).bold(),
+        ],
         (Progress::OutOfDate(_), _) => vec![
             Piece::plain("your code changed since", colors.text, size).bold(),
             Piece::plain(agent, colors.accent, size).bold(),
@@ -639,6 +693,7 @@ pub fn warning_pieces(
     pieces.push(
         Piece::plain(&warning.said(), colors.accent, place_size)
             .mono()
+            .whole()
             .on_new_row(),
     );
     pieces
@@ -719,6 +774,21 @@ pub fn gone_pieces(mode: &ExplainedMode, colors: &PartsColors) -> Option<Vec<Pie
         colors.warning,
         MARK_SIZE,
     )])
+}
+
+/// Under the headline of board B3 after an explain run stopped early:
+/// plain lowercase notice telling how many features still need to be read
+/// (issue #427).
+pub fn stopped_pieces(missing: usize, colors: &PartsColors) -> Option<Vec<Piece>> {
+    if missing == 0 {
+        return None;
+    }
+    let text = if missing == 1 {
+        "stopped early — 1 feature still needs to be read".to_string()
+    } else {
+        format!("stopped early — {missing} features still need to be read")
+    };
+    Some(vec![Piece::plain(&text, colors.warning, MARK_SIZE)])
 }
 
 /// After "update it" in the key row: "about **600** tokens".
@@ -1543,10 +1613,10 @@ mod tests {
         let line = texts(&frame, |what| what == Thing::TopLine).join(" ");
         assert!(line.starts_with("scan-videos lets you"), "{line}");
         assert_eq!(texts(&frame, |what| what == Thing::Mark).join(" "), "");
-        // With no way to walk, only the key for the exact picture.
+        // With no way to walk, the keys for the exact map and make it yours.
         assert_eq!(
             texts(&frame, |what| matches!(what, Thing::KeyWords(_))),
-            ["Exact picture"]
+            ["Exact map", "Make it yours"]
         );
     }
 
@@ -1556,7 +1626,10 @@ mod tests {
         let frame = shown(picture);
         assert!(drawn(&frame, Thing::Stub(0)));
         let note = texts(&frame, |what| what == Thing::Note(NoteKind::Said(0)));
-        assert_eq!(note.last().map(String::as_str), Some("src/api.ts:21"));
+        assert!(
+            note.join(" ").ends_with("line 21 of src/api.ts"),
+            "{note:?}"
+        );
         assert!(note.contains(&"listScans".to_string()), "{note:?}");
         // The code name is in the code font.
         let mono = frame.ops.iter().any(|op| {
@@ -1978,7 +2051,7 @@ mod tests {
                     what: Thing::Note(NoteKind::Said(_)),
                     ..
                 } => {
-                    if *mono && text.contains(':') {
+                    if *mono && text.starts_with("line ") {
                         place += 1;
                         assert_eq!(color.opacity(1.0), colors.accent, "{text}");
                     } else {
@@ -2857,5 +2930,110 @@ mod tests {
         let frame = shown(&picture);
         let names = texts(&frame, |what| matches!(what, Thing::FeatureName(_)));
         assert_eq!(names.len(), 8);
+    }
+
+    #[test]
+    fn updating_progress_dims_only_targeted_stale_features_and_uses_update_headline() {
+        let picture = webapp();
+        let colors = PartsColors::of(&ThemeTokens::static_noir());
+        let updating = vec![UPLOAD.to_string(), PAST.to_string()];
+        let done = vec![UPLOAD.to_string()];
+        let mode = ExplainedMode {
+            agent: "Claude Code",
+            words: Some(&picture.said),
+            progress: Progress::Updating {
+                updating: &updating,
+                reading: Some(PAST),
+                done: &done,
+            },
+        };
+        assert!(mode.is_update());
+        // Headline says who is reading what changed, with agent name in accent color.
+        let drawn = frame(&picture.scene, &picture.words, mode, 30.0, true);
+        assert_eq!(
+            joined(&drawn, |what| what == Thing::TopLine),
+            "Claude Code is reading what changed"
+        );
+        let first_top_color = drawn.ops.iter().find_map(|op| match op {
+            DrawOp::Text {
+                color,
+                what: Thing::TopLine,
+                ..
+            } => Some(*color),
+            _ => None,
+        });
+        assert_eq!(first_top_color, Some(colors.accent));
+        // Done targeted feature gets Look::Done and a check flag; reading
+        // targeted feature gets Look::Now and "reading this now"; unchanged
+        // feature (`KEEP`, not in `updating`) keeps its normal look (`None`).
+        assert_eq!(mode.feature_look(Some(UPLOAD)), Some(Look::Done));
+        assert_eq!(mode.feature_look(Some(PAST)), Some(Look::Now));
+        assert_eq!(mode.feature_look(Some(KEEP)), None);
+        assert!(mode.reading_block(&picture.scene).is_some());
+        assert_eq!(mode.checked(&picture.scene).len(), 1);
+        // Waiting targeted feature (not reading, not done, in `updating`) is dim.
+        let waiting = ExplainedMode {
+            agent: "Claude Code",
+            words: Some(&picture.said),
+            progress: Progress::Updating {
+                updating: &updating,
+                reading: None,
+                done: &[],
+            },
+        };
+        assert_eq!(waiting.feature_look(Some(UPLOAD)), Some(Look::Dim));
+        assert_eq!(waiting.feature_look(Some(PAST)), Some(Look::Dim));
+        assert_eq!(waiting.feature_look(Some(KEEP)), None);
+    }
+
+    #[test]
+    fn continuing_progress_dims_only_missing_features_and_stopped_pieces_formats_notice() {
+        let picture = webapp();
+        let colors = PartsColors::of(&ThemeTokens::static_noir());
+        let missing = vec![PAST.to_string(), KEEP.to_string()];
+        let done = vec![PAST.to_string()];
+        let mode = ExplainedMode {
+            agent: "Claude Code",
+            words: Some(&picture.said),
+            progress: Progress::Continuing {
+                missing: &missing,
+                reading: Some(KEEP),
+                done: &done,
+            },
+        };
+        assert!(!mode.is_update());
+        // Already-explained `UPLOAD` (not in `missing`) stays untouched (`None`),
+        // `PAST` (in `done`) gets `Look::Done` + check flag, `KEEP` (reading)
+        // gets `Look::Now` + reading block.
+        assert_eq!(mode.feature_look(Some(UPLOAD)), None);
+        assert_eq!(mode.feature_look(Some(PAST)), Some(Look::Done));
+        assert_eq!(mode.feature_look(Some(KEEP)), Some(Look::Now));
+        assert!(mode.reading_block(&picture.scene).is_some());
+        assert_eq!(mode.checked(&picture.scene).len(), 1);
+
+        let waiting = ExplainedMode {
+            agent: "Claude Code",
+            words: Some(&picture.said),
+            progress: Progress::Continuing {
+                missing: &missing,
+                reading: None,
+                done: &[],
+            },
+        };
+        assert_eq!(waiting.feature_look(Some(UPLOAD)), None);
+        assert_eq!(waiting.feature_look(Some(PAST)), Some(Look::Dim));
+        assert_eq!(waiting.feature_look(Some(KEEP)), Some(Look::Dim));
+
+        assert!(stopped_pieces(0, &colors).is_none());
+        let one = stopped_pieces(1, &colors).expect("1 missing");
+        assert_eq!(
+            one[0].text(),
+            "stopped early — 1 feature still needs to be read"
+        );
+        let two = stopped_pieces(2, &colors).expect("2 missing");
+        assert_eq!(
+            two[0].text(),
+            "stopped early — 2 features still need to be read"
+        );
     }
 }
