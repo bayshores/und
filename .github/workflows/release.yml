@@ -224,7 +224,11 @@ jobs:
           ls -l "$dir"
           "$dir/linuxdeploy-plugin-appimage.AppImage" --appimage-extract-and-run --plugin-version || true
       - name: Build GPUI and CLI binaries (Linux and Windows)
-        run: cargo build --release -p und-app-gpui -p und-cli
+        # Build in separate commands so und-cli's dependencies do not change
+        # feature unification and invalidate the cached und-app-gpui build.
+        run: |
+          cargo build --release -p und-app-gpui
+          cargo build --release -p und-cli
       # On main, a run only compiles the program and fills the build cache.
       # A tag makes the installers. A run started by hand makes the installers
       # too, unpublished: that is how to test the packaging before a tag.
@@ -347,8 +351,11 @@ jobs:
           key: gpui-release-macos-${{ matrix.target }}
           save-if: ${{ github.ref == 'refs/heads/main' || (github.event_name == 'workflow_dispatch' && !startsWith(github.ref, 'refs/tags/')) }}
       - name: Build GPUI and CLI binaries (${{ matrix.target }})
+        # Build in separate commands so und-cli's dependencies do not change
+        # feature unification and invalidate the cached und-app-gpui build.
         run: |
-          cargo build --release -p und-app-gpui -p und-cli --target ${{ matrix.target }}
+          cargo build --release -p und-app-gpui --target ${{ matrix.target }}
+          cargo build --release -p und-cli --target ${{ matrix.target }}
           file "target/${{ matrix.target }}/release/und-gpui"
           file "target/${{ matrix.target }}/release/und"
       - uses: actions/upload-artifact@v4
@@ -437,6 +444,28 @@ jobs:
           open(path, "w").write(text)
           EOF
           echo "SIGN_MAC_APP=1" >> "$GITHUB_ENV"
+      # cargo-packager signs the main binary (und-gpui) and bundle, which fails
+      # if sibling Mach-O binaries inside Contents/MacOS/ (und) are unsigned.
+      # Pre-sign target/release/und with Developer ID + hardened runtime first.
+      - name: Sign bundled CLI binary (macOS)
+        if: env.SIGN_MAC_APP == '1'
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        run: |
+          keychain="$RUNNER_TEMP/cli-signing.keychain-db"
+          keychain_password=$(uuidgen)
+          trap 'rm -f "$RUNNER_TEMP/certificate.p12"; security delete-keychain "$keychain" 2>/dev/null || true' EXIT
+          echo "$APPLE_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/certificate.p12"
+          security create-keychain -p "$keychain_password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+          security import "$RUNNER_TEMP/certificate.p12" -P "$APPLE_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$keychain"
+          security set-key-partition-list -S apple-tool:,apple: -k "$keychain_password" "$keychain"
+          security list-keychain -d user -s "$keychain"
+          codesign --force --options runtime --timestamp --keychain "$keychain" --sign "$APPLE_SIGNING_IDENTITY" target/release/und
+          codesign --verify --strict --verbose=2 target/release/und
       - name: Package GPUI installer (macOS)
         working-directory: crates/app-gpui
         # `--config` is needed: without it the tool skips a settings file
