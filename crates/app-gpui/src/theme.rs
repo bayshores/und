@@ -72,7 +72,7 @@ impl EditorPreference {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Auto => "Any",
+            Self::Auto => "First editor found",
             Self::Cursor => "Cursor",
             Self::Zed => "Zed",
             Self::VsCode => "VS Code",

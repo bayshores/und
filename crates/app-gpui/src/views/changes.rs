@@ -511,7 +511,10 @@ fn render_change_run_row(
         .flex_col()
         .gap(px(10.0));
 
-    match run.row() {
+    let Some(row) = run.row() else {
+        return div().into_any_element();
+    };
+    match row {
         RunRow::Offer {
             agent, estimate, ..
         } => {

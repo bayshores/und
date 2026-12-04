@@ -221,7 +221,7 @@ pub fn render_quiz_sheet(props: QuizSheetProps<'_>, actions: QuizSheetActions) -
         QuizFooterButton::ShowOnMap => {
             let on_open_map = Rc::clone(&on_open_map);
             let open_target = open_target.clone();
-            quiet_pill("quiz-open-map-btn", "Show it on the map", theme)
+            quiet_pill("quiz-open-map-btn", "Show on map", theme)
                 .debug_selector(|| "quiz-open-map-btn".to_string())
                 .on_click(move |_: &ClickEvent, window, cx| {
                     on_open_map(open_target.clone(), window, cx);

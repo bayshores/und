@@ -91,7 +91,8 @@ enum Command {
         fresh: bool,
     },
     /// Show what changed since a commit, and what else uses the changed code.
-    Diff {
+    #[command(alias = "diff")]
+    Changes {
         /// The project folder. Defaults to the current folder.
         #[arg(default_value = ".")]
         path: PathBuf,
@@ -183,7 +184,8 @@ enum Command {
         #[arg(long, conflicts_with_all = ["answer", "agents"])]
         task: bool,
         /// The feature for --task and --answer, by its key, like
-        /// `uploading-a-video`.
+        /// `uploading-a-video`. Run `und explain --json` to list every
+        /// feature's key.
         #[arg(long)]
         feature: Option<String>,
         /// Check and store an AI's answer. Read it from standard input (a
@@ -202,8 +204,8 @@ enum Command {
         #[arg(long, conflicts_with_all = ["run", "task", "answer", "agents"])]
         json: bool,
     },
-    /// Print the guided tour: a short list of stops that shows the
-    /// project in a sensible order. Uses no AI.
+    /// Print a guided tour of the project: a short list of steps that shows
+    /// the project in a sensible order. Read from the code.
     Tour {
         /// The project folder. Defaults to the current folder.
         #[arg(default_value = ".")]
@@ -216,8 +218,9 @@ enum Command {
         json: bool,
     },
     /// Quiz yourself about your own project. Every answer is a fact read
-    /// from the code, never a guess. Uses no AI.
-    Rehearse {
+    /// from the code.
+    #[command(alias = "rehearse")]
+    Quiz {
         /// The project folder. Defaults to the current folder.
         #[arg(default_value = ".")]
         path: PathBuf,
@@ -274,10 +277,10 @@ enum Command {
         #[arg(long)]
         write: bool,
     },
-    /// List the files and functions that matter for a task, most
+    /// Search the map for the files and functions that matter for a task, most
     /// relevant first, each with the reason it is listed. Made for a
     /// coding agent that starts a task and knows no names yet.
-    #[command(visible_alias = "ask")]
+    #[command(visible_alias = "ask", alias = "find-relevant-files")]
     Pack {
         /// The task or question in plain words, for example "fix the login redirect".
         #[arg(required = true, num_args = 1..)]
@@ -296,11 +299,11 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Print the `und pack` list for the prompt a person just sent. An
-    /// agent's hook starts this and gives the prompt as JSON on standard
-    /// input; you do not run it yourself. It prints nothing unless the
-    /// plugin's setting "Add und's file list to each prompt" is on, and
-    /// it never fails, so it can never stop the agent.
+    /// Used by a coding agent's hook, not by you. Prints the `und pack` list
+    /// for the prompt a person just sent (as JSON on standard input). It
+    /// prints nothing unless the plugin setting "Add und's file list to each
+    /// prompt" is on, and it never fails, so it can never stop the agent.
+    #[command(hide = true)]
     PromptPack {
         /// The project folder. If it is not given, und uses the folder in the
         /// environment variable CLAUDE_PROJECT_DIR, or else the folder the
@@ -313,7 +316,7 @@ enum Command {
         always: bool,
     },
     /// Pin files and folders as starting points. `und pack` lists a
-    /// pinned file first for your agent. A pin is a hint, not a lock.
+    /// pinned file first for your agent. A pin is only a hint.
     /// Pins are kept in <path>/.und/pins.json.
     #[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
     Pin {
@@ -375,7 +378,7 @@ enum PinCommand {
         #[arg(long)]
         db: Option<PathBuf>,
     },
-    /// Remove the pin from one or more files or folders.
+    /// Remove the pin from one or more files or folders in <path>/.und/pins.json.
     Remove {
         /// Files or folders to unpin, for example src/auth/login.ts.
         #[arg(required = true)]
@@ -398,7 +401,8 @@ enum PinCommand {
 #[derive(Subcommand)]
 enum ScreenshotCommand {
     /// Add a PNG, JPEG or WebP image as a screenshot of one function. und
-    /// keeps a clean copy in your settings folder, never in the project.
+    /// keeps a re-encoded copy (with hidden metadata stripped) in your settings
+    /// folder, never in the project.
     Add {
         /// The image file.
         image: PathBuf,
@@ -440,9 +444,9 @@ enum TrailCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Store one event. An agent's hook starts this and gives the event
-    /// as JSON on standard input; you do not run it yourself. It never
-    /// fails, so it can never stop the agent.
+    /// Used by a coding agent's hook, not by you. Stores one event given as
+    /// JSON on standard input. It never fails, so it can never stop the agent.
+    #[command(hide = true)]
     Record {
         /// The project folder. If it is not given, und uses the folder in the
         /// environment variable CLAUDE_PROJECT_DIR, or else the folder the
@@ -535,7 +539,7 @@ fn command() -> ExitCode {
             mcp::project_root(&path).and_then(|root| mcp::Server::new(root, db).run())
         }
         Command::AgentsNote { path, write } => run_agents_note(&path, write),
-        Command::Diff {
+        Command::Changes {
             path,
             since,
             db,
@@ -582,7 +586,7 @@ fn command() -> ExitCode {
             edits,
         }),
         Command::Tour { path, db, json } => run_tour(path, db, json),
-        Command::Rehearse {
+        Command::Quiz {
             path,
             db,
             count,
@@ -618,7 +622,21 @@ fn run_scan(
     fresh: bool,
 ) -> Result<()> {
     if fresh {
-        Store::start_fresh(&db.clone().unwrap_or_else(|| Store::default_path(&path)))?;
+        match &db {
+            Some(explicit) => {
+                Store::start_fresh(explicit)?;
+            }
+            None if und_core::und_folder::project_is_read_only(&path)? => {
+                if let Some(cache_db) = und_core::und_folder::cache_map_path_for(&path)? {
+                    if std::fs::symlink_metadata(&cache_db).is_ok() {
+                        Store::start_fresh(&cache_db)?;
+                    }
+                }
+            }
+            None => {
+                Store::start_fresh(&Store::default_path(&path))?;
+            }
+        }
     }
     let options = ScanOptions {
         root: path,
@@ -661,6 +679,7 @@ fn run_scan(
     print_report(&report);
     if report.db_path.exists() {
         let store = Store::open(&report.db_path)?;
+        answers::note_cached_map(&store);
         if !store.is_mine() {
             println!("\n{}", store.refusal());
         }
@@ -841,14 +860,25 @@ fn with_commas(number: usize) -> String {
 }
 
 fn run_query(what: QueryKind, name: &str, path: PathBuf, db: Option<PathBuf>) -> Result<()> {
-    let db_path = db.unwrap_or_else(|| Store::default_path(&path));
-    if !db_path.exists() {
-        bail!(
-            "no map found at {}. Run `und scan` first.",
-            db_path.display()
-        );
-    }
-    let store = Store::open(&db_path)?;
+    let store = match db {
+        Some(db_path) => {
+            if !db_path.exists() {
+                bail!(
+                    "no map found at {}. Run `und scan` first.",
+                    db_path.display()
+                );
+            }
+            Store::open(&db_path)?
+        }
+        None => match Store::open_existing_for_project(&path)? {
+            Some(store) => store,
+            None => bail!(
+                "no map found at {}. Run `und scan` first.",
+                Store::default_path(&path).display()
+            ),
+        },
+    };
+    answers::note_cached_map(&store);
     // Not scanned here: what a foreign map holds is not shown.
     if !store.is_mine() {
         return Err(store.refusal());
@@ -925,6 +955,18 @@ fn run_trail(command: TrailCommand) -> Result<()> {
             json,
         } => {
             let root = mcp::project_root(&path)?;
+            if und_core::trail::Trail::is_turned_off(&root)? {
+                if session.is_some() {
+                    return Err(und_core::trust::TrailOffReadOnly.into());
+                }
+                if json {
+                    eprintln!("{}", und_core::trust::TRAIL_OFF_READ_ONLY);
+                    println!("[]");
+                } else {
+                    println!("{}", und_core::trust::TRAIL_OFF_READ_ONLY);
+                }
+                return Ok(());
+            }
             let sessions = match trail::open(&root)? {
                 Some(trail) => trail.sessions()?,
                 None => Vec::new(),
@@ -957,6 +999,9 @@ fn run_trail(command: TrailCommand) -> Result<()> {
         }
         TrailCommand::Clear { path } => {
             let root = mcp::project_root(&path)?;
+            if und_core::trail::Trail::is_turned_off(&root)? {
+                return Err(und_core::trust::TrailOffReadOnly.into());
+            }
             let deleted = match trail::open(&root)? {
                 Some(trail) => trail.clear()?,
                 None => 0,
@@ -1074,6 +1119,7 @@ fn make_plan(path: PathBuf, db: Option<PathBuf>, budget: Option<usize>) -> Resul
         force: false,
     })?;
     let store = Store::open(&report.db_path)?;
+    answers::note_cached_map(&store);
     let index = GraphIndex::new(store.load_graph()?);
     let hashes = store.file_hashes()?;
     Ok((index.enrich_plan(hashes.keys(), budget), store))
@@ -1198,17 +1244,29 @@ fn run_enrich_apply(path: PathBuf, db: Option<PathBuf>, file: Option<PathBuf>) -
         }
     };
 
-    let db_path = db.clone().unwrap_or_else(|| Store::default_path(&path));
-    if !db_path.exists() {
-        bail!(
-            "no map found at {}. Run `und scan` first.",
-            db_path.display()
-        );
-    }
     let root = path
         .canonicalize()
         .with_context(|| format!("the folder {} does not exist", path.display()))?;
-    let report = enrich::apply(&mut Store::open(&db_path)?, &root, &answer)?;
+    let mut store = match &db {
+        Some(db_path) => {
+            if !db_path.exists() {
+                bail!(
+                    "no map found at {}. Run `und scan` first.",
+                    db_path.display()
+                );
+            }
+            Store::open(db_path)?
+        }
+        None => match Store::open_existing_for_project(&root)? {
+            Some(store) => store,
+            None => bail!(
+                "no map found at {}. Run `und scan` first.",
+                Store::default_path(&path).display()
+            ),
+        },
+    };
+    answers::note_cached_map(&store);
+    let report = enrich::apply(&mut store, &root, &answer)?;
     if report.groups > 0 {
         println!(
             "Stored {} {}.",
@@ -1269,6 +1327,7 @@ fn run_tour(path: PathBuf, db: Option<PathBuf>, as_json: bool) -> Result<()> {
         force: false,
     })?;
     let store = Store::open(&report.db_path)?;
+    answers::note_cached_map(&store);
     let index = GraphIndex::new(store.load_graph()?);
     let tour = index.tour(store.meta("tour")?.as_deref());
     if as_json {
@@ -1306,7 +1365,7 @@ fn run_rehearse(
     as_json: bool,
 ) -> Result<()> {
     if count == 0 {
-        bail!("ask for at least 1 question, like `und rehearse --count 5`");
+        bail!("ask for at least 1 question, like `und quiz --count 5`");
     }
     use std::io::{BufRead, IsTerminal, Write};
 
@@ -1318,7 +1377,9 @@ fn run_rehearse(
         db_path: db,
         force: false,
     })?;
-    let index = GraphIndex::new(Store::open(&report.db_path)?.load_graph()?);
+    let store = Store::open(&report.db_path)?;
+    answers::note_cached_map(&store);
+    let index = GraphIndex::new(store.load_graph()?);
     let seed = seed.unwrap_or_else(|| {
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1425,6 +1486,7 @@ fn run_export(
         force: false,
     })?;
     let store = Store::open(&report.db_path)?;
+    answers::note_cached_map(&store);
     let index = GraphIndex::new(store.load_graph()?);
     let name = project_name(&root);
     // A file in the project folder under the format's own name may have

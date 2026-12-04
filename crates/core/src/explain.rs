@@ -40,9 +40,9 @@ pub use change::{
     CHANGE_PART_TEXT_LIMIT, CHANGE_SUMMARY_LIMIT, CHANGE_TASK,
 };
 pub use job::{
-    Job, JobEvent, JobReport, Kind, ALREADY_RUNNING, CHANGED_FILES, CHANGE_TIMEOUT,
-    FEATURES_TIMEOUT, LESSON_TIMEOUT, RECIPE_TIMEOUT, STOPPED_FOR_CHANGED_FILES, WAYS_AT_ONCE,
-    WAY_TIMEOUT,
+    continue_estimate, missing_ways, stopped_missing_ways, Job, JobEvent, JobReport, Kind,
+    ALREADY_RUNNING, CHANGED_FILES, CHANGE_TIMEOUT, FEATURES_TIMEOUT, LESSON_TIMEOUT,
+    RECIPE_TIMEOUT, STOPPED_FOR_CHANGED_FILES, WAYS_AT_ONCE, WAY_TIMEOUT,
 };
 pub use lesson::{lesson_estimate, lesson_task, LESSON_TASK};
 pub use lock::RunLock;
@@ -561,11 +561,11 @@ pub fn hand_in_text(
                 .map_or((0, 0), |f| (f.body.way.len(), f.body.notes.len()));
             if stops == 0 {
                 text.push_str(&format!(
-                    "Stored no way through {key}: a way needs at least 2 good stops.\n"
+                    "Stored no walk-through for {key}: a walk-through needs at least 2 good steps.\n"
                 ));
             } else {
                 text.push_str(&format!(
-                    "Stored the way through {key}: {stops} stops and {notes} notes.\n"
+                    "Stored the walk-through for {key}: {stops} steps and {notes} notes.\n"
                 ));
             }
         }
@@ -598,8 +598,8 @@ pub fn hand_in_text(
             "Next: run und explain --task --feature {key}, answer it, and hand the answer in with und explain --answer --feature {key}.\n",
             key = next.key
         )),
-        (None, Asker::Mcp) => text.push_str("Done: every feature that could get a way has one. Tell the person the project is explained in und.\n"),
-        (None, Asker::CommandLine) => text.push_str("Done: every feature that could get a way has one.\n"),
+        (None, Asker::Mcp) => text.push_str("Done: every feature that could get a walk-through has one. Tell the person the project is explained in und.\n"),
+        (None, Asker::CommandLine) => text.push_str("Done: every feature that could get a walk-through has one.\n"),
     }
     Ok(text)
 }

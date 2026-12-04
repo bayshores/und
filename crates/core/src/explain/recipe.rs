@@ -78,7 +78,7 @@ pub struct SaidRecipe {
 pub fn recipe_task(store: &Store, sentence: &str) -> Result<Task> {
     let sentence = data_line(sentence, SENTENCE_LIMIT);
     if sentence.is_empty() {
-        bail!("say in a few words how the picture should look");
+        bail!("say in a few words how the map should look");
     }
     let explained = shown(store)?;
     let index = GraphIndex::new(store.load_graph()?);

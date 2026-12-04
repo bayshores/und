@@ -759,6 +759,12 @@ pub struct ProjectState {
     /// The person's own map copied from another folder (`Store::made_for_folder`);
     /// `foreign` is set too.
     pub from_folder: Option<String>,
+    /// This project's map lives in und's private cache folder because `.und`
+    /// (or the project folder) cannot be written (`Store::is_in_cache`).
+    pub cached_map: bool,
+    /// One-time plain-English notice shown once per read-only cached map
+    /// (`und_core::trust::CACHED_MAP_NOTICE`), cleared when dismissed.
+    pub cache_notice: Option<String>,
     #[allow(dead_code)]
     pub is_first_visit: bool,
 }
@@ -863,6 +869,8 @@ impl ProjectState {
             notice_message: None,
             foreign: false,
             from_folder: None,
+            cached_map: false,
+            cache_notice: None,
             is_first_visit,
         }
     }

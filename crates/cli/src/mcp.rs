@@ -22,7 +22,9 @@ use und_core::store::Store;
 use und_core::trail::{NewEvent, TrailKind};
 use und_core::view::GraphIndex;
 
-use crate::answers::{impact_of, impact_text, pack_of, pack_text, query_answer, rescan, QueryKind};
+use crate::answers::{
+    impact_of, impact_text, note_cached_map, pack_of, pack_text, query_answer, rescan, QueryKind,
+};
 
 /// Protocol versions this server can speak, newest first.
 const VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
@@ -34,7 +36,9 @@ Ask these tools before reading files to find where something is, what uses it, \
 or what a change affects. At the start of a task, when you know no names yet, \
 call `pack` with the task in plain words. Links marked `likely` were matched by name only. \
 When the person asks you to explain the project, call `explain_task`, answer the task it \
-returns, and hand your answer to `explain_answer`.";
+returns, and hand your answer to `explain_answer`. \
+When the person asks you to add a screenshot they or you saved, call `add_screenshot` \
+with the image path and the function it shows.";
 
 /// The instructions before the explain tools, which they only extend.
 #[cfg(test)]
@@ -239,10 +243,10 @@ impl Server {
             let impact = impact_of(&self.root, since, self.db.as_deref())?;
             return Ok(impact_text(&impact));
         }
-        if tool == "pack" {
+        if tool == "pack" || tool == "find_relevant_files" {
             let Some(task) = arg("task").filter(|t| !t.trim().is_empty()) else {
                 anyhow::bail!(
-                    "`pack` needs a `task`. It is what the work is about, in plain words."
+                    "`{tool}` needs a `task`. It is what the work is about, in plain words."
                 );
             };
             self.check_root()?;
@@ -262,6 +266,7 @@ impl Server {
         self.check_root()?;
         let report = rescan(&self.root, self.db.as_deref())?;
         let store = Store::open(&report.db_path)?;
+        note_cached_map(&store);
         query_answer(kind, &store, name.trim())
     }
 }
@@ -280,6 +285,7 @@ impl Server {
         self.check_root()?;
         let report = rescan(&self.root, self.db.as_deref())?;
         let mut store = Store::open(&report.db_path)?;
+        note_cached_map(&store);
         if !store.is_mine() {
             return Err(store.refusal());
         }
@@ -342,6 +348,7 @@ impl Server {
         self.check_root()?;
         let report = rescan(&self.root, self.db.as_deref())?;
         let store = Store::open(&report.db_path)?;
+        note_cached_map(&store);
         if !store.is_mine() {
             return Err(store.refusal());
         }
@@ -515,7 +522,7 @@ fn tools() -> Value {
                 "properties": {
                     "feature": {
                         "type": "string",
-                        "description": "A feature's key, like \"uploading-a-video\", to get the task for the way through it. Leave it out for the task of finding the features."
+                        "description": "A feature's key, like \"uploading-a-video\", to get the task for walking through it. Leave it out for the task of finding the features."
                     }
                 }
             },
@@ -547,7 +554,7 @@ fn tools() -> Value {
         },
         {
             "name": "add_screenshot",
-            "description": "Adds a screenshot of the person's app to the map and links it to the function that draws it. Use it when the person asks you to, with an image you saved yourself (for example with a browser tool). und never takes screenshots. It keeps a clean copy on the person's computer, and the image never leaves it. PNG, JPEG or WebP, at most 20 MB.",
+            "description": "Adds a screenshot of the person's app to the map and links it to the function that draws it. Use it when the person asks you to, with an image you saved yourself (for example with a browser tool). und never takes screenshots. It keeps a re-encoded copy (with hidden metadata stripped) on the person's computer, and the image never leaves it. PNG, JPEG or WebP, at most 20 MB.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -778,6 +785,21 @@ mod tests {
         assert!(none.get("isError").is_none(), "{none}");
         let none = none["content"][0]["text"].as_str().unwrap();
         assert!(none.contains("Nothing on the map matches"), "{none}");
+        // The beginner-friendly alias `find_relevant_files` dispatches identically.
+        let alias = server
+            .handle(&request(
+                2,
+                "tools/call",
+                json!({
+                    "name": "find_relevant_files",
+                    "arguments": { "task": "the store keeps a circle" }
+                }),
+            ))
+            .unwrap();
+        assert_eq!(
+            alias["result"]["content"][0]["text"].as_str().unwrap(),
+            text
+        );
         // No task is a tool error.
         assert_eq!(call(json!({}))["isError"], true);
         std::fs::remove_dir_all(dir).ok();
@@ -1110,7 +1132,7 @@ mod tests {
         assert!(!error, "{text}");
         assert_eq!(
             text,
-            "Stored the way through uploading-a-video: 2 stops and 0 notes.\n\
+            "Stored the walk-through for uploading-a-video: 2 steps and 0 notes.\n\
              Dropped 1 item, each with the reason:\n\
              - stop 3: line 60 is outside src/api.ts#createScan, which has lines 5-8\n\
              Next: call explain_task with feature \"looking-at-past-scans\", answer it, and hand the answer to explain_answer with the same feature.\n"

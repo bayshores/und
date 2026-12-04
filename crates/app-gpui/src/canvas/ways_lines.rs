@@ -1868,7 +1868,8 @@ fn thing(op: &DrawOp) -> Thing {
         | DrawOp::Ellipse { what, .. }
         | DrawOp::Rect { what, .. }
         | DrawOp::Text { what, .. }
-        | DrawOp::Button { what, .. } => *what,
+        | DrawOp::Button { what, .. }
+        | DrawOp::Image { what, .. } => *what,
     }
 }
 

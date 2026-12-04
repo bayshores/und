@@ -87,12 +87,18 @@ fn line_with_names(text: &str, theme: &ThemeTokens) -> StyledText {
     StyledText::new(plain).with_highlights(highlights)
 }
 
-/// "Stop 2 of 4", "Question 1 of 3"
+/// "2 of 4 changes", "1 of 3 questions"
 fn place_text(run: &CatchUpRun) -> String {
     match run.page() {
-        Page::Stop(number, _) => format!("{} of {} changes", number + 1, run.tour.stops.len()),
+        Page::Stop(number, _) => {
+            let total = run.tour.stops.len();
+            let noun = if total == 1 { "change" } else { "changes" };
+            format!("{} of {total} {noun}", number + 1)
+        }
         Page::Question(number) => {
-            format!("{} of {} questions", number + 1, run.tour.questions.len())
+            let total = run.tour.questions.len();
+            let noun = if total == 1 { "question" } else { "questions" };
+            format!("{} of {total} {noun}", number + 1)
         }
         Page::End => String::new(),
     }

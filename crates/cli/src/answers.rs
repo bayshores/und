@@ -30,6 +30,7 @@ macro_rules! say {
 #[derive(Clone, Copy, ValueEnum)]
 pub enum QueryKind {
     /// Where is this defined?
+    #[value(alias = "find-definition", alias = "find_definition")]
     Def,
     /// Who calls this?
     Callers,
@@ -41,6 +42,14 @@ pub enum QueryKind {
     Importers,
     /// Everything the map knows about it, in one answer.
     About,
+}
+
+/// Prints the one-time notice to standard error when `store` lives in und's
+/// private cache folder because the project's `.und` folder is read-only.
+pub fn note_cached_map(store: &Store) {
+    if store.take_cache_notice().unwrap_or(false) {
+        eprintln!("{}", und_core::trust::CACHED_MAP_NOTICE);
+    }
 }
 
 /// Scans the project, so the map matches its files as they are now.
@@ -415,7 +424,9 @@ fn wrong_kind_for_calls(what: QueryKind, name: &str, nodes: &[Node]) -> String {
 pub fn impact_of(root: &Path, since: &str, db: Option<&Path>) -> Result<Impact> {
     let changes = changes_since(root, since)?;
     let report = rescan(root, db)?;
-    let index = GraphIndex::new(Store::open(&report.db_path)?.load_graph()?);
+    let store = Store::open(&report.db_path)?;
+    note_cached_map(&store);
+    let index = GraphIndex::new(store.load_graph()?);
     Ok(index.impact(since, &changes))
 }
 
@@ -423,7 +434,9 @@ pub fn impact_of(root: &Path, since: &str, db: Option<&Path>) -> Result<Impact> 
 /// best first. Scans first, so the map matches the files as they are.
 pub fn pack_of(root: &Path, task: &str, db: Option<&Path>) -> Result<Pack> {
     let report = rescan(root, db)?;
-    let index = GraphIndex::new(Store::open(&report.db_path)?.load_graph()?);
+    let store = Store::open(&report.db_path)?;
+    note_cached_map(&store);
+    let index = GraphIndex::new(store.load_graph()?);
     // Without git, or before the first commit, no file counts as changed.
     let changed = changed_paths(root);
     // A pins file that cannot be read must not stop the answer.
@@ -552,7 +565,7 @@ pub fn pack_list_text(pack: &Pack, heading: &str, max_tokens: usize) -> String {
     }
     say!(
         out,
-        "A link marked `likely` was matched by name only. Ask `about` a name for everything the map knows about it."
+        "A link marked `likely` was matched by name only. Ask `about` (or `und query about <name>`) for everything the map knows about a name."
     );
     out
 }
@@ -570,7 +583,7 @@ pub fn about_text(store: &Store, nodes: &[Node]) -> Result<String> {
         };
         say!(out, "{}", describe(&detail.node));
         if let Some(layer) = detail.layer {
-            say!(out, "  part: {layer}");
+            say!(out, "  area: {layer}");
         }
         if let Some(text) = detail.node.doc.as_ref().or(detail.node.summary.as_ref()) {
             say!(out, "  description: {}", one_line(text));

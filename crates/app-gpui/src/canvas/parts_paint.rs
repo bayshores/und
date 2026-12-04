@@ -7,10 +7,10 @@ use std::rc::Rc;
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    canvas, div, fill, font, point, px, rgb, size, AnyElement, App, Bounds, Font, FontWeight, Hsla,
-    InteractiveElement, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ParentElement, Pixels, Point, ScrollWheelEvent, SharedString, StatefulInteractiveElement,
-    Styled, TextRun, Window,
+    canvas, div, fill, font, point, px, rgb, size, AnyElement, App, Bounds, Corners, Font,
+    FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ParentElement, Pixels, Point, ScrollWheelEvent, SharedString,
+    StatefulInteractiveElement, Styled, TextRun, Window,
 };
 
 use crate::assets::{FONT_MONO_FAMILY, FONT_UI_FAMILY};
@@ -172,6 +172,33 @@ pub fn paint_ops(ops: &[DrawOp], origin: Pt, window: &mut Window, cx: &mut App) 
                 );
             }
             DrawOp::Button { drawing, .. } => paint_button(window, origin, drawing),
+            DrawOp::Image {
+                bounds,
+                radius,
+                alpha,
+                image,
+                ..
+            } => {
+                if *alpha <= 0.0 {
+                    continue;
+                }
+                let corner = at(bounds.origin);
+                let target = Bounds {
+                    origin: point(px(corner.x), px(corner.y)),
+                    size: size(px(bounds.size.width), px(bounds.size.height)),
+                };
+                let _ = window.paint_image(
+                    target,
+                    Corners::all(px(*radius)),
+                    image.render_image(),
+                    0,
+                    false,
+                );
+                if *alpha < 0.99 {
+                    let veil = gpui::hsla(0.0, 0.0, 0.05, (1.0 - *alpha).clamp(0.0, 1.0));
+                    window.paint_quad(fill(target, veil).corner_radii(px(*radius)));
+                }
+            }
         }
     }
 }
@@ -298,23 +325,26 @@ pub fn render_parts_canvas(props: PartsCanvasProps) -> AnyElement {
                         reduce_motion,
                         &WindowMeasure { window },
                     );
-                    // The old look fades under the new one as it builds.
-                    if let Some((old, since)) = fading.as_ref().filter(|_| !reduce_motion) {
-                        let (scene, words) = mode.scene(old);
-                        let before = build_frame(
-                            &FrameInput {
-                                scene,
-                                words,
-                                t: 30.0,
-                                pointer: None,
-                                press: None,
-                                mode: mode.with(old, room.0, reduce_motion),
-                                ..input
-                            },
-                            &WindowMeasure { window },
-                        );
-                        let ops = crate::canvas::parts_looks::fading(before.ops, *since);
-                        paint_ops(&ops, origin, window, cx);
+                    // The old look fades under the new one when no smooth
+                    // matching-node transition is already gliding its items.
+                    if mode.transition.is_none() {
+                        if let Some((old, since)) = fading.as_ref().filter(|_| !reduce_motion) {
+                            let (scene, words) = mode.scene(old);
+                            let before = build_frame(
+                                &FrameInput {
+                                    scene,
+                                    words,
+                                    t: 30.0,
+                                    pointer: None,
+                                    press: None,
+                                    mode: mode.with(old, room.0, reduce_motion),
+                                    ..input
+                                },
+                                &WindowMeasure { window },
+                            );
+                            let ops = crate::canvas::parts_looks::fading(before.ops, *since);
+                            paint_ops(&ops, origin, window, cx);
+                        }
                     }
                     paint_ops(&frame.ops, origin, window, cx);
                     let mut memo = memo.borrow_mut();

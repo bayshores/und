@@ -6556,6 +6556,7 @@ dependencies = [
  "dirs 7.0.0",
  "futures",
  "gpui",
+ "image",
  "notify",
  "objc2",
  "plist",
