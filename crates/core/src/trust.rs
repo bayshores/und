@@ -107,6 +107,46 @@ impl std::fmt::Display for NotYours {
 
 impl std::error::Error for NotYours {}
 
+/// The sentence und says once when it keeps a project's map in its own
+/// private cache folder because the project's `.und` folder cannot be
+/// written.
+pub const CACHED_MAP_NOTICE: &str = "und keeps this project's map in its own cache folder because it cannot write in the project, so pins and the agent trail are turned off here";
+
+/// The sentence und says when pins cannot be used because this project's
+/// `.und` folder is read-only.
+pub const PINS_OFF_READ_ONLY: &str =
+    "pins are turned off for this project because und cannot write in its .und folder";
+
+/// The sentence und says when the agent trail cannot be used because this
+/// project's `.und` folder is read-only.
+pub const TRAIL_OFF_READ_ONLY: &str =
+    "the agent trail is turned off for this project because und cannot write in its .und folder";
+
+/// The error of changing pins for a project whose `.und` folder is read-only.
+#[derive(Debug)]
+pub struct PinsOffReadOnly;
+
+impl std::fmt::Display for PinsOffReadOnly {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(PINS_OFF_READ_ONLY)
+    }
+}
+
+impl std::error::Error for PinsOffReadOnly {}
+
+/// The error of using the agent trail for a project whose `.und` folder is
+/// read-only.
+#[derive(Debug)]
+pub struct TrailOffReadOnly;
+
+impl std::fmt::Display for TrailOffReadOnly {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(TRAIL_OFF_READ_ONLY)
+    }
+}
+
+impl std::error::Error for TrailOffReadOnly {}
+
 /// The error of a map und cannot write because the project folder, its
 /// `.und` folder or the map file is read-only. Nothing was written.
 #[derive(Debug)]
@@ -220,6 +260,11 @@ static PERSON_SETTINGS: AtomicBool = AtomicBool::new(false);
 /// `UND_SETTINGS_DIR` replaces the folder in both cases.
 pub fn use_person_settings() {
     PERSON_SETTINGS.store(true, Ordering::SeqCst);
+}
+
+/// True once a program has called `use_person_settings`.
+pub(crate) fn using_person_settings() -> bool {
+    PERSON_SETTINGS.load(Ordering::SeqCst)
 }
 
 /// The error of a program that cannot use the person's key. Nothing was

@@ -30,6 +30,7 @@ mod home;
 mod impact;
 mod lights;
 mod own_file;
+mod read_only_cache;
 mod rehearse;
 mod screen_sweep;
 mod screens;

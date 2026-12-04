@@ -23,7 +23,7 @@ use und_core::plain::{
 };
 use und_core::view::{GraphIndex, Neighbor, NodeDetail};
 
-use crate::views::frame::{actions_row, main_pill, quiet_pill};
+use crate::views::frame::{actions_row, idle_pill, main_pill, quiet_pill};
 
 use crate::assets::{FONT_MONO_FAMILY, FONT_UI_FAMILY};
 use crate::canvas::territory::{icon_for_card, icon_tint};
@@ -156,6 +156,9 @@ pub struct CodeSheetProps<'a> {
     pub copied_notice: Option<&'a str>,
     /// `true` when the person pinned this file ("Start here").
     pub pinned: bool,
+    /// `true` when pins are turned off because the project's `.und` folder
+    /// is read-only and its map lives in und's private cache folder.
+    pub pins_disabled: bool,
     /// The mark of the understood map, when the file has one.
     pub knows: Option<und_core::catchup::Knows>,
     pub theme: &'a ThemeTokens,
@@ -412,13 +415,18 @@ pub fn render_code_sheet(props: CodeSheetProps<'_>, actions: CodeSheetActions) -
                                 }),
                         ),
                 )
-                .child(actions_row().child(
-                    quiet_pill("code-sheet-pin-btn", pin_label, theme).on_click(
-                        move |_: &ClickEvent, window, cx| {
+                .child(actions_row().child({
+                    let button = if props.pins_disabled {
+                        idle_pill("code-sheet-pin-btn", pin_label, theme)
+                    } else {
+                        quiet_pill("code-sheet-pin-btn", pin_label, theme)
+                    };
+                    button
+                        .debug_selector(|| "code-sheet-pin-btn".to_string())
+                        .on_click(move |_: &ClickEvent, window, cx| {
                             on_pin(window, cx);
-                        },
-                    ),
-                )),
+                        })
+                })),
         )
         .into_any_element()
 }

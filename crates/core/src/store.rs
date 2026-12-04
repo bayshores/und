@@ -143,6 +143,23 @@ fn move_aside_with_label(
 /// Folder (inside the scanned project) that holds our data.
 pub const DATA_DIR: &str = ".und";
 
+/// Where und keeps a project's map.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MapLocation {
+    /// Inside the project's `.und` folder (or an explicit `--db` path).
+    InProject,
+    /// Inside und's private cache folder because the project's `.und`
+    /// folder could not be written. Holds the map file path.
+    InCache(PathBuf),
+}
+
+impl MapLocation {
+    /// True when the map lives in und's private cache folder.
+    pub fn is_in_cache(&self) -> bool {
+        matches!(self, MapLocation::InCache(_))
+    }
+}
+
 /// The keys of `meta` whose values an agent or a person wrote (`und
 /// enrich`'s tour among them). In a database someone else made they read
 /// as missing and cannot be written.
@@ -195,6 +212,9 @@ pub struct Store {
     /// The file is in WAL mode. Only then may a commit skip waiting for
     /// the disk (`DiskWait`).
     wal: bool,
+    /// The map lives in und's private cache folder because the project's
+    /// `.und` folder could not be written.
+    in_cache: bool,
 }
 
 /// A file's cached facts, still as JSON text, with stat metadata and
@@ -305,6 +325,92 @@ impl Store {
                 error
             }
         })
+    }
+
+    /// Open the map of the project in `root`, creating it if needed. Uses
+    /// `<root>/.und/graph.db` when writable; when the project folder, `.und`
+    /// or `graph.db` is read-only, falls back to und's private cache folder
+    /// (`<cache>/und/maps/<hash>/graph.db`). If the cache folder is not
+    /// configured or is also read-only, returns `trust::ReadOnlyMap`.
+    /// Symlinks (`trust::LinkedMap`) and corrupt writable maps
+    /// (`trust::BrokenMap`) are still refused without falling back.
+    pub fn open_for_project(root: &Path) -> Result<Store> {
+        let project_db = Store::default_path(root);
+        match Store::open(&project_db) {
+            Ok(store) => Ok(store),
+            Err(err) if crate::trust::is_read_only(&err) => {
+                let cache_db = match crate::und_folder::cache_map_path(root, true) {
+                    Ok(Some(path)) => path,
+                    Ok(None) => return Err(err),
+                    Err(cache_err) if crate::trust::is_read_only(&cache_err) => return Err(err),
+                    Err(cache_err) => return Err(cache_err),
+                };
+                match Store::open(&cache_db) {
+                    Ok(mut store) => {
+                        store.in_cache = true;
+                        Ok(store)
+                    }
+                    Err(cache_err) if crate::trust::is_read_only(&cache_err) => Err(err),
+                    Err(cache_err) => Err(cache_err),
+                }
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Open an existing map of the project in `root` without creating one:
+    /// `<root>/.und/graph.db` when present and writable, or an existing
+    /// cached map in und's private cache folder when `.und` cannot be
+    /// written. Returns `Ok(None)` when the project has no map yet.
+    pub fn open_existing_for_project(root: &Path) -> Result<Option<Store>> {
+        let project_db = Store::default_path(root);
+        refuse_links(&project_db)?;
+        if std::fs::symlink_metadata(&project_db).is_ok() {
+            return match Store::open(&project_db) {
+                Ok(store) => Ok(Some(store)),
+                Err(err) if crate::trust::is_read_only(&err) => {
+                    let cache_db = match crate::und_folder::cache_map_path(root, false) {
+                        Ok(Some(path)) => path,
+                        Ok(None) => return Err(err),
+                        Err(cache_err) if crate::trust::is_read_only(&cache_err) => {
+                            return Err(err)
+                        }
+                        Err(cache_err) => return Err(cache_err),
+                    };
+                    if std::fs::symlink_metadata(&cache_db).is_err() {
+                        return Ok(None);
+                    }
+                    match Store::open(&cache_db) {
+                        Ok(mut store) => {
+                            store.in_cache = true;
+                            Ok(Some(store))
+                        }
+                        Err(cache_err) if crate::trust::is_read_only(&cache_err) => Err(err),
+                        Err(cache_err) => Err(cache_err),
+                    }
+                }
+                Err(err) => Err(err),
+            };
+        }
+        if crate::und_folder::project_is_read_only(root)? {
+            let Some(cache_db) = crate::und_folder::cache_map_path(root, false)? else {
+                return Ok(None);
+            };
+            if std::fs::symlink_metadata(&cache_db).is_err() {
+                return Ok(None);
+            }
+            return match Store::open(&cache_db) {
+                Ok(mut store) => {
+                    store.in_cache = true;
+                    Ok(Some(store))
+                }
+                Err(cache_err) if crate::trust::is_read_only(&cache_err) => {
+                    Err(crate::trust::ReadOnlyMap::at(&project_db).into())
+                }
+                Err(cache_err) => Err(cache_err),
+            };
+        }
+        Ok(None)
     }
 
     /// Move the database at `db_path` aside and make a new, empty one of
@@ -488,6 +594,7 @@ impl Store {
             files_seal: None,
             screens_label: true,
             wal,
+            in_cache: crate::und_folder::is_cache_map_path(db_path),
         };
 
         // Upgrade older databases that predate `nodes.loc`.
@@ -825,6 +932,36 @@ impl Store {
             return Ok(false);
         }
         self.remove_meta("words_dropped")?;
+        Ok(true)
+    }
+
+    /// True when this map lives in und's private cache folder because the
+    /// project's `.und` folder cannot be written.
+    pub fn is_in_cache(&self) -> bool {
+        self.in_cache
+    }
+
+    /// Where this map lives: inside the project (or an explicit `--db`
+    /// path) or in und's private cache folder.
+    pub fn map_location(&self) -> MapLocation {
+        if self.in_cache {
+            MapLocation::InCache(self.path.clone())
+        } else {
+            MapLocation::InProject
+        }
+    }
+
+    /// True once for a map kept in und's private cache folder. After it
+    /// returns `true`, later calls on the same cached map return `false`,
+    /// so callers show `trust::CACHED_MAP_NOTICE` once per project.
+    pub fn take_cache_notice(&self) -> Result<bool> {
+        if !self.in_cache {
+            return Ok(false);
+        }
+        if self.meta("cache_notice_shown")?.is_some() {
+            return Ok(false);
+        }
+        self.set_meta("cache_notice_shown", "1")?;
         Ok(true)
     }
 
@@ -2720,6 +2857,7 @@ mod tests {
             files_seal: None,
             screens_label: true,
             wal: false,
+            in_cache: false,
         };
         store.screens_label = store.give_screens_a_label().unwrap();
         assert!(!store.screens_label);

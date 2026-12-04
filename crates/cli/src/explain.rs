@@ -60,6 +60,7 @@ pub fn run(options: Options) -> Result<()> {
     })?
     .db_path;
     let store = Store::open(&db_path)?;
+    crate::answers::note_cached_map(&store);
     if !store.is_mine() {
         return Err(store.refusal());
     }

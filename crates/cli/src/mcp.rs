@@ -22,7 +22,9 @@ use und_core::store::Store;
 use und_core::trail::{NewEvent, TrailKind};
 use und_core::view::GraphIndex;
 
-use crate::answers::{impact_of, impact_text, pack_of, pack_text, query_answer, rescan, QueryKind};
+use crate::answers::{
+    impact_of, impact_text, note_cached_map, pack_of, pack_text, query_answer, rescan, QueryKind,
+};
 
 /// Protocol versions this server can speak, newest first.
 const VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
@@ -262,6 +264,7 @@ impl Server {
         self.check_root()?;
         let report = rescan(&self.root, self.db.as_deref())?;
         let store = Store::open(&report.db_path)?;
+        note_cached_map(&store);
         query_answer(kind, &store, name.trim())
     }
 }
@@ -280,6 +283,7 @@ impl Server {
         self.check_root()?;
         let report = rescan(&self.root, self.db.as_deref())?;
         let mut store = Store::open(&report.db_path)?;
+        note_cached_map(&store);
         if !store.is_mine() {
             return Err(store.refusal());
         }
@@ -342,6 +346,7 @@ impl Server {
         self.check_root()?;
         let report = rescan(&self.root, self.db.as_deref())?;
         let store = Store::open(&report.db_path)?;
+        note_cached_map(&store);
         if !store.is_mine() {
             return Err(store.refusal());
         }

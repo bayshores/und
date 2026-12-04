@@ -43,6 +43,14 @@ pub enum QueryKind {
     About,
 }
 
+/// Prints the one-time notice to standard error when `store` lives in und's
+/// private cache folder because the project's `.und` folder is read-only.
+pub fn note_cached_map(store: &Store) {
+    if store.take_cache_notice().unwrap_or(false) {
+        eprintln!("{}", und_core::trust::CACHED_MAP_NOTICE);
+    }
+}
+
 /// Scans the project, so the map matches its files as they are now.
 /// The scan only reads files again that changed since the last one.
 pub fn rescan(root: &Path, db: Option<&Path>) -> Result<ScanReport> {
@@ -415,7 +423,9 @@ fn wrong_kind_for_calls(what: QueryKind, name: &str, nodes: &[Node]) -> String {
 pub fn impact_of(root: &Path, since: &str, db: Option<&Path>) -> Result<Impact> {
     let changes = changes_since(root, since)?;
     let report = rescan(root, db)?;
-    let index = GraphIndex::new(Store::open(&report.db_path)?.load_graph()?);
+    let store = Store::open(&report.db_path)?;
+    note_cached_map(&store);
+    let index = GraphIndex::new(store.load_graph()?);
     Ok(index.impact(since, &changes))
 }
 
@@ -423,7 +433,9 @@ pub fn impact_of(root: &Path, since: &str, db: Option<&Path>) -> Result<Impact> 
 /// best first. Scans first, so the map matches the files as they are.
 pub fn pack_of(root: &Path, task: &str, db: Option<&Path>) -> Result<Pack> {
     let report = rescan(root, db)?;
-    let index = GraphIndex::new(Store::open(&report.db_path)?.load_graph()?);
+    let store = Store::open(&report.db_path)?;
+    note_cached_map(&store);
+    let index = GraphIndex::new(store.load_graph()?);
     // Without git, or before the first commit, no file counts as changed.
     let changed = changed_paths(root);
     // A pins file that cannot be read must not stop the answer.
