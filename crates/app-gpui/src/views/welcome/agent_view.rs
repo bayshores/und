@@ -9,6 +9,7 @@
 //! a real agent.
 
 use std::cell::{Cell, RefCell};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use gpui::{canvas, Global};
 use und_core::agents::{self, Found};
@@ -30,19 +31,52 @@ pub(crate) struct FoundAgents(pub(crate) Option<Vec<Found>>);
 
 impl Global for FoundAgents {}
 
+/// Re-entrancy guard ensuring only one background agent detection runs at once.
+static AGENTS_REFRESHING: AtomicBool = AtomicBool::new(false);
+
+struct RefreshGuard;
+
+impl Drop for RefreshGuard {
+    fn drop(&mut self) {
+        AGENTS_REFRESHING.store(false, Ordering::Release);
+    }
+}
+
+/// `true` while a background agent re-check is currently in flight.
+pub(crate) fn agents_refreshing() -> bool {
+    AGENTS_REFRESHING.load(Ordering::Acquire)
+}
+
 /// Starts looking for agents, once per app session.
 pub(crate) fn look_for_agents(cx: &mut App) {
     if cx.has_global::<FoundAgents>() {
         return;
     }
     cx.set_global(FoundAgents(None));
+    refresh_agents(cx);
+}
+
+/// Re-checks installed coding agents off the main thread without restart.
+/// Guarded by an atomic in-flight flag so overlapping triggers (Settings open,
+/// manual "Check again", window focus regain, CLI install completion) coalesce.
+pub(crate) fn refresh_agents(cx: &mut App) {
+    if !cx.has_global::<FoundAgents>() {
+        cx.set_global(FoundAgents(None));
+    }
     // Tests give their own list; they never look on this computer.
     if cfg!(test) {
         return;
     }
-    let looking = cx
-        .background_executor()
-        .spawn(async { agents::detect_in(&agents::search_dirs()) });
+    if AGENTS_REFRESHING
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let looking = cx.background_executor().spawn(async {
+        let _guard = RefreshGuard;
+        agents::detect_in(&agents::search_dirs())
+    });
     cx.spawn(async move |cx| {
         let found = looking.await;
         let _ = cx.update(|cx| {
@@ -60,6 +94,7 @@ pub(crate) fn found_agents(cx: &App) -> Option<&[Found]> {
 }
 
 /// The current choice in words, for the row of the themes panel.
+#[cfg(test)]
 pub(crate) fn agent_said(cx: &App) -> String {
     let settings = &cx.global::<ThemeStore>().settings;
     match &settings.agent {
@@ -175,7 +210,7 @@ impl AgentScreen {
 impl ShellWindow {
     /// Opens the screen.
     pub(in crate::views) fn open_agent_screen(&mut self, cx: &mut Context<Self>) {
-        look_for_agents(cx);
+        refresh_agents(cx);
         self.themes_open = false;
         self.themes_closing = false;
         self.agent_screen = Some(AgentScreen::new());
