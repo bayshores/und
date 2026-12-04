@@ -9,6 +9,7 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
+use super::release::{Asset, Release};
 use super::UpdateError;
 
 /// What kind of und this is.
@@ -86,16 +87,38 @@ impl Platform {
         }
     }
 
-    /// The name of the file of version `version` (no leading `v`) that
-    /// belongs to this install.
-    pub fn asset_name(&self, version: &str) -> Option<String> {
+    /// The names the file of version `version` (no leading `v`) can have
+    /// on a release, newest name first. Earlier releases used names with
+    /// the version and target in them; newer releases use plain names.
+    pub fn asset_names(&self, version: &str) -> Vec<String> {
         match self {
-            Platform::Mac { .. } => Some(format!("und_{version}_universal.dmg")),
-            Platform::Windows => Some(format!("und-gpui_{version}_x64_en-US.msi")),
-            Platform::AppImage { .. } => Some(format!("und-gpui_{version}_x86_64.AppImage")),
-            Platform::Deb => Some(format!("und-gpui_{version}_amd64.deb")),
-            Platform::Other(_) => None,
+            Platform::Mac { .. } => vec![
+                "und-mac.dmg".to_string(),
+                format!("und_{version}_universal.dmg"),
+            ],
+            Platform::Windows => vec![
+                "und-windows-x64.msi".to_string(),
+                format!("und-gpui_{version}_x64_en-US.msi"),
+            ],
+            Platform::AppImage { .. } => vec![
+                "und-linux-x64.AppImage".to_string(),
+                format!("und-gpui_{version}_x86_64.AppImage"),
+            ],
+            Platform::Deb => vec![
+                "und-linux-x64.deb".to_string(),
+                format!("und-gpui_{version}_amd64.deb"),
+            ],
+            Platform::Other(_) => Vec::new(),
         }
+    }
+
+    /// Picks this install's file from `release`, trying the plain name
+    /// first and falling back to the older name.
+    pub fn asset_in<'a>(&self, release: &'a Release) -> Option<&'a Asset> {
+        let version = release.version.to_string();
+        self.asset_names(&version)
+            .into_iter()
+            .find_map(|name| release.asset(&name))
     }
 
     /// Whether und may install an update without asking, when the person
@@ -107,11 +130,17 @@ impl Platform {
         matches!(self, Platform::Mac { .. })
     }
 
-    pub fn how(&self, version: &str) -> How {
+    /// What the app can do about `release`, using the `.deb` name that
+    /// `release` actually carries when falling back to an older release.
+    pub fn how_for(&self, release: &Release) -> How {
         match self {
             Platform::Mac { .. } | Platform::Windows | Platform::AppImage { .. } => How::Install,
             Platform::Deb => {
-                How::Command(format!("sudo apt install ./und-gpui_{version}_amd64.deb"))
+                let name = self
+                    .asset_in(release)
+                    .map(|asset| asset.name.as_str())
+                    .unwrap_or("und-linux-x64.deb");
+                How::Command(format!("sudo apt install ./{name}"))
             }
             Platform::Other(why) => How::Unavailable(why.clone()),
         }
@@ -594,7 +623,7 @@ mod tests {
     #[test]
     fn an_appimage_is_taken_only_when_this_program_runs_from_its_own_mount() {
         let dir = temp("appimage-detect");
-        let image = dir.join("und-gpui_0.2.0_x86_64.AppImage");
+        let image = dir.join("und-linux-x64.AppImage");
         write_appimage(&image);
         let appdir = "/tmp/.mount_undAbC123";
         let exe = "/tmp/.mount_undAbC123/usr/bin/und-gpui";
@@ -603,6 +632,13 @@ mod tests {
             Platform::AppImage {
                 path: image.clone()
             }
+        );
+        // Older AppImage names still match as well.
+        let legacy_image = dir.join("und-gpui_0.2.0_x86_64.AppImage");
+        write_appimage(&legacy_image);
+        assert_eq!(
+            linux(exe, &legacy_image, appdir),
+            Platform::AppImage { path: legacy_image }
         );
 
         // Started from inside another AppImage: this program does not run
@@ -685,35 +721,76 @@ mod tests {
         let mac = Platform::Mac {
             bundle: PathBuf::from("/Applications/und.app"),
         };
-        assert_eq!(mac.asset_name("0.3.0").unwrap(), "und_0.3.0_universal.dmg");
         assert_eq!(
-            Platform::Windows.asset_name("0.3.0").unwrap(),
-            "und-gpui_0.3.0_x64_en-US.msi"
+            mac.asset_names("0.3.0"),
+            ["und-mac.dmg", "und_0.3.0_universal.dmg"]
         );
         assert_eq!(
-            Platform::AppImage {
-                path: PathBuf::from("/x")
-            }
-            .asset_name("0.3.0")
-            .unwrap(),
-            "und-gpui_0.3.0_x86_64.AppImage"
+            Platform::Windows.asset_names("0.3.0"),
+            ["und-windows-x64.msi", "und-gpui_0.3.0_x64_en-US.msi"]
+        );
+        let appimage = Platform::AppImage {
+            path: PathBuf::from("/x"),
+        };
+        assert_eq!(
+            appimage.asset_names("0.3.0"),
+            ["und-linux-x64.AppImage", "und-gpui_0.3.0_x86_64.AppImage"]
         );
         assert_eq!(
-            Platform::Deb.asset_name("0.3.0").unwrap(),
-            "und-gpui_0.3.0_amd64.deb"
+            Platform::Deb.asset_names("0.3.0"),
+            ["und-linux-x64.deb", "und-gpui_0.3.0_amd64.deb"]
         );
-        assert_eq!(mac.how("0.3.0"), How::Install);
+        assert!(Platform::Other("why".to_string())
+            .asset_names("0.3.0")
+            .is_empty());
+
+        // `asset_in` and `how_for` prefer the clean name and fall back to the older name.
+        let make_release = |names: &[&str]| Release {
+            version: semver::Version::new(0, 3, 0),
+            tag: "v0.3.0".to_string(),
+            prerelease: false,
+            notes: String::new(),
+            assets: names
+                .iter()
+                .map(|name| Asset {
+                    name: (*name).to_string(),
+                    url: format!(
+                        "https://github.com/bayshores/und/releases/download/v0.3.0/{name}"
+                    ),
+                    size: 10,
+                })
+                .collect(),
+            page: String::new(),
+        };
+        let empty = make_release(&[]);
+        assert_eq!(mac.how_for(&empty), How::Install);
         assert_eq!(
-            Platform::Deb.how("0.3.0"),
-            How::Command("sudo apt install ./und-gpui_0.3.0_amd64.deb".to_string())
+            Platform::Deb.how_for(&empty),
+            How::Command("sudo apt install ./und-linux-x64.deb".to_string())
         );
         assert!(matches!(
-            Platform::Other("why".to_string()).how("0.3.0"),
+            Platform::Other("why".to_string()).how_for(&empty),
             How::Unavailable(_)
         ));
-        assert!(Platform::Other("why".to_string())
-            .asset_name("0.3.0")
-            .is_none());
+        assert!(mac.asset_in(&empty).is_none());
+
+        let clean = make_release(&["und-mac.dmg", "und-linux-x64.deb"]);
+        assert_eq!(mac.asset_in(&clean).unwrap().name, "und-mac.dmg");
+        assert_eq!(
+            Platform::Deb.how_for(&clean),
+            How::Command("sudo apt install ./und-linux-x64.deb".to_string())
+        );
+        let legacy = make_release(&["und_0.3.0_universal.dmg", "und-gpui_0.3.0_amd64.deb"]);
+        assert_eq!(
+            mac.asset_in(&legacy).unwrap().name,
+            "und_0.3.0_universal.dmg"
+        );
+        assert_eq!(
+            Platform::Deb.how_for(&legacy),
+            How::Command("sudo apt install ./und-gpui_0.3.0_amd64.deb".to_string())
+        );
+        let both = make_release(&["und_0.3.0_universal.dmg", "und-mac.dmg"]);
+        assert_eq!(mac.asset_in(&both).unwrap().name, "und-mac.dmg");
     }
 
     #[test]

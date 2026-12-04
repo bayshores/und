@@ -22,10 +22,10 @@ sum() {
   echo "$checksum"
 }
 
-mac_arm=$(sum und-aarch64-apple-darwin)
-mac_intel=$(sum und-x86_64-apple-darwin)
-linux_arm=$(sum und-aarch64-unknown-linux-gnu)
-linux_intel=$(sum und-x86_64-unknown-linux-gnu)
+mac_arm=$(sum und-cli-mac-apple-silicon)
+mac_intel=$(sum und-cli-mac-intel)
+linux_arm=$(sum und-cli-linux-arm64)
+linux_intel=$(sum und-cli-linux-x64)
 base="https://github.com/bayshores/und/releases/download/v$version"
 
 cat <<FORMULA
@@ -38,28 +38,28 @@ class Und < Formula
 
   on_macos do
     on_arm do
-      url "$base/und-aarch64-apple-darwin"
+      url "$base/und-cli-mac-apple-silicon"
       sha256 "$mac_arm"
     end
     on_intel do
-      url "$base/und-x86_64-apple-darwin"
+      url "$base/und-cli-mac-intel"
       sha256 "$mac_intel"
     end
   end
 
   on_linux do
     on_arm do
-      url "$base/und-aarch64-unknown-linux-gnu"
+      url "$base/und-cli-linux-arm64"
       sha256 "$linux_arm"
     end
     on_intel do
-      url "$base/und-x86_64-unknown-linux-gnu"
+      url "$base/und-cli-linux-x64"
       sha256 "$linux_intel"
     end
   end
 
   def install
-    bin.install Dir["und-*"].first => "und"
+    bin.install Dir["und-cli-*"].first => "und"
   end
 
   test do

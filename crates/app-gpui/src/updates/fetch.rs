@@ -298,8 +298,7 @@ mod tests {
     use super::fake::{Fake, Reply};
     use super::*;
 
-    const FILE: &str =
-        "https://github.com/bayshores/und/releases/download/v0.3.0/und_0.3.0_universal.dmg";
+    const FILE: &str = "https://github.com/bayshores/und/releases/download/v0.3.0/und-mac.dmg";
     const SENT: &str =
         "https://release-assets.githubusercontent.com/github-production-release-asset/1/abc?sp=r";
 

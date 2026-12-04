@@ -339,13 +339,13 @@ mod tests {
     #[test]
     fn the_sums_file_is_read_line_by_line() {
         let text = format!(
-            "{HELLO}  und_0.3.0_universal.dmg\n{HELLO} *und-aarch64-apple-darwin\nnot a line\n{}  ../etc/passwd\n{HELLO}  sub/dir.txt\nzz{HELLO}  short\n",
+            "{HELLO}  und-mac.dmg\n{HELLO} *und-cli-mac-apple-silicon\nnot a line\n{}  ../etc/passwd\n{HELLO}  sub/dir.txt\nzz{HELLO}  short\n",
             "a".repeat(64)
         );
         let sums = parse_sums(&text);
         assert_eq!(sums.len(), 2);
-        assert_eq!(sums["und_0.3.0_universal.dmg"], HELLO);
-        assert_eq!(sums["und-aarch64-apple-darwin"], HELLO);
+        assert_eq!(sums["und-mac.dmg"], HELLO);
+        assert_eq!(sums["und-cli-mac-apple-silicon"], HELLO);
     }
 
     #[test]

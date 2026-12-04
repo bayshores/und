@@ -88,7 +88,7 @@ impl UpdateCenter {
 
     /// What the person gets to do about the version found.
     pub fn how(&self, release: &Release) -> How {
-        self.platform.how(&release.version.to_string())
+        self.platform.how_for(release)
     }
 
     /// Looking or installing: no second one starts.
@@ -241,7 +241,7 @@ pub fn install_now(cx: &mut App) {
         std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into()),
     );
     let version = release.version.to_string();
-    if let How::Command(command) = platform.how(&version) {
+    if let How::Command(command) = platform.how_for(&release) {
         set_phase(cx, Phase::Command(version, command));
         return;
     }
@@ -441,10 +441,9 @@ mod tests {
         cx.run_until_parked();
         cx.update(install_now);
         match phase(cx) {
-            Phase::Command(_, command) => assert!(
-                command.starts_with("sudo apt install ./und-gpui_"),
-                "{command}"
-            ),
+            Phase::Command(_, command) => {
+                assert_eq!(command, "sudo apt install ./und-linux-x64.deb", "{command}")
+            }
             other => panic!("{other:?}"),
         }
         assert_eq!(fake.asked(), [RELEASES_URL]);

@@ -93,7 +93,7 @@ Supported languages are TypeScript, JavaScript, Python, Rust, and Go. Other file
 
 ## Download it
 
-All builds and checksums (`SHA256SUMS`) are on the [v0.2.1 release page](https://github.com/bayshores/und/releases/tag/v0.2.1).
+All builds and checksums (`SHA256SUMS`) are on the [releases page](https://github.com/bayshores/und/releases) (current: [v0.2.1](https://github.com/bayshores/und/releases/tag/v0.2.1)).
 
 ### Claude Code plugin
 
@@ -112,9 +112,9 @@ You can use the desktop app and the command-line program together or on their ow
 
 | OS | Desktop app | CLI |
 |---|---|---|
-| Mac | [und_0.2.1_universal.dmg](https://github.com/bayshores/und/releases/download/v0.2.1/und_0.2.1_universal.dmg) | [Apple Silicon](https://github.com/bayshores/und/releases/download/v0.2.1/und-aarch64-apple-darwin), [Intel](https://github.com/bayshores/und/releases/download/v0.2.1/und-x86_64-apple-darwin) |
-| Windows | [und-gpui_0.2.1_x64_en-US.msi](https://github.com/bayshores/und/releases/download/v0.2.1/und-gpui_0.2.1_x64_en-US.msi) | [und-x86_64-pc-windows-msvc.exe](https://github.com/bayshores/und/releases/download/v0.2.1/und-x86_64-pc-windows-msvc.exe) |
-| Linux | [.deb](https://github.com/bayshores/und/releases/download/v0.2.1/und-gpui_0.2.1_amd64.deb), [.AppImage](https://github.com/bayshores/und/releases/download/v0.2.1/und-gpui_0.2.1_x86_64.AppImage) | [x86_64](https://github.com/bayshores/und/releases/download/v0.2.1/und-x86_64-unknown-linux-gnu), [arm64](https://github.com/bayshores/und/releases/download/v0.2.1/und-aarch64-unknown-linux-gnu) |
+| Mac (Apple Silicon or Intel) | [Download for Mac (.dmg)](https://github.com/bayshores/und/releases/download/v0.2.1/und_0.2.1_universal.dmg) | [Apple Silicon](https://github.com/bayshores/und/releases/download/v0.2.1/und-aarch64-apple-darwin), [Intel](https://github.com/bayshores/und/releases/download/v0.2.1/und-x86_64-apple-darwin) |
+| Windows (64-bit) | [Download for Windows (.msi)](https://github.com/bayshores/und/releases/download/v0.2.1/und-gpui_0.2.1_x64_en-US.msi) | [Windows x64 (.exe)](https://github.com/bayshores/und/releases/download/v0.2.1/und-x86_64-pc-windows-msvc.exe) |
+| Linux (x64) | [Ubuntu / Debian (.deb)](https://github.com/bayshores/und/releases/download/v0.2.1/und-gpui_0.2.1_amd64.deb), [AppImage](https://github.com/bayshores/und/releases/download/v0.2.1/und-gpui_0.2.1_x86_64.AppImage) | [x64](https://github.com/bayshores/und/releases/download/v0.2.1/und-x86_64-unknown-linux-gnu), [arm64](https://github.com/bayshores/und/releases/download/v0.2.1/und-aarch64-unknown-linux-gnu) |
 
 The Mac app is signed and notarized. The Windows `.msi` isn't signed yet, so click "More info" and then "Run anyway" if SmartScreen shows up. On Linux, install the `.deb` with `sudo apt install ./und-gpui_0.2.1_amd64.deb`, or run `chmod +x` on the `.AppImage`. From v0.2.1 onward, the desktop app checks for updates on its own, and you can change update settings with Cmd+, (or Ctrl+, on Windows and Linux).
 

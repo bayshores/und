@@ -59,11 +59,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: macos-latest, target: aarch64-apple-darwin, ext: "" }
-          - { os: macos-latest, target: x86_64-apple-darwin, ext: "" }
-          - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu, ext: "" }
-          - { os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu, ext: "" }
-          - { os: windows-latest, target: x86_64-pc-windows-msvc, ext: ".exe" }
+          - { os: macos-latest, target: aarch64-apple-darwin, ext: "", asset: und-cli-mac-apple-silicon }
+          - { os: macos-latest, target: x86_64-apple-darwin, ext: "", asset: und-cli-mac-intel }
+          - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu, ext: "", asset: und-cli-linux-x64 }
+          - { os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu, ext: "", asset: und-cli-linux-arm64 }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc, ext: ".exe", asset: und-cli-windows-x64.exe }
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -85,10 +85,10 @@ jobs:
           program="target/${{ matrix.target }}/release/und${{ matrix.ext }}"
           "$program" --version
           "$program" scan fixtures/python --db "$RUNNER_TEMP/try.db"
-      - name: Name the program after its target
+      - name: Name the program for release
         if: startsWith(github.ref, 'refs/tags/') || inputs.sign
         shell: bash
-        run: cp "target/${{ matrix.target }}/release/und${{ matrix.ext }}" "und-${{ matrix.target }}${{ matrix.ext }}"
+        run: cp "target/${{ matrix.target }}/release/und${{ matrix.ext }}" "${{ matrix.asset }}"
       - name: Sign and notarize (macOS)
         if: runner.os == 'macOS' && (startsWith(github.ref, 'refs/tags/') || inputs.sign)
         env:
@@ -103,7 +103,7 @@ jobs:
             echo "No signing secrets are set: the program stays unsigned."
             exit 0
           fi
-          program="und-${{ matrix.target }}"
+          program="${{ matrix.asset }}"
           # A keychain that only exists for this job holds the certificate.
           keychain="$RUNNER_TEMP/signing.keychain-db"
           keychain_password=$(uuidgen)
@@ -124,8 +124,8 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: startsWith(github.ref, 'refs/tags/') || inputs.sign
         with:
-          name: und-${{ matrix.target }}
-          path: und-${{ matrix.target }}${{ matrix.ext }}
+          name: ${{ matrix.asset }}
+          path: ${{ matrix.asset }}
           if-no-files-found: error
           retention-days: 3
 
@@ -298,6 +298,35 @@ jobs:
           APPLE_PASSWORD: ${{ env.SIGN_MAC_APP == '1' && secrets.APPLE_PASSWORD || '' }}
           APPLE_TEAM_ID: ${{ env.SIGN_MAC_APP == '1' && secrets.APPLE_TEAM_ID || '' }}
         run: cargo packager --release --config Packager.toml --formats ${{ matrix.formats }} ${{ matrix.target_args }} --out-dir ../../target/gpui-bundle
+      - name: Collect and name the GPUI installers
+        if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
+        shell: bash
+        run: |
+          mkdir -p gpui-installers
+          copy_one() {
+            pattern="$1"
+            dest="gpui-installers/$2"
+            found=$(find target/gpui-bundle -type f -name "$pattern" | head -n 1)
+            if [ -z "$found" ]; then
+              echo "Expected installer matching $pattern in target/gpui-bundle" >&2
+              ls -laR target/gpui-bundle
+              exit 1
+            fi
+            cp -p "$found" "$dest"
+          }
+          case "${{ runner.os }}" in
+            macOS)
+              copy_one "*.dmg" "und-mac.dmg"
+              ;;
+            Linux)
+              copy_one "*.deb" "und-linux-x64.deb"
+              copy_one "*.AppImage" "und-linux-x64.AppImage"
+              ;;
+            Windows)
+              copy_one "*.msi" "und-windows-x64.msi"
+              ;;
+          esac
+          ls -la gpui-installers
       - name: Notarize the disk image (macOS)
         if: runner.os == 'macOS' && env.SIGN_MAC_APP == '1'
         env:
@@ -305,14 +334,14 @@ jobs:
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
-          dmg=$(find target/gpui-bundle -name "*.dmg" | head -n 1)
+          dmg="gpui-installers/und-mac.dmg"
           xcrun notarytool submit "$dmg" --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID" --wait
           xcrun stapler staple "$dmg"
       # Fails the job when macOS would not open the app without a warning.
       - name: Check the signature as macOS does
         if: runner.os == 'macOS' && env.SIGN_MAC_APP == '1'
         run: |
-          dmg=$(find target/gpui-bundle -name "*.dmg" | head -n 1)
+          dmg="gpui-installers/und-mac.dmg"
           xcrun stapler validate "$dmg"
           spctl --assess --type open --context context:primary-signature --verbose=2 "$dmg"
           mount=$(mktemp -d)
@@ -331,7 +360,7 @@ jobs:
       - name: Install the package once (Linux)
         if: runner.os == 'Linux' && (startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch')
         run: |
-          deb=$(find target/gpui-bundle -name "*.deb" | head -n 1)
+          deb="gpui-installers/und-linux-x64.deb"
           sudo apt-get install -y --no-install-recommends "./$deb"
           package=$(dpkg-deb --field "$deb" Package)
           program=$(dpkg -L "$package" | grep -E '/bin/und-gpui$')
@@ -341,22 +370,12 @@ jobs:
         if: runner.os == 'Windows' && (startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch')
         shell: pwsh
         run: |
-          $msi = Get-ChildItem -Path target/gpui-bundle -Recurse -Filter *.msi | Select-Object -First 1
-          $install = Start-Process msiexec.exe -ArgumentList "/i `"$($msi.FullName)`" /qn /norestart /l*v install.log" -Wait -PassThru
+          $msi = Resolve-Path "gpui-installers/und-windows-x64.msi"
+          $install = Start-Process msiexec.exe -ArgumentList "/i `"$($msi.Path)`" /qn /norestart /l*v install.log" -Wait -PassThru
           if ($install.ExitCode -ne 0) { Get-Content install.log -Tail 40; exit 1 }
           $program = Get-ChildItem -Path "$env:ProgramFiles", "$env:LOCALAPPDATA" -Recurse -Depth 2 -Filter und-gpui.exe -ErrorAction SilentlyContinue | Select-Object -First 1
           if (-not $program) { Write-Error "und-gpui.exe was not installed"; exit 1 }
           Write-Output "Installed: $($program.FullName)"
-      - name: Collect the GPUI installers
-        if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
-        shell: bash
-        run: |
-          mkdir -p gpui-installers
-          while IFS= read -r -d '' installer; do
-            base=$(basename "$installer")
-            cp "$installer" "gpui-installers/$base"
-          done < <(find target/gpui-bundle -type f \( -name "*.dmg" -o -name "*.deb" -o -name "*.AppImage" -o -name "*.msi" \) -print0)
-          ls -la gpui-installers
       # A run started by hand keeps the installers for 3 days, so that a
       # person can download one and open it.
       - uses: actions/upload-artifact@v4
@@ -391,15 +410,38 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           tag="${{ github.ref_name }}"
+          repo="${{ github.repository }}"
+          base="https://github.com/$repo/releases/download/$tag"
           options=(--draft --title "und $tag")
           # The text of the release, written by a person. Without the
-          # file, GitHub lists the merged pull requests.
+          # file, build a starter body with direct download links at the
+          # top and the merged pull requests below.
           if [ -f "docs/releases/$tag.md" ]; then
             options+=(--notes-file "docs/releases/$tag.md")
           else
-            options+=(--generate-notes)
+            notes="$RUNNER_TEMP/release-notes.md"
+            cat > "$notes" <<EOF
+          ## Download
+
+          | Your computer | Download |
+          |---|---|
+          | Mac (Apple Silicon or Intel) | [und-mac.dmg]($base/und-mac.dmg) |
+          | Windows (64-bit) | [und-windows-x64.msi]($base/und-windows-x64.msi) |
+          | Linux (AppImage) | [und-linux-x64.AppImage]($base/und-linux-x64.AppImage) |
+          | Linux (Ubuntu / Debian .deb) | [und-linux-x64.deb]($base/und-linux-x64.deb) |
+
+          You only need one file for the desktop app. The \`und-cli-*\` files below are for the command line, and \`SHA256SUMS\` checks downloads.
+
+          ## What's new
+
+          EOF
+            generated=$(gh api "repos/$repo/releases/generate-notes" -f tag_name="$tag" --jq '.body' 2>/dev/null || true)
+            if [ -n "$generated" ]; then
+              printf '%s\n' "$generated" | sed '1{/^## What.*Changed$/d;}' | sed '/./,$!d' >> "$notes"
+            fi
+            options+=(--notes-file "$notes")
           fi
           # A version that starts with 0 is not finished: GitHub shows it
           # as a pre-release.
           case "$tag" in v0.*) options+=(--prerelease) ;; esac
-          gh release create "$tag" files/* --repo "${{ github.repository }}" "${options[@]}"
+          gh release create "$tag" files/* --repo "$repo" "${options[@]}"
