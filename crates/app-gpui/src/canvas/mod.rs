@@ -23,6 +23,8 @@ pub mod parts_paint;
 mod parts_svg;
 pub mod parts_tray;
 #[cfg(test)]
+mod perf_budgets;
+#[cfg(test)]
 mod qa_frames;
 pub mod screens;
 pub mod stack;

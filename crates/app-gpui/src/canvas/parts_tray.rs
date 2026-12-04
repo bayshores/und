@@ -12,6 +12,11 @@
 //! Everything here is worked out without a window, as boxes and drawing
 //! commands, like `parts_frame.rs`.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::rc::Rc;
+
 use gpui::{point, size, Bounds, FontWeight, Hsla};
 use und_core::impact::DiffLineKind;
 
@@ -175,6 +180,162 @@ pub fn row_at_thumb_top(track: Bounds<f32>, view: ScrollView, top: f32) -> usize
     (share * most as f32).round() as usize
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct HighlightCacheKey {
+    path: String,
+    line_count: usize,
+    content_hash: u64,
+    lit: Option<u32>,
+    kinds_hash: u64,
+}
+
+struct CachedHighlighted {
+    lines: Vec<CodeLine>,
+    /// Lines whose widths determine the exact max code width (the longest ASCII
+    /// line plus any non-ASCII line that could exceed it).
+    width_probes: Vec<String>,
+}
+
+const HIGHLIGHT_CACHE_MAX: usize = 64;
+
+thread_local! {
+    static HIGHLIGHT_CACHE: RefCell<HashMap<HighlightCacheKey, Rc<CachedHighlighted>>> =
+        RefCell::new(HashMap::new());
+}
+
+fn diff_kind_tag(kind: DiffLineKind) -> u8 {
+    match kind {
+        DiffLineKind::Added => 1,
+        DiffLineKind::Deleted => 2,
+        DiffLineKind::Context => 3,
+    }
+}
+
+fn highlight_cache_key(
+    path: &str,
+    code: &[(u32, String)],
+    lit: Option<u32>,
+    kinds: Option<&[DiffLineKind]>,
+) -> HighlightCacheKey {
+    let mut h = DefaultHasher::new();
+    code.len().hash(&mut h);
+    for (num, text) in code {
+        num.hash(&mut h);
+        text.hash(&mut h);
+    }
+    let content_hash = h.finish();
+
+    let mut kh = DefaultHasher::new();
+    if let Some(list) = kinds {
+        1u8.hash(&mut kh);
+        list.len().hash(&mut kh);
+        for &k in list {
+            diff_kind_tag(k).hash(&mut kh);
+        }
+    } else {
+        0u8.hash(&mut kh);
+    }
+    HighlightCacheKey {
+        path: path.to_string(),
+        line_count: code.len(),
+        content_hash,
+        lit,
+        kinds_hash: kh.finish(),
+    }
+}
+
+fn compute_width_probes(lines: &[CodeLine]) -> Vec<String> {
+    let mut longest_mono: Option<(usize, String)> = None;
+    let mut longest_non_ascii: Option<(usize, String)> = None;
+    let mut widest_weighted: Option<(usize, String)> = None;
+
+    for line in lines {
+        let text = line.text();
+        if text.is_empty() {
+            continue;
+        }
+        let mut chars = 0usize;
+        let mut has_other_non_ascii = false;
+        let mut weighted = 0usize;
+        for ch in text.chars() {
+            chars += 1;
+            if ch.is_ascii() || ch == '…' {
+                weighted += 1;
+            } else {
+                has_other_non_ascii = true;
+                weighted += if ch > '\u{2FFF}' { 2 } else { 1 };
+            }
+        }
+        if !has_other_non_ascii {
+            if longest_mono.as_ref().is_none_or(|(best, _)| chars > *best) {
+                longest_mono = Some((chars, text));
+            }
+        } else {
+            if longest_non_ascii
+                .as_ref()
+                .is_none_or(|(best, _)| chars > *best)
+            {
+                longest_non_ascii = Some((chars, text.clone()));
+            }
+            if widest_weighted
+                .as_ref()
+                .is_none_or(|(best, _)| weighted > *best)
+            {
+                widest_weighted = Some((weighted, text));
+            }
+        }
+    }
+
+    let mut probes = Vec::with_capacity(3);
+    if let Some((_, s)) = longest_mono {
+        probes.push(s);
+    }
+    if let Some((_, s)) = longest_non_ascii {
+        if !probes.contains(&s) {
+            probes.push(s);
+        }
+    }
+    if let Some((_, s)) = widest_weighted {
+        if !probes.contains(&s) {
+            probes.push(s);
+        }
+    }
+    probes
+}
+
+fn max_code_width(probes: &[String], weight: FontWeight, measure: &dyn Measure) -> f32 {
+    probes
+        .iter()
+        .map(|text| measure.width(text, CODE_SIZE, weight, true))
+        .fold(0.0, f32::max)
+}
+
+fn colored_cached(
+    path: &str,
+    code: &[(u32, String)],
+    lit: Option<u32>,
+    kinds: Option<&[DiffLineKind]>,
+) -> Rc<CachedHighlighted> {
+    let key = highlight_cache_key(path, code, lit, kinds);
+    if let Some(hit) = HIGHLIGHT_CACHE.with(|cache| cache.borrow().get(&key).cloned()) {
+        return hit;
+    }
+    let lines = colored(path, code, lit, kinds);
+    let width_probes = compute_width_probes(&lines);
+    let entry = Rc::new(CachedHighlighted {
+        lines,
+        width_probes,
+    });
+    HIGHLIGHT_CACHE.with(|cache| {
+        let mut map = cache.borrow_mut();
+        if map.len() >= HIGHLIGHT_CACHE_MAX {
+            map.clear();
+        }
+        map.insert(key, Rc::clone(&entry));
+    });
+    entry
+}
+
 /// The step's line and at most `AROUND` lines on either side of it, from
 /// the lines the way read (`code`): empty lines at either end left out,
 /// the common indent taken off, long lines cut with an ellipsis, colored
@@ -185,7 +346,9 @@ pub fn code_lines(path: &str, code: &[(u32, String)], line: u32) -> Vec<CodeLine
         .filter(|(number, _)| *number + AROUND >= line && *number <= line + AROUND)
         .cloned()
         .collect();
-    let mut lines = colored(path, &chosen, Some(line), None);
+    let mut lines = colored_cached(path, &chosen, Some(line), None)
+        .lines
+        .clone();
     let empty = |l: &CodeLine| !l.lit && l.text().trim().is_empty();
     while lines.first().is_some_and(empty) {
         lines.remove(0);
@@ -210,7 +373,7 @@ fn colored(
         .map(|(_, text)| text.as_str())
         .collect::<Vec<_>>()
         .join("\n");
-    let doc = highlight_source(path, &source);
+    let doc = highlight_source(path, &source); // perf-allow: runs only on bounded highlight cache miss
     let indent = code
         .iter()
         .filter(|(_, text)| !text.trim().is_empty())
@@ -300,14 +463,13 @@ fn fit_runs(
     measure: &dyn Measure,
 ) -> Vec<(String, SyntaxToken)> {
     let available = max_x - x0;
-    if available <= 0.0 {
+    if available <= 0.0 || runs.is_empty() {
         return Vec::new();
     }
-    let total: f32 = runs
-        .iter()
-        .map(|(text, _)| measure.width(text, CODE_SIZE, weight, true))
-        .sum();
-    if total <= available + 0.01 {
+    // Fast path: measure the full concatenated monospace line once instead of
+    // shaping every syntax token individually when the row already fits.
+    let full_text: String = runs.iter().map(|(text, _)| text.as_str()).collect();
+    if measure.width(&full_text, CODE_SIZE, weight, true) <= available + 0.01 {
         return runs.to_vec();
     }
     let ellipsis = "…";
@@ -462,8 +624,8 @@ pub fn stop_content(
     if !is_part_stop(way, s) {
         return content(way, stop, buttons, colors, measure);
     }
-    let all: Vec<CodeLine> = if way.source == WaySource::Change {
-        colored(&s.path, &s.code, None, Some(&s.diff_kinds))
+    let cached = if way.source == WaySource::Change {
+        colored_cached(&s.path, &s.code, None, Some(&s.diff_kinds))
     } else {
         let chosen: Vec<(u32, String)> = s
             .code
@@ -471,8 +633,9 @@ pub fn stop_content(
             .filter(|(number, _)| *number >= s.line && *number <= s.last)
             .cloned()
             .collect();
-        code_lines_all(&s.path, &chosen)
+        colored_cached(&s.path, &chosen, None, None)
     };
+    let all = &cached.lines;
     let total = all.len();
     let max_rows = block_rows(room);
     let rows = max_rows.min(total.max(1));
@@ -485,10 +648,7 @@ pub fn stop_content(
         s.path.clone()
     };
     let place_w = measure.width(&place, PLACE_SIZE, FontWeight::NORMAL, true);
-    let code_w = all
-        .iter()
-        .map(|l| measure.width(&l.text(), CODE_SIZE, FontWeight::NORMAL, true))
-        .fold(0.0, f32::max);
+    let code_w = max_code_width(&cached.width_probes, FontWeight::NORMAL, measure);
     let scrolls = total > rows;
     let well_w = (2.0 * WELL_PAD + number_width(measure) + 14.0 + code_w)
         .max(2.0 * WELL_PAD + place_w)
@@ -498,7 +658,7 @@ pub fn stop_content(
         side: s.side.map_or(colors.accent, |side| colors.part_color(side)),
         width: 2.0 * PAD + buttons + COLUMN_GAP + well_w,
         height: 2.0 * PAD + 2.0 * WELL_PAD + PLACE_ROW + rows.max(LEAST_ROWS) as f32 * CODE_ROW,
-        lines: all.into_iter().skip(scroll).take(rows).collect(),
+        lines: all.iter().skip(scroll).take(rows).cloned().collect(),
         place,
         numbers: true,
         part: true,
@@ -598,7 +758,8 @@ pub fn block_content(
     colors: &PartsColors,
     measure: &dyn Measure,
 ) -> TrayContent {
-    let all: Vec<CodeLine> = code_lines_all(&code.path, &code.code);
+    let cached = colored_cached(&code.path, &code.code, None, None);
+    let all = &cached.lines;
     let rows = block_rows(room).min(all.len().max(1));
     let scroll = scroll.min(all.len().saturating_sub(rows));
     let place = match (code.code.first(), code.code.last()) {
@@ -609,10 +770,7 @@ pub fn block_content(
         _ => code.path.clone(),
     };
     let place_w = measure.width(&place, PLACE_SIZE, FontWeight::NORMAL, true);
-    let code_w = all
-        .iter()
-        .map(|l| measure.width(&l.text(), CODE_SIZE, FontWeight::NORMAL, true))
-        .fold(0.0, f32::max);
+    let code_w = max_code_width(&cached.width_probes, FontWeight::NORMAL, measure);
     let scrolls = all.len() > rows;
     let well_w = (2.0 * WELL_PAD + number_width(measure) + 14.0 + code_w)
         .max(2.0 * WELL_PAD + place_w)
@@ -624,7 +782,7 @@ pub fn block_content(
             shown: rows,
             at: scroll,
         }),
-        lines: all.into_iter().skip(scroll).take(rows).collect(),
+        lines: all.iter().skip(scroll).take(rows).cloned().collect(),
         place,
         side: colors.accent,
         width: 2.0 * PAD + well_w,
@@ -632,12 +790,6 @@ pub fn block_content(
         numbers: true,
         part: false,
     }
-}
-
-/// All the lines of `code`, colored, the common indent taken off, long
-/// lines cut; none of them lit.
-pub fn code_lines_all(path: &str, code: &[(u32, String)]) -> Vec<CodeLine> {
-    colored(path, code, None, None)
 }
 
 /// The trimmed, dedented, cut lines of one stop, without syntax highlighting,
@@ -708,6 +860,44 @@ fn part_lines_text(code: &[(u32, String)], from: u32, to: u32, all_lines: bool) 
         .collect()
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct SteadyScanKey {
+    cap: usize,
+    ways_hash: u64,
+    way_count: usize,
+}
+
+#[derive(Clone, Debug)]
+struct SteadyScan {
+    widest_line: String,
+    widest_place: String,
+    max_lines: usize,
+    any_scrolls: bool,
+    any_bold: bool,
+}
+
+const STEADY_CACHE_MAX: usize = 32;
+
+thread_local! {
+    static STEADY_CACHE: RefCell<HashMap<SteadyScanKey, SteadyScan>> =
+        RefCell::new(HashMap::new());
+}
+
+fn hash_way_for_steady(w: &Way, h: &mut DefaultHasher) {
+    std::mem::discriminant(&w.source).hash(h);
+    w.stops.len().hash(h);
+    for stop in &w.stops {
+        stop.path.hash(h);
+        stop.line.hash(h);
+        stop.last.hash(h);
+        stop.code.len().hash(h);
+        for (n, text) in &stop.code {
+            n.hash(h);
+            text.hash(h);
+        }
+    }
+}
+
 /// One steady `(width, height)` for the whole walk (and across all commands
 /// or requests in `sequence` when walking a sequence), so the centered tray
 /// and its `<` / `>` buttons do not shift between stops. `max_rows` caps the
@@ -721,71 +911,113 @@ pub fn steady_size(
     measure: &dyn Measure,
 ) -> (f32, f32) {
     let cap = max_rows.max(LEAST_ROWS);
-    let mut widest_line = String::new();
-    let mut widest_line_chars = 0usize;
-    let mut widest_place = String::new();
-    let mut widest_place_chars = 0usize;
-    let mut max_lines = LEAST_ROWS;
-    let mut any_scrolls = current.scroll.is_some();
-    let mut any_bold = !current.part;
-    let mut scan_way = |w: &Way| {
-        for stop in &w.stops {
-            let part = is_part_stop(w, stop);
-            let place = if part && stop.last > stop.line {
-                format!("{}:{}-{}", stop.path, stop.line, stop.last)
-            } else {
-                format!("{}:{}", stop.path, stop.line)
-            };
-            let place_chars = place.chars().count();
-            if place_chars > widest_place_chars {
-                widest_place_chars = place_chars;
-                widest_place = place;
+    let key = {
+        let mut h = DefaultHasher::new();
+        let way_count = if sequence.is_empty() {
+            hash_way_for_steady(way, &mut h);
+            1
+        } else {
+            let mut count = 0usize;
+            for w in sequence.iter().flatten() {
+                hash_way_for_steady(w, &mut h);
+                count += 1;
             }
-            let lines = if part {
-                part_lines_text(
-                    &stop.code,
-                    stop.line,
-                    stop.last,
-                    w.source == WaySource::Change,
-                )
-            } else {
-                any_bold = true;
-                stop_lines_text(&stop.code, stop.line)
-            };
-            if part && lines.len() > cap {
-                any_scrolls = true;
-            }
-            max_lines = max_lines.max(lines.len().min(cap));
-            for text in lines {
-                let chars = text.chars().count();
-                if chars > widest_line_chars {
-                    widest_line_chars = chars;
-                    widest_line = text;
-                }
-            }
+            count
+        };
+        SteadyScanKey {
+            cap,
+            ways_hash: h.finish(),
+            way_count,
         }
     };
-    if sequence.is_empty() {
-        scan_way(way);
-    } else {
-        for w in sequence.iter().flatten() {
-            scan_way(w);
+    let scan = STEADY_CACHE.with(|cache| cache.borrow().get(&key).cloned());
+    let scan = match scan {
+        Some(hit) => hit,
+        None => {
+            let mut widest_line = String::new();
+            let mut widest_line_chars = 0usize;
+            let mut widest_place = String::new();
+            let mut widest_place_chars = 0usize;
+            let mut max_lines = LEAST_ROWS;
+            let mut any_scrolls = false;
+            let mut any_bold = false;
+            let mut scan_way = |w: &Way| {
+                for stop in &w.stops {
+                    let part = is_part_stop(w, stop);
+                    let place = if part && stop.last > stop.line {
+                        format!("{}:{}-{}", stop.path, stop.line, stop.last)
+                    } else {
+                        format!("{}:{}", stop.path, stop.line)
+                    };
+                    let place_chars = place.chars().count();
+                    if place_chars > widest_place_chars {
+                        widest_place_chars = place_chars;
+                        widest_place = place;
+                    }
+                    let lines = if part {
+                        part_lines_text(
+                            &stop.code,
+                            stop.line,
+                            stop.last,
+                            w.source == WaySource::Change,
+                        )
+                    } else {
+                        any_bold = true;
+                        stop_lines_text(&stop.code, stop.line)
+                    };
+                    if part && lines.len() > cap {
+                        any_scrolls = true;
+                    }
+                    max_lines = max_lines.max(lines.len().min(cap));
+                    for text in lines {
+                        let chars = text.chars().count();
+                        if chars > widest_line_chars {
+                            widest_line_chars = chars;
+                            widest_line = text;
+                        }
+                    }
+                }
+            };
+            if sequence.is_empty() {
+                scan_way(way);
+            } else {
+                for w in sequence.iter().flatten() {
+                    scan_way(w);
+                }
+            }
+            let built = SteadyScan {
+                widest_line,
+                widest_place,
+                max_lines,
+                any_scrolls,
+                any_bold,
+            };
+            STEADY_CACHE.with(|cache| {
+                let mut map = cache.borrow_mut();
+                if map.len() >= STEADY_CACHE_MAX {
+                    map.clear();
+                }
+                map.insert(key, built.clone());
+            });
+            built
         }
-    }
+    };
+    let any_scrolls = scan.any_scrolls || current.scroll.is_some();
+    let any_bold = scan.any_bold || !current.part;
     let code_weight = if any_bold {
         FontWeight::BOLD
     } else {
         FontWeight::NORMAL
     };
-    let code_w = if widest_line.is_empty() {
+    let code_w = if scan.widest_line.is_empty() {
         0.0
     } else {
-        measure.width(&widest_line, CODE_SIZE, code_weight, true)
+        measure.width(&scan.widest_line, CODE_SIZE, code_weight, true)
     };
-    let place_w = if widest_place.is_empty() {
+    let place_w = if scan.widest_place.is_empty() {
         0.0
     } else {
-        measure.width(&widest_place, PLACE_SIZE, FontWeight::NORMAL, true)
+        measure.width(&scan.widest_place, PLACE_SIZE, FontWeight::NORMAL, true)
     };
     let well_w = (2.0 * WELL_PAD + number_width(measure) + 14.0 + code_w)
         .max(2.0 * WELL_PAD + place_w)
@@ -793,7 +1025,7 @@ pub fn steady_size(
         + if any_scrolls { BAR_ROOM } else { 0.0 };
     let width = (2.0 * PAD + buttons + COLUMN_GAP + well_w).max(current.width);
     let height =
-        (2.0 * PAD + 2.0 * WELL_PAD + PLACE_ROW + max_lines.max(LEAST_ROWS) as f32 * CODE_ROW)
+        (2.0 * PAD + 2.0 * WELL_PAD + PLACE_ROW + scan.max_lines.max(LEAST_ROWS) as f32 * CODE_ROW)
             .max(current.height);
     (width, height)
 }
@@ -965,30 +1197,42 @@ pub fn inside_ops(
         } else {
             FontWeight::NORMAL
         };
-        let mut x = x0;
         let runs = fit_runs(&line.runs, x0, max_x, weight, measure);
+        let mut row_text = String::new();
+        let mut styled_runs: Vec<(usize, Hsla)> = Vec::with_capacity(runs.len());
         for (text, token) in &runs {
+            if text.is_empty() {
+                continue;
+            }
             let base = match token {
                 SyntaxToken::Plain if line.lit => colors.white,
                 _ => code.of_token(*token),
             };
-            let color = if line.lit || content.part {
+            let color = a(if line.lit || content.part {
                 base
             } else {
                 base.opacity(OTHER_LINES)
-            };
-            ops.push(DrawOp::Text {
-                text: text.clone(),
-                at: point(x, y),
+            });
+            row_text.push_str(text);
+            if let Some((last_len, last_color)) = styled_runs.last_mut() {
+                if *last_color == color {
+                    *last_len += text.len();
+                    continue;
+                }
+            }
+            styled_runs.push((text.len(), color));
+        }
+        if !row_text.is_empty() {
+            ops.push(DrawOp::StyledLine {
+                text: row_text,
+                runs: styled_runs,
+                at: point(x0, y),
                 size: CODE_SIZE,
                 line_height: CODE_ROW,
-                color: a(color),
                 weight,
                 mono: true,
-                halo: None,
                 what: Thing::PanelCode,
             });
-            x += measure.width(text, CODE_SIZE, weight, true);
         }
     }
     if let Some(view) = content.scroll {
@@ -1327,6 +1571,15 @@ mod tests {
                 weight,
                 mono,
                 ..
+            }
+            | DrawOp::StyledLine {
+                text,
+                at,
+                size: font,
+                line_height,
+                weight,
+                mono,
+                ..
             } => Some(Bounds {
                 origin: *at,
                 size: size(measure.width(text, *font, *weight, *mono), *line_height),
@@ -1656,10 +1909,19 @@ mod tests {
         let tray_of = |begun: f32, leaving: bool, rm: bool| {
             let frame = frame_of(&picture, bridge, 0, room, begun, leaving, rm, &measure);
             let tray = drawn_box(&frame, |what| what == Thing::Tray, &measure);
-            let code = frame
-                .ops
-                .iter()
-                .any(|op| matches!(op, DrawOp::Text { what: Thing::PanelCode, color, .. } if color.a > 0.0));
+            let code = frame.ops.iter().any(|op| match op {
+                DrawOp::Text {
+                    what: Thing::PanelCode,
+                    color,
+                    ..
+                } => color.a > 0.0,
+                DrawOp::StyledLine {
+                    what: Thing::PanelCode,
+                    runs,
+                    ..
+                } => runs.iter().any(|(_, color)| color.a > 0.0),
+                _ => false,
+            });
             (tray, code)
         };
         let (rest, code) = tray_of(30.0, false, false);
@@ -2620,14 +2882,19 @@ mod tests {
             let code_alphas: Vec<f32> = frame
                 .ops
                 .iter()
-                .filter_map(|op| match op {
+                .flat_map(|op| match op {
                     DrawOp::Text {
                         text,
                         color,
                         what: Thing::PanelCode,
                         ..
-                    } if !text.chars().all(|c| c.is_ascii_digit()) => Some(color.a),
-                    _ => None,
+                    } if !text.chars().all(|c| c.is_ascii_digit()) => vec![color.a],
+                    DrawOp::StyledLine {
+                        runs,
+                        what: Thing::PanelCode,
+                        ..
+                    } => runs.iter().map(|(_, color)| color.a).collect(),
+                    _ => Vec::new(),
                 })
                 .collect();
             assert!(!code_alphas.is_empty(), "{place}: code lines drawn");
@@ -3020,17 +3287,26 @@ mod tests {
                 };
             let mut saw_ellipsis = false;
             for op in &ops {
-                let DrawOp::Text {
-                    text,
-                    at,
-                    size,
-                    weight,
-                    mono,
-                    what,
-                    ..
-                } = op
-                else {
-                    continue;
+                let (text, at, size, weight, mono, what) = match op {
+                    DrawOp::Text {
+                        text,
+                        at,
+                        size,
+                        weight,
+                        mono,
+                        what,
+                        ..
+                    }
+                    | DrawOp::StyledLine {
+                        text,
+                        at,
+                        size,
+                        weight,
+                        mono,
+                        what,
+                        ..
+                    } => (text, at, size, weight, mono, what),
+                    _ => continue,
                 };
                 let w = measure.width(text, *size, *weight, *mono);
                 match what {
@@ -3109,6 +3385,15 @@ mod tests {
             .expect("the code well");
         for op in &frame.ops {
             if let DrawOp::Text {
+                text,
+                at,
+                size,
+                weight,
+                mono,
+                what: Thing::PanelCode,
+                ..
+            }
+            | DrawOp::StyledLine {
                 text,
                 at,
                 size,

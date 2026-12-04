@@ -46,26 +46,42 @@ impl ShellWindow {
         }
         let picture = self.parts.picture(&self.project.as_ref()?.root)?;
         self.parts.sync_pointer_hover();
+        let window_active = window.is_window_active();
+        self.parts.sync_window_active(window_active);
         let reduce_motion = platform::reduce_motion_enabled();
         let begins = !self.parts.has_begun();
         let t = self.parts.seconds();
+        // Compute `mode` before `keeps_moving` so `glass_moves` reflects this
+        // frame rather than being 1 frame stale.
+        let mode = self.parts.mode_now();
         if begins {
             // The picture builds itself from this frame on: a soft tap as
             // its blocks land, and "ready" with the last one.
-            let (scene, _) = self.parts.mode_now().scene(&picture);
+            let (scene, _) = mode.scene(&picture);
             let blocks = crate::canvas::parts_frame::rising_count(scene);
             sound::picture_builds(Instant::now(), blocks, reduce_motion); // real clock: the sound player plays in real time
         }
-        // Ask for the next frame only while something moves; the idle
-        // motion stops while the window is not the active one.
-        if self
-            .parts
-            .keeps_moving(reduce_motion, window.is_window_active())
-        {
-            let handle = cx.entity().downgrade();
-            window.on_next_frame(move |_, cx| {
-                let _ = handle.update(cx, |_, cx| cx.notify());
-            });
+        // Ask for the next frame only while something actively moves; sleep on
+        // a one-shot timer across quiet bridge-light pauses and caret edges,
+        // and stop completely while the window is inactive.
+        if self.parts.keeps_moving(reduce_motion, window_active) {
+            self.parts.clear_wake();
+            crate::anim::request_next_frame(window, cx, "parts");
+        } else if let Some(delay) = self.parts.next_wake_delay(reduce_motion, window_active) {
+            let target = crate::clock::now() + delay;
+            if !self.parts.has_wake_near(target) {
+                let handle = cx.entity().downgrade();
+                let task = cx.spawn(async move |_, cx| {
+                    cx.background_executor().timer(delay).await;
+                    let _ = handle.update(cx, |this, cx| {
+                        this.parts.clear_wake();
+                        cx.notify();
+                    });
+                });
+                self.parts.set_wake(target, task);
+            }
+        } else {
+            self.parts.clear_wake();
         }
         let (on_press, on_move, on_release, on_scroll, on_leave) = (
             cx.weak_entity(),
@@ -84,7 +100,7 @@ impl ShellWindow {
             pointer: self.parts.pointer_for_frame(),
             press: self.parts.press_now(),
             over_button: self.parts.over_button(),
-            mode: self.parts.mode_now(),
+            mode,
             fading: self.parts.fading(),
             memo: self.parts.memo.clone(),
             painted_at: self.parts.painted_at.clone(),

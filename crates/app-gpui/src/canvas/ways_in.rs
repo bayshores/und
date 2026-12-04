@@ -567,6 +567,25 @@ pub(crate) fn moved(op: DrawOp, by: Pt) -> DrawOp {
             halo,
             what,
         },
+        DrawOp::StyledLine {
+            text,
+            runs,
+            at: corner,
+            size,
+            line_height,
+            weight,
+            mono,
+            what,
+        } => DrawOp::StyledLine {
+            text,
+            runs,
+            at: at(corner),
+            size,
+            line_height,
+            weight,
+            mono,
+            what,
+        },
         DrawOp::Button { drawing, what } => DrawOp::Button {
             drawing: Box::new(drawing.moved(at(point(0.0, 0.0)))),
             what,
@@ -614,6 +633,129 @@ fn hull(mut points: Vec<Pt>) -> Vec<Pt> {
     lower
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct SmallThumbKey {
+    column: usize,
+    width_bits: u32,
+    height_bits: u32,
+    mode_dark: bool,
+    colors_hash: u64,
+    scene_hash: u64,
+    data_hash: u64,
+}
+
+const SMALL_THUMB_CACHE_MAX: usize = 12;
+
+thread_local! {
+    static SMALL_THUMB_CACHE: std::cell::RefCell<
+        std::collections::HashMap<SmallThumbKey, Vec<DrawOp>>,
+    > = std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+fn hash_hsla(c: Hsla, h: &mut std::hash::DefaultHasher) {
+    use std::hash::Hash as _;
+    c.h.to_bits().hash(h);
+    c.s.to_bits().hash(h);
+    c.l.to_bits().hash(h);
+    c.a.to_bits().hash(h);
+}
+
+fn small_thumb_key(
+    small: &Small,
+    column: usize,
+    colors: &PartsColors,
+    mode: ThemeMode,
+    room: (f32, f32),
+) -> SmallThumbKey {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut ch = std::hash::DefaultHasher::new();
+    for c in [
+        colors.canvas,
+        colors.white,
+        colors.accent,
+        colors.web_app,
+        colors.server,
+        colors.tag_edge,
+        colors.warning,
+        colors.ground.top,
+        colors.ground.left,
+        colors.ground.right,
+        colors.ground.edge,
+    ] {
+        hash_hsla(c, &mut ch);
+    }
+
+    let scene = &small.picture.scene;
+    let mut sh = std::hash::DefaultHasher::new();
+    scene.grounds.len().hash(&mut sh);
+    for g in &scene.grounds {
+        g.area.x.to_bits().hash(&mut sh);
+        g.area.y.to_bits().hash(&mut sh);
+        g.area.width.to_bits().hash(&mut sh);
+        g.area.depth.to_bits().hash(&mut sh);
+        g.slabs.len().hash(&mut sh);
+        for s in &g.slabs {
+            s.blocks.len().hash(&mut sh);
+            if let Some(first) = s.blocks.first() {
+                first.area.x.to_bits().hash(&mut sh);
+                first.area.height.to_bits().hash(&mut sh);
+            }
+        }
+    }
+    scene.bridges.len().hash(&mut sh);
+
+    let mut dh = std::hash::DefaultHasher::new();
+    match column {
+        1 => {
+            small.changed.len().hash(&mut dh);
+            for item in small.changed {
+                match *item {
+                    Changed::Slab(at) => (0u8, at.ground, at.slab).hash(&mut dh),
+                    Changed::Ground(g) => (1u8, g, 0usize).hash(&mut dh),
+                }
+            }
+        }
+        2 => {
+            small.lit.len().hash(&mut dh);
+            for item in small.lit {
+                match *item {
+                    Lit::Block(at) => (0u8, at.ground, at.slab, at.block).hash(&mut dh),
+                    Lit::Slab(at) => (1u8, at.ground, at.slab, 0usize).hash(&mut dh),
+                }
+            }
+        }
+        _ => {}
+    }
+
+    SmallThumbKey {
+        column,
+        width_bits: room.0.to_bits(),
+        height_bits: room.1.to_bits(),
+        mode_dark: matches!(mode, ThemeMode::Dark),
+        colors_hash: ch.finish(),
+        scene_hash: sh.finish(),
+        data_hash: dh.finish(),
+    }
+}
+
+/// Earliest `t` (in `small_picture`'s accelerated time) by which all grounds,
+/// slabs, blocks, and bridges of a `bare: true` thumbnail have fully settled.
+fn bare_settle_end(scene: &und_core::layout_parts::PartsScene) -> f32 {
+    let ground_end = 0.08 * scene.grounds.len().saturating_sub(1) as f32 + 0.55;
+    let rise_count: usize = scene
+        .grounds
+        .iter()
+        .map(|g| g.slabs.len() + g.slabs.iter().map(|s| s.blocks.len()).sum::<usize>())
+        .sum();
+    let block_end = 0.22 + 0.06 * rise_count.saturating_sub(1) as f32 + 0.32;
+    let bridge_end = if scene.bridges.is_empty() {
+        0.0
+    } else {
+        1.0 + 0.05 * scene.bridges.len().saturating_sub(1) as f32 + 0.30
+    };
+    ground_end.max(block_end).max(bridge_end)
+}
+
 /// The small picture of one way, in its own coordinates.
 fn small_picture(
     small: &Small,
@@ -629,6 +771,15 @@ fn small_picture(
         ..
     } = *input;
     let t = ((input.t - PICTURE_STAGGER * column as f32) * PICTURE_SPEED).max(0.0);
+    let settled = rm
+        || (t >= bare_settle_end(&small.picture.scene)
+            && (column != 1 || input.t >= OUTLINE_START + 0.3));
+    let cache_key = settled.then(|| small_thumb_key(small, column, colors, mode, room));
+    if let Some(key) = cache_key {
+        if let Some(hit) = SMALL_THUMB_CACHE.with(|cache| cache.borrow().get(&key).cloned()) {
+            return hit;
+        }
+    }
     let frame = build_frame(
         &FrameInput {
             scene: &small.picture.scene,
@@ -743,6 +894,15 @@ fn small_picture(
                 });
             }
         }
+    }
+    if let Some(key) = cache_key {
+        SMALL_THUMB_CACHE.with(|cache| {
+            let mut map = cache.borrow_mut();
+            if map.len() >= SMALL_THUMB_CACHE_MAX {
+                map.clear();
+            }
+            map.insert(key, ops.clone());
+        });
     }
     ops
 }

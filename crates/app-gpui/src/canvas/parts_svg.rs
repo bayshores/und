@@ -187,6 +187,43 @@ fn write_op(svg: &mut String, op: &DrawOp) {
                 escape(text)
             );
         }
+        DrawOp::StyledLine {
+            text,
+            runs,
+            at,
+            size,
+            line_height,
+            weight,
+            mono,
+            ..
+        } => {
+            let family = if *mono { "'JetBrains Mono'" } else { "B612" };
+            let bold = if *weight == FontWeight::BOLD {
+                700
+            } else {
+                400
+            };
+            let _ = write!(
+                svg,
+                "<text x=\"{:.2}\" y=\"{:.2}\" font-family=\"{family}\" font-size=\"{size}\" font-weight=\"{bold}\" dominant-baseline=\"central\" xml:space=\"preserve\">",
+                at.x,
+                at.y + line_height / 2.0,
+            );
+            let mut offset = 0usize;
+            for &(len, color) in runs {
+                let end = (offset + len).min(text.len());
+                if offset < end && text.is_char_boundary(offset) && text.is_char_boundary(end) {
+                    let _ = write!(
+                        svg,
+                        "<tspan fill=\"{}\">{}</tspan>",
+                        css(color),
+                        escape(&text[offset..end])
+                    );
+                }
+                offset = end;
+            }
+            svg.push_str("</text>\n");
+        }
         DrawOp::Button { drawing, .. } => write_button(svg, drawing),
         DrawOp::Image {
             bounds,

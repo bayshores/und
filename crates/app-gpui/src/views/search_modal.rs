@@ -5,15 +5,15 @@
 //! full keyboard navigation (`Up`, `Down`, `Enter`, `Escape`, `Backspace`),
 //! and jumps straight to the matched file on the Territory Map with Code Proof.
 
+use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::{Arc, Weak};
-use std::time::Duration;
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    div, hsla, point, px, rgb, rgba, svg, Animation, AnimationExt, AnyElement, BoxShadow,
-    ClickEvent, FocusHandle, FontWeight, InteractiveElement, IntoElement, KeyDownEvent,
-    MouseButton, ParentElement, SharedString, StatefulInteractiveElement, Styled, Window,
+    div, hsla, point, px, rgb, rgba, svg, AnimationExt, AnyElement, BoxShadow, ClickEvent,
+    FocusHandle, FontWeight, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled, Window,
 };
 use und_core::model::NodeKind;
 use und_core::name_match::{NameMatch, TypedWord};
@@ -100,9 +100,11 @@ pub fn search_project_files(index: &GraphIndex, query: &str, limit: usize) -> Ve
     }
 
     let mut scored: Vec<(u8, usize, FindMatch)> = Vec::new();
-    let mut seen_files = std::collections::BTreeSet::new();
+    let mut seen_files: HashSet<&str> = HashSet::new();
+    let mut exact_hits = 0usize;
+    let mut fuzzy_candidates: Vec<(usize, String, String, String)> = Vec::new();
 
-    for node in index.nodes() {
+    for (node_idx, node) in index.nodes().iter().enumerate() {
         if !matches!(
             node.kind,
             NodeKind::File | NodeKind::Document | NodeKind::Config
@@ -112,70 +114,93 @@ pub fn search_project_files(index: &GraphIndex, query: &str, limit: usize) -> Ve
         let plain = plain_role_for_file(node);
         let plain_lower = plain.to_ascii_lowercase();
         let name_lower = node.name.to_ascii_lowercase();
-        let rel = node.path.clone().unwrap_or_else(|| node.id.clone());
+        let rel = node.path.as_deref().unwrap_or(node.id.as_str());
         let rel_lower = rel.to_ascii_lowercase();
 
         let score = if plain_lower == trimmed || name_lower == trimmed {
-            0
+            Some(0)
         } else if plain_lower.starts_with(&trimmed) || name_lower.starts_with(&trimmed) {
-            1
+            Some(1)
         } else if plain_lower.contains(&trimmed) || name_lower.contains(&trimmed) {
-            2
+            Some(2)
         } else if rel_lower.contains(&trimmed) {
-            3
-        } else if let Some(far) = typed.close(&name_lower) {
-            SCORE_CLOSE_FILE + far.min(SCORE_CLOSE_SYMBOL - SCORE_CLOSE_FILE - 1)
+            Some(3)
         } else {
-            continue;
+            None
         };
 
-        seen_files.insert(node.id.clone());
-        scored.push((
-            score,
-            plain.len(),
-            FindMatch {
-                file_id: node.id.clone(),
-                plain_role: plain,
-                part_name: part_for_path(&rel),
-                relative_path: rel,
-                subtitle: None,
-            },
-        ));
+        if let Some(score) = score {
+            exact_hits += 1;
+            seen_files.insert(node.id.as_str());
+            scored.push((
+                score,
+                plain.len(),
+                FindMatch {
+                    file_id: node.id.clone(),
+                    plain_role: plain,
+                    part_name: part_for_path(rel),
+                    relative_path: rel.to_string(),
+                    subtitle: None,
+                },
+            ));
+        } else if exact_hits < limit {
+            fuzzy_candidates.push((node_idx, plain, name_lower, rel.to_string()));
+        }
     }
 
-    // Supplement with symbol matches from `GraphIndex::search` pointing to their owning file.
-    for hit in index.search(&trimmed, limit) {
-        let Some(idx) = index.node_index(&hit.id) else {
-            continue;
-        };
-        let Some(file_idx) = index.file_of(idx) else {
-            continue;
-        };
-        let file_node = &index.nodes()[file_idx];
-        if !seen_files.insert(file_node.id.clone()) {
-            continue;
+    if exact_hits < limit {
+        for (node_idx, plain, name_lower, rel) in fuzzy_candidates {
+            if let Some(far) = typed.close(&name_lower) {
+                let node = &index.nodes()[node_idx];
+                seen_files.insert(node.id.as_str());
+                scored.push((
+                    SCORE_CLOSE_FILE + far.min(SCORE_CLOSE_SYMBOL - SCORE_CLOSE_FILE - 1),
+                    plain.len(),
+                    FindMatch {
+                        file_id: node.id.clone(),
+                        plain_role: plain,
+                        part_name: part_for_path(&rel),
+                        relative_path: rel,
+                        subtitle: None,
+                    },
+                ));
+            }
         }
-        let rel = file_node
-            .path
-            .clone()
-            .unwrap_or_else(|| file_node.id.clone());
-        // `GraphIndex::search` also returns names that are only close to the
-        // typed word. They go after everything that matched in full.
-        let score = match typed.rank(&hit.name.to_lowercase()) {
-            Some(NameMatch::Close(far)) => SCORE_CLOSE_SYMBOL.saturating_add(far),
-            _ => SCORE_SYMBOL,
-        };
-        scored.push((
-            score,
-            hit.name.len(),
-            FindMatch {
-                file_id: file_node.id.clone(),
-                plain_role: plain_role_for_file(file_node),
-                part_name: part_for_path(&rel),
-                relative_path: rel,
-                subtitle: Some(format!("{} is in this file", hit.name)),
-            },
-        ));
+
+        // Supplement with symbol matches from `GraphIndex::search` pointing to their owning file.
+        for hit in index.search(&trimmed, limit) {
+            let Some(idx) = index.node_index(&hit.id) else {
+                continue;
+            };
+            let Some(file_idx) = index.file_of(idx) else {
+                continue;
+            };
+            let file_node = &index.nodes()[file_idx];
+            if !seen_files.insert(file_node.id.as_str()) {
+                continue;
+            }
+            let rel = file_node
+                .path
+                .clone()
+                .unwrap_or_else(|| file_node.id.clone());
+            // `GraphIndex::search` also returns names that are only close to the
+            // typed word. They go after everything that matched in full.
+            let score = match typed.rank(&hit.name.to_lowercase()) {
+                Some(NameMatch::Close(far)) => SCORE_CLOSE_SYMBOL.saturating_add(far),
+                _ => SCORE_SYMBOL,
+            };
+            scored.push((
+                score,
+                hit.name.len(),
+                FindMatch {
+                    file_id: file_node.id.clone(),
+                    plain_role: plain_role_for_file(file_node),
+                    part_name: part_for_path(&rel),
+                    relative_path: rel,
+                    subtitle: Some(format!("{} is in this file", hit.name)),
+                },
+            ));
+        }
     }
 
     scored.sort_by(|a, b| {
@@ -189,6 +214,194 @@ pub fn search_project_files(index: &GraphIndex, query: &str, limit: usize) -> Ve
         .take(limit)
         .map(|(_, _, item)| item)
         .collect()
+}
+
+/// Precomputed lowercased metadata for one searchable file, cached per `GraphIndex`.
+#[derive(Debug, Clone)]
+struct SearchFileEntry {
+    file_id: String,
+    plain_role: String,
+    plain_lower: String,
+    name_lower: String,
+    relative_path: String,
+    rel_lower: String,
+    part_name: String,
+}
+
+#[derive(Debug, Default)]
+struct CachedSearchIndex {
+    graph: Weak<GraphIndex>,
+    entries: Vec<SearchFileEntry>,
+    empty_matches: Vec<FindMatch>,
+}
+
+impl CachedSearchIndex {
+    fn ensure(&mut self, index: &Arc<GraphIndex>) {
+        let same =
+            self.graph.strong_count() > 0 && std::ptr::eq(self.graph.as_ptr(), Arc::as_ptr(index));
+        if same {
+            return;
+        }
+        let overview = index.overview();
+        let part_for_path = |path: &str| -> String {
+            overview
+                .parts
+                .iter()
+                .find(|p| !p.folder.is_empty() && path.starts_with(&p.folder))
+                .map(|p| p.name.clone())
+                .unwrap_or_else(|| "top folder".to_string())
+        };
+
+        let mut entries = Vec::new();
+        for node in index.nodes() {
+            if !matches!(
+                node.kind,
+                NodeKind::File | NodeKind::Document | NodeKind::Config
+            ) {
+                continue;
+            }
+            let plain_role = plain_role_for_file(node);
+            let plain_lower = plain_role.to_ascii_lowercase();
+            let name_lower = node.name.to_ascii_lowercase();
+            let relative_path = node.path.clone().unwrap_or_else(|| node.id.clone());
+            let rel_lower = relative_path.to_ascii_lowercase();
+            let part_name = part_for_path(&relative_path);
+            entries.push(SearchFileEntry {
+                file_id: node.id.clone(),
+                plain_role,
+                plain_lower,
+                name_lower,
+                relative_path,
+                rel_lower,
+                part_name,
+            });
+        }
+
+        let empty_matches = search_project_files(index, "", FIND_LIMIT);
+        self.graph = Arc::downgrade(index);
+        self.entries = entries;
+        self.empty_matches = empty_matches;
+    }
+
+    fn search(&self, index: &GraphIndex, query: &str, limit: usize) -> Vec<FindMatch> {
+        let mut typed = TypedWord::new(query);
+        let trimmed = typed.as_str().to_string();
+        if trimmed.is_empty() {
+            return self.empty_matches.iter().take(limit).cloned().collect();
+        }
+
+        let mut scored: Vec<(u8, usize, FindMatch)> = Vec::new();
+        let mut seen_files: HashSet<&str> = HashSet::new();
+        let mut exact_hits = 0usize;
+
+        for entry in &self.entries {
+            let score = if entry.plain_lower == trimmed || entry.name_lower == trimmed {
+                Some(0)
+            } else if entry.plain_lower.starts_with(&trimmed)
+                || entry.name_lower.starts_with(&trimmed)
+            {
+                Some(1)
+            } else if entry.plain_lower.contains(&trimmed) || entry.name_lower.contains(&trimmed) {
+                Some(2)
+            } else if entry.rel_lower.contains(&trimmed) {
+                Some(3)
+            } else {
+                None
+            };
+
+            if let Some(score) = score {
+                exact_hits += 1;
+                seen_files.insert(entry.file_id.as_str());
+                scored.push((
+                    score,
+                    entry.plain_role.len(),
+                    FindMatch {
+                        file_id: entry.file_id.clone(),
+                        plain_role: entry.plain_role.clone(),
+                        part_name: entry.part_name.clone(),
+                        relative_path: entry.relative_path.clone(),
+                        subtitle: None,
+                    },
+                ));
+            }
+        }
+
+        if exact_hits < limit {
+            for entry in &self.entries {
+                if seen_files.contains(entry.file_id.as_str()) {
+                    continue;
+                }
+                if let Some(far) = typed.close(&entry.name_lower) {
+                    seen_files.insert(entry.file_id.as_str());
+                    scored.push((
+                        SCORE_CLOSE_FILE + far.min(SCORE_CLOSE_SYMBOL - SCORE_CLOSE_FILE - 1),
+                        entry.plain_role.len(),
+                        FindMatch {
+                            file_id: entry.file_id.clone(),
+                            plain_role: entry.plain_role.clone(),
+                            part_name: entry.part_name.clone(),
+                            relative_path: entry.relative_path.clone(),
+                            subtitle: None,
+                        },
+                    ));
+                }
+            }
+
+            let overview = index.overview();
+            let part_for_path = |path: &str| -> String {
+                overview
+                    .parts
+                    .iter()
+                    .find(|p| !p.folder.is_empty() && path.starts_with(&p.folder))
+                    .map(|p| p.name.clone())
+                    .unwrap_or_else(|| "top folder".to_string())
+            };
+
+            for hit in index.search(&trimmed, limit) {
+                let Some(idx) = index.node_index(&hit.id) else {
+                    continue;
+                };
+                let Some(file_idx) = index.file_of(idx) else {
+                    continue;
+                };
+                let file_node = &index.nodes()[file_idx];
+                if !seen_files.insert(file_node.id.as_str()) {
+                    continue;
+                }
+                let rel = file_node
+                    .path
+                    .clone()
+                    .unwrap_or_else(|| file_node.id.clone());
+                let score = match typed.rank(&hit.name.to_lowercase()) {
+                    Some(NameMatch::Close(far)) => SCORE_CLOSE_SYMBOL.saturating_add(far),
+                    _ => SCORE_SYMBOL,
+                };
+                scored.push((
+                    score,
+                    hit.name.len(),
+                    FindMatch {
+                        file_id: file_node.id.clone(),
+                        plain_role: plain_role_for_file(file_node),
+                        part_name: part_for_path(&rel),
+                        relative_path: rel,
+                        subtitle: Some(format!("{} is in this file", hit.name)),
+                    },
+                ));
+            }
+        }
+
+        scored.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.relative_path.cmp(&b.2.relative_path))
+        });
+
+        scored
+            .into_iter()
+            .take(limit)
+            .map(|(_, _, item)| item)
+            .collect()
+    }
 }
 
 /// How many files the Find list shows.
@@ -206,6 +419,7 @@ pub struct FindResults {
     /// held weakly: it is told apart by where it is, and a weak hold
     /// keeps that place from being given to a new map.
     found_for: Option<(String, Weak<GraphIndex>)>,
+    cached_index: CachedSearchIndex,
     matches: Vec<FindMatch>,
     /// How many times a search ran. Read by the tests.
     #[cfg(test)]
@@ -217,10 +431,13 @@ impl FindResults {
     /// or the map differs from the last call.
     pub fn get(&mut self, index: &Arc<GraphIndex>, query: &str) -> &[FindMatch] {
         let same = self.found_for.as_ref().is_some_and(|(word, map)| {
-            word == query && std::ptr::eq(map.as_ptr(), Arc::as_ptr(index))
+            word == query
+                && map.strong_count() > 0
+                && std::ptr::eq(map.as_ptr(), Arc::as_ptr(index))
         });
         if !same {
-            self.matches = search_project_files(index, query, FIND_LIMIT);
+            self.cached_index.ensure(index);
+            self.matches = self.cached_index.search(index, query, FIND_LIMIT);
             self.found_for = Some((query.to_string(), Arc::downgrade(index)));
             #[cfg(test)]
             {
@@ -253,6 +470,7 @@ pub struct SearchModalProps<'a> {
     pub query: &'a str,
     pub matches: &'a [FindMatch],
     pub selected_idx: usize,
+    pub caret_visible: bool,
     pub open_gen: u64,
     pub closing: bool,
     pub close_gen: u64,
@@ -381,15 +599,7 @@ pub fn render_search_modal(props: SearchModalProps<'_>, actions: SearchModalActi
         .ml(px(1.0))
         .rounded(px(1.0))
         .bg(rgb(theme.accent_primary))
-        .with_animation(
-            "search-caret-blink",
-            Animation::new(Duration::from_millis(1100)).repeat(),
-            // With less motion asked for, the caret does not blink.
-            |el, t| {
-                let steady = crate::platform::reduce_motion_enabled();
-                el.opacity(if steady || t < 0.55 { 1.0 } else { 0.0 })
-            },
-        );
+        .opacity(if props.caret_visible { 1.0 } else { 0.0 });
     let query_display = if props.query.is_empty() {
         div()
             .flex()

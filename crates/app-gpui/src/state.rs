@@ -5,7 +5,11 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(not(test))]
+use std::sync::OnceLock;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -654,6 +658,149 @@ impl Default for RepoPreference {
     }
 }
 
+type SerializeFn = Box<dyn FnOnce() -> Option<String> + Send>;
+
+struct PendingWrites {
+    pending: BTreeMap<PathBuf, SerializeFn>,
+    enqueued_gen: u64,
+    flushed_gen: u64,
+    dirty_since: Option<Instant>,
+    force_flush: bool,
+}
+
+/// Latest-wins debounced background file writer for small JSON preference
+/// files (`repos.json`, `settings.json`). Keeps UI-thread updates completely
+/// non-blocking while coalescing rapid bursts into a single atomic disk write.
+pub(crate) struct DebouncedWriter {
+    state: Arc<(Mutex<PendingWrites>, Condvar)>,
+}
+
+impl DebouncedWriter {
+    pub(crate) fn new(name: &'static str, debounce: Duration) -> Self {
+        let state = Arc::new((
+            Mutex::new(PendingWrites {
+                pending: BTreeMap::new(),
+                enqueued_gen: 0,
+                flushed_gen: 0,
+                dirty_since: None,
+                force_flush: false,
+            }),
+            Condvar::new(),
+        ));
+        let worker_state = Arc::clone(&state);
+        let _ = std::thread::Builder::new()
+            .name(name.into())
+            .spawn(move || Self::worker_loop(worker_state, debounce));
+        Self { state }
+    }
+
+    /// Enqueues a latest-wins write for `path`. Serialization runs off the UI
+    /// thread on the background writer thread.
+    pub(crate) fn enqueue(
+        &self,
+        path: PathBuf,
+        serialize: impl FnOnce() -> Option<String> + Send + 'static,
+    ) {
+        let (lock, cvar) = &*self.state;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        guard.pending.insert(path, Box::new(serialize));
+        guard.enqueued_gen = guard.enqueued_gen.wrapping_add(1);
+        guard.dirty_since = Some(Instant::now());
+        cvar.notify_all();
+    }
+
+    /// Blocks until every currently queued write has been flushed to disk.
+    #[cfg(test)]
+    pub(crate) fn flush(&self) {
+        let (lock, cvar) = &*self.state;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let target = guard.enqueued_gen;
+        if guard.flushed_gen >= target && guard.pending.is_empty() {
+            return;
+        }
+        guard.force_flush = true;
+        cvar.notify_all();
+        while guard.flushed_gen < target || !guard.pending.is_empty() {
+            guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    fn worker_loop(state: Arc<(Mutex<PendingWrites>, Condvar)>, debounce: Duration) {
+        let (lock, cvar) = &*state;
+        loop {
+            let (batch, target_gen) = {
+                let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                while guard.pending.is_empty() {
+                    guard.force_flush = false;
+                    guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+                }
+                while !guard.force_flush && debounce > Duration::ZERO {
+                    let Some(since) = guard.dirty_since else {
+                        break;
+                    };
+                    let elapsed = since.elapsed();
+                    if elapsed >= debounce {
+                        break;
+                    }
+                    let wait = debounce - elapsed;
+                    let (next, _) = cvar
+                        .wait_timeout(guard, wait)
+                        .unwrap_or_else(|e| e.into_inner());
+                    guard = next;
+                }
+                let batch = std::mem::take(&mut guard.pending);
+                let target_gen = guard.enqueued_gen;
+                guard.dirty_since = None;
+                guard.force_flush = false;
+                (batch, target_gen)
+            };
+
+            for (path, serialize) in batch {
+                if let Some(body) = serialize() {
+                    let _ = write_file_atomic(&path, &body);
+                }
+            }
+
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if target_gen > guard.flushed_gen {
+                guard.flushed_gen = target_gen;
+            }
+            cvar.notify_all();
+        }
+    }
+}
+
+static ATOMIC_TMP_SEQ: AtomicUsize = AtomicUsize::new(0);
+
+/// Writes `body` to `path` via a sibling temporary file + rename so readers
+/// never observe a half-written JSON file.
+pub(crate) fn write_file_atomic(path: &Path, body: &str) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("couldn't create {}", parent.display()))?;
+    }
+    let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("json.tmp.{}.{seq}", std::process::id()));
+    if fs::write(&tmp, body).is_ok() {
+        if fs::rename(&tmp, path).is_ok() {
+            return Ok(());
+        }
+        let _ = fs::remove_file(&tmp);
+    }
+    fs::write(path, body).with_context(|| format!("couldn't write {}", path.display()))?;
+    Ok(())
+}
+
+/// In-memory copy of `repos.json` keyed by its resolved config path so UI
+/// interactions never re-read `repos.json` from disk.
+static REPO_PREFS_CACHE: Mutex<Option<(PathBuf, RepoPreferencesStore)>> = Mutex::new(None);
+
+#[cfg(not(test))]
+fn repo_prefs_writer() -> &'static DebouncedWriter {
+    static WRITER: OnceLock<DebouncedWriter> = OnceLock::new();
+    WRITER.get_or_init(|| DebouncedWriter::new("und-repos-writer", Duration::from_millis(40)))
+}
+
 /// Collection of per-repo visit preferences stored in `repos.json` in the
 /// app's config folder (see [`crate::config::folder`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -671,7 +818,18 @@ impl RepoPreferencesStore {
         let Some(path) = Self::default_path() else {
             return Self::default();
         };
-        Self::load_from(&path).unwrap_or_default()
+        if let Ok(guard) = REPO_PREFS_CACHE.lock() {
+            if let Some((cached_path, store)) = guard.as_ref() {
+                if *cached_path == path {
+                    return store.clone();
+                }
+            }
+        }
+        let loaded = Self::load_from(&path).unwrap_or_default();
+        if let Ok(mut guard) = REPO_PREFS_CACHE.lock() {
+            *guard = Some((path, loaded.clone()));
+        }
+        loaded
     }
 
     pub fn load_from(path: &Path) -> Result<Self> {
@@ -682,29 +840,59 @@ impl RepoPreferencesStore {
         Ok(parsed)
     }
 
+    #[allow(dead_code)]
     pub fn save(&self) -> Result<()> {
         let Some(path) = Self::default_path() else {
             return Ok(());
         };
+        if let Ok(mut guard) = REPO_PREFS_CACHE.lock() {
+            *guard = Some((path.clone(), self.clone()));
+        }
         self.save_to(&path)
     }
 
-    pub fn save_to(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("couldn't create {}", parent.display()))?;
+    /// Updates the in-memory cache immediately and schedules a debounced
+    /// off-UI-thread write to `repos.json` (synchronous in `#[cfg(test)]` so
+    /// tests observing `TestConfigFolder` stay deterministic).
+    pub fn save_background(&self) {
+        let Some(path) = Self::default_path() else {
+            return;
+        };
+        if let Ok(mut guard) = REPO_PREFS_CACHE.lock() {
+            *guard = Some((path.clone(), self.clone()));
         }
-        let body = serde_json::to_string_pretty(self)?;
-        fs::write(path, body).with_context(|| format!("couldn't write {}", path.display()))?;
-        Ok(())
+        self.save_to_background(path);
     }
 
+    fn save_to_background(&self, path: PathBuf) {
+        #[cfg(test)]
+        {
+            let _ = self.save_to(&path);
+        }
+        #[cfg(not(test))]
+        {
+            let snapshot = self.clone();
+            repo_prefs_writer().enqueue(path, move || serde_json::to_string_pretty(&snapshot).ok());
+        }
+    }
+
+    pub fn save_to(&self, path: &Path) -> Result<()> {
+        let body = serde_json::to_string_pretty(self)?;
+        write_file_atomic(path, &body)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn get(&self, root: &Path) -> Option<&RepoPreference> {
         self.repos.get(&repo_key(root))
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn upsert(&mut self, root: &Path, pref: RepoPreference) {
-        self.repos.insert(repo_key(root), pref);
+        self.upsert_key(repo_key(root), pref);
+    }
+
+    fn upsert_key(&mut self, key: String, pref: RepoPreference) {
+        self.repos.insert(key, pref);
     }
 }
 
@@ -726,6 +914,9 @@ pub struct LaunchOverrides {
 /// Complete live state for an open project inside one GPUI window.
 pub struct ProjectState {
     pub root: PathBuf,
+    /// Cached canonicalized key for `repos.json`, computed once on open so
+    /// `persist_preference` never calls `fs::canonicalize` on the UI thread.
+    repo_key: String,
     pub name: String,
     pub index: Arc<GraphIndex>,
     pub overview: Overview,
@@ -782,7 +973,8 @@ impl ProjectState {
         prefs_store: &mut RepoPreferencesStore,
         overrides: &LaunchOverrides,
     ) -> Self {
-        let saved = prefs_store.get(&root).cloned();
+        let key = repo_key(&root);
+        let saved = prefs_store.repos.get(&key).cloned();
         let is_first_visit = saved.as_ref().is_none_or(|p| !p.visited);
 
         let default_view = default_territory_view(&index, &overview);
@@ -830,9 +1022,9 @@ impl ProjectState {
             active_tab = tab;
         }
 
-        // Persist visit record immediately so subsequent launches open straight on Map.
-        prefs_store.upsert(
-            &root,
+        // Persist visit record off the UI thread so subsequent launches open straight on Map.
+        prefs_store.upsert_key(
+            key.clone(),
             RepoPreference {
                 visited: true,
                 last_view_id: Some(active_view_id.clone()),
@@ -841,10 +1033,11 @@ impl ProjectState {
                 last_stack_folders: stack_folders.clone(),
             },
         );
-        let _ = prefs_store.save();
+        prefs_store.save_background();
 
         Self {
             root,
+            repo_key: key,
             name,
             index,
             overview,
@@ -887,11 +1080,29 @@ impl ProjectState {
     }
 
     /// Saves the current view, selection, label mode and the open Stack
-    /// folders to `repos.json`.
+    /// folders in memory and schedules an off-UI-thread write to `repos.json`.
     pub fn persist_preference(&self) {
-        let mut store = RepoPreferencesStore::load();
-        store.upsert(&self.root, self.preference());
-        let _ = store.save();
+        let Some(path) = RepoPreferencesStore::default_path() else {
+            return;
+        };
+        let pref = self.preference();
+        let key = self.repo_key.clone();
+        let snapshot = {
+            let mut guard = REPO_PREFS_CACHE
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let store = match guard.as_mut() {
+                Some((cached_path, store)) if *cached_path == path => store,
+                _ => {
+                    let loaded = RepoPreferencesStore::load_from(&path).unwrap_or_default();
+                    *guard = Some((path.clone(), loaded));
+                    &mut guard.as_mut().expect("just inserted").1
+                }
+            };
+            store.upsert_key(key, pref);
+            store.clone()
+        };
+        snapshot.save_to_background(path);
     }
 
     /// Remembers which folders are open on the Stack, the outer one
@@ -1300,6 +1511,20 @@ mod tests {
         store.save_to(&file).expect("save repo preferences");
         let loaded = RepoPreferencesStore::load_from(&file).expect("load repo preferences");
         assert_eq!(loaded, store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn debounced_writer_coalesces_and_flushes_off_ui_thread() {
+        let dir = std::env::temp_dir().join(format!("und-debounced-{}", std::process::id()));
+        let file = dir.join("repos.json");
+        let writer = DebouncedWriter::new("test-repos-writer", Duration::from_millis(20));
+        for i in 0..8 {
+            writer.enqueue(file.clone(), move || Some(format!(r#"{{"v":{i}}}"#)));
+        }
+        writer.flush();
+        let written = fs::read_to_string(&file).expect("flushed file");
+        assert_eq!(written, r#"{"v":7}"#);
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -53,6 +53,10 @@ pub(in crate::views) struct WaysIn {
     /// Whether the pointer is currently over way 3's typing line.
     typing_hovered: bool,
     pub(in crate::views) found: Vec<Found>,
+    /// One-shot timer waking the blinking caret on way 3's typing line.
+    caret_wake: Option<(Instant, gpui::Task<()>)>,
+    /// Last observed window activation state.
+    was_window_active: Cell<bool>,
 }
 
 impl WaysIn {
@@ -69,7 +73,31 @@ impl WaysIn {
             typing: false,
             typing_hovered: false,
             found: Vec::new(),
+            caret_wake: None,
+            was_window_active: Cell::new(false),
         }
+    }
+
+    fn sync_window_active(&mut self, active: bool) {
+        let was = self.was_window_active.replace(active);
+        if active && !was {
+            crate::platform::refresh_system_reduce_motion();
+        } else if !active && was {
+            let now = self.now_ms();
+            self.tracker.cancel_press(now);
+            self.caret_wake = None;
+        }
+    }
+
+    fn has_caret_wake_near(&self, target: Instant) -> bool {
+        self.caret_wake.as_ref().is_some_and(|(at, _)| {
+            let diff = if *at >= target {
+                at.saturating_duration_since(target)
+            } else {
+                target.saturating_duration_since(*at)
+            };
+            diff < Duration::from_millis(20)
+        })
     }
 
     /// Something was typed and nothing in the code matches it.
@@ -269,6 +297,10 @@ impl ShellWindow {
         {
             self.refresh_changes(None, cx);
         }
+        let window_active = window.is_window_active();
+        if let Some(ways) = self.ways_in.as_mut() {
+            ways.sync_window_active(window_active);
+        }
         let ways = self.ways_in.as_ref()?;
         let proj = self.project.as_ref()?;
         let root = proj.root.clone();
@@ -286,7 +318,7 @@ impl ShellWindow {
         let memo = ways.memo.clone();
         let buttons = ways.tracker.beats(ways.now_ms(), reduce_motion);
         let over_button = ways.tracker.over().is_some();
-        let buttons_move = ways.tracker.moving(ways.now_ms());
+        let buttons_move = ways.tracker.moving_for(ways.now_ms(), reduce_motion);
         let (changed, changed_files) = match self.ways_changed() {
             Some((count, files)) => (Some(count), files),
             None => (None, Vec::new()),
@@ -317,11 +349,41 @@ impl ShellWindow {
                 .collect(),
             None => Vec::new(),
         };
-        if buttons_move || (!reduce_motion && (window.is_window_active() || t < 3.0)) {
-            let handle = cx.entity().downgrade();
-            window.on_next_frame(move |_, cx| {
-                let _ = handle.update(cx, |_, cx| cx.notify());
-            });
+        let entrance_moving = !reduce_motion && t < 3.2;
+        let was_moving =
+            !reduce_motion && was.is_some_and(|(_, since)| since < crate::anim::CHOOSE_LEN + 0.05);
+        let press_moving = !reduce_motion && press.is_some_and(|(_, since)| since < 0.40);
+        let needs_frame =
+            window_active && (buttons_move || entrance_moving || was_moving || press_moving);
+        if needs_frame {
+            if let Some(ways) = self.ways_in.as_mut() {
+                ways.caret_wake = None;
+            }
+            crate::anim::request_next_frame(window, cx, "ways_in");
+        } else if window_active && !reduce_motion && typing {
+            let delay = crate::anim::motion::next_caret_flip_delay(t);
+            let target = crate::clock::now() + delay;
+            if self
+                .ways_in
+                .as_ref()
+                .is_some_and(|ways| !ways.has_caret_wake_near(target))
+            {
+                let handle = cx.entity().downgrade();
+                let task = cx.spawn(async move |_, cx| {
+                    cx.background_executor().timer(delay).await;
+                    let _ = handle.update(cx, |this, cx| {
+                        if let Some(ways) = this.ways_in.as_mut() {
+                            ways.caret_wake = None;
+                        }
+                        cx.notify();
+                    });
+                });
+                if let Some(ways) = self.ways_in.as_mut() {
+                    ways.caret_wake = Some((target, task));
+                }
+            }
+        } else if let Some(ways) = self.ways_in.as_mut() {
+            ways.caret_wake = None;
         }
 
         let colors = PartsColors::of(theme);
@@ -425,7 +487,7 @@ impl ShellWindow {
                             ways.typing_hovered = over_typing;
                             if hover_changed
                                 || !ways.tracker.pointer_moved(key, now, rm).is_empty()
-                                || ways.tracker.moving(now)
+                                || ways.tracker.moving_for(now, rm)
                             {
                                 cx.notify();
                             }
@@ -439,7 +501,7 @@ impl ShellWindow {
                                 let now = ways.now_ms();
                                 let rm = platform::reduce_motion_enabled();
                                 ways.typing_hovered = false;
-                                ways.tracker.pointer_moved(None, now, rm);
+                                ways.tracker.pointer_left(now, rm);
                                 cx.notify();
                             }
                         });
@@ -483,10 +545,7 @@ impl ShellWindow {
     ) -> Vec<AnyElement> {
         let Some(room) = memo.borrow().room else {
             // Not painted yet: the places are known after the first frame.
-            let handle = cx.entity().downgrade();
-            window.on_next_frame(move |_, cx| {
-                let _ = handle.update(cx, |_, cx| cx.notify());
-            });
+            crate::anim::request_next_frame(window, cx, "ways_in_small_buildings");
             return Vec::new();
         };
         let Some(proj) = self.project.as_ref() else {

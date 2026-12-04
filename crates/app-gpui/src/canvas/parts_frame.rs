@@ -702,6 +702,19 @@ pub enum DrawOp {
         halo: Option<Hsla>,
         what: Thing,
     },
+    /// One line of multi-colored text shaped in a single `shape_line` call
+    /// (for example one syntax-highlighted row of code in the tray).
+    /// `runs` are `(byte_len, color)` slices partitioning `text` in order.
+    StyledLine {
+        text: String,
+        runs: Vec<(usize, Hsla)>,
+        at: Pt,
+        size: f32,
+        line_height: f32,
+        weight: FontWeight,
+        mono: bool,
+        what: Thing,
+    },
     /// A round or capsule button (`canvas::draw::button`): the shapes are
     /// worked out here, the painter only hands them on.
     Button {
@@ -729,6 +742,7 @@ impl DrawOp {
             | DrawOp::Ellipse { what, .. }
             | DrawOp::Rect { what, .. }
             | DrawOp::Text { what, .. }
+            | DrawOp::StyledLine { what, .. }
             | DrawOp::Button { what, .. }
             | DrawOp::Image { what, .. } => *what,
         }
@@ -1801,26 +1815,23 @@ impl Laid {
 /// Characters that stick to the word before them (as in `draw::text`).
 const NO_SPACE_BEFORE: &[char] = &[',', '.', ';', ':', '!', '?', ')'];
 
-pub(crate) fn lay_out(
-    pieces: &[Piece],
-    max_width: f32,
-    line_height: f32,
-    measure: &dyn Measure,
-) -> Laid {
-    let mut words: Vec<Placed> = Vec::new();
-    let mut row_widths: Vec<f32> = Vec::new();
-    let mut first_row = 0;
-    let mut group = 0;
-    // Each run of pieces up to a new row is wrapped on its own.
+struct MeasuredRun<'a> {
+    items: Vec<(usize, &'a str, bool)>,
+    sized: Vec<Word>,
+    space: f32,
+}
+
+fn measure_runs<'a>(pieces: &'a [Piece], measure: &dyn Measure) -> Vec<MeasuredRun<'a>> {
+    let mut runs = Vec::new();
     let mut start = 0;
     while start < pieces.len() {
         let mut end = start + 1;
         while end < pieces.len() && !pieces[end].new_row {
             end += 1;
         }
-        let mut items: Vec<(usize, &str, bool)> = Vec::new();
+        let mut items: Vec<(usize, &'a str, bool)> = Vec::new();
         for (index, piece) in pieces.iter().enumerate().take(end).skip(start) {
-            let parts: Vec<&str> = if piece.whole {
+            let parts: Vec<&'a str> = if piece.whole {
                 vec![piece.text.trim()]
             } else {
                 piece.text.split_whitespace().collect()
@@ -1845,26 +1856,41 @@ pub(crate) fn lay_out(
             })
             .collect();
         let space = measure.width(" ", pieces[start].size, FontWeight::NORMAL, false);
-        let placed = wrap_words(&sized, space, max_width);
+        runs.push(MeasuredRun {
+            items,
+            sized,
+            space,
+        });
+        start = end;
+    }
+    runs
+}
+
+fn wrap_runs(runs: &[MeasuredRun<'_>], max_width: f32, line_height: f32) -> Laid {
+    let mut words: Vec<Placed> = Vec::new();
+    let mut row_widths: Vec<f32> = Vec::new();
+    let mut first_row = 0;
+    let mut group = 0;
+    for run in runs {
+        let placed = wrap_words(&run.sized, run.space, max_width);
         let rows = placed.last().map_or(1, |p| p.row + 1);
         row_widths.resize(first_row + rows, 0.0);
-        for (k, (&(index, word, space_before), at)) in items.iter().zip(&placed).enumerate() {
+        for (k, (&(index, word, space_before), at)) in run.items.iter().zip(&placed).enumerate() {
             if k == 0 || space_before {
                 group += 1;
             }
             let row = first_row + at.row;
-            row_widths[row] = row_widths[row].max(at.x + sized[k].width);
+            row_widths[row] = row_widths[row].max(at.x + run.sized[k].width);
             words.push(Placed {
                 piece: index,
                 text: word.to_string(),
                 x: at.x,
                 row,
-                width: sized[k].width,
+                width: run.sized[k].width,
                 group,
             });
         }
         first_row += rows;
-        start = end;
     }
     let width = row_widths.iter().copied().fold(0.0, f32::max);
     Laid {
@@ -1874,6 +1900,16 @@ pub(crate) fn lay_out(
         width,
         line_height,
     }
+}
+
+pub(crate) fn lay_out(
+    pieces: &[Piece],
+    max_width: f32,
+    line_height: f32,
+    measure: &dyn Measure,
+) -> Laid {
+    let runs = measure_runs(pieces, measure);
+    wrap_runs(&runs, max_width, line_height)
 }
 
 /// A note's sentence, wrapped so that no row it wraps to holds a single
@@ -1889,7 +1925,8 @@ fn lay_out_note(pieces: &[Piece], width: f32, measure: &dyn Measure) -> Laid {
             groups.len() == 1 && !words.first().is_some_and(|w| pieces[w.piece].new_row)
         })
     };
-    let first = lay_out(pieces, width, NOTE_HEIGHT, measure);
+    let runs = measure_runs(pieces, measure);
+    let first = wrap_runs(&runs, width, NOTE_HEIGHT);
     if !alone(&first) {
         return first;
     }
@@ -1899,7 +1936,7 @@ fn lay_out_note(pieces: &[Piece], width: f32, measure: &dyn Measure) -> Laid {
         if narrower < width * 0.5 {
             break;
         }
-        let laid = lay_out(pieces, narrower, NOTE_HEIGHT, measure);
+        let laid = wrap_runs(&runs, narrower, NOTE_HEIGHT);
         if !alone(&laid) {
             return laid;
         }
@@ -4256,8 +4293,55 @@ pub(crate) fn can_press(
     }
 }
 
+type FrameWidthBuckets =
+    std::collections::HashMap<(u32, u16, bool), std::collections::HashMap<String, f32>>;
+
+/// Per-frame width cache wrapping any `Measure` implementation so repeated
+/// probes of the same `(text, size, weight, mono)` during `build_frame` shape
+/// only once, with zero heap allocation on cache hits.
+struct FrameMeasureCache<'a> {
+    inner: &'a dyn Measure,
+    widths: std::cell::RefCell<FrameWidthBuckets>,
+}
+
+impl<'a> FrameMeasureCache<'a> {
+    fn new(inner: &'a dyn Measure) -> Self {
+        Self {
+            inner,
+            widths: std::cell::RefCell::new(std::collections::HashMap::new()),
+        }
+    }
+}
+
+impl Measure for FrameMeasureCache<'_> {
+    fn width(&self, text: &str, size: f32, weight: FontWeight, mono: bool) -> f32 {
+        let style = (size.to_bits(), weight.0 as u16, mono);
+        if let Some(w) = self
+            .widths
+            .borrow()
+            .get(&style)
+            .and_then(|bucket| bucket.get(text))
+            .copied()
+        {
+            return w;
+        }
+        let w = self.inner.width(text, size, weight, mono);
+        self.widths
+            .borrow_mut()
+            .entry(style)
+            .or_default()
+            .insert(text.to_string(), w);
+        w
+    }
+}
+
 /// Builds the whole frame.
 pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
+    let cached = FrameMeasureCache::new(measure);
+    build_frame_inner(input, &cached)
+}
+
+fn build_frame_inner(input: &FrameInput, measure: &dyn Measure) -> Frame {
     let FrameInput {
         scene,
         words,
@@ -4284,7 +4368,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         mode.edit,
     ) {
         (Some(_), Some(_), Some(edit)) if !rm && edit.carrying => {
-            build_frame(
+            build_frame_inner(
                 &FrameInput {
                     mode: PartsMode {
                         closing: None,
@@ -5862,6 +5946,16 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
     // The bridge farthest along `x` grows first, as the top one in the clip.
     let bridge_rank = |b: usize| bridge_count - 1 - b;
 
+    let changed_ground_set: std::collections::HashSet<usize> = explained
+        .filter(|_| following.is_none())
+        .map(|ex| {
+            ex.changed_grounds(scene)
+                .into_iter()
+                .map(|(at, _)| at)
+                .collect()
+        })
+        .unwrap_or_default();
+
     // The boxes, farthest first.
     for item in scene.paint_order(&view.projection) {
         match item {
@@ -5878,10 +5972,8 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                     lift_px: (1.0 - settle) * GROUND_SETTLE_PX,
                 };
                 box_ops(&mut ops, &view, &shown, Thing::Ground(g));
-                if let Some(ex) = explained.filter(|_| following.is_none()) {
-                    if ex.changed_grounds(scene).iter().any(|(at, _)| *at == g) {
-                        features::edge_ops(&mut ops, scene, &view, g, colors, t, rm);
-                    }
+                if changed_ground_set.contains(&g) {
+                    features::edge_ops(&mut ops, scene, &view, g, colors, t, rm);
                 }
                 if let Some(following) = following
                     .as_ref()
@@ -6264,7 +6356,6 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 if name.is_empty() {
                     continue;
                 }
-                let width = measure.width(name, BLOCK_NAME_SIZE, FontWeight::NORMAL, true);
                 let a = block.area;
                 let keep_interpolated_y =
                     transition_matched.is_some_and(|matched| matched.blocks.contains(&block.node));
@@ -6273,10 +6364,12 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 } else {
                     slab.area.y + slab.area.height * slab_grow + a.height * grow
                 };
-                // On the building, a window's name lies on its face.
+                // On the building, a window's name lies on its face; check face
+                // visibility before shaping/measuring the label text.
                 let Some(roof) = looks::name_face(&view, &a, top) else {
                     continue;
                 };
+                let width = measure.width(name, BLOCK_NAME_SIZE, FontWeight::NORMAL, true);
                 let beat = item_beat(Target::Block(at)).unwrap_or_default();
                 let selected_here = mode.selected == Some(Target::Block(at))
                     || coded == Some(Target::Block(at))
@@ -7656,6 +7749,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 let kind = match op {
                     _ if mine(op.what()) || matches!(op.what(), Thing::Light(_)) => continue,
                     DrawOp::Text { .. }
+                    | DrawOp::StyledLine { .. }
                     | DrawOp::Rect { .. }
                     | DrawOp::Button { .. }
                     | DrawOp::Image { .. } => 0,
@@ -7838,7 +7932,12 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 })
                 // A note's line and mark may pass behind the block; its
                 // words may not.
-                .filter(|op| matches!(op, DrawOp::Text { .. } | DrawOp::Rect { .. }))
+                .filter(|op| {
+                    matches!(
+                        op,
+                        DrawOp::Text { .. } | DrawOp::StyledLine { .. } | DrawOp::Rect { .. }
+                    )
+                })
                 .flat_map(|op| marks_of(op, measure))
                 .collect();
             // What the keys keep away from, in three kinds: words, tags and
@@ -7850,6 +7949,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 let kind = match op {
                     _ if matches!(op.what(), Thing::Light(_)) => continue,
                     DrawOp::Text { .. }
+                    | DrawOp::StyledLine { .. }
                     | DrawOp::Rect { .. }
                     | DrawOp::Button { .. }
                     | DrawOp::Image { .. } => 0,
@@ -9032,13 +9132,6 @@ pub(crate) fn marks_of(op: &DrawOp, measure: &dyn Measure) -> Vec<Mark> {
     }
 }
 
-/// The width of each button, as one piece on a line.
-fn key_pieces(keys: &[ActionKey], measure: &dyn Measure) -> Vec<f32> {
-    keys.iter()
-        .map(|&key| ButtonPlan::plain(key, measure).width)
-        .collect()
-}
-
 /// Where the keys next to block `rect` stand: the left of each piece and
 /// the line's middle, with the room they keep from each kind of mark in
 /// `kinds` (words; blocks and lines; edges), 24, 16, 8 or 0 px, or -1
@@ -9060,7 +9153,11 @@ fn block_key_spot(
         0.0, -16.0, 16.0, -32.0, 32.0, -48.0, 48.0, -64.0, 64.0, -80.0, 80.0, -96.0, 96.0, -112.0,
         112.0,
     ];
-    let pieces = key_pieces(keys, measure);
+    let plans: Vec<ButtonPlan> = keys
+        .iter()
+        .map(|&key| ButtonPlan::plain(key, measure))
+        .collect();
+    let pieces: Vec<f32> = plans.iter().map(|plan| plan.width).collect();
     let total: f32 = pieces.iter().sum::<f32>() + BESIDE_KEY_GAP * (pieces.len().max(1) - 1) as f32;
     let starts_at = |x: f32| {
         let mut at = x;
@@ -9122,8 +9219,14 @@ fn block_key_spot(
             .unwrap_or(-1.0)
     };
     let mut best: Option<(f32, f32, [f32; 3])> = None;
+    let mut row: Vec<Mark> = Vec::with_capacity(plans.len());
     for (_, x, mid) in places {
-        let row = beside_key_marks(keys, &starts_at(x), mid, measure);
+        row.clear();
+        let mut at = x;
+        for plan in &plans {
+            row.push(Mark::Box(plan.bounds(at, mid)));
+            at += plan.width + BESIDE_KEY_GAP;
+        }
         let Some(outer) = row.iter().map(Mark::bounds).reduce(|a, b| union(&a, &b)) else {
             continue;
         };
@@ -9325,6 +9428,25 @@ fn shift_op(op: DrawOp, by: Pt) -> DrawOp {
             halo,
             what,
         },
+        DrawOp::StyledLine {
+            text,
+            runs,
+            at: place,
+            size,
+            line_height,
+            weight,
+            mono,
+            what,
+        } => DrawOp::StyledLine {
+            text,
+            runs,
+            at: at(place),
+            size,
+            line_height,
+            weight,
+            mono,
+            what,
+        },
         DrawOp::Button { drawing, what } => DrawOp::Button {
             drawing: Box::new(drawing.moved(at(point(0.0, 0.0)))),
             what,
@@ -9434,6 +9556,25 @@ fn fade_op(op: DrawOp, share: f32) -> DrawOp {
             halo,
             what,
         },
+        DrawOp::StyledLine {
+            text,
+            runs,
+            at,
+            size,
+            line_height,
+            weight,
+            mono,
+            what,
+        } => DrawOp::StyledLine {
+            text,
+            runs: runs.into_iter().map(|(len, c)| (len, f(c))).collect(),
+            at,
+            size,
+            line_height,
+            weight,
+            mono,
+            what,
+        },
         DrawOp::Image {
             bounds,
             radius,
@@ -9471,6 +9612,15 @@ pub(crate) fn op_bounds(op: &DrawOp, measure: &dyn Measure) -> Option<Bounds<f32
         DrawOp::Line { from, to, .. } => around(&[*from, *to]),
         DrawOp::Rect { bounds, .. } | DrawOp::Image { bounds, .. } => Some(*bounds),
         DrawOp::Text {
+            text,
+            at,
+            size: font,
+            line_height,
+            weight,
+            mono,
+            ..
+        }
+        | DrawOp::StyledLine {
             text,
             at,
             size: font,
@@ -10225,7 +10375,7 @@ mod tests {
             .iter()
             .filter(|op| what(op.what()))
             .filter_map(|op| match op {
-                DrawOp::Text { text, .. } => Some(text.clone()),
+                DrawOp::Text { text, .. } | DrawOp::StyledLine { text, .. } => Some(text.clone()),
                 _ => None,
             })
             .collect()

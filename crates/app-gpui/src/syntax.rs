@@ -2,6 +2,7 @@
 //! converting source lines into `gpui::StyledText` with `HighlightStyle` runs
 //! mapped strictly to `ThemeTokens` colors (zero hardcoded hexes).
 
+use std::cell::RefCell;
 use std::ops::Range;
 use std::sync::LazyLock;
 
@@ -163,15 +164,27 @@ pub fn highlight_line_styled(path: &str, line: &str, theme: &ThemeTokens) -> Sty
     }
 }
 
+thread_local! {
+    static PARSER_CACHE: RefCell<(Parser, Option<HighlightLang>)> =
+        RefCell::new((Parser::new(), None));
+}
+
 fn parse_spans(lang: HighlightLang, source: &str) -> Vec<(Range<usize>, SyntaxToken)> {
     let Some(ts_lang) = language_for(lang) else {
         return Vec::new();
     };
-    let mut parser = Parser::new();
-    if parser.set_language(ts_lang).is_err() {
-        return Vec::new();
-    }
-    let Some(tree) = parser.parse(source, None) else {
+    let tree = PARSER_CACHE.with(|cache| {
+        let mut entry = cache.borrow_mut();
+        if entry.1 != Some(lang) {
+            if entry.0.set_language(ts_lang).is_err() {
+                entry.1 = None;
+                return None;
+            }
+            entry.1 = Some(lang);
+        }
+        entry.0.parse(source, None)
+    });
+    let Some(tree) = tree else {
         return Vec::new();
     };
 

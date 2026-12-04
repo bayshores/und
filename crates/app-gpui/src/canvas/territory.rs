@@ -2,16 +2,18 @@
 //! neighbor districts, zero-crossing parallel orthogonal fibers (`BusRoute`),
 //! and pan/zoom camera.
 
-use std::cell::Cell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    bounds, canvas, div, fill, hsla, point, px, rgb, rgba, size, svg, AnyElement, Bounds,
-    BoxShadow, ClickEvent, FontWeight, InteractiveElement, IntoElement, MouseButton,
+    bounds, canvas, div, hsla, point, px, rgb, rgba, size, svg, AnyElement, Bounds, BoxShadow,
+    ClickEvent, ContentMask, Corners, FontWeight, InteractiveElement, IntoElement, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, PathBuilder, Pixels, Point,
-    ScrollWheelEvent, SharedString, StatefulInteractiveElement, Styled, Window,
+    RenderImage, ScrollWheelEvent, SharedString, StatefulInteractiveElement, Styled, Window,
 };
 use und_core::layout_territory::{
     build_territory, BusKind, BusRoute, TerritoryCard, TerritoryScene,
@@ -106,6 +108,195 @@ pub fn icon_tint(icon_path: &str, theme: &ThemeTokens) -> u32 {
     }
 }
 
+/// Generous overscan margin (logical px) for spatial card culling so panning
+/// and zooming never show pop-in or clip shadows/labels.
+const CARD_CULL_MARGIN: f32 = 420.0;
+/// Generous overscan margin (logical px) for bus-route culling.
+const ROUTE_CULL_MARGIN: f32 = 220.0;
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct SceneCacheKey {
+    graph_fp: u64,
+    active_view_id: String,
+    focus_id: Option<String>,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct MetaCacheKey {
+    graph_fp: u64,
+    overview_fp: u64,
+    active_view_id: String,
+}
+
+#[derive(Clone)]
+struct CachedNeighbor {
+    view_id: String,
+    title: String,
+    folder_display: String,
+    files: usize,
+    icon: Option<&'static str>,
+    preview_files: Vec<(String, Option<String>)>,
+}
+
+struct CachedTerritoryMeta {
+    district_icon: Option<&'static str>,
+    neighbors: Vec<CachedNeighbor>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct DotTileKey {
+    dot_color: u32,
+    step_px: u32,
+    scale_q: u32,
+}
+
+struct CachedDotTile {
+    image: Arc<RenderImage>,
+    tile_logical: f32,
+    q_step: f32,
+}
+
+const SCENE_CACHE_MAX: usize = 8;
+const META_CACHE_MAX: usize = 8;
+const DOT_TILE_CACHE_MAX: usize = 16;
+
+thread_local! {
+    static TERRITORY_SCENE_CACHE: RefCell<HashMap<SceneCacheKey, Option<Rc<TerritoryScene>>>> =
+        RefCell::new(HashMap::new());
+    static TERRITORY_META_CACHE: RefCell<HashMap<MetaCacheKey, Rc<CachedTerritoryMeta>>> =
+        RefCell::new(HashMap::new());
+    static DOT_TILE_CACHE: RefCell<HashMap<DotTileKey, Rc<CachedDotTile>>> =
+        RefCell::new(HashMap::new());
+}
+
+fn graph_fingerprint(index: &GraphIndex) -> u64 {
+    let mut h = DefaultHasher::new();
+    let nodes = index.nodes();
+    (nodes.as_ptr() as usize).hash(&mut h);
+    nodes.len().hash(&mut h);
+    index.edges().len().hash(&mut h);
+    index.parts().len().hash(&mut h);
+    if let Some(first) = nodes.first() {
+        first.id.hash(&mut h);
+        index.body_hash(0).hash(&mut h);
+    }
+    if nodes.len() > 2 {
+        let mid = nodes.len() / 2;
+        nodes[mid].id.hash(&mut h);
+        index.body_hash(mid).hash(&mut h);
+    }
+    if let Some(last) = nodes.last() {
+        let last_idx = nodes.len() - 1;
+        last.id.hash(&mut h);
+        index.body_hash(last_idx).hash(&mut h);
+    }
+    h.finish()
+}
+
+fn overview_fingerprint(overview: &Overview) -> u64 {
+    let mut h = DefaultHasher::new();
+    overview.parts.len().hash(&mut h);
+    for part in &overview.parts {
+        part.id.hash(&mut h);
+        part.folder.hash(&mut h);
+        part.files.hash(&mut h);
+    }
+    h.finish()
+}
+
+fn cached_territory_scene(
+    index: &GraphIndex,
+    graph_fp: u64,
+    active_view_id: &str,
+    focus_id: Option<&str>,
+) -> Option<Rc<TerritoryScene>> {
+    let key = SceneCacheKey {
+        graph_fp,
+        active_view_id: active_view_id.to_string(),
+        focus_id: focus_id.map(ToOwned::to_owned),
+    };
+    if let Some(hit) = TERRITORY_SCENE_CACHE.with(|cache| cache.borrow().get(&key).cloned()) {
+        return hit;
+    }
+    #[cfg(test)]
+    crate::perf_counters::record_build_territory();
+    let built = build_territory(index, active_view_id, focus_id).map(Rc::new);
+    TERRITORY_SCENE_CACHE.with(|cache| {
+        let mut map = cache.borrow_mut();
+        if map.len() >= SCENE_CACHE_MAX {
+            map.clear();
+        }
+        map.insert(key, built.clone());
+    });
+    built
+}
+
+fn cached_territory_meta(
+    index: &GraphIndex,
+    overview: &Overview,
+    graph_fp: u64,
+    active_view_id: &str,
+    active_part: Option<&OverviewPart>,
+    scene: &TerritoryScene,
+) -> Rc<CachedTerritoryMeta> {
+    let key = MetaCacheKey {
+        graph_fp,
+        overview_fp: overview_fingerprint(overview),
+        active_view_id: active_view_id.to_string(),
+    };
+    if let Some(hit) = TERRITORY_META_CACHE.with(|cache| cache.borrow().get(&key).cloned()) {
+        return hit;
+    }
+    let district_icon = district_icon_for_scene(index, active_part, scene);
+    let active_base = active_view_id
+        .split_once('|')
+        .map(|(head, _)| head)
+        .unwrap_or(active_view_id);
+    let neighbor_parts: Vec<&OverviewPart> = overview
+        .parts
+        .iter()
+        .filter(|part| part.id != active_base && part.files > 0)
+        .take(3)
+        .collect();
+    let names: Vec<String> = neighbor_parts
+        .iter()
+        .map(|part| crate::canvas::overview::shown_part_name(part))
+        .collect();
+    let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    let titles = neighbor_titles(&name_refs, NEIGHBOR_TITLE_CHARS);
+    let neighbors: Vec<CachedNeighbor> = neighbor_parts
+        .into_iter()
+        .zip(titles)
+        .map(|(part, title)| {
+            let folder_display = if part.folder.is_empty() {
+                "top folder".to_string()
+            } else {
+                part.folder.trim_end_matches('/').to_string()
+            };
+            CachedNeighbor {
+                view_id: part.id.clone(),
+                title,
+                folder_display,
+                files: part.files,
+                icon: sample_icon_for_part(index, part),
+                preview_files: preview_roles_for_part(index, part, 4),
+            }
+        })
+        .collect();
+    let meta = Rc::new(CachedTerritoryMeta {
+        district_icon,
+        neighbors,
+    });
+    TERRITORY_META_CACHE.with(|cache| {
+        let mut map = cache.borrow_mut();
+        if map.len() >= META_CACHE_MAX {
+            map.clear();
+        }
+        map.insert(key, Rc::clone(&meta));
+    });
+    meta
+}
+
 /// Renders the full interactive 4-Shelf Territory Map workspace.
 pub fn render_territory_canvas(
     props: TerritoryCanvasProps<'_>,
@@ -114,7 +305,8 @@ pub fn render_territory_canvas(
     let theme = props.theme;
     // When no card is clicked yet, hovering any card previews its live fibers.
     let focus_id = props.selected_file_id.or(props.hovered_card_id);
-    let scene = build_territory(props.index, props.active_view_id, focus_id);
+    let graph_fp = graph_fingerprint(props.index);
+    let scene = cached_territory_scene(props.index, graph_fp, props.active_view_id, focus_id);
     let is_compact = props.window_width < RESPONSIVE_STACK_WIDTH;
 
     let Some(scene) = scene else {
@@ -136,7 +328,15 @@ pub fn render_territory_canvas(
     };
 
     let active_part = find_active_part(props.overview, props.active_view_id);
-    let district_icon = district_icon_for_scene(props.index, active_part, &scene);
+    let meta = cached_territory_meta(
+        props.index,
+        props.overview,
+        graph_fp,
+        props.active_view_id,
+        active_part,
+        &scene,
+    );
+    let district_icon = meta.district_icon;
     let file_count = active_part
         .map(|p| p.files)
         .unwrap_or_else(|| scene.shelves.iter().map(|s| s.cards.len()).sum());
@@ -144,11 +344,10 @@ pub fn render_territory_canvas(
         .map(|p| p.folder.trim_end_matches('/').to_string())
         .filter(|s| !s.is_empty());
 
-    let neighbor_rail = (!is_compact && props.overview.parts.len() > 1).then(|| {
+    let has_neighbor_rail = !is_compact && props.overview.parts.len() > 1;
+    let neighbor_rail = has_neighbor_rail.then(|| {
         render_neighbor_districts(
-            props.index,
-            props.overview,
-            props.active_view_id,
+            &meta.neighbors,
             theme,
             Rc::clone(&callbacks.on_select_neighbor_part),
         )
@@ -176,7 +375,7 @@ pub fn render_territory_canvas(
         )
     } else {
         render_spatial_territory(
-            &scene,
+            Rc::clone(&scene),
             district_icon,
             folder_subtitle.as_deref(),
             file_count,
@@ -186,6 +385,8 @@ pub fn render_territory_canvas(
             props.label_mode,
             props.hovered_target_id,
             props.camera,
+            props.painted_at.clone(),
+            has_neighbor_rail,
             theme,
             &callbacks,
         )
@@ -295,6 +496,91 @@ pub fn render_territory_canvas(
         .into_any_element()
 }
 
+/// Builds or fetches a cached BGRA `RenderImage` tile of `k × k` micro-dots
+/// aligned to exact physical pixels so tiling across the viewport produces a
+/// pixel-exact drafting grid in ~12–64 `paint_image` calls instead of thousands
+/// of per-dot `paint_quad` calls.
+fn dot_grid_tile(dot_color: u32, step: f32, scale: f32) -> Rc<CachedDotTile> {
+    let scale = scale.max(1.0);
+    let step_px = (step * scale).round().max(1.0) as u32;
+    let scale_q = (scale * 100.0).round() as u32;
+    let key = DotTileKey {
+        dot_color,
+        step_px,
+        scale_q,
+    };
+    if let Some(hit) = DOT_TILE_CACHE.with(|cache| cache.borrow().get(&key).cloned()) {
+        return hit;
+    }
+
+    let q_step = step_px as f32 / scale;
+    let tile_dots = (256.0 / q_step).round().clamp(6.0, 20.0) as u32;
+    let dim_px = tile_dots * step_px;
+    let tile_logical = tile_dots as f32 * q_step;
+
+    // `dot_color` is 0xRRGGBBAA (matching GPUI `rgba(dot_color)`).
+    // GPUI 0.2.2 `RenderImage` expects BGRA pixel order.
+    let r = ((dot_color >> 24) & 0xff) as u8;
+    let g = ((dot_color >> 16) & 0xff) as u8;
+    let b = ((dot_color >> 8) & 0xff) as u8;
+    let a = (dot_color & 0xff) as u8;
+
+    let dot_px = 1.5 * scale;
+    let mut pixels = vec![0u8; (dim_px as usize) * (dim_px as usize) * 4];
+    let cover_limit = (dot_px.ceil() as u32).min(step_px);
+
+    for row in 0..tile_dots {
+        let base_y = row * step_px;
+        for col in 0..tile_dots {
+            let base_x = col * step_px;
+            for dy in 0..cover_limit {
+                let cov_y = ((dy as f32 + 1.0).min(dot_px) - dy as f32).clamp(0.0, 1.0);
+                if cov_y <= 0.0 {
+                    continue;
+                }
+                let py = base_y + dy;
+                if py >= dim_px {
+                    continue;
+                }
+                for dx in 0..cover_limit {
+                    let cov_x = ((dx as f32 + 1.0).min(dot_px) - dx as f32).clamp(0.0, 1.0);
+                    let alpha = (a as f32 * cov_x * cov_y).round() as u8;
+                    if alpha == 0 {
+                        continue;
+                    }
+                    let px_idx = base_x + dx;
+                    if px_idx >= dim_px {
+                        continue;
+                    }
+                    let off = ((py as usize) * (dim_px as usize) + (px_idx as usize)) * 4;
+                    pixels[off] = b;
+                    pixels[off + 1] = g;
+                    pixels[off + 2] = r;
+                    pixels[off + 3] = alpha;
+                }
+            }
+        }
+    }
+
+    let bgra = image::RgbaImage::from_raw(dim_px, dim_px, pixels)
+        .expect("dot grid tile buffer matches dim_px * dim_px * 4");
+    let image = Arc::new(RenderImage::new(vec![image::Frame::new(bgra)]));
+    let tile = Rc::new(CachedDotTile {
+        image,
+        tile_logical,
+        q_step,
+    });
+
+    DOT_TILE_CACHE.with(|cache| {
+        let mut map = cache.borrow_mut();
+        if map.len() >= DOT_TILE_CACHE_MAX {
+            map.clear();
+        }
+        map.insert(key, Rc::clone(&tile));
+    });
+    tile
+}
+
 /// Paints the subtle micro-dot drafting grid smoothly synchronized with pan/zoom.
 fn paint_dot_grid(
     vp_bounds: Bounds<Pixels>,
@@ -307,30 +593,38 @@ fn paint_dot_grid(
     let step = (20.0 * zoom).clamp(12.0, 36.0);
     let width = f32::from(vp_bounds.size.width);
     let height = f32::from(vp_bounds.size.height);
-    if width <= 0.0 || height <= 0.0 {
+    if width <= 0.0 || height <= 0.0 || (dot_color & 0xff) == 0 {
         return;
     }
 
-    let ox = pan_x.rem_euclid(step);
-    let oy = pan_y.rem_euclid(step);
-    let dot_size = px(1.5);
-    let color = rgba(dot_color);
+    let tile = dot_grid_tile(dot_color, step, window.scale_factor());
+    let ox = pan_x.rem_euclid(tile.q_step);
+    let oy = pan_y.rem_euclid(tile.q_step);
+    let tile_w = tile.tile_logical;
 
-    let mut y = oy;
-    while y < height {
-        let mut x = ox;
-        while x < width {
-            window.paint_quad(fill(
-                bounds(
+    window.with_content_mask(Some(ContentMask { bounds: vp_bounds }), |window| {
+        let mut y = oy;
+        while y < height {
+            let mut x = ox;
+            while x < width {
+                let target = bounds(
                     point(vp_bounds.origin.x + px(x), vp_bounds.origin.y + px(y)),
-                    size(dot_size, dot_size),
-                ),
-                color,
-            ));
-            x += step;
+                    size(px(tile_w), px(tile_w)),
+                );
+                #[cfg(test)]
+                crate::perf_counters::record_quad();
+                let _ = window.paint_image(
+                    target,
+                    Corners::default(),
+                    Arc::clone(&tile.image),
+                    0,
+                    false,
+                );
+                x += tile_w;
+            }
+            y += tile_w;
         }
-        y += step;
-    }
+    });
 }
 
 /// About how many letters of a title fit on a neighbor card.
@@ -389,44 +683,21 @@ fn neighbor_titles(names: &[&str], most: usize) -> Vec<String> {
 
 /// Renders peeking neighbor districts along the left edge so spatial context is never lost.
 fn render_neighbor_districts(
-    index: &GraphIndex,
-    overview: &Overview,
-    active_view_id: &str,
+    neighbors: &[CachedNeighbor],
     theme: &ThemeTokens,
     on_select: PartSelectAction,
 ) -> AnyElement {
-    let active_base = active_view_id
-        .split_once('|')
-        .map(|(head, _)| head)
-        .unwrap_or(active_view_id);
-
-    let neighbors: Vec<&OverviewPart> = overview
-        .parts
-        .iter()
-        .filter(|part| part.id != active_base && part.files > 0)
-        .take(3)
-        .collect();
-    let names: Vec<String> = neighbors
-        .iter()
-        .map(|part| crate::canvas::overview::shown_part_name(part))
-        .collect();
-    let names: Vec<&str> = names.iter().map(String::as_str).collect();
-    let titles = neighbor_titles(&names, NEIGHBOR_TITLE_CHARS);
-
     let cards = neighbors
-        .into_iter()
-        .zip(titles)
+        .iter()
         .enumerate()
-        .map(|(idx, (part, title))| {
-            let view_id = part.id.clone();
+        .map(|(idx, neighbor)| {
+            let view_id = neighbor.view_id.clone();
             let cb = Rc::clone(&on_select);
-            let icon = sample_icon_for_part(index, part);
-            let preview_files = preview_roles_for_part(index, part, 4);
-            let folder_display = if part.folder.is_empty() {
-                "top folder".to_string()
-            } else {
-                part.folder.trim_end_matches('/').to_string()
-            };
+            let icon = neighbor.icon;
+            let title = neighbor.title.clone();
+            let folder_display = neighbor.folder_display.clone();
+            let preview_files = neighbor.preview_files.clone();
+            let files = neighbor.files;
 
             div()
                 .id(SharedString::from(format!("neighbor-district-{idx}")))
@@ -485,7 +756,7 @@ fn render_neighbor_districts(
                                 .font_family(FONT_UI_FAMILY)
                                 .text_size(px(11.0))
                                 .text_color(rgb(theme.text_muted))
-                                .child(format_file_count(part.files)),
+                                .child(format_file_count(files)),
                         ),
                 )
                 .child(div().flex().flex_col().gap(px(6.0)).pt(px(4.0)).children(
@@ -531,7 +802,7 @@ fn render_neighbor_districts(
 /// pan/zoom transform and zero-crossing parallel orthogonal bus fibers.
 #[allow(clippy::too_many_arguments)]
 fn render_spatial_territory(
-    scene: &TerritoryScene,
+    scene: Rc<TerritoryScene>,
     district_icon: Option<&'static str>,
     folder_subtitle: Option<&str>,
     file_count: usize,
@@ -539,6 +810,8 @@ fn render_spatial_territory(
     label_mode: LabelMode,
     hovered_target_id: Option<&str>,
     camera: CameraState,
+    painted_at: Rc<Cell<Option<Bounds<Pixels>>>>,
+    has_neighbor_rail: bool,
     theme: &ThemeTokens,
     callbacks: &TerritoryCallbacks,
 ) -> AnyElement {
@@ -557,11 +830,35 @@ fn render_spatial_territory(
         ThemeMode::Dark => hsla(0.0, 0.0, 0.0, 0.36),
     };
 
-    // Clone routes for the GPUI vector canvas layer.
-    let routes_for_paint: Vec<BusRoute> = scene.routes.clone();
+    // Share the memoized `Rc<TerritoryScene>` with the paint closure (zero route cloning).
+    let scene_for_paint = Rc::clone(&scene);
+    let painted_at_for_routes = Rc::clone(&painted_at);
     let incoming_color = theme.accent_incoming;
     let outgoing_color = theme.accent_outgoing;
     let hovered_owned = hovered_target_id.map(ToOwned::to_owned);
+
+    let inner_w = scene_w.max(640.0);
+    let sheet_w = inner_w + 36.0;
+
+    // Conservative visible region in inner-canvas coordinates with generous
+    // overscan (`CARD_CULL_MARGIN`) so panning/zooming never causes pop-in.
+    let cull_rect: Option<(f32, f32, f32, f32)> = painted_at.get().and_then(|vp| {
+        let vp_w = f32::from(vp.size.width);
+        let vp_h = f32::from(vp.size.height);
+        if vp_w <= 0.0 || vp_h <= 0.0 {
+            return None;
+        }
+        let rail_w = if has_neighbor_rail { 162.0 } else { 0.0 };
+        let avail_w = (vp_w - rail_w).max(0.0);
+        let inner_x0 = (avail_w - sheet_w) / 2.0 + 18.0 + camera.pan_x;
+        let inner_y0 = UNDER_VIEW_SWITCH + 18.0 + 46.0 + 8.0 + camera.pan_y;
+        Some((
+            -inner_x0 - CARD_CULL_MARGIN,
+            avail_w - inner_x0 + CARD_CULL_MARGIN,
+            -inner_y0 - CARD_CULL_MARGIN,
+            vp_h - inner_y0 + CARD_CULL_MARGIN,
+        ))
+    });
 
     let mut positioned_elements: Vec<AnyElement> = Vec::new();
     let shared_names = names_there_twice(
@@ -574,20 +871,42 @@ fn render_spatial_territory(
 
     for shelf in &scene.shelves {
         // Shelf heading placed right above its cards.
-        positioned_elements.push(
-            div()
-                .absolute()
-                .left(px((shelf.x + 14.0) * zoom))
-                .top(px((shelf.y + 6.0) * zoom))
-                .font_family(FONT_UI_FAMILY)
-                .text_size(px((12.0 * zoom).clamp(10.5, 16.0)))
-                .font_weight(FontWeight::NORMAL)
-                .text_color(rgb(theme.text_muted))
-                .child(shelf.title)
-                .into_any_element(),
-        );
+        let heading_x = (shelf.x + 14.0) * zoom;
+        let heading_y = (shelf.y + 6.0) * zoom;
+        let heading_visible = cull_rect.is_none_or(|(x0, x1, y0, y1)| {
+            heading_x + 280.0 * zoom >= x0
+                && heading_x <= x1
+                && heading_y + 28.0 * zoom >= y0
+                && heading_y <= y1
+        });
+        if heading_visible {
+            positioned_elements.push(
+                div()
+                    .absolute()
+                    .left(px(heading_x))
+                    .top(px(heading_y))
+                    .font_family(FONT_UI_FAMILY)
+                    .text_size(px((12.0 * zoom).clamp(10.5, 16.0)))
+                    .font_weight(FontWeight::NORMAL)
+                    .text_color(rgb(theme.text_muted))
+                    .child(shelf.title)
+                    .into_any_element(),
+            );
+        }
 
         for card in &shelf.cards {
+            let keep_pinned = card.selected || card.connected.is_some();
+            if !keep_pinned {
+                if let Some((x0, x1, y0, y1)) = cull_rect {
+                    let cx0 = card.x * zoom;
+                    let cy0 = card.y * zoom;
+                    let cx1 = cx0 + card.width * zoom;
+                    let cy1 = cy0 + card.height * zoom;
+                    if cx1 < x0 || cx0 > x1 || cy1 < y0 || cy0 > y1 {
+                        continue;
+                    }
+                }
+            }
             positioned_elements.push(render_spatial_card(
                 card,
                 shared_names.contains(card_name(card, label_mode)),
@@ -612,9 +931,6 @@ fn render_spatial_territory(
         Rc::clone(&callbacks.on_toggle_label_mode),
         Rc::clone(&callbacks.on_select_neighbor_part),
     );
-
-    let inner_w = scene_w.max(640.0);
-    let sheet_w = inner_w + 36.0;
 
     let district_sheet = div()
         .id("territory-district-sheet")
@@ -646,7 +962,8 @@ fn render_spatial_territory(
                         move |canvas_bounds, _, window, _| {
                             paint_bus_routes(
                                 canvas_bounds,
-                                &routes_for_paint,
+                                painted_at_for_routes.get(),
+                                &scene_for_paint.routes,
                                 zoom,
                                 incoming_color,
                                 outgoing_color,
@@ -1268,9 +1585,13 @@ fn render_mode_pill(
     btn.into_any_element()
 }
 
-/// Paints rounded zero-crossing orthogonal parallel fibers via GPUI `PathBuilder`.
+/// Paints rounded zero-crossing orthogonal parallel fibers via GPUI `PathBuilder`,
+/// culling offscreen routes with a generous margin and batching all non-pulsed
+/// routes of each `BusKind` into a single `PathBuilder` stroke (2 draw calls).
+#[allow(clippy::too_many_arguments)]
 fn paint_bus_routes(
     canvas_bounds: Bounds<Pixels>,
+    vp_bounds: Option<Bounds<Pixels>>,
     routes: &[BusRoute],
     zoom: f32,
     incoming_color: u32,
@@ -1278,39 +1599,108 @@ fn paint_bus_routes(
     hovered_target_id: Option<&str>,
     window: &mut Window,
 ) {
+    if routes.is_empty() {
+        return;
+    }
     let ox = f32::from(canvas_bounds.origin.x);
     let oy = f32::from(canvas_bounds.origin.y);
+    let corner_radius = (8.0 * zoom).clamp(4.0, 12.0);
+    let base_stroke_w = (1.8 * zoom).clamp(1.3, 2.8);
+    let pulsed_stroke_w = (2.8 * zoom).clamp(2.2, 4.0);
+
+    let cull = vp_bounds.and_then(|vp| {
+        let w = f32::from(vp.size.width);
+        let h = f32::from(vp.size.height);
+        if w <= 0.0 || h <= 0.0 {
+            return None;
+        }
+        let vx0 = f32::from(vp.origin.x);
+        let vy0 = f32::from(vp.origin.y);
+        Some((
+            vx0 - ROUTE_CULL_MARGIN,
+            vx0 + w + ROUTE_CULL_MARGIN,
+            vy0 - ROUTE_CULL_MARGIN,
+            vy0 + h + ROUTE_CULL_MARGIN,
+        ))
+    });
+
+    let mut incoming_batch = PathBuilder::stroke(px(base_stroke_w));
+    let mut incoming_any = false;
+    let mut outgoing_batch = PathBuilder::stroke(px(base_stroke_w));
+    let mut outgoing_any = false;
+    let mut pulsed: Vec<(&BusRoute, u32)> = Vec::new();
+    let mut pts: Vec<(f32, f32)> = Vec::new();
 
     for route in routes {
         if route.points.len() < 2 {
             continue;
         }
+        pts.clear();
+        let mut min_x = f32::MAX;
+        let mut max_x = f32::MIN;
+        let mut min_y = f32::MAX;
+        let mut max_y = f32::MIN;
+        for &(x, y) in &route.points {
+            let sx = ox + x * zoom;
+            let sy = oy + y * zoom;
+            min_x = min_x.min(sx);
+            max_x = max_x.max(sx);
+            min_y = min_y.min(sy);
+            max_y = max_y.max(sy);
+            pts.push((sx, sy));
+        }
+        if let Some((cx0, cx1, cy0, cy1)) = cull {
+            if max_x < cx0 || min_x > cx1 || max_y < cy0 || min_y > cy1 {
+                continue;
+            }
+        }
+
         let color_hex = match route.kind {
             BusKind::UsedBy => incoming_color,
             BusKind::Uses => outgoing_color,
         };
         let is_pulsed =
             hovered_target_id.is_some_and(|target| route.from == target || route.to == target);
-
-        let pts: Vec<(f32, f32)> = route
-            .points
-            .iter()
-            .map(|&(x, y)| (ox + x * zoom, oy + y * zoom))
-            .collect();
-
         if is_pulsed {
-            if let Some(glow) = build_rounded_polyline(&pts, (8.0 * zoom).clamp(4.0, 12.0), 6.0) {
-                let glow_rgba = (color_hex << 8) | 0x44;
-                window.paint_path(glow, rgba(glow_rgba));
+            pulsed.push((route, color_hex));
+            continue;
+        }
+        match route.kind {
+            BusKind::UsedBy => {
+                append_rounded_polyline(&mut incoming_batch, &pts, corner_radius);
+                incoming_any = true;
+            }
+            BusKind::Uses => {
+                append_rounded_polyline(&mut outgoing_batch, &pts, corner_radius);
+                outgoing_any = true;
             }
         }
+    }
 
-        let stroke_w = if is_pulsed {
-            (2.8 * zoom).clamp(2.2, 4.0)
-        } else {
-            (1.8 * zoom).clamp(1.3, 2.8)
-        };
-        if let Some(path) = build_rounded_polyline(&pts, (8.0 * zoom).clamp(4.0, 12.0), stroke_w) {
+    if incoming_any {
+        if let Ok(path) = incoming_batch.build() {
+            window.paint_path(path, rgb(incoming_color));
+        }
+    }
+    if outgoing_any {
+        if let Ok(path) = outgoing_batch.build() {
+            window.paint_path(path, rgb(outgoing_color));
+        }
+    }
+
+    for (route, color_hex) in pulsed {
+        pts.clear();
+        pts.extend(
+            route
+                .points
+                .iter()
+                .map(|&(x, y)| (ox + x * zoom, oy + y * zoom)),
+        );
+        if let Some(glow) = build_rounded_polyline(&pts, corner_radius, 6.0) {
+            let glow_rgba = (color_hex << 8) | 0x44;
+            window.paint_path(glow, rgba(glow_rgba));
+        }
+        if let Some(path) = build_rounded_polyline(&pts, corner_radius, pulsed_stroke_w) {
             window.paint_path(path, rgb(color_hex));
         }
     }
@@ -1357,16 +1747,11 @@ pub(crate) fn legend_entry(
         )
 }
 
-/// Builds a GPUI stroke path along an orthogonal polyline with smooth rounded corners.
-fn build_rounded_polyline(
-    pts: &[(f32, f32)],
-    corner_radius: f32,
-    stroke_width: f32,
-) -> Option<gpui::Path<Pixels>> {
+/// Appends one rounded orthogonal polyline subpath into `builder`.
+fn append_rounded_polyline(builder: &mut PathBuilder, pts: &[(f32, f32)], corner_radius: f32) {
     if pts.len() < 2 {
-        return None;
+        return;
     }
-    let mut builder = PathBuilder::stroke(px(stroke_width));
     builder.move_to(point(px(pts[0].0), px(pts[0].1)));
 
     for i in 1..pts.len() - 1 {
@@ -1400,6 +1785,19 @@ fn build_rounded_polyline(
 
     let last = pts[pts.len() - 1];
     builder.line_to(point(px(last.0), px(last.1)));
+}
+
+/// Builds a GPUI stroke path along an orthogonal polyline with smooth rounded corners.
+fn build_rounded_polyline(
+    pts: &[(f32, f32)],
+    corner_radius: f32,
+    stroke_width: f32,
+) -> Option<gpui::Path<Pixels>> {
+    if pts.len() < 2 {
+        return None;
+    }
+    let mut builder = PathBuilder::stroke(px(stroke_width));
+    append_rounded_polyline(&mut builder, pts, corner_radius);
     builder.build().ok()
 }
 

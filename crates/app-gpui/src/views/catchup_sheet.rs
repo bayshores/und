@@ -3,7 +3,6 @@
 //! marks say what the person knows now, and nothing is counted.
 
 use std::ops::Range;
-use std::path::Path;
 use std::rc::Rc;
 
 use gpui::{
@@ -19,8 +18,7 @@ use crate::state::resolve_node_file_id;
 use crate::theme::ThemeTokens;
 use crate::views::frame::{actions_row, idle_pill, main_pill, quiet_pill};
 use crate::views::quiz_sheet::{
-    build_quiz_code_proof, clean_prompt_text, display_role_for_file, render_answered_body,
-    render_choices_body,
+    clean_prompt_text, display_role_for_file, render_answered_body, render_choices_body,
 };
 
 pub type CatchUpAction = Rc<dyn Fn(&mut Window, &mut gpui::App)>;
@@ -36,7 +34,6 @@ pub struct CatchUpSheetActions {
 }
 
 pub struct CatchUpSheetProps<'a> {
-    pub project_root: &'a Path,
     pub index: &'a GraphIndex,
     pub run: &'a CatchUpRun,
     /// Every file with a mark, as the files are now.
@@ -118,7 +115,6 @@ pub fn render_catch_up_sheet(
     actions: CatchUpSheetActions,
 ) -> AnyElement {
     let CatchUpSheetProps {
-        project_root,
         index,
         run,
         marks,
@@ -206,7 +202,7 @@ pub fn render_catch_up_sheet(
                             .or_else(|| resolve_node_file_id(index, &choice.id))
                     })
                     .unwrap_or_default();
-                let proof = build_quiz_code_proof(project_root, index, question);
+                let proof = run.cached_proof.as_ref();
                 div()
                     .flex()
                     .flex_col()
@@ -215,7 +211,7 @@ pub fn render_catch_up_sheet(
                         right,
                         &display_role_for_file(index, &right_file),
                         &clean_prompt_text(&question.explanation),
-                        proof.as_ref(),
+                        proof,
                         theme,
                     ))
                     // What the answer did to the map, said where it happened.
