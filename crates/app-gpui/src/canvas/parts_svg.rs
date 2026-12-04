@@ -441,9 +441,260 @@ pub fn fonts_folder() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/fonts")
 }
 
+/// Locates `rsvg-convert` on `PATH` or standard Homebrew/system locations so
+/// SVG QA frames can be auto-rasterized into PNGs without opening a browser.
+pub fn find_rsvg_convert() -> Option<PathBuf> {
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join("rsvg-convert");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    for fallback in [
+        "/opt/homebrew/bin/rsvg-convert",
+        "/usr/local/bin/rsvg-convert",
+        "/usr/bin/rsvg-convert",
+    ] {
+        let path = PathBuf::from(fallback);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    None
+}
+
+/// Writes `<dir>/<stem>.svg` and, when `rsvg-convert` is installed, also
+/// rasterizes `<dir>/<stem>.png` directly for headless visual inspection.
+pub fn write_svg_and_png(dir: &Path, stem: &str, svg: &str) -> (PathBuf, Option<PathBuf>) {
+    std::fs::create_dir_all(dir).expect("create QA SVG output directory");
+    let svg_path = dir.join(format!("{stem}.svg"));
+    std::fs::write(&svg_path, svg).expect("write QA SVG");
+    let png_path = find_rsvg_convert().and_then(|tool| {
+        let out = dir.join(format!("{stem}.png"));
+        let ok = std::process::Command::new(tool)
+            .arg("-o")
+            .arg(&out)
+            .arg(&svg_path)
+            .status()
+            .is_ok_and(|s| s.success());
+        ok.then_some(out)
+    });
+    (svg_path, png_path)
+}
+
+/// Builds standalone Liquid Glass specimen drawing commands for `theme`.
+///
+/// Renders rest, main, hovered/lit, pressed/sunk, and disabled glass capsules,
+/// round icon buttons, and a recessed tray card preview. Integrator can extend
+/// this sheet with `views/glass.rs` compact 34px/32px/26px primitives once merged.
+pub fn glass_specimen_ops(theme: &crate::theme::ThemeTokens, measure: &dyn Measure) -> Vec<DrawOp> {
+    use gpui::{point, size, Bounds};
+
+    use crate::anim::button::ButtonBeat;
+    use crate::canvas::draw::button::{
+        button_drawing, ButtonColors, ButtonLight, ButtonSpec, HEIGHT, WORDS_PAD, WORDS_SIZE,
+    };
+    use crate::canvas::draw::marks::MarkId;
+    use crate::canvas::parts_frame::{color, Thing};
+
+    let colors = ButtonColors::of(
+        color(theme.canvas_bg),
+        color(theme.text_primary),
+        color(theme.text_secondary),
+        theme.mode,
+    );
+    let mut ops = Vec::new();
+
+    // Section title
+    ops.push(DrawOp::Text {
+        text: format!("Liquid Glass specimen — {}", theme.name),
+        at: point(28.0, 22.0),
+        size: 16.0,
+        line_height: 22.0,
+        color: color(theme.text_primary),
+        weight: FontWeight::BOLD,
+        mono: false,
+        halo: None,
+        what: Thing::TopLine,
+    });
+
+    // Row 1: Glass text capsules across interaction states
+    let states: [(&str, bool, bool, ButtonBeat); 5] = [
+        ("Plain", false, true, ButtonBeat::default()),
+        ("Primary action", true, true, ButtonBeat::default()),
+        (
+            "Hovered",
+            false,
+            true,
+            ButtonBeat {
+                lit: 1.0,
+                ..ButtonBeat::default()
+            },
+        ),
+        (
+            "Pressed",
+            true,
+            true,
+            ButtonBeat {
+                lit: 1.0,
+                sink: 1.0,
+                ..ButtonBeat::default()
+            },
+        ),
+        ("Disabled", false, false, ButtonBeat::default()),
+    ];
+    let mut x = 28.0_f32;
+    let row1_y = 84.0_f32;
+    for (label, main, can, beat) in states {
+        let w = (measure.width(label, WORDS_SIZE, FontWeight::NORMAL, false) + 2.0 * WORDS_PAD)
+            .max(HEIGHT);
+        let drawing = button_drawing(
+            &ButtonSpec {
+                left: x,
+                middle: row1_y,
+                width: w,
+                mark: None,
+                main,
+                can,
+                beat,
+                reduce_motion: true,
+                opacity: 1.0,
+                drop_px: 0.0,
+                light: ButtonLight::REST,
+                stretch: 0.0,
+            },
+            &colors,
+        );
+        let ink = drawing.ink;
+        let center = drawing.center;
+        ops.push(DrawOp::Button {
+            drawing: Box::new(drawing),
+            what: Thing::TopLine,
+        });
+        let text_w = measure.width(label, WORDS_SIZE, FontWeight::NORMAL, false);
+        ops.push(DrawOp::Text {
+            text: label.to_string(),
+            at: point(center.x - text_w / 2.0, center.y - WORDS_SIZE * 0.65),
+            size: WORDS_SIZE,
+            line_height: WORDS_SIZE * 1.3,
+            color: ink,
+            weight: FontWeight::NORMAL,
+            mono: false,
+            halo: None,
+            what: Thing::TopLine,
+        });
+        x += w + 12.0;
+    }
+
+    // Row 2: Round glass icon buttons
+    let marks = [MarkId::Back, MarkId::Next, MarkId::Rename, MarkId::Hide];
+    let mut mx = 28.0_f32;
+    let row2_y = 148.0_f32;
+    for (idx, mark) in marks.into_iter().enumerate() {
+        let drawing = button_drawing(
+            &ButtonSpec {
+                left: mx,
+                middle: row2_y,
+                width: HEIGHT,
+                mark: Some(mark),
+                main: idx == 2,
+                can: true,
+                beat: ButtonBeat::default(),
+                reduce_motion: true,
+                opacity: 1.0,
+                drop_px: 0.0,
+                light: ButtonLight::REST,
+                stretch: 0.0,
+            },
+            &colors,
+        );
+        ops.push(DrawOp::Button {
+            drawing: Box::new(drawing),
+            what: Thing::TopLine,
+        });
+        mx += HEIGHT + 10.0;
+    }
+
+    // Row 3: Recessed tray card + code well preview
+    ops.push(DrawOp::Rect {
+        bounds: Bounds::new(point(28.0, 194.0), size(704.0, 96.0)),
+        radius: 12.0,
+        fill: color(theme.surface_sheet).opacity(0.92),
+        border: Some(color(theme.text_primary).opacity(0.14)),
+        what: Thing::TopLine,
+    });
+    ops.push(DrawOp::Rect {
+        bounds: Bounds::new(point(42.0, 210.0), size(676.0, 64.0)),
+        radius: 8.0,
+        fill: color(theme.canvas_bg).opacity(0.65),
+        border: Some(color(theme.text_primary).opacity(0.08)),
+        what: Thing::TopLine,
+    });
+    ops.push(DrawOp::Rect {
+        bounds: Bounds::new(point(42.0, 210.0), size(3.0, 64.0)),
+        radius: 1.5,
+        fill: color(theme.accent_primary),
+        border: None,
+        what: Thing::TopLine,
+    });
+    ops.push(DrawOp::Text {
+        text: "export function createScan(video: File): Promise<Scan>".to_string(),
+        at: point(58.0, 232.0),
+        size: 13.0,
+        line_height: 18.0,
+        color: color(theme.text_primary),
+        weight: FontWeight::NORMAL,
+        mono: true,
+        halo: None,
+        what: Thing::TopLine,
+    });
+
+    ops
+}
+
+/// Renders the standalone Liquid Glass specimen sheet as an SVG document.
+pub fn render_glass_specimen(
+    theme: &crate::theme::ThemeTokens,
+    fonts: &Path,
+    measure: &FontMeasure,
+) -> String {
+    let ops = glass_specimen_ops(theme, measure);
+    to_svg(
+        &ops,
+        760.0,
+        320.0,
+        crate::canvas::parts_frame::color(theme.canvas_bg),
+        fonts,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Instant;
+
+    #[test]
+    fn glass_specimen_renders_for_dark_and_light_themes() {
+        let fonts = super::fonts_folder();
+        let measure = super::FontMeasure::new(&fonts);
+        for theme in [
+            crate::theme::ThemeTokens::static_noir(),
+            crate::theme::ThemeTokens::coastal_linen(),
+        ] {
+            let svg = super::render_glass_specimen(&theme, &fonts, &measure);
+            assert!(
+                svg.starts_with("<svg"),
+                "expected valid SVG for {}",
+                theme.name
+            );
+            assert!(
+                svg.contains("Primary action") && svg.contains("createScan"),
+                "expected specimen labels for {}",
+                theme.name
+            );
+        }
+    }
 
     use und_core::store::Store;
     use und_core::view::GraphIndex;
