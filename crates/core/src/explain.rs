@@ -42,8 +42,8 @@ pub use recipe::{
     SENTENCE_LIMIT,
 };
 pub use task::{
-    estimate, features_task, way_task, Estimate, Task, ESTIMATE_LEAVES_OUT, FEATURES_TASK,
-    FUNCTIONS_LISTED, FUNCTIONS_SHOWN, LINES_SHOWN, WAY_TASK,
+    estimate, features_task, features_task_within, way_task, Estimate, Task, ESTIMATE_LEAVES_OUT,
+    FEATURES_TASK, FUNCTIONS_LISTED, FUNCTIONS_SHOWN, LINES_SHOWN, TASK_CHAR_LIMIT, WAY_TASK,
 };
 pub use update::{
     apply_update, apply_update_in_run, gone_features, map_looks_different, update_estimate,

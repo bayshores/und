@@ -60,6 +60,9 @@ pub struct Server {
     /// The temp folder, where browser tools save screenshots. A test
     /// names its own.
     temp: PathBuf,
+    /// The user's home folder, guarded against accidental whole-home scans.
+    /// A test may point this at a temp folder.
+    home: Option<PathBuf>,
 }
 
 impl Server {
@@ -74,6 +77,7 @@ impl Server {
             session: format!("mcp-{started}-{}", std::process::id()),
             shelf: None,
             temp: std::env::temp_dir(),
+            home: current_home_dir(),
         }
     }
 
@@ -89,6 +93,40 @@ impl Server {
     pub fn with_temp_folder(mut self, temp: PathBuf) -> Server {
         self.temp = temp;
         self
+    }
+
+    /// Overrides the home folder checked by the rescan guard.
+    #[cfg(test)]
+    pub fn with_home(mut self, home: PathBuf) -> Server {
+        self.home = Some(home);
+        self
+    }
+
+    /// Refuses to scan the user's home folder or the filesystem root, which
+    /// are too broad and are not single projects.
+    fn check_root(&self) -> Result<()> {
+        let root = self
+            .root
+            .canonicalize()
+            .unwrap_or_else(|_| self.root.clone());
+        if root.parent().is_none() {
+            bail!(
+                "und will not scan the filesystem root (`{}`) because it is not a single project. \
+                 Open a project folder, or start `und mcp --path <project-folder>`.",
+                self.root.display()
+            );
+        }
+        if let Some(home) = &self.home {
+            let home = home.canonicalize().unwrap_or_else(|_| home.clone());
+            if root == home {
+                bail!(
+                    "und will not scan your home folder (`{}`) because it is too broad and is not a single project. \
+                     Open a project folder, or start `und mcp --path <project-folder>`.",
+                    self.root.display()
+                );
+            }
+        }
+        Ok(())
     }
 
     /// Reads messages until the agent closes standard input.
@@ -154,8 +192,10 @@ impl Server {
         let args = params.get("arguments").cloned().unwrap_or(Value::Null);
         let answer = self.answer(name, &args);
         // After the answer: the first one can make the map, and the trail
-        // is kept only next to the person's own map.
-        self.remember(name, &args);
+        // is kept only next to the person's own map. Never touch `$HOME` or `/`.
+        if self.check_root().is_ok() {
+            self.remember(name, &args);
+        }
         match answer {
             Ok(text) => json!({ "content": [{ "type": "text", "text": text }] }),
             Err(err) => json!({
@@ -194,6 +234,7 @@ impl Server {
             return self.add_screenshot(args);
         }
         if tool == "changes" {
+            self.check_root()?;
             let since = arg("since").unwrap_or("HEAD");
             let impact = impact_of(&self.root, since, self.db.as_deref())?;
             return Ok(impact_text(&impact));
@@ -204,6 +245,7 @@ impl Server {
                     "`pack` needs a `task`. It is what the work is about, in plain words."
                 );
             };
+            self.check_root()?;
             let max_tokens = args
                 .get("max_tokens")
                 .and_then(Value::as_u64)
@@ -217,6 +259,7 @@ impl Server {
         let Some(name) = arg("name").filter(|n| !n.trim().is_empty()) else {
             anyhow::bail!("`{tool}` needs a `name`. It is a function, class or file.");
         };
+        self.check_root()?;
         let report = rescan(&self.root, self.db.as_deref())?;
         let store = Store::open(&report.db_path)?;
         query_answer(kind, &store, name.trim())
@@ -234,6 +277,7 @@ impl Server {
             Some(Value::String(key)) if !key.trim().is_empty() => Some(key.trim()),
             Some(_) => bail!("`feature` must be the key of a feature, like \"uploading-a-video\"."),
         };
+        self.check_root()?;
         let report = rescan(&self.root, self.db.as_deref())?;
         let mut store = Store::open(&report.db_path)?;
         if !store.is_mine() {
@@ -295,6 +339,7 @@ impl Server {
         if !und_core::path_text::is_plain(path) || !path_has_plain_prefix(Path::new(path)) {
             bail!(UNUSABLE_FILE)
         }
+        self.check_root()?;
         let report = rescan(&self.root, self.db.as_deref())?;
         let store = Store::open(&report.db_path)?;
         if !store.is_mine() {
@@ -533,6 +578,12 @@ fn ok(id: Value, result: Value) -> Value {
 
 fn error(id: Value, code: i64, message: &str) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
+}
+
+fn current_home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
 }
 
 /// The project folder, as an absolute path.
@@ -1449,5 +1500,304 @@ mod tests {
             .unwrap();
         assert_eq!(reply["error"]["code"], -32601);
         assert_eq!(reply["id"], 9);
+    }
+
+    fn temp_project(name: &str, files: &[(&str, &str)]) -> (Server, PathBuf) {
+        let root = std::env::temp_dir().join(format!(
+            "und-mcp-{name}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::remove_dir_all(&root).ok();
+        std::fs::create_dir_all(&root).unwrap();
+        for (rel, body) in files {
+            let path = root.join(rel);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(&path, body).unwrap();
+        }
+        let root = project_root(&root).unwrap();
+        (Server::new(root.clone(), None), root)
+    }
+
+    #[test]
+    fn explain_task_is_capped_at_or_below_55k_chars_on_large_repos() {
+        // 420 functions with long paths, signatures, and doc comments — without
+        // the character cap this exceeds 95,000 characters.
+        let files: Vec<(String, String)> = (0..420)
+            .map(|i| {
+                let path = format!(
+                    "crates/very_long_subsystem_name/src/nested/component_{i:03}/handler_{i:03}.ts"
+                );
+                let body = format!(
+                    "/** Handles incoming request batch number {i:03} and writes validated records to storage for downstream workers. */\n\
+                     export function process_incoming_request_batch_{i:03}(first_parameter_value: string, second_parameter_value: number, third_option: boolean): Record<string, unknown> {{\n\
+                       return {{ first_parameter_value, second_parameter_value, third_option }};\n\
+                     }}\n"
+                );
+                (path, body)
+            })
+            .collect();
+        let file_refs: Vec<(&str, &str)> = files
+            .iter()
+            .map(|(p, b)| (p.as_str(), b.as_str()))
+            .collect();
+        let (server, root) = temp_project("explain-cap", &file_refs);
+        let (text, is_error) = call(&server, "explain_task", json!({}));
+        assert!(!is_error, "{text}");
+        assert!(
+            text.len() <= und_core::explain::TASK_CHAR_LIMIT,
+            "explain_task was {} chars (cap {})",
+            text.len(),
+            und_core::explain::TASK_CHAR_LIMIT
+        );
+        assert!(
+            text.contains("more functions are not listed"),
+            "missing remaining-functions note:\n{}",
+            &text[text.len().saturating_sub(400)..]
+        );
+        assert!(
+            text.ends_with("data>>>\n\nAnswer now with the JSON object only.\n"),
+            "task must still end cleanly"
+        );
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn about_on_ambiguous_name_lists_candidate_full_ids_up_to_cap() {
+        let mut files: Vec<(String, String)> = Vec::new();
+        for i in 0..8 {
+            files.push((
+                format!("src/main_{i:02}.ts"),
+                format!("export function main(): number {{\n  return {i};\n}}\n"),
+            ));
+        }
+        for i in 0..25 {
+            files.push((
+                format!("src/run_{i:02}.ts"),
+                format!("export function run(): number {{\n  return {i};\n}}\n"),
+            ));
+        }
+        let file_refs: Vec<(&str, &str)> = files
+            .iter()
+            .map(|(p, b)| (p.as_str(), b.as_str()))
+            .collect();
+        let (server, root) = temp_project("about-ambiguous", &file_refs);
+
+        // 8 matches: 5 shown in full + all 3 remaining full IDs listed.
+        let (text, is_error) = call(&server, "about", json!({ "name": "main" }));
+        assert!(!is_error, "{text}");
+        assert!(
+            text.contains("3 more things have this name. Use a full id to pick one:"),
+            "{text}"
+        );
+        for id in [
+            "src/main_05.ts#main",
+            "src/main_06.ts#main",
+            "src/main_07.ts#main",
+        ] {
+            assert!(text.contains(&format!("  {id}\n")), "missing {id}:\n{text}");
+        }
+
+        // 25 matches: 5 shown in full + 15 remaining full IDs listed + "and 5 more".
+        let (text, is_error) = call(&server, "about", json!({ "name": "run" }));
+        assert!(!is_error, "{text}");
+        assert!(
+            text.contains("20 more things have this name. Use a full id to pick one:"),
+            "{text}"
+        );
+        let tail = text
+            .split("20 more things have this name. Use a full id to pick one:\n")
+            .nth(1)
+            .unwrap();
+        let listed_ids: Vec<&str> = tail
+            .lines()
+            .filter(|line| line.starts_with("  src/run_"))
+            .collect();
+        assert_eq!(listed_ids.len(), 15, "{tail}");
+        assert!(tail.contains("  and 5 more\n"), "{tail}");
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn wrong_kind_queries_return_plain_english_explanation() {
+        let (server, dir) = server();
+
+        // `imports` / `importers` called on a single function.
+        let (text, is_error) = call(&server, "imports", json!({ "name": "add" }));
+        assert!(!is_error, "{text}");
+        assert!(
+            text.contains("`imports` works on files; `add` is a function in `src/lib/math.ts`"),
+            "{text}"
+        );
+        assert!(!text.contains("0 imports"), "{text}");
+
+        let (text, is_error) = call(&server, "importers", json!({ "name": "add" }));
+        assert!(!is_error, "{text}");
+        assert!(
+            text.contains("`importers` works on files; `add` is a function in `src/lib/math.ts`"),
+            "{text}"
+        );
+        assert!(!text.contains("0 importers"), "{text}");
+
+        // `callees` / `callers` called on a file.
+        let (text, is_error) = call(&server, "callees", json!({ "name": "src/lib/math.ts" }));
+        assert!(!is_error, "{text}");
+        assert!(
+            text.contains("`callees` works on functions; `src/lib/math.ts` is a file"),
+            "{text}"
+        );
+        assert!(!text.contains("0 calls"), "{text}");
+
+        let (text, is_error) = call(&server, "callers", json!({ "name": "src/lib/math.ts" }));
+        assert!(!is_error, "{text}");
+        assert!(
+            text.contains("`callers` works on functions; `src/lib/math.ts` is a file"),
+            "{text}"
+        );
+        assert!(!text.contains("0 callers"), "{text}");
+
+        std::fs::remove_dir_all(dir).ok();
+
+        // `imports` on a name matching multiple functions (like `scan` in a large repo).
+        let (multi, root) = temp_project(
+            "wrong-kind-multi",
+            &[
+                ("src/a.ts", "export function scan(): void {}\n"),
+                ("src/b.ts", "export function scan(): void {}\n"),
+            ],
+        );
+        let (text, is_error) = call(&multi, "imports", json!({ "name": "scan" }));
+        assert!(!is_error, "{text}");
+        assert!(text.contains("`imports` works on files"), "{text}");
+        assert!(text.contains("src/a.ts#scan"), "{text}");
+        assert!(text.contains("src/b.ts#scan"), "{text}");
+        assert!(!text.contains("0 imports"), "{text}");
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn find_definition_and_about_suggest_fuzzy_matches_on_typos() {
+        let (server, root) = temp_project(
+            "fuzzy-typos",
+            &[(
+                "src/layout.ts",
+                "export function steady_size(width: number): number {\n  return width;\n}\n\
+                 export function createScan(path: string): string {\n  return path;\n}\n",
+            )],
+        );
+
+        // Missing letter typo (`steady_sze` -> `steady_size`).
+        for tool in ["find_definition", "about"] {
+            let (text, is_error) = call(&server, tool, json!({ "name": "steady_sze" }));
+            assert!(is_error, "{tool}: {text}");
+            assert!(
+                text.contains("Did you mean") && text.contains("src/layout.ts#steady_size"),
+                "{tool}: {text}"
+            );
+        }
+
+        // Transposed-letter typo (`createScna` -> `createScan`).
+        let (text, is_error) = call(&server, "find_definition", json!({ "name": "createScna" }));
+        assert!(is_error, "{text}");
+        assert!(
+            text.contains("Did you mean") && text.contains("src/layout.ts#createScan"),
+            "{text}"
+        );
+
+        // Unrelated gibberish should not get bogus suggestions.
+        let (text, is_error) = call(&server, "find_definition", json!({ "name": "zzzz" }));
+        assert!(is_error, "{text}");
+        assert!(!text.contains("Did you mean"), "{text}");
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn mcp_refuses_to_auto_rescan_home_or_filesystem_root() {
+        // Home directory guard (using a temp folder configured as `$HOME`).
+        let fake_home = std::env::temp_dir().join(format!(
+            "und-mcp-home-guard-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::remove_dir_all(&fake_home).ok();
+        std::fs::create_dir_all(&fake_home).unwrap();
+        std::fs::write(fake_home.join("index.ts"), "export function hi() {}\n").unwrap();
+        let fake_home = project_root(&fake_home).unwrap();
+        let home_server = Server::new(fake_home.clone(), None).with_home(fake_home.clone());
+
+        // Handshake and tool listing still work cleanly.
+        let list = home_server
+            .handle(&request(1, "tools/list", json!({})))
+            .unwrap();
+        assert!(list["result"]["tools"].is_array());
+
+        for (tool, args) in [
+            ("pack", json!({ "task": "greeting" })),
+            ("about", json!({ "name": "hi" })),
+            ("find_definition", json!({ "name": "hi" })),
+            ("explain_task", json!({})),
+            ("changes", json!({})),
+            (
+                "add_screenshot",
+                json!({ "path": "shot.png", "function": "hi" }),
+            ),
+        ] {
+            let (text, is_error) = call(&home_server, tool, args);
+            assert!(is_error, "{tool} should refuse in $HOME: {text}");
+            assert!(
+                text.contains("home folder") && text.contains("und mcp --path"),
+                "{tool}: {text}"
+            );
+        }
+        assert!(
+            !fake_home.join(".und").exists(),
+            "refusal must not scan or create .und in $HOME"
+        );
+        std::fs::remove_dir_all(&fake_home).ok();
+
+        // Filesystem root guard (`/` on Unix, drive root on Windows).
+        let fs_root = PathBuf::from(if cfg!(windows) { r"C:\" } else { "/" });
+        let root_server = Server::new(fs_root, None);
+        for (tool, args) in [
+            ("pack", json!({ "task": "anything" })),
+            ("about", json!({ "name": "main" })),
+            ("explain_task", json!({})),
+            ("changes", json!({})),
+        ] {
+            let (text, is_error) = call(&root_server, tool, args);
+            assert!(is_error, "{tool} should refuse at filesystem root: {text}");
+            assert!(
+                text.contains("filesystem root") && text.contains("und mcp --path"),
+                "{tool}: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn pack_on_map_with_zero_code_files_explains_supported_languages() {
+        for (label, files) in [
+            ("empty-folder", Vec::<(&str, &str)>::new()),
+            ("docs-only", vec![("README.md", "# Notes\nJust docs.\n")]),
+        ] {
+            let (server, root) = temp_project(label, &files);
+            let (text, is_error) = call(&server, "pack", json!({ "task": "fix login redirect" }));
+            assert!(!is_error, "{label}: {text}");
+            assert!(
+                text.contains("no code")
+                    && text.contains("TypeScript")
+                    && text.contains("JavaScript")
+                    && text.contains("Python")
+                    && text.contains("Rust")
+                    && text.contains("Go"),
+                "{label}: {text}"
+            );
+            assert!(
+                !text.contains("Nothing on the map matches"),
+                "{label}: {text}"
+            );
+            std::fs::remove_dir_all(root).ok();
+        }
     }
 }
