@@ -9,10 +9,15 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
 use und_core::pins::Pins;
-use und_core::store::{MapLocation, Store, DATA_DIR};
+#[cfg(unix)]
+use und_core::store::DATA_DIR;
+use und_core::store::{MapLocation, Store};
 use und_core::trail::Trail;
+#[cfg(unix)]
 use und_core::trust::{LinkedMap, PinsOffReadOnly, ReadOnlyMap, PINS_OFF_READ_ONLY};
-use und_core::und_folder::{cache_map_path_for, project_is_read_only};
+#[cfg(unix)]
+use und_core::und_folder::cache_map_path_for;
+use und_core::und_folder::project_is_read_only;
 use und_core::work_lock::CACHE_DIR_ENV;
 use und_core::{scan, ScanOptions};
 

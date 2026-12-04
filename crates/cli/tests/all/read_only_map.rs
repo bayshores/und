@@ -8,7 +8,9 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use und_core::trust::{CACHED_MAP_NOTICE, PINS_OFF_READ_ONLY, TRAIL_OFF_READ_ONLY};
+use und_core::trust::CACHED_MAP_NOTICE;
+#[cfg(unix)]
+use und_core::trust::{PINS_OFF_READ_ONLY, TRAIL_OFF_READ_ONLY};
 
 fn copy_folder(from: &Path, to: &Path) {
     fs::create_dir_all(to).unwrap();
