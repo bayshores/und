@@ -28,9 +28,9 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # Says whether the pull request changes anything but text files. It
-  # asks GitHub for the list of changed files and downloads no code.
-  # Keep the pattern below the same as `paths-ignore` above.
+  # Says which checks the pull request needs. It asks GitHub for the list of
+  # changed files and downloads no code. Keep the text-only pattern below
+  # the same as `paths-ignore` above.
   changes:
     name: Find what changed
     # Skipped for a draft, and the jobs that need it are skipped with it.
@@ -39,8 +39,11 @@ jobs:
     timeout-minutes: 2
     permissions:
       pull-requests: read
+      actions: read
     outputs:
       code: ${{ steps.find.outputs.code }}
+      core_cli: ${{ steps.find.outputs.core_cli }}
+      gpui: ${{ steps.find.outputs.gpui }}
     steps:
       - name: List the changed files
         id: find
@@ -50,6 +53,18 @@ jobs:
         run: |
           if [ "$GITHUB_EVENT_NAME" != pull_request ]; then
             echo "code=true" >> "$GITHUB_OUTPUT"
+            echo "core_cli=true" >> "$GITHUB_OUTPUT"
+            echo "gpui=true" >> "$GITHUB_OUTPUT"
+            # Warn early if the repo's build caches get close to GitHub's 10 GB
+            # limit, before old caches start evicting release builds.
+            if [ "$GITHUB_REF" = "refs/heads/main" ]; then
+              usage_bytes=$(gh api "repos/$GITHUB_REPOSITORY/actions/cache/usage" \
+                --jq '.active_caches_size_in_bytes' 2>/dev/null || echo "")
+              if [ -n "$usage_bytes" ] && [ "$usage_bytes" -gt 8589934592 ]; then
+                gb=$(awk "BEGIN { printf \"%.1f\", $usage_bytes / 1073741824 }")
+                echo "::warning::GitHub Actions cache is at ${gb} GB of the 10 GB limit. Clear stale caches and check that every workflow only saves caches on main."
+              fi
+            fi
             exit 0
           fi
           files=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PULL_REQUEST/files" \
@@ -57,19 +72,42 @@ jobs:
           code=$(printf '%s\n' "$files" \
             | grep -Ev '(\.md$|^docs/|^bench/|^LICENSE$|^NOTICE$|^\.github/workflows/traffic\.yml$)' \
             || true)
-          if [ -n "$code" ]; then
-            echo "These files need the full checks:"
-            printf '%s\n' "$code"
-            echo "code=true" >> "$GITHUB_OUTPUT"
-          else
+          if [ -z "$code" ]; then
             echo "Text files only: the jobs that compile are skipped."
             echo "code=false" >> "$GITHUB_OUTPUT"
+            echo "core_cli=false" >> "$GITHUB_OUTPUT"
+            echo "gpui=false" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
+          echo "code=true" >> "$GITHUB_OUTPUT"
+          # Only skip core/cli jobs when every changed code file is inside
+          # crates/app-gpui/. Any shared or root file runs them.
+          non_gpui=$(printf '%s\n' "$code" | grep -Ev '^crates/app-gpui/' || true)
+          if [ -n "$non_gpui" ]; then
+            echo "core_cli=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Only crates/app-gpui changed: skipping core/cli matrix."
+            echo "core_cli=false" >> "$GITHUB_OUTPUT"
+          fi
+          # Only skip the desktop app job when every changed code file is in
+          # crates/cli, plugin, scripts, or non-GPUI workflows (und-app-gpui
+          # depends on und-core, not und-cli).
+          non_cli_scripts=$(printf '%s\n' "$code" \
+            | grep -Ev '(^crates/cli/|^plugin/|^scripts/|^\.github/workflows/(install-test|packages|pin-release)\.yml$)' \
+            || true)
+          if [ -n "$non_cli_scripts" ]; then
+            echo "gpui=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Only cli/plugin/scripts changed: skipping GPUI desktop app job."
+            echo "gpui=false" >> "$GITHUB_OUTPUT"
+          fi
+          echo "Changed code files:"
+          printf '%s\n' "$code"
 
   test:
     name: Test (${{ matrix.os }})
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.core_cli == 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     env:
@@ -114,7 +152,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      # Only main saves the shared cache, so pull requests never fill GitHub's
+      # 10 GB cache limit and evict main or release caches.
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Formatting
         if: runner.os == 'Linux'
         run: cargo fmt --all --check
@@ -139,7 +181,7 @@ jobs:
   gpui-check:
     name: GPUI desktop app (ubuntu-latest)
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.gpui == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
@@ -234,12 +276,16 @@ jobs:
           key: ${{ steps.apt-key.outputs.key }}
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy
+          components: rustfmt, clippy
       # Explicit key keeps this cache separate from the release workflow's
-      # gpui-release-* caches and from the other CI jobs.
+      # gpui-release-* caches and from the other CI jobs. Only main saves it.
       - uses: Swatinem/rust-cache@v2
         with:
           key: gpui-ci
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Formatting
+        if: needs.changes.outputs.core_cli != 'true'
+        run: cargo fmt --all --check
       - name: Lints
         run: cargo clippy -p und-app-gpui --all-targets -- -D warnings
       - name: Tests
