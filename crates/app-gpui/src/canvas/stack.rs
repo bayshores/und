@@ -43,6 +43,9 @@ const WARM_UP_FRAMES: usize = 30;
 const SPIN_SPEED: f32 = 30.0;
 /// The mouse may move this far between press and release and still click.
 const CLICK_SLACK: f32 = 3.0;
+/// Safe 3D camera tilt range (degrees) so the building never pancakes flat.
+pub(crate) const MIN_TILT: f32 = 20.0;
+pub(crate) const MAX_TILT: f32 = 76.0;
 /// At most this many name tags of connected files, so they stay readable.
 const MOST_TAGS: usize = 14;
 /// In a window at least this wide the legend starts open. In a narrower
@@ -544,7 +547,7 @@ impl StackState {
         self.strayed = true;
         self.camera.turn += f32::from(position.x - last.x) * 0.4;
         self.camera.tilt =
-            (self.camera.tilt + f32::from(position.y - last.y) * 0.25).clamp(8.0, 88.0);
+            (self.camera.tilt + f32::from(position.y - last.y) * 0.25).clamp(MIN_TILT, MAX_TILT);
         self.drag = Some((from, position, true));
         self.hovered = None;
         true
@@ -618,21 +621,33 @@ impl StackState {
     }
 }
 
-/// The hints at the bottom of the picture: what the mouse does, and
+/// Strips keyboard-shortcut instructions from a caller-provided click hint so
+/// on-screen overview hints stay concise and mouse-focused.
+fn mouse_only_click_hint(click_hint: &str) -> &str {
+    match click_hint {
+        "" => "",
+        "left and right arrows go back and forth" => "",
+        "press A, B, C or D, or click a block" | "click a block or use the arrow keys" => {
+            "click a block"
+        }
+        other => other,
+    }
+}
+
+/// The hints at the bottom of the picture: concise mouse hints, and
 /// whether the bands of steps cover the smaller part of the project (a
 /// library, or a framework that loads its code by name). How many files
 /// and folders there are is the title of the panel beside the picture
 /// (`outline_title`), so it is not said here again.
 fn stack_hints(scene: &StackScene, click_hint: &str) -> Vec<String> {
-    let mut hints = vec![
-        "drag to turn".to_string(),
-        "scroll to move".to_string(),
-        click_hint.to_string(),
-    ];
-    hints.retain(|hint| !hint.is_empty());
+    let mut hints = vec!["drag to turn".to_string(), "scroll to zoom".to_string()];
     if scene.grouped {
-        hints.truncate(2);
-        hints.push("click a folder to open it, or use the arrows and Enter".to_string());
+        hints.push("click a folder to open it".to_string());
+    } else {
+        let clean = mouse_only_click_hint(click_hint);
+        if !clean.is_empty() {
+            hints.push(clean.to_string());
+        }
     }
     hints.extend(scene.no_start_of_these_note());
     hints
@@ -1259,6 +1274,13 @@ pub fn render_stack_canvas(props: StackCanvasProps) -> AnyElement {
     } = actions;
     let colors = StackColors::of(theme);
     let legend = legend_entries(&marks);
+    let floor_legend: Vec<(u32, &'static str)> = scene
+        .floors
+        .iter()
+        .enumerate()
+        .filter(|(_, floor)| !floor.blocks.is_empty())
+        .map(|(number, floor)| (colors.hues[number], floor.title))
+        .collect();
     let hints = stack_hints(&scene, click_hint);
 
     let over_block = labels && marks.hovered.is_some();
@@ -1332,9 +1354,10 @@ pub fn render_stack_canvas(props: StackCanvasProps) -> AnyElement {
                     .children(hints),
             )
         })
-        .when(labels && !legend.is_empty(), |el| {
+        .when(labels, |el| {
             el.child(render_legend(
                 &legend,
+                &floor_legend,
                 legend_open,
                 colors,
                 theme,
@@ -1416,27 +1439,42 @@ pub fn render_stack_canvas(props: StackCanvasProps) -> AnyElement {
 /// legend of the Flat map (`legend_capsule`, `legend_entry`).
 fn render_legend(
     entries: &[LegendEntry],
+    floor_entries: &[(u32, &'static str)],
     open: bool,
     colors: StackColors,
     theme: &ThemeTokens,
     on_toggle: BackAction,
 ) -> AnyElement {
-    let rows =
-        open.then(|| {
-            div()
-                .px(px(14.0))
-                .py(px(10.0))
-                .rounded(px(14.0))
-                .bg(rgb(theme.surface_primary))
-                .border_1()
-                .border_color(rgba(theme.border_subtle))
-                .flex()
-                .flex_col()
-                .gap(px(8.0))
-                .children(entries.iter().map(|entry| {
-                    legend_entry(theme, legend_sample(entry.sample, colors), entry.words)
-                }))
-        });
+    let has_rows = !entries.is_empty() || !floor_entries.is_empty();
+    let rows = (open && has_rows).then(|| {
+        let mut container = div()
+            .px(px(14.0))
+            .py(px(10.0))
+            .rounded(px(14.0))
+            .bg(rgb(theme.surface_primary))
+            .border_1()
+            .border_color(rgba(theme.border_subtle))
+            .flex()
+            .flex_col()
+            .gap(px(8.0));
+        if !entries.is_empty() {
+            container = container.children(entries.iter().map(|entry| {
+                legend_entry(theme, legend_sample(entry.sample, colors), entry.words)
+            }));
+        } else {
+            container = container.children(floor_entries.iter().map(|&(hue, title)| {
+                let swatch = div()
+                    .w(px(10.0))
+                    .h(px(10.0))
+                    .rounded(px(2.5))
+                    .bg(rgb(hue))
+                    .flex_shrink_0()
+                    .into_any_element();
+                legend_entry(theme, swatch, title)
+            }));
+        }
+        container
+    });
     div()
         .absolute()
         .left(px(20.0))
@@ -1576,8 +1614,11 @@ fn paint_stack(
     cx: &mut App,
 ) -> (usize, usize) {
     // Room at the left for the floor names, at the bottom for the band names.
-    const LEFT: f32 = 150.0;
-    const MARGIN: f32 = 48.0;
+    // Keep framing balanced and slightly closer so the overview building fills
+    // its panel cleanly without sitting tiny in empty space.
+    const LEFT: f32 = 128.0;
+    const MARGIN: f32 = 34.0;
+    const OVERVIEW_FIT_BOOST: f32 = 1.14;
     let left_room = if labels { LEFT } else { MARGIN };
     let width = f32::from(bounds.size.width) - left_room - MARGIN;
     let height = f32::from(bounds.size.height) - 2.0 * MARGIN;
@@ -1586,7 +1627,11 @@ fn paint_stack(
         return (0, 0);
     }
     let projection = StackProjection::new(camera.turn, camera.tilt);
-    let (fit_scale, (offset_x, offset_y)) = projection.fit(scene, width, height);
+    let (raw_fit_scale, (raw_offset_x, raw_offset_y)) = projection.fit(scene, width, height);
+    let boost = if labels { OVERVIEW_FIT_BOOST } else { 1.0 };
+    let fit_scale = raw_fit_scale * boost;
+    let offset_x = width / 2.0 + (raw_offset_x - width / 2.0) * boost;
+    let offset_y = height / 2.0 + (raw_offset_y - height / 2.0) * boost;
     let scale = fit_scale * camera.zoom;
     let left = f32::from(bounds.origin.x)
         + left_room
@@ -1927,6 +1972,8 @@ fn paint_stack(
             colors,
             lit_floor,
             f32::from(bounds.origin.x),
+            f32::from(bounds.origin.y) + 14.0,
+            f32::from(bounds.origin.y + bounds.size.height) - 54.0,
             window,
             cx,
         );
@@ -2188,16 +2235,107 @@ fn sign_look(sign: FlagSign, colors: &StackColors) -> (u32, f32, f32) {
     }
 }
 
+/// Separates projected floor label Y-centers so adjacent floor names never
+/// overlap vertically when the building is rotated or tilted.
+fn deoverlap_floor_middles(ys: &mut [f32], min_gap: f32, top_limit: f32, bottom_limit: f32) {
+    if ys.is_empty() {
+        return;
+    }
+    let mut order: Vec<usize> = (0..ys.len()).collect();
+    order.sort_by(|&a, &b| ys[a].total_cmp(&ys[b]).then(a.cmp(&b)));
+    let mut placed: Vec<f32> = order.iter().map(|&i| ys[i]).collect();
+    for k in 1..placed.len() {
+        if placed[k] < placed[k - 1] + min_gap {
+            placed[k] = placed[k - 1] + min_gap;
+        }
+    }
+    if let Some(&last) = placed.last() {
+        if last > bottom_limit {
+            let push_up = last - bottom_limit;
+            for y in &mut placed {
+                *y -= push_up;
+            }
+        }
+    }
+    if let Some(&first) = placed.first() {
+        if first < top_limit {
+            let push_down = top_limit - first;
+            for y in &mut placed {
+                *y += push_down;
+            }
+            for k in 1..placed.len() {
+                if placed[k] < placed[k - 1] + min_gap {
+                    placed[k] = placed[k - 1] + min_gap;
+                }
+            }
+        }
+    }
+    for (&idx, y) in order.iter().zip(placed) {
+        ys[idx] = y;
+    }
+}
+
+/// Places projected band labels (`start`, `1 step`, `2 steps`, ...) without
+/// horizontal overlaps when the building is turned nearly side-on. Colliding
+/// labels step down one staggered row first, and drop if still colliding.
+fn place_band_labels(desired: &[(f32, f32, f32)], min_gap: f32) -> Vec<Option<(f32, f32)>> {
+    const ROW_HEIGHT: f32 = 16.0;
+    let mut out = vec![None; desired.len()];
+    let mut placed: Vec<(f32, f32, f32)> = Vec::new();
+    let collides = |left: f32, top: f32, width: f32, taken: &[(f32, f32, f32)]| {
+        taken.iter().any(|&(ol, ot, ow)| {
+            left < ol + ow + min_gap
+                && ol < left + width + min_gap
+                && (top - ot).abs() < ROW_HEIGHT - 1.0
+        })
+    };
+    // Keep the first band ("start") highest priority, then remaining bands left-to-right.
+    let mut order: Vec<usize> = (0..desired.len()).collect();
+    order.sort_by(|&a, &b| {
+        (a != 0)
+            .cmp(&(b != 0))
+            .then_with(|| desired[a].0.total_cmp(&desired[b].0))
+            .then(a.cmp(&b))
+    });
+    for idx in order {
+        let (left, top, width) = desired[idx];
+        let spot = if !collides(left, top, width, &placed) {
+            Some((left, top))
+        } else if !collides(left, top + ROW_HEIGHT, width, &placed) {
+            Some((left, top + ROW_HEIGHT))
+        } else {
+            None
+        };
+        if let Some((px_left, px_top)) = spot {
+            placed.push((px_left, px_top, width));
+            out[idx] = Some((px_left, px_top));
+        }
+    }
+    out
+}
+
 /// The name of each floor at its left, with a square of the floor's tint.
+#[allow(clippy::too_many_arguments)]
 fn paint_floor_names(
     scene: &StackScene,
     at: &impl Fn(f32, f32, f32) -> Point<Pixels>,
     colors: &StackColors,
     lit_floor: Option<usize>,
     canvas_left: f32,
+    top_limit: f32,
+    bottom_limit: f32,
     window: &mut Window,
     cx: &mut App,
 ) {
+    struct FloorLabel {
+        number: usize,
+        lit: bool,
+        corner: Point<Pixels>,
+        name: gpui::ShapedLine,
+        right: f32,
+    }
+    let mut items: Vec<FloorLabel> = Vec::new();
+    let mut middles: Vec<f32> = Vec::new();
     for (number, floor) in scene.floors.iter().enumerate() {
         // The floor of the selected file is named in the stronger color.
         let lit = lit_floor == Some(number);
@@ -2227,9 +2365,20 @@ fn paint_floor_names(
         );
         let name_width = f32::from(name.width);
         let right = (f32::from(corner.x) - 30.0).max(canvas_left + name_width + 28.0);
-        let middle = f32::from(corner.y);
-        let _ = name.paint(
-            point(px(right - name_width), px(middle - 8.0)),
+        middles.push(f32::from(corner.y));
+        items.push(FloorLabel {
+            number,
+            lit,
+            corner,
+            name,
+            right,
+        });
+    }
+    deoverlap_floor_middles(&mut middles, 20.0, top_limit, bottom_limit);
+    for (item, middle) in items.into_iter().zip(middles) {
+        let name_width = f32::from(item.name.width);
+        let _ = item.name.paint(
+            point(px(item.right - name_width), px(middle - 8.0)),
             px(16.0),
             window,
             cx,
@@ -2237,16 +2386,16 @@ fn paint_floor_names(
         window.paint_quad(
             fill(
                 Bounds {
-                    origin: point(px(right + 8.0), px(middle - 4.5)),
+                    origin: point(px(item.right + 8.0), px(middle - 4.5)),
                     size: size(px(9.0), px(9.0)),
                 },
-                rgb(colors.hues[number]),
+                rgb(colors.hues[item.number]),
             )
             .corner_radii(px(2.0)),
         );
         let mut leader = Outline::new(1.0);
-        leader.line(point(px(right + 21.0), px(middle)), corner);
-        if lit {
+        leader.line(point(px(item.right + 21.0), px(middle)), item.corner);
+        if item.lit {
             leader.paint(window, rgb(colors.uses));
         } else {
             leader.paint(window, rgba(colors.band_line));
@@ -2268,28 +2417,40 @@ fn paint_band_names(
         return;
     };
     let y = bottom.base_y - SLAB;
-    for band in &scene.bands {
-        let anchor = at((band.x0 + band.x1) / 2.0, y, side_z);
-        let name = shape(
-            &band.label,
-            11.0,
-            colors.text_quiet,
-            FontWeight::NORMAL,
-            true,
-            window,
-        );
-        let _ = name.paint(
-            point(anchor.x - name.width / 2.0, anchor.y + px(10.0)),
-            px(15.0),
-            window,
-            cx,
-        );
+    let shaped: Vec<(f32, gpui::ShapedLine, Point<Pixels>)> = scene
+        .bands
+        .iter()
+        .map(|band| {
+            let anchor = at((band.x0 + band.x1) / 2.0, y, side_z);
+            let name = shape(
+                &band.label,
+                11.0,
+                colors.text_quiet,
+                FontWeight::NORMAL,
+                true,
+                window,
+            );
+            (band.x0, name, anchor)
+        })
+        .collect();
+    let desired: Vec<(f32, f32, f32)> = shaped
+        .iter()
+        .map(|(_, name, anchor)| {
+            let w = f32::from(name.width);
+            (f32::from(anchor.x) - w / 2.0, f32::from(anchor.y) + 10.0, w)
+        })
+        .collect();
+    let places = place_band_labels(&desired, 6.0);
+    for ((band_x0, name, _), spot) in shaped.into_iter().zip(places) {
         let mut tick = Outline::new(1.0);
         tick.line(
-            at(band.x0, y, side_z),
-            at(band.x0, y, side_z) + point(px(0.0), px(7.0)),
+            at(band_x0, y, side_z),
+            at(band_x0, y, side_z) + point(px(0.0), px(7.0)),
         );
         tick.paint(window, rgba(colors.band_line));
+        if let Some((left, top)) = spot {
+            let _ = name.paint(point(px(left), px(top)), px(15.0), window, cx);
+        }
     }
 }
 
@@ -3188,9 +3349,66 @@ mod tests {
         let mut stack = state();
         stack.press(at(0.0, 0.0));
         stack.pointer_moved(at(0.0, -900.0), true);
-        assert_eq!(stack.camera.tilt, 8.0);
+        assert_eq!(stack.camera.tilt, MIN_TILT);
         stack.pointer_moved(at(0.0, 900.0), true);
-        assert_eq!(stack.camera.tilt, 88.0);
+        assert_eq!(stack.camera.tilt, MAX_TILT);
+    }
+
+    #[test]
+    fn stack_hints_strip_keyboard_shortcut_sentences() {
+        let index = index_of_files(&NESTED);
+        let mut scene = build_stack(&index, None, MAX_BLOCKS);
+        scene.no_start = 0;
+        let story = stack_hints(&scene, "left and right arrows go back and forth");
+        assert_eq!(story, ["drag to turn", "scroll to zoom"]);
+        let quiz = stack_hints(&scene, "press A, B, C or D, or click a block");
+        assert_eq!(quiz, ["drag to turn", "scroll to zoom", "click a block"]);
+        let map = stack_hints(&scene, "click a block or use the arrow keys");
+        assert_eq!(map, ["drag to turn", "scroll to zoom", "click a block"]);
+        let mut grouped = build_stack(&index, None, 3);
+        grouped.no_start = 0;
+        let folder = stack_hints(&grouped, "click a block");
+        assert_eq!(
+            folder,
+            [
+                "drag to turn",
+                "scroll to zoom",
+                "click a folder to open it"
+            ]
+        );
+    }
+
+    #[test]
+    fn floor_and_band_axis_labels_deoverlap_cleanly() {
+        let mut ys = [120.0, 124.0, 126.0, 128.0];
+        deoverlap_floor_middles(&mut ys, 20.0, 20.0, 600.0);
+        for pair in ys.windows(2) {
+            assert!(
+                pair[1] - pair[0] >= 19.9,
+                "floor labels should not collide: {ys:?}"
+            );
+        }
+
+        // Crowded band labels on steep rotation stagger or cull rather than overlapping.
+        let desired = [
+            (100.0, 400.0, 40.0),
+            (105.0, 400.0, 44.0),
+            (110.0, 400.0, 44.0),
+        ];
+        let placed = place_band_labels(&desired, 6.0);
+        assert!(placed[0].is_some(), "start band stays visible");
+        let kept: Vec<(f32, f32, f32)> = placed
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| p.map(|(l, t)| (l, t, desired[i].2)))
+            .collect();
+        for (i, &(l1, t1, w1)) in kept.iter().enumerate() {
+            for &(l2, t2, w2) in &kept[i + 1..] {
+                let overlap_x = l1 < l2 + w2 + 5.9 && l2 < l1 + w1 + 5.9;
+                let overlap_y = (t1 - t2).abs() < 15.0;
+                assert!(!(overlap_x && overlap_y), "band labels collided: {kept:?}");
+            }
+        }
     }
 
     #[test]

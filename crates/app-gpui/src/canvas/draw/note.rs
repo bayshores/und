@@ -14,6 +14,10 @@ pub const DOT_RADIUS: f32 = 4.0;
 const LINE_WIDTH: f32 = 1.0;
 /// The gap between the line's end and the sentence.
 pub const TEXT_GAP: f32 = 10.0;
+/// Subtle padding and corner radius for a warning note's translucent backing.
+pub const NOTE_BACKING_PAD_X: f32 = 10.0;
+pub const NOTE_BACKING_PAD_Y: f32 = 6.0;
+pub const NOTE_BACKING_RADIUS: f32 = 8.0;
 
 /// Where a note sits and how far it has appeared.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -31,6 +35,24 @@ pub struct Note {
 pub struct NoteColors {
     pub dot: Hsla,
     pub line: Hsla,
+    /// Optional translucent rounded backing `(fill, border)` behind the text
+    /// (crisp 1px border, no outer blur halo) so warning text stays legible
+    /// over busy map geometry.
+    pub backing: Option<(Hsla, Hsla)>,
+}
+
+/// The padded rounded backing rectangle around a note's laid-out text bounds.
+pub fn note_backing_bounds(text_bounds: Bounds<f32>) -> Bounds<f32> {
+    Bounds {
+        origin: point(
+            text_bounds.origin.x - NOTE_BACKING_PAD_X,
+            text_bounds.origin.y - NOTE_BACKING_PAD_Y,
+        ),
+        size: size(
+            text_bounds.size.width + 2.0 * NOTE_BACKING_PAD_X,
+            text_bounds.size.height + 2.0 * NOTE_BACKING_PAD_Y,
+        ),
+    }
 }
 
 /// The top left corner of the sentence.
@@ -79,6 +101,20 @@ pub fn paint_note(
         transparent_black(),
         BorderStyle::default(),
     ));
+    if let Some((fill, border)) = colors.backing {
+        let backing = note_backing_bounds(note_text_bounds(note, text));
+        window.paint_quad(quad(
+            Bounds {
+                origin: point(px(backing.origin.x), px(backing.origin.y)),
+                size: size(px(backing.size.width), px(backing.size.height)),
+            },
+            px(NOTE_BACKING_RADIUS),
+            fill,
+            px(1.0),
+            border,
+            BorderStyle::default(),
+        ));
+    }
     paint_sentence(text, note_text_origin(note, text.line_height), window, cx);
 }
 
@@ -115,5 +151,16 @@ mod tests {
     fn the_sentence_starts_right_of_the_line_end() {
         let origin = note_text_origin(&note(1.0), 24.0);
         assert_eq!(origin, point(310.0, 88.0));
+    }
+
+    #[test]
+    fn backing_pads_text_bounds_cleanly() {
+        let text = Bounds {
+            origin: point(100.0, 50.0),
+            size: size(200.0, 40.0),
+        };
+        let backing = note_backing_bounds(text);
+        assert_eq!(backing.origin, point(90.0, 44.0));
+        assert_eq!(backing.size, size(220.0, 52.0));
     }
 }

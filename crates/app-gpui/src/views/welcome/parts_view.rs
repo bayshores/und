@@ -97,7 +97,16 @@ impl ShellWindow {
                 }),
                 on_move: Rc::new(move |position, pressed, _window, cx| {
                     let _ = on_move.update(cx, |this, cx| {
-                        if this.parts.pointer_moved(position, pressed) {
+                        let mut changed = this.parts.pointer_moved(position, pressed);
+                        if !pressed && this.parts.edit.carrying() {
+                            if let Some(g) = this.parts.carry_ground_at(position) {
+                                if let Answer::Change(change) = this.parts.carry_to_ground(g) {
+                                    this.edit_change(change, cx);
+                                    changed = false;
+                                }
+                            }
+                        }
+                        if changed {
                             cx.notify();
                         }
                     });
@@ -211,7 +220,18 @@ impl ShellWindow {
                         self.edit_change(change, cx);
                     }
                 }
-                _ => {}
+                Some(Target::Block(block)) => {
+                    if let Answer::Change(change) = self.parts.carry_to_ground(block.ground) {
+                        self.edit_change(change, cx);
+                    }
+                }
+                _ => {
+                    if let Some(g) = self.parts.carry_ground_at(position) {
+                        if let Answer::Change(change) = self.parts.carry_to_ground(g) {
+                            self.edit_change(change, cx);
+                        }
+                    }
+                }
             }
             return;
         }
@@ -1837,61 +1857,90 @@ mod tests {
         step(cx);
         assert!(window.read_with(cx, |w, _| w.parts.edit.carrying()));
 
-        // While carrying, another feature answers clicks, while the current
-        // feature and blocks do not.
-        let (other_answers, same_answers, block_answers) = window.read_with(cx, |w, _| {
-            let any_block = BlockRef {
+        // While carrying over the original feature:
+        // - PutHere is marked `cannot` (dim/inactive) until carried elsewhere.
+        // - Another feature's name AND another feature's block answer clicks/hovers.
+        // - The current feature and blocks on the current feature are inert.
+        let (
+            put_here_allowed,
+            other_answers,
+            other_block_answers,
+            same_answers,
+            same_block_answers,
+        ) = window.read_with(cx, |w, _| {
+            let same_block = BlockRef {
                 ground: 0,
                 slab: 0,
                 block: 0,
             };
+            let other_block = BlockRef {
+                ground: 1,
+                slab: 0,
+                block: 0,
+            };
             (
+                w.parts.can_press(ActionKey::PutHere),
                 w.parts.click_answers(Target::Feature(1)),
+                w.parts.click_answers(Target::Block(other_block)),
                 w.parts.click_answers(Target::Feature(0)),
-                w.parts.click_answers(Target::Block(any_block)),
+                w.parts.click_answers(Target::Block(same_block)),
             )
         });
         assert!(
+            !put_here_allowed,
+            "Put it here should be dimmed/cannot while still over the original feature"
+        );
+        assert!(
             other_answers,
             "another feature should answer clicks while carrying"
+        );
+        assert!(
+            other_block_answers,
+            "a block on another feature should answer clicks while carrying"
         );
         assert!(
             !same_answers,
             "the feature already hovered over should be inert"
         );
         assert!(
-            !block_answers,
-            "blocks should not answer clicks while carrying"
+            !same_block_answers,
+            "blocks on the already-hovered feature should be inert while carrying"
         );
 
-        // Click feature 1's name: the carried block should move to hover over feature 1.
+        // Hovering a block on feature 1 previews carrying the lifted block to feature 1!
         let target_key = window.read_with(cx, |w, _| {
             let f = w.parts.features().unwrap();
             let feat = f.scene.grounds[1].feature.unwrap();
             f.said.explained.features[feat].key.clone()
         });
         assert_ne!(target_key, from);
-        let other_feature_pt =
-            hit_center(&window, cx, "feature 1 name", |t| t == Target::Feature(1));
-        cx.simulate_click(other_feature_pt, Modifiers::none());
+        let other_block_pt = block_point(&window, cx, 1);
+        cx.simulate_mouse_move(other_block_pt, None, Modifiers::none());
         step(cx);
 
         let carrying_now = window.read_with(cx, |w, _| w.parts.edit.clone());
         assert!(
             carrying_now.carrying(),
-            "clicking another feature should keep carrying over it, not drop back"
+            "hovering another feature's block should preview carrying over it"
         );
         assert_eq!(
             carrying_now.carry.as_deref(),
             Some(target_key.as_str()),
-            "carried block should hover over the clicked feature"
+            "carried block should hover over the feature under the pointer"
+        );
+        assert!(
+            window.read_with(cx, |w, _| w.parts.can_press(ActionKey::PutHere)),
+            "Put it here should become enabled once carried over a different feature"
         );
 
-        // Now click Put it here to commit the move cleanly with mouse only.
+        // Now click Put it here (even with tiny 4px pointer jitter) to commit the move cleanly.
         let put_pt = hit_center(&window, cx, "Put it here button", |t| {
             t == Target::Key(ActionKey::PutHere)
         });
-        cx.simulate_click(put_pt, Modifiers::none());
+        let jittered = gpui::point(put_pt.x + gpui::px(4.0), put_pt.y + gpui::px(3.0));
+        cx.simulate_mouse_down(put_pt, gpui::MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(jittered, gpui::MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_up(jittered, gpui::MouseButton::Left, Modifiers::none());
         wait_for(&window, cx, "block landed on target feature", |w| {
             !w.parts.edit.carrying()
         });
