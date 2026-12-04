@@ -153,10 +153,10 @@ check is a bug, and it is fixed like one.
 
 **Watch for slowdowns proactively**
 
-The project owner is not a programmer and relies on agents to catch
-build, CI, and workspace friction early without waiting to be asked.
-Whenever you notice any of the issues below, either fix it in a small
-issue or open an issue and tell the owner in plain English:
+Do not wait to be asked before flagging or fixing build, CI, or
+workspace slowdowns. Whenever you notice any of the issues below,
+either fix it in a small issue or open an issue and explain it in plain
+words:
 
 - **GitHub cache creeping past 8 GB**: CI prints a warning on `main`
   when `gh api repos/bayshores/und/actions/cache/usage` crosses 8 GB.
@@ -173,12 +173,14 @@ issue or open an issue and tell the owner in plain English:
 - **Too many tiny colliding pull requests**: When fixing several small
   issues in the same area (especially `crates/app-gpui/`), batch
   related fixes into one issue and one pull request instead of opening
-  many 1-file pull requests that conflict and queue runners.
+  many 1-file pull requests that conflict and queue runners. Still keep
+  separate issues for unrelated features or work owned by different
+  contributors.
 - **Local workspace and Rust toolchain drift**: Remove your worktree
   with `git worktree remove` as soon as your pull request merges. If
   local `rustc --version` falls behind CI's Rust version, or if new
-  worktrees recompile all dependencies from scratch instead of hitting
-  `sccache`, flag or fix it right away.
+  worktrees recompile all dependencies from scratch (for example when
+  `sccache` is not enabled), flag or fix it right away.
 
 **How the release cache works**
 
