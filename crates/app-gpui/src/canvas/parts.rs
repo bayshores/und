@@ -28,7 +28,8 @@ use crate::canvas::parts_explain::{
 };
 use crate::canvas::parts_features::{ExplainedMode, FeatureWords, OutOfDate, Progress};
 use crate::canvas::parts_follow::{
-    command_ways, glide_width, walks_of, ways_of, Following, StopOn, Way, WayStop,
+    command_ways, glide_width, walks_of, ways_of, Following, StopOn, WalkExplainView, Way,
+    WaySource, WayStop,
 };
 use crate::canvas::parts_found::{FoundPlace, FoundState};
 use crate::canvas::parts_frame::{
@@ -383,6 +384,62 @@ pub enum FeatureKey {
     Nothing,
 }
 
+/// Cached "lights on" state (board C2) for the open project, rebuilt when
+/// the project opens, rescans, or the person explains a feature.
+#[derive(Clone, Debug)]
+pub struct LightsCache {
+    pub lights: und_core::lights::Lights,
+    pub paragraph: und_core::lights::Paragraph,
+    pub view: crate::canvas::lights::LightsView,
+}
+
+impl LightsCache {
+    /// Computes the lights view and spoken paragraph for `picture` using
+    /// `understood` and any agent edits recorded in the project's trail.
+    pub fn of(
+        root: &Path,
+        index: &GraphIndex,
+        picture: &PartsPicture,
+        understood: &und_core::catchup::Understood,
+    ) -> Option<Self> {
+        let explained = &picture.features.as_ref()?.said.explained;
+        let trail = understood
+            .explanations
+            .values()
+            .map(|said| said.at_ms)
+            .min()
+            .and_then(|since| {
+                let path = und_core::trail::Trail::default_path(root);
+                path.is_file().then_some(())?;
+                und_core::trail::Trail::of_project(root)
+                    .ok()
+                    .flatten()?
+                    .edits_since(since)
+                    .ok()
+            })
+            .unwrap_or_default();
+        let lights =
+            und_core::lights::lights(index, &picture.requests, explained, understood, &trail);
+        let paragraph = und_core::lights::say_out_loud(index, explained, &lights, understood);
+        let view = crate::canvas::lights::LightsView::of(index, explained, &lights, &paragraph);
+        Some(Self {
+            lights,
+            paragraph,
+            view,
+        })
+    }
+}
+
+/// The person's own words typed at the last stop of a feature's walk
+/// (board B4 -> C2).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WalkExplain {
+    /// What the person has typed so far.
+    pub typing: String,
+    /// Why the sentence was not kept (`BadSentence`), until the next key.
+    pub refused: Option<String>,
+}
+
 /// What is chosen on the picture at one moment (`PartsState::mode_now`).
 #[derive(Debug, Clone, Default)]
 pub struct ModeNow {
@@ -449,6 +506,14 @@ pub struct ModeNow {
     pub offer_back: bool,
     /// "Start fresh" was pressed once: the row asks "Yes, start fresh".
     pub fresh_asked: bool,
+    /// Board C2 ("lights on") is active on the picture by feature.
+    pub lights_on: bool,
+    /// Seconds since the person entered "lights on".
+    pub lights_since: Option<f32>,
+    /// Cached lights data for the open project's features.
+    pub lights: Option<Rc<LightsCache>>,
+    /// At the last stop of a feature's walk: the inline typed explanation.
+    pub walk_explain: Option<WalkExplain>,
 }
 
 /// How high a selected block stands, as a share of a lifted one's
@@ -524,6 +589,7 @@ impl ModeNow {
         let active_run = self.run.as_ref().filter(|run| run.out_of_date.is_none());
         let out_of_date = self.run.as_ref().and_then(|run| run.out_of_date.as_ref());
         let working = active_run.and_then(|run| Some((run, run.progress()?)));
+        let lights_active = self.lights_on && self.follow.is_none();
         let explained = match (working, features) {
             (Some((run, progress)), Some(features)) if run.features_known => Some(ExplainedMode {
                 agent: &run.agent_name,
@@ -538,8 +604,9 @@ impl ModeNow {
             (None, features) => features.map(|features| ExplainedMode {
                 agent: &features.said.explained.agent,
                 words: Some(&features.said),
-                progress: match out_of_date {
-                    Some(out) if active_run.is_none() => Progress::OutOfDate(out),
+                progress: match (lights_active, self.lights.as_deref(), out_of_date) {
+                    (true, Some(lights), _) => Progress::Lights(&lights.view),
+                    (_, _, Some(out)) if active_run.is_none() => Progress::OutOfDate(out),
                     _ => Progress::Shown,
                 },
             }),
@@ -652,6 +719,20 @@ impl ModeNow {
                         (code.as_ref(), *scroll, *since, *closing)
                     }),
             },
+            has_lit: self
+                .lights
+                .as_deref()
+                .is_some_and(|cache| !cache.lights.lit_features.is_empty()),
+            lights_since: self.lights_since.filter(|_| lights_active),
+            walk_explain: following
+                .as_ref()
+                .filter(|f| matches!(f.way.source, WaySource::Feature(_)) && f.at_last())
+                .and_then(|_| {
+                    self.walk_explain.as_ref().map(|we| WalkExplainView {
+                        typing: &we.typing,
+                        refused: we.refused.as_deref(),
+                    })
+                }),
         }
     }
 
@@ -1076,6 +1157,14 @@ pub struct PartsState {
     /// `true` right after entering the picture by feature, until checked
     /// for auto-update under `SpendRule::GoAhead`.
     entered_by_feature: bool,
+    /// Board C2 ("lights on") is toggled on for the open project.
+    pub lights_on: bool,
+    /// When the person entered "lights on", for the block-by-block reveal.
+    lights_since: Option<Instant>,
+    /// Cached lights data for the open project's features.
+    pub lights: Option<Rc<LightsCache>>,
+    /// The person's own words typed at the last stop of a feature's walk.
+    pub walk_explain: WalkExplain,
 }
 
 /// How long a block takes to rise when it is lifted, and to land.
@@ -1142,6 +1231,10 @@ impl PartsState {
             dismissed_stale: None,
             acknowledged_gone: BTreeSet::new(),
             entered_by_feature: false,
+            lights_on: false,
+            lights_since: None,
+            lights: None,
+            walk_explain: WalkExplain::default(),
         }
     }
 
@@ -1187,6 +1280,10 @@ impl PartsState {
         self.dismissed_stale = None;
         self.acknowledged_gone.clear();
         self.entered_by_feature = self.by_feature == Some(true);
+        self.lights_on = false;
+        self.lights_since = None;
+        self.lights = None;
+        self.walk_explain = WalkExplain::default();
         let out = self.picture_out_of_date();
         self.apply_out_of_date(out, false);
         self.memo.borrow_mut().reset();
@@ -1213,6 +1310,9 @@ impl PartsState {
             self.hid = None;
             self.dismissed_stale = None;
             self.acknowledged_gone.clear();
+            self.lights_on = false;
+            self.lights_since = None;
+            self.lights = None;
         }
         self.picture = picture.map(|picture| (root.to_path_buf(), Rc::new(picture)));
         // A saved file often leaves the followed request and the chosen
@@ -1276,6 +1376,14 @@ impl PartsState {
         } else {
             self.by_feature.filter(|_| explained)
         };
+        if !explained {
+            self.lights_on = false;
+            self.lights_since = None;
+            self.lights = None;
+        }
+        if self.follow.is_none() {
+            self.walk_explain = WalkExplain::default();
+        }
         self.fresh_asked = false;
         // A block's code stays in the tray only while its place in the
         // picture still holds the same file: the file may be gone, or
@@ -1361,6 +1469,7 @@ impl PartsState {
             || self.follow.is_some()
             || self.found.is_some()
             || self.active_out_of_date().is_some()
+            || self.lights_on
         {
             return Answer::Pass;
         }
@@ -1597,6 +1706,9 @@ impl PartsState {
         self.found = None;
         self.selected = None;
         self.reframe = None;
+        self.lights_on = false;
+        self.lights_since = None;
+        self.walk_explain = WalkExplain::default();
         true
     }
 
@@ -1661,6 +1773,15 @@ impl PartsState {
                 .block_code
                 .as_ref()
                 .is_some_and(|(_, _, when, _)| crate::clock::since(*when).as_secs_f32() < 1.0);
+        let lights_anim = self.shows_lights()
+            && !reduce_motion
+            && self.lights_since.is_some_and(|since| {
+                let lit = self.lights.as_ref().map_or(0, |c| c.view.lit.len());
+                let end = crate::canvas::lights::LIGHT_STEP * lit as f32
+                    + crate::canvas::lights::LIGHT_LEN
+                    + 0.8;
+                crate::clock::since(since).as_secs_f32() < end
+            });
         build
             || idle
             || press
@@ -1668,11 +1789,13 @@ impl PartsState {
             || glass
             || step
             || tray
+            || lights_anim
             || self.reframe_share().is_some()
             || self.glide_running()
             || self.memo.borrow().following
             || (!reduce_motion
                 && (self.edit.typing()
+                    || self.at_feature_last_stop()
                     || self.hiding.is_some()
                     || self.close_share().is_some()
                     || self
@@ -1737,6 +1860,7 @@ impl PartsState {
         });
         self.selected = None;
         self.pointed = None;
+        self.walk_explain = WalkExplain::default();
     }
 
     // -----------------------------------------------------------------
@@ -1833,6 +1957,7 @@ impl PartsState {
             || self.found.is_some()
             || self.edit.typing()
             || self.edit.carrying()
+            || self.lights_on
         {
             return None;
         }
@@ -1875,6 +2000,105 @@ impl PartsState {
         self.by_feature == Some(true)
     }
 
+    /// Updates the cached "lights on" view for the open project.
+    pub fn set_lights(&mut self, cache: Option<LightsCache>) {
+        self.lights = cache.map(Rc::new);
+        if self.lights.is_none() {
+            self.lights_on = false;
+            self.lights_since = None;
+        }
+    }
+
+    /// `true` while board C2 ("lights on") is currently shown.
+    pub fn shows_lights(&self) -> bool {
+        self.lights_on
+            && self.shows_by_feature()
+            && self.follow.is_none()
+            && self.found.is_none()
+            && self.explain.is_none()
+            && self.lights.is_some()
+    }
+
+    /// `true` when at least one feature is lit.
+    #[cfg(test)]
+    pub fn has_lit(&self) -> bool {
+        self.lights
+            .as_ref()
+            .is_some_and(|cache| !cache.lights.lit_features.is_empty())
+    }
+
+    /// Turns board C2 ("lights on") on or off. `false` when nothing changed.
+    pub fn set_lights_on(&mut self, on: bool) -> bool {
+        if on {
+            if !self.shows_by_feature() || self.lights.is_none() || self.explain.is_some() {
+                return false;
+            }
+            self.edit = Default::default();
+            self.selected = None;
+            self.pointed = None;
+            self.found = None;
+            self.block_code = None;
+            self.lights_on = true;
+            self.lights_since = Some(crate::clock::now());
+            true
+        } else if self.lights_on {
+            self.lights_on = false;
+            self.lights_since = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// The key of the next feature to light up on board C2.
+    pub fn lights_next_key(&self) -> Option<String> {
+        self.lights
+            .as_ref()?
+            .lights
+            .next
+            .as_ref()
+            .map(|next| next.key.clone())
+    }
+
+    /// Plain text of the paragraph to say out loud, when at least one feature
+    /// is lit.
+    pub fn lights_said_text(&self) -> Option<String> {
+        let cache = self.lights.as_ref()?;
+        (!cache.view.said.is_empty()).then(|| cache.paragraph.text())
+    }
+
+    /// `true` while walking a feature and standing on its last stop.
+    pub fn at_feature_last_stop(&self) -> bool {
+        let Some(follow) = self.follow else {
+            return false;
+        };
+        let WayAt::Feature(_) = follow.way else {
+            return false;
+        };
+        self.way()
+            .is_some_and(|way| follow.stop + 1 >= way.stops.len())
+    }
+
+    /// The key of the feature currently being walked.
+    pub fn walked_feature_key(&self) -> Option<String> {
+        match &self.way()?.source {
+            WaySource::Feature(key) => Some(key.clone()),
+            _ => None,
+        }
+    }
+
+    /// Appends one typed character to the end-of-walk explanation line.
+    pub fn walk_explain_push(&mut self, ch: char) {
+        self.walk_explain.typing.push(ch);
+        self.walk_explain.refused = None;
+    }
+
+    /// Deletes the last character of the end-of-walk explanation line.
+    pub fn walk_explain_backspace(&mut self) -> bool {
+        self.walk_explain.refused = None;
+        self.walk_explain.typing.pop().is_some()
+    }
+
     /// `E`: the exact picture in place of the picture by feature, and
     /// back. `false` when the picture by feature was not shown.
     pub fn switch_exact(&mut self) -> bool {
@@ -1892,6 +2116,11 @@ impl PartsState {
         self.follow = None;
         self.selected = None;
         self.pointed = None;
+        self.walk_explain = WalkExplain::default();
+        if by_feature {
+            self.lights_on = false;
+            self.lights_since = None;
+        }
         self.by_feature = Some(!by_feature);
         if !by_feature {
             self.entered_by_feature = true;
@@ -1935,7 +2164,8 @@ impl PartsState {
             return Some(match key {
                 "right" if !at_last => FeatureKey::Press(ActionKey::Next),
                 "enter" if !at_last => FeatureKey::Press(ActionKey::Next),
-                "enter" | "g" => FeatureKey::Press(ActionKey::GotIt),
+                "enter" => FeatureKey::Press(ActionKey::KeepSaid),
+                "g" => FeatureKey::Press(ActionKey::GotIt),
                 "left" => FeatureKey::Press(ActionKey::Back),
                 "r" => return None,
                 _ => FeatureKey::Nothing,
@@ -1943,10 +2173,24 @@ impl PartsState {
         }
         match self.by_feature {
             Some(true) if self.follow.is_none() && self.found.is_none() => {
+                if self.lights_on {
+                    return Some(match key {
+                        "enter" if self.lights_next_key().is_some() => {
+                            FeatureKey::Press(ActionKey::LightUp)
+                        }
+                        "c" if self.lights_said_text().is_some() => {
+                            FeatureKey::Press(ActionKey::CopySaid)
+                        }
+                        "l" => FeatureKey::Press(ActionKey::HideLights),
+                        "r" | "q" | "b" => return None,
+                        _ => FeatureKey::Nothing,
+                    });
+                }
                 if self.active_out_of_date().is_some() {
                     return Some(match key {
                         "enter" => FeatureKey::Press(ActionKey::Update),
                         "escape" => FeatureKey::Press(ActionKey::Later),
+                        "l" if self.lights.is_some() => FeatureKey::Press(ActionKey::Lights),
                         "e" if self
                             .picture
                             .as_ref()
@@ -1960,6 +2204,7 @@ impl PartsState {
                 }
                 Some(match key {
                     "enter" => FeatureKey::Press(ActionKey::Walk),
+                    "l" if self.lights.is_some() => FeatureKey::Press(ActionKey::Lights),
                     "e" if self
                         .picture
                         .as_ref()
@@ -2022,7 +2267,10 @@ impl PartsState {
     /// A click on the picture by feature: a feature's name, or a block on
     /// its ground, selects that feature. `false` when it was not for it.
     pub fn click_feature(&mut self, target: Option<Target>) -> bool {
-        if !self.shows_by_feature() || self.follow.is_some() || self.active_out_of_date().is_some()
+        if !self.shows_by_feature()
+            || self.follow.is_some()
+            || self.active_out_of_date().is_some()
+            || self.lights_on
         {
             return false;
         }
@@ -2068,6 +2316,7 @@ impl PartsState {
         follow.stop = next as usize;
         follow.step_at = crate::clock::now();
         follow.changed = None;
+        self.walk_explain.refused = None;
         true
     }
 
@@ -2224,6 +2473,7 @@ impl PartsState {
         let Some(follow) = self.follow.take() else {
             return false;
         };
+        self.walk_explain = WalkExplain::default();
         self.tray_left = Some((follow.way, follow.stop, crate::clock::now()));
         if matches!(follow.way, WayAt::Feature(_)) {
             // How far the view had come, so that it glides back from there.
@@ -2405,6 +2655,9 @@ impl PartsState {
         self.selected = None;
         self.pointed = None;
         self.edit = Default::default();
+        self.lights_on = false;
+        self.lights_since = None;
+        self.walk_explain = WalkExplain::default();
         self.by_feature = is_update.then_some(true);
         self.explain = Some(run);
     }
@@ -2577,6 +2830,15 @@ impl PartsState {
                 .is_some_and(|target| inert_kind(target) && !self.click_answers(target)),
             glass,
             fresh_asked: self.fresh_asked,
+            lights_on: self.lights_on,
+            lights_since: self
+                .lights_since
+                .filter(|_| self.shows_lights())
+                .map(|since| crate::clock::since(since).as_secs_f32()),
+            lights: self.lights.clone(),
+            walk_explain: self
+                .at_feature_last_stop()
+                .then(|| self.walk_explain.clone()),
             tray: (
                 self.follow
                     .map(|follow| crate::clock::since(follow.began).as_secs_f32()),
@@ -2815,6 +3077,9 @@ impl PartsState {
     /// lights the thing it names.
     pub fn click_answers(&self, target: Target) -> bool {
         let by_feature = self.shows_by_feature() && self.follow.is_none();
+        if self.shows_lights() {
+            return matches!(target, Target::Key(_) | Target::Feature(_));
+        }
         match target {
             Target::Key(_) => true,
             Target::Word(_) => false,
@@ -4206,14 +4471,14 @@ mod feature_screens {
         assert_eq!(state.follow.unwrap().stop, 2);
         assert!(run(&mut state, "left"));
         assert_eq!(state.follow.unwrap().stop, 1);
-        // On the last stop there is no next; Enter is "got it" there.
+        // On the last stop there is no next; Enter keeps the person's own words.
         while state.follow.unwrap().stop < 5 {
             assert!(run(&mut state, "right"));
         }
         assert_eq!(state.feature_key("right"), Some(FeatureKey::Nothing));
         assert_eq!(
             state.feature_key("enter"),
-            Some(FeatureKey::Press(ActionKey::GotIt))
+            Some(FeatureKey::Press(ActionKey::KeepSaid))
         );
         assert!(run(&mut state, "g"));
         assert!(state.follow.is_none());

@@ -728,6 +728,7 @@ mod tests {
                 pointed_inert: false,
                 glass: Glass::default(),
                 tray: Default::default(),
+                ..Default::default()
             },
         };
         let at_rest = |name, t| Moment {
@@ -1299,6 +1300,7 @@ mod tests {
                 fresh_asked: false,
                 tray: (None, None),
                 block_code: None,
+                ..Default::default()
             };
             let key_press = press
                 .map(|(key, since)| (key, t - since))
@@ -1464,6 +1466,7 @@ mod tests {
                 fresh_asked: false,
                 tray: (None, None),
                 block_code: None,
+                ..Default::default()
             };
             let key_press = press
                 .map(|(key, since)| (key, t - since))
@@ -1713,6 +1716,7 @@ mod tests {
                         .filter(|(_, _, since)| *since < 1.0),
                 ),
                 block_code: None,
+                ..Default::default()
             };
             let key_press = press
                 .map(|(key, since)| (key, t - since))

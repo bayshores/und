@@ -5812,3 +5812,371 @@ fn make_yours_unhides_hidden_feature_with_space_or_click(cx: &mut TestAppContext
     wait_for(&window, cx, "Esc closes B5", |w| w.make_yours.is_none());
     assert_eq!(shown_features(&window, cx), KEYS);
 }
+
+/// Helper: types an ASCII string (letters, digits, spaces) via simulated keystrokes.
+fn simulate_phrase(cx: &mut VisualTestContext, text: &str) {
+    let keys: Vec<String> = text
+        .chars()
+        .map(|ch| {
+            if ch == ' ' {
+                "space".to_string()
+            } else {
+                ch.to_string()
+            }
+        })
+        .collect();
+    cx.simulate_keystrokes(&keys.join(" "));
+}
+
+/// Board C2 (#282): keyboard-only flow on a temporary copy of `fixtures/webapp`
+/// with canned features — `L`, `Enter`, walk to the end, too-few-words refusal
+/// (`BadSentence`), backspace + valid sentence, `Enter` saves to `understood.json`
+/// and lights up the feature with `sound::lights_come_on`, `C` copies the plain
+/// paragraph to clipboard, and `L` returns to B3 where the 4th button
+/// `"Show what I understand"` now appears.
+#[gpui::test]
+fn lights_on_keyboard_flow_refusal_save_and_clipboard(cx: &mut TestAppContext) {
+    use crate::canvas::parts_follow::WALK_EXPLAIN_PROMPT;
+    use crate::canvas::parts_frame::{ActionKey, DrawOp, Target, Thing};
+    use crate::sound::{Heard, Moment, Request};
+
+    let _config = TestConfigFolder::new();
+    let heard = Heard::new();
+    let project = explained_webapp_with_ways("c2-keyboard");
+    let (window, cx) = open_by_feature(&project, true, cx);
+
+    // Before anything is lit, B3 does not show the 4th button `ActionKey::Lights`.
+    step(cx);
+    assert!(window.read_with(cx, |w, _| {
+        !w.parts
+            .memo
+            .borrow()
+            .hits
+            .iter()
+            .any(|hit| hit.target == Target::Key(ActionKey::Lights))
+    }));
+
+    // `L` always works and opens board C2 ("lights on"), offering `LightUp`
+    // and hiding `CopySaid` while nothing is lit yet.
+    cx.simulate_keystrokes("l");
+    wait_for(&window, cx, "L opens lights-on view", |w| {
+        w.parts.shows_lights()
+    });
+    button_place(&window, cx, ActionKey::LightUp);
+    assert!(window.read_with(cx, |w, _| {
+        !w.parts
+            .memo
+            .borrow()
+            .hits
+            .iter()
+            .any(|hit| hit.target == Target::Key(ActionKey::CopySaid))
+    }));
+
+    // `Enter` walks the next unlit feature (the lead: `uploading-a-video`).
+    cx.simulate_keystrokes("enter");
+    wait_for(&window, cx, "Enter starts walking the lead feature", |w| {
+        w.parts.walked_feature_key().as_deref() == Some("uploading-a-video")
+    });
+
+    // Step through to the last stop using only the keyboard.
+    for _ in 0..12 {
+        if window.read_with(cx, |w, _| w.parts.at_feature_last_stop()) {
+            break;
+        }
+        cx.simulate_keystrokes("right");
+        step(cx);
+    }
+    assert!(window.read_with(cx, |w, _| w.parts.at_feature_last_stop()));
+
+    // Verify the last stop renders the inline prompt and `Keep` button.
+    let frame_ops = window.read_with(cx, |w, _| {
+        let root = &w.project.as_ref().unwrap().root;
+        crate::canvas::parts_explain::tests_frame_for_window(&w.parts, root).ops
+    });
+    assert!(frame_ops.iter().any(|op| matches!(
+        op,
+        DrawOp::Text { text, what: Thing::WalkExplain, .. } if text == WALK_EXPLAIN_PROMPT
+    )));
+    button_place(&window, cx, ActionKey::KeepSaid);
+
+    // Too few words: refused inline (`BadSentence`), stays open, nothing saved.
+    let _ = heard.take_requests();
+    simulate_phrase(cx, "too few");
+    cx.simulate_keystrokes("enter");
+    step(cx);
+    assert!(window.read_with(cx, |w, _| w.parts.at_feature_last_stop()));
+    let refused = window.read_with(cx, |w, _| w.parts.walk_explain.refused.clone());
+    assert!(
+        refused
+            .as_deref()
+            .is_some_and(|msg| msg.contains("2 words") && msg.contains("4")),
+        "expected BadSentence refusal, got {refused:?}"
+    );
+    assert!(heard.take().contains(&Moment::Error));
+    assert!(und_core::catchup::Understood::load(&project.root)
+        .unwrap()
+        .explanations
+        .is_empty());
+
+    // Backspace the too-short text, type a valid sentence, and press `Enter`.
+    for _ in 0.."too few".len() {
+        cx.simulate_keystrokes("backspace");
+    }
+    let sentence = "you pick a video to upload";
+    simulate_phrase(cx, sentence);
+    let _ = heard.take_requests();
+    cx.simulate_keystrokes("enter");
+    wait_for(
+        &window,
+        cx,
+        "feature lights up and returns to board C2",
+        |w| w.parts.shows_lights() && w.parts.has_lit(),
+    );
+
+    // `understood.json` holds the sentence, and the feature is lit.
+    let saved = und_core::catchup::Understood::load(&project.root).unwrap();
+    assert_eq!(
+        saved
+            .explanations
+            .get("uploading-a-video")
+            .map(|e| e.sentence.as_str()),
+        Some(sentence)
+    );
+    assert!(window.read_with(cx, |w, _| {
+        let lights = w.parts.lights.as_ref().unwrap();
+        lights
+            .lights
+            .lit_features
+            .contains(&"uploading-a-video".to_string())
+            && !lights.view.lit.is_empty()
+    }));
+
+    // `sound::lights_come_on` scheduled `Moment::LightUp`.
+    let requests = heard.take_requests();
+    assert!(
+        requests.iter().any(|req| matches!(
+            req,
+            Request::Later(due) if due.iter().any(|d| d.moment == Moment::LightUp)
+        )),
+        "expected LightUp sound from lights_come_on, got {requests:?}"
+    );
+
+    // `C` copies the plain paragraph text to the app's clipboard.
+    let expected_paragraph = window
+        .read_with(cx, |w, _| w.parts.lights_said_text())
+        .expect("paragraph text exists once a feature is lit");
+    assert!(expected_paragraph.contains(sentence));
+    cx.simulate_keystrokes("c");
+    step(cx);
+    let copied = cx
+        .update(|_, cx| cx.read_from_clipboard())
+        .and_then(|item| item.text());
+    assert_eq!(copied.as_deref(), Some(expected_paragraph.as_str()));
+
+    // `L` returns to B3, where the changing 4th button `ActionKey::Lights`
+    // ("Show what I understand") now appears.
+    cx.simulate_keystrokes("l");
+    wait_for(&window, cx, "L returns to B3", |w| !w.parts.shows_lights());
+    button_place(&window, cx, ActionKey::Lights);
+
+    // `L` re-opens lights-on and `Esc` returns to B3.
+    cx.simulate_keystrokes("l");
+    wait_for(&window, cx, "L opens C2 again", |w| w.parts.shows_lights());
+    cx.simulate_keystrokes("escape");
+    wait_for(&window, cx, "Esc leaves C2", |w| !w.parts.shows_lights());
+}
+
+/// Board C2 (#282): clickable glass button path — clicking `LightUp`, `Next`,
+/// `Keep`, `CopySaid`, `HideLights`, and B3's `"Show what I understand"`
+/// (`Lights`) performs the exact same flow as the keyboard.
+#[gpui::test]
+fn lights_on_clickable_buttons_match_keyboard_flow(cx: &mut TestAppContext) {
+    use crate::canvas::parts_frame::ActionKey;
+
+    let _config = TestConfigFolder::new();
+    let project = explained_webapp_with_ways("c2-clicks");
+    let (window, cx) = open_by_feature(&project, true, cx);
+
+    // Enter C2 with `L`, then click `LightUp`.
+    cx.simulate_keystrokes("l");
+    wait_for(&window, cx, "C2 opens", |w| w.parts.shows_lights());
+    let light_up_btn = button_place(&window, cx, ActionKey::LightUp);
+    cx.simulate_click(light_up_btn, Modifiers::none());
+    wait_for(&window, cx, "click LightUp starts walk", |w| {
+        w.parts.walked_feature_key().as_deref() == Some("uploading-a-video")
+    });
+
+    // Click `Next` to reach the last stop.
+    for _ in 0..12 {
+        if window.read_with(cx, |w, _| w.parts.at_feature_last_stop()) {
+            break;
+        }
+        let next_btn = button_place(&window, cx, ActionKey::Next);
+        cx.simulate_click(next_btn, Modifiers::none());
+        step(cx);
+    }
+    assert!(window.read_with(cx, |w, _| w.parts.at_feature_last_stop()));
+
+    // Click `Keep` with empty input: refused inline and stays on last stop.
+    let keep_btn = button_place(&window, cx, ActionKey::KeepSaid);
+    cx.simulate_click(keep_btn, Modifiers::none());
+    step(cx);
+    assert!(window.read_with(cx, |w, _| {
+        w.parts.at_feature_last_stop() && w.parts.walk_explain.refused.is_some()
+    }));
+
+    // Type a valid sentence and click `Keep`.
+    let sentence = "clicking keep lights up this feature";
+    simulate_phrase(cx, sentence);
+    step(cx);
+    let keep_btn = button_place(&window, cx, ActionKey::KeepSaid);
+    cx.simulate_click(keep_btn, Modifiers::none());
+    wait_for(&window, cx, "click Keep saves and returns to C2", |w| {
+        w.parts.shows_lights() && w.parts.has_lit()
+    });
+
+    // Click `CopySaid` and verify clipboard text.
+    let expected = window
+        .read_with(cx, |w, _| w.parts.lights_said_text())
+        .unwrap();
+    let copy_btn = button_place(&window, cx, ActionKey::CopySaid);
+    cx.simulate_click(copy_btn, Modifiers::none());
+    step(cx);
+    let copied = cx
+        .update(|_, cx| cx.read_from_clipboard())
+        .and_then(|item| item.text());
+    assert_eq!(copied.as_deref(), Some(expected.as_str()));
+
+    // Click `HideLights` to return to B3, then click B3's 4th button `Lights`
+    // ("Show what I understand") to come back to C2.
+    let hide_btn = button_place(&window, cx, ActionKey::HideLights);
+    cx.simulate_click(hide_btn, Modifiers::none());
+    wait_for(&window, cx, "click HideLights returns to B3", |w| {
+        !w.parts.shows_lights()
+    });
+    let lights_btn = button_place(&window, cx, ActionKey::Lights);
+    cx.simulate_click(lights_btn, Modifiers::none());
+    wait_for(&window, cx, "click Lights returns to C2", |w| {
+        w.parts.shows_lights()
+    });
+}
+
+/// Board C2 (#282): mutating a lit feature's function and rescanning dims that
+/// function with its `"changed since you understood it"` note (and `GoDim`
+/// sound), and neither `features_task` nor `update_task` ever contains the
+/// person's written sentence.
+#[gpui::test]
+fn lights_on_dims_after_code_change_and_keeps_sentence_out_of_agent_tasks(cx: &mut TestAppContext) {
+    use crate::canvas::parts_frame::{DrawOp, NoteKind, Thing};
+    use crate::sound::{Heard, Moment, Request};
+
+    let _config = TestConfigFolder::new();
+    let heard = Heard::new();
+    let project = explained_webapp_with_ways("c2-dim-privacy");
+    let (window, cx) = open_by_feature(&project, true, cx);
+
+    // Light up `uploading-a-video` with a unique sentinel sentence.
+    cx.simulate_keystrokes("l");
+    wait_for(&window, cx, "C2 opens", |w| w.parts.shows_lights());
+    cx.simulate_keystrokes("enter");
+    wait_for(&window, cx, "walk starts", |w| {
+        w.parts.walked_feature_key().as_deref() == Some("uploading-a-video")
+    });
+    for _ in 0..12 {
+        if window.read_with(cx, |w, _| w.parts.at_feature_last_stop()) {
+            break;
+        }
+        cx.simulate_keystrokes("right");
+        step(cx);
+    }
+    let sentinel = "private zebra explanation for uploading video";
+    simulate_phrase(cx, sentinel);
+    cx.simulate_keystrokes("enter");
+    wait_for(&window, cx, "feature is lit", |w| {
+        w.parts.shows_lights() && w.parts.has_lit()
+    });
+    assert!(window.read_with(cx, |w, _| w
+        .parts
+        .lights
+        .as_ref()
+        .unwrap()
+        .view
+        .dim
+        .is_empty()));
+
+    // Check `features_task` never contains the person's sentence.
+    let db = und_core::store::Store::default_path(&project.root);
+    {
+        let store = und_core::store::Store::open(&db).unwrap();
+        let index = window.read_with(cx, |w, _| Arc::clone(&w.project.as_ref().unwrap().index));
+        let requests = und_core::requests::requests_in_store(&index, &store).unwrap();
+        let task = und_core::explain::features_task(&index, &requests, &store).unwrap();
+        assert!(!task.text.contains("zebra"));
+        assert!(!task.text.contains(sentinel));
+    }
+
+    // Mutate `start` inside `src/main.tsx` (used by `uploading-a-video`) and rescan.
+    let _ = heard.take_requests();
+    let mutated = "import { createScan, uploadVideo } from \"./api\";\n\n\
+                   export async function start(video: Blob) {\n  \
+                     const id = await createScan();\n  \
+                     console.log(id);\n  \
+                     await uploadVideo(id, video);\n\
+                   }\n";
+    save_and_read_again(&project, "src/main.tsx", mutated, &window, cx);
+
+    // Check `update_task` never contains the person's sentence either.
+    {
+        let store = und_core::store::Store::open(&db).unwrap();
+        let index = window.read_with(cx, |w, _| Arc::clone(&w.project.as_ref().unwrap().index));
+        let task =
+            und_core::explain::update_task(&index, &store, &project.root, "uploading-a-video")
+                .unwrap();
+        assert!(!task.text.contains("zebra"));
+        assert!(!task.text.contains(sentinel));
+    }
+
+    // Board C2 stays active and `start` is now dim with its note and `GoDim` sound.
+    assert!(window.read_with(cx, |w, _| w.parts.shows_lights()));
+    let dims = window.read_with(cx, |w, _| w.parts.lights.as_ref().unwrap().view.dim.clone());
+    assert!(
+        dims.iter()
+            .any(|d| d.words == "changed since you understood it"
+                && d.place.starts_with("src/main.tsx:")),
+        "expected dim entry for mutated start(), got {dims:?}"
+    );
+    let requests = heard.take_requests();
+    assert!(
+        requests.iter().any(|req| matches!(
+            req,
+            Request::Later(due) if due.iter().any(|d| d.moment == Moment::GoDim)
+        )),
+        "expected GoDim sound after rescan, got {requests:?}"
+    );
+
+    // The frame built from the window's live state draws both the gold dim ring
+    // and the dimmed note.
+    let frame_ops = window.read_with(cx, |w, _| {
+        let root = &w.project.as_ref().unwrap().root;
+        crate::canvas::parts_explain::tests_frame_for_window(&w.parts, root).ops
+    });
+    assert!(frame_ops
+        .iter()
+        .any(|op| matches!(op.what(), Thing::Dimmed(_))));
+    let note_text: String = frame_ops
+        .iter()
+        .filter_map(|op| match op {
+            DrawOp::Text {
+                text,
+                what: Thing::Note(NoteKind::Dimmed(0)),
+                ..
+            } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        note_text.contains("changed since you understood it"),
+        "expected dimmed note text, got {note_text:?}"
+    );
+}

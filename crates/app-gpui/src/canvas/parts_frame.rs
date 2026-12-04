@@ -38,7 +38,10 @@ use crate::canvas::parts_buttons::{
 };
 use crate::canvas::parts_commands::CommandWords;
 use crate::canvas::parts_features::{self as features, ExplainedMode, Progress};
-use crate::canvas::parts_follow::{faces_for, flag_ops, name_color, Following, Look, StopOn, Way};
+use crate::canvas::parts_follow::{
+    faces_for, flag_ops, name_color, walk_explain_height, walk_explain_ops, Following, Look,
+    StopOn, WalkExplainView, Way, WALK_EXPLAIN_GAP,
+};
 use crate::canvas::parts_found::FoundState;
 use crate::canvas::parts_looks as looks;
 use crate::canvas::parts_tray;
@@ -188,8 +191,10 @@ pub enum Thing {
     Gone,
     /// The cursor of a typed feature name.
     Caret,
-    /// The sentence of a refused feature name.
+    /// The sentence of a refused feature name or walk explanation.
     Refused,
+    /// The inline typed line at the last stop of a feature's walk.
+    WalkExplain,
     /// The paragraph the person can say out loud (board C2).
     Said,
     /// The gold edge of a block whose function went dim (board C2).
@@ -323,6 +328,13 @@ pub enum ActionKey {
     LightUp,
     /// With the lights on, C: copies the paragraph to say out loud.
     CopySaid,
+    /// On the picture by feature, L: shows "lights on" (board C2).
+    Lights,
+    /// With the lights on, L: goes back to the picture by feature.
+    HideLights,
+    /// At the last stop of a feature's walk, Enter: keeps what the person
+    /// typed and lights up the feature.
+    KeepSaid,
     /// Next to a selected block, Space: lifts it to carry it.
     Move,
     /// Next to a carried block, Enter: puts it on the feature it hovers
@@ -358,7 +370,7 @@ pub fn rising_count(scene: &PartsScene) -> usize {
 impl ActionKey {
     /// Every action, in the order they are declared.
     #[cfg(test)]
-    pub const ALL: [ActionKey; 41] = [
+    pub const ALL: [ActionKey; 44] = [
         ActionKey::Main,
         ActionKey::Open,
         ActionKey::FollowThis,
@@ -392,6 +404,9 @@ impl ActionKey {
         ActionKey::KeepName,
         ActionKey::LightUp,
         ActionKey::CopySaid,
+        ActionKey::Lights,
+        ActionKey::HideLights,
+        ActionKey::KeepSaid,
         ActionKey::Move,
         ActionKey::PutHere,
         ActionKey::PutBack,
@@ -416,6 +431,9 @@ impl ActionKey {
             | ActionKey::MakeYours
             | ActionKey::ByFeature
             | ActionKey::GotIt
+            | ActionKey::LightUp
+            | ActionKey::Lights
+            | ActionKey::HideLights
             | ActionKey::Building
             | ActionKey::Quiz
             | ActionKey::OtherCommands
@@ -450,9 +468,11 @@ impl ActionKey {
             ActionKey::WalkThis
             | ActionKey::KeepName
             | ActionKey::LightUp
+            | ActionKey::KeepSaid
             | ActionKey::PutHere
             | ActionKey::FollowCommand => "Enter",
             ActionKey::CopySaid => "C",
+            ActionKey::Lights | ActionKey::HideLights => "L",
             ActionKey::Move => "Space",
             ActionKey::PutBack => "Esc",
             ActionKey::Rename => "R",
@@ -507,6 +527,9 @@ impl ActionKey {
             ActionKey::OtherCommands => "Other commands",
             ActionKey::LightUp => "Light it up",
             ActionKey::CopySaid => "Copy what to say",
+            ActionKey::Lights => "Show what I understand",
+            ActionKey::HideLights => "Hide lights",
+            ActionKey::KeepSaid => "Keep",
             ActionKey::Explain => "Explain it",
             ActionKey::NotNow => "Not now",
             ActionKey::OtherAgent => "Other agent",
@@ -538,6 +561,7 @@ impl ActionKey {
                 | ActionKey::WalkThis
                 | ActionKey::KeepName
                 | ActionKey::LightUp
+                | ActionKey::KeepSaid
                 | ActionKey::PutHere
                 | ActionKey::FollowCommand
         )
@@ -1324,6 +1348,15 @@ pub struct PartsMode<'a> {
     pub glass: Glass,
     /// How the tray of a walked step moves (`parts_tray`).
     pub tray: crate::canvas::parts_tray::TrayMode<'a>,
+    /// At least one feature is lit: the picture by feature shows `L`
+    /// "Show what I understand" as its changing fourth button.
+    pub has_lit: bool,
+    /// Seconds since the person entered "lights on" (board C2), so lights
+    /// come on block by block even when the picture was already standing.
+    /// `None` uses the frame's `t` directly.
+    pub lights_since: Option<f32>,
+    /// At the last stop of a feature's walk: the inline typed explanation.
+    pub walk_explain: Option<WalkExplainView<'a>>,
 }
 
 /// The selected feature as the frame draws it.
@@ -3748,6 +3781,9 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
     let lights = explained
         .filter(|_| following.is_none())
         .and_then(|ex| ex.lights());
+    let lights_t = mode
+        .lights_since
+        .map_or(t, |since| lights::LIGHTS_START + since);
     let commands = mode
         .commands
         .filter(|_| following.is_none() && found.is_none() && !bare);
@@ -3906,6 +3942,15 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
     if let Some((_, laid, _)) = &left_out {
         line_h += 4.0 + laid.size().1;
     }
+    // At the last stop of a feature's walk: the inline typed line.
+    let walk_explain = mode
+        .walk_explain
+        .filter(|_| walking && following.as_ref().is_some_and(|f| f.at_last()) && !bare)
+        .map(|explain| {
+            let origin = point(LEFT, line_origin.y + line_h + WALK_EXPLAIN_GAP);
+            line_h += WALK_EXPLAIN_GAP + walk_explain_height(explain);
+            (explain, origin)
+        });
     let line_bounds = Bounds {
         origin: line_origin,
         size: size(line_w, line_h),
@@ -3930,6 +3975,8 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
             keys.push(ActionKey::Back);
             if !following.at_last() {
                 keys.push(ActionKey::Next);
+            } else {
+                keys.push(ActionKey::KeepSaid);
             }
             keys.push(ActionKey::GotIt);
         }
@@ -3954,6 +4001,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
             if !lights.said.is_empty() {
                 keys.push(ActionKey::CopySaid);
             }
+            keys.push(ActionKey::HideLights);
         }
         (None, _) if explained.is_some() => {
             if mode.walk.is_some() && mode.edit.is_none() {
@@ -3969,6 +4017,9 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
             }
             if mode.edit.is_none() && !foreign {
                 keys.push(ActionKey::MakeYours);
+            }
+            if mode.edit.is_none() && mode.has_lit {
+                keys.push(ActionKey::Lights);
             }
         }
         (Some(following), _) if following.at_last() => {
@@ -4787,7 +4838,8 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         });
     // The feature under the pointer is lit and shows its buttons beside
     // its name as a chosen one does, when none is chosen.
-    let hovering = mode.edit.is_none() && explained.is_some() && following.is_none();
+    let hovering =
+        mode.edit.is_none() && explained.is_some() && following.is_none() && lights.is_none();
     let hover_edit = mode
         .hover_feature
         .filter(|_| hovering)
@@ -4803,7 +4855,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
     let edit = mode
         .edit
         .or(hover_edit)
-        .filter(|_| explained.is_some() && following.is_none());
+        .filter(|_| explained.is_some() && following.is_none() && lights.is_none());
     let picked = |g: usize| edit.is_some_and(|edit| edit.ground == g);
     let lit_ground = |g: usize| match pointed {
         _ if picked(g) => true,
@@ -4964,7 +5016,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                         (Some(lights), _) => blend_faces(
                             features::faces(Look::Dim, faces, colors),
                             features::faces(Look::Done, faces, colors),
-                            lights.share(scene.block(at).node, t, rm),
+                            lights.share(scene.block(at).node, lights_t, rm),
                         ),
                         (None, Some(look)) => features::faces(look, faces, colors),
                         (None, None) => faces,
@@ -5018,7 +5070,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                         blend_faces(
                             features::faces(Look::Dim, colors.bridge, colors),
                             features::faces(Look::Done, colors.bridge, colors),
-                            lights.bridge_share(scene, &scene.bridges[b], t, rm),
+                            lights.bridge_share(scene, &scene.bridges[b], lights_t, rm),
                         )
                     }
                     None => match explained.and_then(|ex| ex.bridge_look(scene, b)) {
@@ -5161,7 +5213,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                     Some(lights) => mix(
                         lights::dim_words(colors),
                         name_color(Look::Done, colors),
-                        lights.share(block.node, t, rm),
+                        lights.share(block.node, lights_t, rm),
                     ),
                     None => look.map_or(colors.text, |look| name_color(look, colors)),
                 };
@@ -5915,9 +5967,23 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         Thing::TopLine,
     );
 
+    // At the last stop of a feature's walk: the inline typed line.
+    if let Some((explain, origin)) = walk_explain {
+        walk_explain_ops(
+            &mut ops,
+            explain,
+            origin,
+            LINE_WIDTH.min(room.0 - 2.0 * LEFT),
+            colors,
+            t,
+            rm,
+            measure,
+        );
+    }
+
     // The paragraph to say out loud.
     if let (Some((pieces, laid, origin)), Some(view)) = (&said, lights) {
-        let arrive = view.said_arrival(t, rm);
+        let arrive = view.said_arrival(lights_t, rm);
         text_ops(
             &mut ops,
             laid,
@@ -8845,6 +8911,9 @@ mod tests {
                 pointed_inert: false,
                 glass: Glass::default(),
                 tray: Default::default(),
+                has_lit: false,
+                lights_since: None,
+                walk_explain: None,
             },
         };
         build_frame(&input, &CharMeasure)

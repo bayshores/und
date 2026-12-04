@@ -1005,6 +1005,7 @@ impl ShellWindow {
                         // One that is gone is forgotten here.
                         view.stack.reopen(&state.index, &state.stack_folders);
                         view.project = Some(state);
+                        view.refresh_lights();
                         view.remember_stack_folders();
                         view.refresh_cached_proof();
                         if initial_tab == ActiveTab::Quiz {
@@ -1384,6 +1385,13 @@ impl ShellWindow {
                     let index = Arc::clone(&proj.index);
                     view.stack.map_read_again(&index);
                     view.remember_stack_folders();
+                }
+                if let Ok(understood) = Understood::load(&root) {
+                    view.understood = understood;
+                }
+                view.refresh_lights();
+                if view.parts.shows_lights() {
+                    view.play_lights_sound();
                 }
                 view.cached_proof = None;
                 view.refresh_cached_proof();
