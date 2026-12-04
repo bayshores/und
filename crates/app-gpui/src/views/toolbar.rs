@@ -396,6 +396,7 @@ pub fn render_toolbar(props: ToolbarProps<'_>, actions: ToolbarActions) -> AnyEl
                     .text_size(px(13.0))
                     .text_color(rgb(theme.text_secondary))
                     .hover(|s| s.bg(rgba(theme.control_hover_bg)))
+                    .active(|s| s.opacity(0.76))
                     .on_click(|_, window, _| window.minimize_window())
                     .child("-"),
             )
@@ -413,6 +414,7 @@ pub fn render_toolbar(props: ToolbarProps<'_>, actions: ToolbarActions) -> AnyEl
                     .text_size(px(13.0))
                     .text_color(rgb(theme.text_secondary))
                     .hover(|s| s.bg(rgba(theme.control_hover_bg)))
+                    .active(|s| s.opacity(0.76))
                     .on_click(|_, window, _| window.zoom_window())
                     .child("+"),
             )
@@ -430,6 +432,7 @@ pub fn render_toolbar(props: ToolbarProps<'_>, actions: ToolbarActions) -> AnyEl
                     .text_size(px(13.0))
                     .text_color(rgb(theme.text_secondary))
                     .hover(|s| s.bg(rgb(theme.accent_danger)).text_color(rgb(0xFFFFFF)))
+                    .active(|s| s.opacity(0.76))
                     .on_click(|_, window, _| window.remove_window())
                     .child("x"),
             )

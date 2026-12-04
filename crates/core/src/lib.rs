@@ -67,8 +67,11 @@ pub mod und_folder;
 pub mod view;
 pub mod voice;
 pub mod walk;
+pub mod work_lock;
 
 pub use scan::{
     scan, scan_until_stopped, scan_with_progress, scan_with_unlinked, ScanOptions, ScanProgress,
     ScanReport, ScanStopped,
 };
+pub use store::MapLocation;
+pub use work_lock::{other_process_working, WorkingLock};

@@ -400,7 +400,7 @@ impl AgentCommand {
                         .map(|stem| stem.to_string_lossy().into_owned())
                         .unwrap_or_else(|| program.clone())
                 })
-                .unwrap_or_else(|| "the other command".to_string()),
+                .unwrap_or_else(|| "another program".to_string()),
         }
     }
 }
@@ -515,7 +515,7 @@ impl fmt::Display for RunError {
             RunError::NoCommand => {
                 write!(
                     f,
-                    "the other command is empty, type the program und should run"
+                    "another program is empty. type the program und should run"
                 )
             }
             RunError::NotInstalled { agent } => {

@@ -87,7 +87,7 @@ impl LightsView {
                 let at = &nodes[node];
                 let path = at.path.clone().unwrap_or_else(|| function.id.clone());
                 let place = match at.start_line {
-                    Some(line) => format!("{path}:{line}"),
+                    Some(line) => format!("line {line} of {path}"),
                     None => path,
                 };
                 Some(DimView {
@@ -282,6 +282,7 @@ pub(crate) fn dim_pieces(
         Piece::plain(&dim.words, colors.warning, size),
         Piece::plain(&dim.place, colors.warning, place_size)
             .mono()
+            .whole()
             .on_new_row(),
     ]
 }
@@ -575,7 +576,7 @@ mod tests {
             );
             assert_eq!(
                 texts(&frame, |w| w == Thing::TopLine).join(" "),
-                "a lit feature is one you explained in your own words"
+                "a lit feature is one you walked and explained in your own words"
             );
         }
     }

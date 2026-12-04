@@ -198,7 +198,7 @@ pub fn render_outline_sheet(
                             .text_size(px(11.5))
                             .font_weight(FontWeight::NORMAL)
                             .text_color(rgb(theme.text_secondary))
-                            .child("start here")
+                            .child("pinned for your agent")
                     }))
                     .children(
                         known

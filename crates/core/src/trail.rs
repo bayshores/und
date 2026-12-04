@@ -170,6 +170,12 @@ impl Trail {
         root.join(DATA_DIR).join("trail.db")
     }
 
+    /// True when the agent trail is turned off for `root` because its `.und`
+    /// folder (or map file) is read-only.
+    pub fn is_turned_off(root: &Path) -> Result<bool> {
+        crate::und_folder::project_is_read_only(root)
+    }
+
     /// The trail of the project in `root`, made when missing. `None`
     /// when und was never used on the project (it has no `.und` folder),
     /// or its map is not the person's own. A trail kept for another map,
@@ -182,7 +188,11 @@ impl Trail {
         let Some(map) = map_if_mine(root)? else {
             return Ok(None);
         };
-        let trail = Trail::open(&Trail::default_path(root))?;
+        let trail = match Trail::open(&Trail::default_path(root)) {
+            Ok(trail) => trail,
+            Err(err) if crate::trust::is_read_only(&err) => return Ok(None),
+            Err(err) => return Err(err),
+        };
         map_broken((|| -> Result<()> {
             let kept_for: Option<String> = trail
                 .conn

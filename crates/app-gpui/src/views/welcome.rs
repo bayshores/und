@@ -27,12 +27,14 @@ use und_core::{scan, scan_until_stopped, ScanOptions, ScanProgress, ScanStopped}
 
 use crate::agent::{self, AgentDid, AgentMark, AgentTrail};
 use crate::anim::{
-    ease_out_anim, CameraTween, CAMERA_GLIDE_MS, PAGE_TRANSITION_MS, POPOVER_TRANSITION_MS,
-    SHEET_TRANSITION_MS,
+    ease_out_anim, CameraTween, CAMERA_GLIDE_MS, PAGE_TRANSITION_MS, POPOVER_CLOSE_MS,
+    POPOVER_TRANSITION_MS, SHEET_TRANSITION_MS,
 };
 use crate::assets::{FONT_MONO_FAMILY, FONT_UI_FAMILY, UND_WORDMARK};
 use crate::canvas::overview::StoryState;
 use crate::canvas::parts::{PartsPicture, PartsState};
+use crate::canvas::parts_explain::{agent_overhead, out_of_date_from_store};
+use crate::canvas::parts_features::OutOfDate;
 use crate::canvas::stack::{
     render_stack_canvas, render_view_switch, FlagSign, StackActions, StackCamera, StackCanvasProps,
     StackClick, StackFlag, StackMarks, StackSettings, StackState,
@@ -98,8 +100,18 @@ struct ScannedBundle {
     elapsed_ms: u128,
     /// Stands for the files as they were scanned (`Store::files_print`).
     files_print: String,
+    /// Someone else (or another folder) made this map (`!Store::is_mine`).
+    foreign: bool,
+    /// The person's own map copied from another folder (`Store::made_for_folder`).
+    from_folder: Option<String>,
+    /// The map lives in und's private cache folder because `.und` is read-only.
+    cached_map: bool,
+    /// One-time notice shown on first open of a cached read-only map.
+    cache_notice: Option<String>,
     /// The new picture of the project, when it has a web app and a server.
     parts: Option<PartsPicture>,
+    /// What changed since an agent explained the project (board B6).
+    out_of_date: Option<OutOfDate>,
 }
 
 /// The project read again while it is open.
@@ -108,11 +120,16 @@ enum MapReload {
     Same,
     Changed {
         index: Arc<GraphIndex>,
-        overview: Overview,
+        overview: Box<Overview>,
         node_count: usize,
         edge_count: usize,
         files_print: String,
+        foreign: bool,
+        from_folder: Option<String>,
+        cached_map: bool,
+        cache_notice: Option<String>,
         parts: Option<Box<PartsPicture>>,
+        out_of_date: Option<OutOfDate>,
     },
 }
 
@@ -146,6 +163,9 @@ pub struct ShellWindow {
     /// open (`watch_agent` looks). The window says so and offers the way
     /// back to the projects.
     folder_gone: bool,
+    /// "Start fresh" was clicked once on a building-only foreign map: the
+    /// strip asks for confirmation ("Yes, start fresh" / "Keep map").
+    foreign_fresh_asked: bool,
     project: Option<ProjectState>,
     story_state: Option<Entity<StoryState>>,
     story_sheet: Option<Entity<StorySheet>>,
@@ -178,6 +198,8 @@ pub struct ShellWindow {
     ways_in: Option<ways_view::WaysIn>,
     /// The screen that chooses the agent, while it shows.
     agent_screen: Option<agent_view::AgentScreen>,
+    /// The "make it yours" screen (board B5), while it shows.
+    make_yours: Option<make_yours_view::MakeYoursScreen>,
     /// The arrow keys walk the outline list (after the O key), and do
     /// not step from block to block in the building.
     list_keys: bool,
@@ -214,6 +236,18 @@ pub struct ShellWindow {
     /// When the last save was heard of. `UND_WATCH_LOG=1` prints how
     /// long the map and the list took to follow it.
     last_save_ms: Option<i64>,
+    /// Injected wall clock (Unix ms) for testing `should_auto_update` with
+    /// zero `sleep()`.
+    #[cfg(test)]
+    test_now_ms: Option<i64>,
+    /// Injected file path returned by `prompt_add_screenshot` in headless tests
+    /// so tests never open native OS file dialogs.
+    #[cfg(test)]
+    pub(crate) next_screenshot_path: Option<PathBuf>,
+    /// Number of times the file chooser path (`open_screenshot_file_chooser`)
+    /// was invoked in headless tests (#286).
+    #[cfg(test)]
+    pub(crate) screenshot_file_chooser_opened: usize,
     /// The map's file as it was when the map was last read, and what
     /// stands for the files in it. See `reload_map`.
     map_stamp: Option<u128>,
@@ -296,6 +330,7 @@ impl ShellWindow {
             error_message: None,
             broken_map: None,
             folder_gone: false,
+            foreign_fresh_asked: false,
             project: None,
             story_state: None,
             story_sheet: None,
@@ -321,6 +356,7 @@ impl ShellWindow {
             parts: PartsState::new(),
             ways_in: None,
             agent_screen: None,
+            make_yours: None,
             list_keys: false,
             outline_scroll: ScrollHandle::new(),
             pins: Pins::default(),
@@ -336,6 +372,12 @@ impl ShellWindow {
             agent_wake: None,
             changes_gen: 0,
             last_save_ms: None,
+            #[cfg(test)]
+            test_now_ms: None,
+            #[cfg(test)]
+            next_screenshot_path: None,
+            #[cfg(test)]
+            screenshot_file_chooser_opened: 0,
             map_stamp: None,
             map_print: String::new(),
             map_reloading: false,
@@ -369,6 +411,24 @@ impl ShellWindow {
         sound::play(Moment::Press);
         cx.notify();
         true
+    }
+
+    /// Moves a foreign map aside and scans the project into a new one of the
+    /// person's own (`Store::start_fresh`); the open project is then read
+    /// again from it.
+    fn start_fresh_map(&mut self, root: &Path, cx: &mut Context<Self>) {
+        let db = Store::default_path(root);
+        match Store::start_fresh(&db) {
+            Ok(store) => {
+                drop(store);
+                // The files are the same, so the map would read as
+                // unchanged: it is read again in any case.
+                self.map_print.clear();
+                self.reload_map(true, cx);
+            }
+            Err(_) => sound::play(Moment::Error),
+        }
+        cx.notify();
     }
 
     /// The person agreed to replace a broken map: und deletes it, makes
@@ -436,13 +496,19 @@ impl ShellWindow {
         if !self.themes_open || self.themes_closing {
             return;
         }
+        if platform::reduce_motion_enabled() {
+            self.themes_open = false;
+            self.themes_closing = false;
+            cx.notify();
+            return;
+        }
         self.themes_closing = true;
         self.themes_close_gen = self.themes_close_gen.wrapping_add(1);
         let gen = self.themes_close_gen;
         cx.notify();
         cx.spawn(async move |this, cx| {
             cx.background_executor()
-                .timer(Duration::from_millis(145))
+                .timer(Duration::from_millis(POPOVER_CLOSE_MS))
                 .await;
             let _ = this.update(cx, |view, cx| {
                 if view.themes_closing && view.themes_close_gen == gen {
@@ -480,13 +546,19 @@ impl ShellWindow {
         if !self.projects_open || self.projects_closing {
             return;
         }
+        if platform::reduce_motion_enabled() {
+            self.projects_open = false;
+            self.projects_closing = false;
+            cx.notify();
+            return;
+        }
         self.projects_closing = true;
         self.projects_close_gen = self.projects_close_gen.wrapping_add(1);
         let gen = self.projects_close_gen;
         cx.notify();
         cx.spawn(async move |this, cx| {
             cx.background_executor()
-                .timer(Duration::from_millis(145))
+                .timer(Duration::from_millis(POPOVER_CLOSE_MS))
                 .await;
             let _ = this.update(cx, |view, cx| {
                 if view.projects_closing && view.projects_close_gen == gen {
@@ -522,6 +594,15 @@ impl ShellWindow {
         if !is_open || self.search_closing {
             return;
         }
+        if platform::reduce_motion_enabled() {
+            if let Some(proj) = self.project.as_mut() {
+                proj.search_open = false;
+            }
+            self.search_closing = false;
+            window.focus(&self.root_focus);
+            cx.notify();
+            return;
+        }
         self.search_closing = true;
         self.search_close_gen = self.search_close_gen.wrapping_add(1);
         let gen = self.search_close_gen;
@@ -529,7 +610,7 @@ impl ShellWindow {
         cx.notify();
         cx.spawn(async move |this, cx| {
             cx.background_executor()
-                .timer(Duration::from_millis(145))
+                .timer(Duration::from_millis(POPOVER_CLOSE_MS))
                 .await;
             let _ = this.update(cx, |view, cx| {
                 if view.search_closing && view.search_close_gen == gen {
@@ -792,6 +873,8 @@ impl ShellWindow {
         let bg_folder = folder.clone();
 
         let working = crate::updates::busy();
+        let overhead = self.agent_overhead(cx);
+        let shelf = crate::canvas::screens::app_shelf();
         #[cfg(test)]
         let (hold, executor) = (
             Arc::clone(&self.hold_scans),
@@ -818,16 +901,43 @@ impl ShellWindow {
                 &bg_stop,
             )?;
             let store = Store::open(&report.db_path)?;
+            let foreign = !store.is_mine();
+            let from_folder = store.made_for_folder().map(str::to_string);
+            let cached_map = report.is_in_cache() || store.is_in_cache();
+            let cache_notice = if cached_map && store.take_cache_notice().unwrap_or(false) {
+                Some(und_core::trust::CACHED_MAP_NOTICE.to_string())
+            } else {
+                None
+            };
             let graph = store.load_graph()?;
             let files_print = store.files_print()?;
             let index = Arc::new(GraphIndex::new(graph));
             let overview = index.overview();
             let canonical_root = bg_folder.canonicalize().unwrap_or(bg_folder);
             let name = folder_display_name(&canonical_root);
-            let parts = PartsPicture::from_store(&index, &store, &name, &canonical_root);
+            let parts = PartsPicture::from_store_with_shelf(
+                &index,
+                &store,
+                &name,
+                &canonical_root,
+                shelf.as_ref(),
+            );
+            let out_of_date = parts
+                .as_ref()
+                .and_then(|p| p.features.as_ref())
+                .and_then(|f| {
+                    out_of_date_from_store(
+                        &index,
+                        &store,
+                        &canonical_root,
+                        &f.said.explained,
+                        overhead,
+                    )
+                });
             Ok::<ScannedBundle, anyhow::Error>(ScannedBundle {
                 name,
                 parts,
+                out_of_date,
                 root: canonical_root,
                 index,
                 overview,
@@ -835,6 +945,10 @@ impl ShellWindow {
                 edge_count: report.edges,
                 elapsed_ms: report.elapsed.as_millis(),
                 files_print,
+                foreign,
+                from_folder,
+                cached_map,
+                cache_notice,
             })
         });
 
@@ -886,7 +1000,11 @@ impl ShellWindow {
                         cx.update_global::<ThemeStore, _>(|store, _| {
                             store.record_recent_project(recent);
                         });
-                        view.pins = Pins::load(&bundle.root).unwrap_or_default();
+                        view.pins = if bundle.cached_map {
+                            Pins::default()
+                        } else {
+                            Pins::load(&bundle.root).unwrap_or_default()
+                        };
                         view.understood = Understood::load(&bundle.root).unwrap_or_default();
                         view.file_hashes = HashMap::new();
                         view.catch_up_offer = None;
@@ -894,6 +1012,8 @@ impl ShellWindow {
                         view.catch_up_read = false;
                         view.catch_up = None;
                         view.folder_gone = false;
+                        view.foreign_fresh_asked = false;
+                        view.last_save_ms = None;
                         view.map_stamp = agent::map_stamp(&bundle.root);
                         view.map_print = bundle.files_print.clone();
                         view.map_reloading = false;
@@ -904,6 +1024,7 @@ impl ShellWindow {
                         // asked for a tab.
                         let asked_tab = overrides.initial_tab.is_some();
                         view.parts.open(&bundle.root, bundle.parts);
+                        view.parts.set_out_of_date(bundle.out_of_date, false);
                         let mut state = ProjectState::new(
                             bundle.root,
                             bundle.name,
@@ -915,10 +1036,15 @@ impl ShellWindow {
                             &mut prefs,
                             &overrides,
                         );
+                        state.foreign = bundle.foreign;
+                        state.from_folder = bundle.from_folder;
+                        state.cached_map = bundle.cached_map;
+                        state.cache_notice = bundle.cache_notice;
                         if !asked_tab {
                             state.set_tab(ActiveTab::Map);
                         }
                         view.ways_in = (!asked_tab).then(ways_view::WaysIn::new);
+                        view.make_yours = None;
                         // The picture plays its own build and "ready"
                         // when it first shows; the building is there at
                         // once.
@@ -939,6 +1065,7 @@ impl ShellWindow {
                         // One that is gone is forgotten here.
                         view.stack.reopen(&state.index, &state.stack_folders);
                         view.project = Some(state);
+                        view.refresh_lights();
                         view.remember_stack_folders();
                         view.refresh_cached_proof();
                         if initial_tab == ActiveTab::Quiz {
@@ -1164,6 +1291,23 @@ impl ShellWindow {
         }
     }
 
+    /// Token overhead of the currently chosen agent, for `update_estimate`.
+    pub(super) fn agent_overhead(&self, cx: &Context<Self>) -> usize {
+        let found = agent_view::found_agents(cx).unwrap_or(&[]);
+        let chosen = crate::theme::chosen_agent(&cx.global::<ThemeStore>().settings, found);
+        agent_overhead(chosen.as_ref())
+    }
+
+    /// Wall clock in Unix milliseconds for `should_auto_update` (injectable
+    /// in tests).
+    pub(super) fn auto_update_now_ms(&self) -> i64 {
+        #[cfg(test)]
+        if let Some(now) = self.test_now_ms {
+            return now;
+        }
+        agent::now_ms()
+    }
+
     /// Reads the project again while it is open, so that a file the
     /// agent made gets a block and an edited file its new size and
     /// links. With `scan_first` the files are scanned (only changed
@@ -1185,37 +1329,70 @@ impl ShellWindow {
         self.map_reloading = true;
         let known_print = self.map_print.clone();
         let bg_root = root.clone();
+        let overhead = self.agent_overhead(cx);
+        let shelf = crate::canvas::screens::app_shelf();
         // No update starts while the map is scanned again.
         let working = scan_first.then(crate::updates::busy);
         let task = cx.background_executor().spawn(async move {
             let _working = working;
             let read = || -> anyhow::Result<MapReload> {
-                let db_path = if scan_first {
-                    scan(&ScanOptions {
+                let store = if scan_first {
+                    let report = scan(&ScanOptions {
                         root: bg_root.clone(),
                         db_path: None,
                         force: false,
-                    })?
-                    .db_path
+                    })?;
+                    Store::open(&report.db_path)?
                 } else {
-                    Store::default_path(&bg_root)
+                    Store::open_for_project(&bg_root)?
                 };
-                let store = Store::open(&db_path)?;
                 let files_print = store.files_print()?;
                 if files_print == known_print {
                     return Ok(MapReload::Same);
                 }
+                let foreign = !store.is_mine();
+                let from_folder = store.made_for_folder().map(str::to_string);
+                let cached_map = store.is_in_cache();
+                let cache_notice = if cached_map && store.take_cache_notice().unwrap_or(false) {
+                    Some(und_core::trust::CACHED_MAP_NOTICE.to_string())
+                } else {
+                    None
+                };
                 let graph = store.load_graph()?;
                 let (node_count, edge_count) = (graph.nodes.len(), graph.edges.len());
                 let index = Arc::new(GraphIndex::new(graph));
                 let name = folder_display_name(&bg_root);
+                let parts = PartsPicture::from_store_with_shelf(
+                    &index,
+                    &store,
+                    &name,
+                    &bg_root,
+                    shelf.as_ref(),
+                );
+                let out_of_date = parts
+                    .as_ref()
+                    .and_then(|p| p.features.as_ref())
+                    .and_then(|f| {
+                        out_of_date_from_store(
+                            &index,
+                            &store,
+                            &bg_root,
+                            &f.said.explained,
+                            overhead,
+                        )
+                    });
                 Ok(MapReload::Changed {
-                    parts: PartsPicture::from_store(&index, &store, &name, &bg_root).map(Box::new),
-                    overview: index.overview(),
+                    parts: parts.map(Box::new),
+                    out_of_date,
+                    overview: Box::new(index.overview()),
                     index,
                     node_count,
                     edge_count,
                     files_print,
+                    foreign,
+                    from_folder,
+                    cached_map,
+                    cache_notice,
                 })
             };
             let reload = read();
@@ -1237,7 +1414,12 @@ impl ShellWindow {
                     node_count,
                     edge_count,
                     files_print,
+                    foreign,
+                    from_folder,
+                    cached_map,
+                    cache_notice,
                     parts,
+                    out_of_date,
                 }) = reload
                 else {
                     // The map is as it was, but a saved file that is
@@ -1248,11 +1430,14 @@ impl ShellWindow {
                     return;
                 };
                 // `und pin` on the command line may have changed the pins.
-                if let Ok(pins) = Pins::load(&root) {
+                if cached_map {
+                    view.pins = Pins::default();
+                } else if let Ok(pins) = Pins::load(&root) {
                     view.pins = pins;
                 }
                 view.map_print = files_print;
                 view.parts.read_again(&root, parts.map(|parts| *parts));
+                view.parts.set_out_of_date(out_of_date, true);
                 if let Some(proj) = view.project.as_mut() {
                     // A selected file that is gone is selected no more.
                     let gone = proj
@@ -1263,9 +1448,20 @@ impl ShellWindow {
                         proj.selected_file_id = None;
                     }
                     proj.index = index;
-                    proj.overview = overview;
+                    proj.overview = *overview;
                     proj.node_count = node_count;
                     proj.edge_count = edge_count;
+                    proj.foreign = foreign;
+                    proj.from_folder = from_folder;
+                    proj.cached_map = cached_map;
+                    if !cached_map {
+                        proj.cache_notice = None;
+                    } else if cache_notice.is_some() {
+                        proj.cache_notice = cache_notice;
+                    }
+                }
+                if !foreign {
+                    view.foreign_fresh_asked = false;
                 }
                 // An open folder that is gone falls back to one that is
                 // still there, and that is what is saved.
@@ -1273,6 +1469,13 @@ impl ShellWindow {
                     let index = Arc::clone(&proj.index);
                     view.stack.map_read_again(&index);
                     view.remember_stack_folders();
+                }
+                if let Ok(understood) = Understood::load(&root) {
+                    view.understood = understood;
+                }
+                view.refresh_lights();
+                if view.parts.shows_lights() {
+                    view.play_lights_sound();
                 }
                 view.cached_proof = None;
                 view.refresh_cached_proof();
@@ -1492,6 +1695,7 @@ impl ShellWindow {
         // Leaving the project stops its agent.
         self.parts.explain = None;
         self.ways_in = None;
+        self.make_yours = None;
         self.stop_agent_watch();
         self.story_state = None;
         self.story_sheet = None;
@@ -1501,6 +1705,8 @@ impl ShellWindow {
         self.show_full_file = false;
         self.error_message = None;
         self.folder_gone = false;
+        self.foreign_fresh_asked = false;
+        self.last_save_ms = None;
         self.welcome_selected = None;
         self.load_welcome_stack(cx);
         cx.notify();
@@ -1556,6 +1762,11 @@ impl ShellWindow {
             proj.search_open = false;
             proj.jump_to_file(&file_id);
             proj.notice_message = None;
+        }
+        self.search_closing = false;
+        self.ways_in = None;
+        if self.catch_up.take().is_some() {
+            self.stack.look_at(None);
         }
         if old_tab != ActiveTab::Map {
             self.prev_tab = old_tab;
@@ -1741,6 +1952,7 @@ impl ShellWindow {
         // switch of tabs.
         if tab != ActiveTab::Map {
             self.ways_in = None;
+            self.make_yours = None;
         }
         if let Some(proj) = self.project.as_mut() {
             proj.set_tab(tab);
@@ -1802,6 +2014,13 @@ impl ShellWindow {
         cx: &mut Context<Self>,
     ) {
         let modifiers = &event.keystroke.modifiers;
+        if (modifiers.platform || modifiers.control)
+            && !modifiers.alt
+            && event.keystroke.key.eq_ignore_ascii_case("v")
+            && self.try_paste_screenshot(cx)
+        {
+            return;
+        }
         if modifiers.platform || modifiers.control || modifiers.alt {
             return;
         }
@@ -1815,10 +2034,14 @@ impl ShellWindow {
         if self.agent_typing(event, cx) {
             return;
         }
-        // The agent screen covers the window too: way 3's line and a
-        // feature's typed name behind it get no key; the screen's own
-        // keys do (`press_key`).
+        if self.agent_screen.is_none() && self.make_yours_typing(event, cx) {
+            return;
+        }
+        // The agent and "make it yours" screens cover the window too: way 3's
+        // line and a feature's typed name behind them get no key; the screens'
+        // own keys do (`press_key`).
         if self.agent_screen.is_none()
+            && self.make_yours.is_none()
             && (self.ways_in_typing(event, cx) || self.parts_typing(event, cx))
         {
             return;
@@ -1841,6 +2064,9 @@ impl ShellWindow {
         if self.agent_key(key, cx) {
             return;
         }
+        if self.make_yours_key(key, back, cx) {
+            return;
+        }
         let Some(proj) = self.project.as_ref() else {
             self.handle_welcome_key(key, cx);
             return;
@@ -1854,6 +2080,9 @@ impl ShellWindow {
             return;
         }
         if tab == ActiveTab::Map && self.parts_key(key, back, cx) {
+            return;
+        }
+        if tab == ActiveTab::Map && self.building_explain_key(key, cx) {
             return;
         }
 
@@ -1889,7 +2118,8 @@ impl ShellWindow {
             return;
         }
         // First away: the sentence that another project could not be read.
-        let error_shows = self.project.is_some() && self.agent_screen.is_none();
+        let error_shows =
+            self.project.is_some() && self.agent_screen.is_none() && self.make_yours.is_none();
         if error_shows && self.error_message.take().is_some() {
             sound::play(Moment::View);
             cx.notify();
@@ -1902,10 +2132,19 @@ impl ShellWindow {
             self.return_to_welcome(cx);
             return;
         }
-        if self.agent_escape(cx) || self.ways_in_escape(cx) {
+        if self.agent_escape(cx) || self.make_yours_escape(cx) || self.ways_in_escape(cx) {
             return;
         }
         if self.parts_escape(cx) {
+            return;
+        }
+        if self.building_explain_escape(cx) {
+            return;
+        }
+        if self.foreign_fresh_asked {
+            self.foreign_fresh_asked = false;
+            sound::play(Moment::View);
+            cx.notify();
             return;
         }
         // The picture had nothing left to leave. The building waits
@@ -2107,12 +2346,18 @@ impl ShellWindow {
         let Some(proj) = self.project.as_mut() else {
             return;
         };
-        let pinned = if self.pins.remove(id) {
-            false
-        } else {
-            self.pins.add(id)
-        };
-        let saved = self.pins.save(&proj.root);
+        if proj.cached_map {
+            sound::play(Moment::Cannot);
+            proj.notice_message = Some(und_core::trust::PINS_OFF_READ_ONLY.to_string());
+            cx.notify();
+            return;
+        }
+        let mut next = self.pins.clone();
+        let pinned = if next.remove(id) { false } else { next.add(id) };
+        let saved = next.save(&proj.root);
+        if saved.is_ok() {
+            self.pins = next;
+        }
         sound::play(if saved.is_ok() {
             Moment::Press
         } else {
@@ -2121,6 +2366,9 @@ impl ShellWindow {
         proj.notice_message = Some(match saved {
             Ok(()) if pinned => PIN_NOTICE.to_string(),
             Ok(()) => "unpinned. your agent no longer sees this file first".to_string(),
+            Err(err) if err.is::<und_core::trust::PinsOffReadOnly>() => {
+                und_core::trust::PINS_OFF_READ_ONLY.to_string()
+            }
             Err(err) => format!("couldn't save the pin. {err}"),
         });
         cx.notify();
@@ -2258,11 +2506,8 @@ impl ShellWindow {
         let root_for_task = last_root.clone();
         let task = cx.background_executor().spawn(async move {
             let from_project = root_for_task.and_then(|root| {
-                let db = Store::default_path(&root);
-                if !db.exists() {
-                    return None;
-                }
-                let graph = Store::open(&db).ok()?.load_graph().ok()?;
+                let store = Store::open_existing_for_project(&root).ok()??;
+                let graph = store.load_graph().ok()?;
                 let index = GraphIndex::new(graph);
                 let scene = build_stack(&index, None, WELCOME_STACK_MAX_BLOCKS);
                 (scene.block_count() >= 4).then_some(scene)
@@ -2450,6 +2695,183 @@ impl ShellWindow {
             }
         };
         Some(strip.into_any_element())
+    }
+
+    /// `true` when the building-only foreign map strip should show above the
+    /// workspace.
+    fn shows_foreign_map_banner(&self) -> bool {
+        self.ways_in.is_none()
+            && self.catch_up.is_none()
+            && !self.shows_parts()
+            && self.project.as_ref().is_some_and(|proj| proj.foreign)
+    }
+
+    /// Above a building-only project whose `.und/graph.db` was made by someone
+    /// else or for another folder (`!shows_parts && proj.foreign`): one plain
+    /// sentence explaining why their words are left out, plus a two-step
+    /// "Start fresh" / "Yes, start fresh" / "Keep map" control.
+    fn render_foreign_map_banner(
+        &self,
+        theme: &ThemeTokens,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if !self.shows_foreign_map_banner() {
+            return None;
+        }
+        let proj = self.project.as_ref()?;
+        let sentence = foreign_map_sentence(proj.from_folder.as_deref());
+        let actions = if self.foreign_fresh_asked {
+            let confirm = glass_button(
+                "foreign-confirm-fresh-btn",
+                "Yes, start fresh",
+                "",
+                true,
+                theme,
+                window,
+                cx.listener(|this, _: &ClickEvent, _, cx| {
+                    if std::mem::take(&mut this.foreign_fresh_asked) {
+                        if let Some(root) = this.project.as_ref().map(|proj| proj.root.clone()) {
+                            sound::play(Moment::Press);
+                            this.start_fresh_map(&root, cx);
+                        }
+                    }
+                }),
+            );
+            let keep = glass_button(
+                "foreign-keep-map-btn",
+                "Keep map",
+                "Esc",
+                false,
+                theme,
+                window,
+                cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.foreign_fresh_asked = false;
+                    sound::play(Moment::View);
+                    cx.notify();
+                }),
+            );
+            div()
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .gap(px(8.0))
+                .child(confirm)
+                .child(keep)
+        } else {
+            let start_fresh = glass_button(
+                "foreign-start-fresh-btn",
+                foreign_start_fresh_label(proj.from_folder.as_deref()),
+                "",
+                true,
+                theme,
+                window,
+                cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.foreign_fresh_asked = true;
+                    sound::play(Moment::Press);
+                    cx.notify();
+                }),
+            );
+            div()
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .child(start_fresh)
+        };
+
+        Some(
+            div()
+                .w_full()
+                .flex_shrink_0()
+                .px(px(20.0))
+                .py(px(10.0))
+                .flex()
+                .items_center()
+                .gap(px(14.0))
+                .border_b_1()
+                .border_color(rgba(theme.border_subtle))
+                .debug_selector(|| "foreign-map-banner".to_string())
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .font_family(FONT_UI_FAMILY)
+                        .text_size(px(13.0))
+                        .text_color(rgb(theme.accent_warning))
+                        .child(sentence),
+                )
+                .child(actions)
+                .into_any_element(),
+        )
+    }
+
+    /// `true` when the one-time private-cache notice strip should show above
+    /// the workspace.
+    fn shows_cache_notice_banner(&self) -> bool {
+        self.catch_up.is_none()
+            && self
+                .project
+                .as_ref()
+                .is_some_and(|proj| proj.cache_notice.is_some())
+    }
+
+    /// Clears the one-time private-cache notice for the open project.
+    fn dismiss_cache_notice(&mut self, cx: &mut Context<Self>) {
+        if let Some(proj) = self.project.as_mut() {
+            if proj.cache_notice.take().is_some() {
+                sound::play(Moment::View);
+                cx.notify();
+            }
+        }
+    }
+
+    /// Compact, dismissible one-time notice shown above a read-only project
+    /// whose map lives in und's private cache folder (`trust::CACHED_MAP_NOTICE`).
+    fn render_cache_notice_banner(
+        &self,
+        theme: &ThemeTokens,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if !self.shows_cache_notice_banner() {
+            return None;
+        }
+        let message = self.project.as_ref()?.cache_notice.as_ref()?.clone();
+        let dismiss = glass_button(
+            "cache-notice-dismiss-btn",
+            "Got it",
+            "",
+            true,
+            theme,
+            window,
+            cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.dismiss_cache_notice(cx);
+            }),
+        );
+        Some(
+            div()
+                .w_full()
+                .flex_shrink_0()
+                .px(px(20.0))
+                .py(px(10.0))
+                .flex()
+                .items_center()
+                .gap(px(14.0))
+                .border_b_1()
+                .border_color(rgba(theme.border_subtle))
+                .debug_selector(|| "cache-notice-banner".to_string())
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .font_family(FONT_UI_FAMILY)
+                        .text_size(px(13.0))
+                        .text_color(rgb(theme.text_secondary))
+                        .child(message),
+                )
+                .child(div().flex().flex_shrink_0().items_center().child(dismiss))
+                .into_any_element(),
+        )
     }
 
     fn render_welcome(
@@ -2866,6 +3288,16 @@ impl ShellWindow {
         }
         let parts = self.parts_element(theme, window, cx);
         let shows_parts = parts.is_some();
+        if !shows_parts {
+            self.refresh_offer(cx);
+        }
+        let building_explain = !shows_parts && self.parts.explain.is_some();
+        let explain_running = building_explain
+            && self
+                .parts
+                .explain
+                .as_ref()
+                .is_some_and(|run| run.step == crate::canvas::parts_explain::Step::Running);
         self.refresh_cached_proof();
         let Some(proj) = &self.project else {
             return div().into_any_element();
@@ -3050,6 +3482,23 @@ impl ShellWindow {
                 window,
             )
         };
+        let building_overlay = if building_explain {
+            self.building_explain_overlay(theme, window, cx)
+        } else {
+            Vec::new()
+        };
+        let picture = if explain_running {
+            div()
+                .flex()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .opacity(0.45)
+                .child(picture)
+                .into_any_element()
+        } else {
+            picture
+        };
         let territory_el = div()
             .relative()
             .flex()
@@ -3057,7 +3506,8 @@ impl ShellWindow {
             .min_w_0()
             .h_full()
             .child(picture)
-            .children((!shows_parts).then_some(view_switch));
+            .children((!shows_parts && !building_explain).then_some(view_switch))
+            .children(building_overlay);
 
         let code_sheet_el = proj
             .selected_file_id
@@ -3086,6 +3536,7 @@ impl ShellWindow {
                         show_full_file: self.show_full_file,
                         copied_notice: proj.notice_message.as_deref(),
                         pinned: self.pins.contains(&detail.node.id),
+                        pins_disabled: proj.cached_map,
                         knows: self.understood.mark(&detail.node.id, &self.file_hashes),
                         theme,
                     },
@@ -3171,44 +3622,43 @@ impl ShellWindow {
                 .into_any_element()
         });
 
-        let panel = code_sheet_animated.or_else(|| {
-            // The new picture takes the whole tab, as on its board; a
-            // followed way's code is in its tray (`parts_tray`).
-            if shows_parts {
-                return None;
-            }
-            let weak_pick = cx.weak_entity();
-            let (weak_start, weak_put_off) = (cx.weak_entity(), cx.weak_entity());
-            let offer = self.catch_up_offer.as_ref().map(|offer| OutlineOffer {
-                changed_files: offer.changed_files,
-                questions: offer.questions.len(),
-                put_off: self.catch_up_put_off,
-                on_start: Rc::new(move |_window, cx| {
-                    let _ = weak_start.update(cx, |this, cx| this.start_catch_up(cx));
-                }),
-                on_put_off: Rc::new(move |_window, cx| {
-                    let _ = weak_put_off.update(cx, |this, cx| {
-                        this.catch_up_put_off = true;
-                        cx.notify();
-                    });
-                }),
-            });
-            Some(render_outline_sheet(
-                OutlineSheetProps {
-                    scene: &scene,
-                    cursor: self.stack.cursor.as_deref().filter(|_| self.list_keys),
-                    scroll: &self.outline_scroll,
-                    agent: &self.agent.rows(agent::now_ms()),
-                    pinned: &pin_blocks(&self.pins, &scene),
-                    known: &known,
-                    offer,
-                    theme,
-                },
-                Rc::new(move |id, _window, cx| {
-                    let _ = weak_pick.update(cx, |this, cx| this.pick_block(id.clone(), cx));
-                }),
-            ))
-        });
+        let panel = if shows_parts || building_explain {
+            None
+        } else {
+            code_sheet_animated.or_else(|| {
+                let weak_pick = cx.weak_entity();
+                let (weak_start, weak_put_off) = (cx.weak_entity(), cx.weak_entity());
+                let offer = self.catch_up_offer.as_ref().map(|offer| OutlineOffer {
+                    changed_files: offer.changed_files,
+                    questions: offer.questions.len(),
+                    put_off: self.catch_up_put_off,
+                    on_start: Rc::new(move |_window, cx| {
+                        let _ = weak_start.update(cx, |this, cx| this.start_catch_up(cx));
+                    }),
+                    on_put_off: Rc::new(move |_window, cx| {
+                        let _ = weak_put_off.update(cx, |this, cx| {
+                            this.catch_up_put_off = true;
+                            cx.notify();
+                        });
+                    }),
+                });
+                Some(render_outline_sheet(
+                    OutlineSheetProps {
+                        scene: &scene,
+                        cursor: self.stack.cursor.as_deref().filter(|_| self.list_keys),
+                        scroll: &self.outline_scroll,
+                        agent: &self.agent.rows(agent::now_ms()),
+                        pinned: &pin_blocks(&self.pins, &scene),
+                        known: &known,
+                        offer,
+                        theme,
+                    },
+                    Rc::new(move |id, _window, cx| {
+                        let _ = weak_pick.update(cx, |this, cx| this.pick_block(id.clone(), cx));
+                    }),
+                ))
+            })
+        };
         workspace(theme, territory_el, panel)
     }
 
@@ -3618,6 +4068,7 @@ impl ShellWindow {
         // The panel: the list of all changes, until one file is opened.
         let changes_list = render_changes_panel(
             ChangesCanvasProps {
+                project_root: &proj.root,
                 index: &proj.index,
                 state: &proj.changes,
                 editing: &self.agent.editing(agent::now_ms()),
@@ -3721,7 +4172,7 @@ impl ShellWindow {
                         let _ = weak_copy.update(cx, |this, cx| {
                             if let Some(proj) = this.project.as_mut() {
                                 proj.changes.copied_notice =
-                                    Some(format!("copied, paste it into {pasted_into}"));
+                                    Some(format!("copied. paste it into {pasted_into}"));
                                 cx.notify();
                             }
                         });
@@ -3927,6 +4378,8 @@ impl Render for ShellWindow {
         let agent_screen = self.agent_screen_element(&theme, window, cx);
         let body = if let Some(screen) = agent_screen {
             workspace(&theme, screen, None)
+        } else if let Some(screen) = self.make_yours_element(&theme, window, cx) {
+            workspace(&theme, screen, None)
         } else if self.project.is_none() {
             self.render_welcome(&theme, &recent_projects, window, cx)
         } else {
@@ -3946,6 +4399,8 @@ impl Render for ShellWindow {
                 .flex()
                 .flex_col()
                 .children(self.render_scan_over_project(&theme, window, cx))
+                .children(self.render_foreign_map_banner(&theme, window, cx))
+                .children(self.render_cache_notice_banner(&theme, window, cx))
                 .child(
                     div()
                         .flex_1()
@@ -4032,7 +4487,7 @@ impl Render for ShellWindow {
             }))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
                 if let Some(first) = paths.paths().first() {
-                    this.start_scan(first.clone(), cx);
+                    this.handle_dropped_path(first.clone(), cx);
                 }
             }))
             .child(toolbar_el)
@@ -4281,7 +4736,11 @@ impl Render for ShellWindow {
                             .child(div().flex().flex_col().gap(px(6.0)).children(recent_rows))
                             .with_animation(
                                 anim_id,
-                                ease_out_anim(if closing { 140 } else { POPOVER_TRANSITION_MS }),
+                                ease_out_anim(if closing {
+                                    POPOVER_CLOSE_MS
+                                } else {
+                                    POPOVER_TRANSITION_MS
+                                }),
                                 move |el, t| {
                                     let p = if closing { 1.0 - t } else { t };
                                     el.opacity(p).top(px(44.0 + 8.0 * p))
@@ -4322,7 +4781,11 @@ impl Render for ShellWindow {
                             .child(self.themes_popover.clone())
                             .with_animation(
                                 anim_id,
-                                ease_out_anim(if closing { 140 } else { POPOVER_TRANSITION_MS }),
+                                ease_out_anim(if closing {
+                                    POPOVER_CLOSE_MS
+                                } else {
+                                    POPOVER_TRANSITION_MS
+                                }),
                                 move |el, t| {
                                     let p = if closing { 1.0 - t } else { t };
                                     el.opacity(p).top(px(44.0 + 8.0 * p))
@@ -4364,6 +4827,24 @@ fn scan_error_line(theme: &ThemeTokens, message: &str) -> gpui::Div {
         .text_size(px(13.0))
         .text_color(rgb(theme.accent_danger))
         .child(message.to_string())
+}
+
+/// The one plain sentence shown above a building-only project whose map was
+/// made by someone else or for another folder.
+fn foreign_map_sentence(from_folder: Option<&str>) -> String {
+    match from_folder {
+        Some(folder) => und_core::trust::from_elsewhere(folder),
+        None => und_core::trust::FOREIGN_MAP.to_string(),
+    }
+}
+
+/// The button words that offer to start fresh on a foreign map.
+fn foreign_start_fresh_label(from_folder: Option<&str>) -> &'static str {
+    if from_folder.is_some() {
+        "Start fresh here"
+    } else {
+        "Start fresh"
+    }
 }
 
 /// The "Make a new map" button under the sentence of a broken map, in a
@@ -4812,6 +5293,8 @@ fn stack_element(
 
     let (on_back, on_look_back, on_legend) = (weak.clone(), weak.clone(), weak.clone());
     let legend_open = stack.legend_open(f32::from(window.viewport_size().width));
+    marks.block_beats = stack.block_beats(reduce_motion);
+    marks.reduce_motion = reduce_motion;
     let (on_press, on_move, on_release, on_scroll) =
         (weak.clone(), weak.clone(), weak.clone(), weak);
     render_stack_canvas(StackCanvasProps {
@@ -4848,7 +5331,10 @@ fn stack_element(
                 });
             }),
             on_press: Rc::new(move |position, _window, cx| {
-                let _ = on_press.update(cx, |this, _| this.stack.press(position));
+                let _ = on_press.update(cx, |this, cx| {
+                    this.stack.press(position);
+                    cx.notify();
+                });
             }),
             on_move: Rc::new(move |position, pressed, _window, cx| {
                 let _ = on_move.update(cx, |this, cx| {
@@ -5103,8 +5589,10 @@ fn pinch_step(magnification: f32, over_picture: bool, covered: bool) -> Option<f
 
 mod agent_view;
 mod explain_view;
+mod make_yours_view;
 pub(crate) use agent_view::agent_said;
 mod parts_view;
+mod screens_view;
 mod ways_view;
 
 #[cfg(test)]

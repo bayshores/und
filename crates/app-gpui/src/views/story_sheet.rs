@@ -105,7 +105,7 @@ impl StorySheet {
                     cb(window, cx);
                 }
             }))
-            .child("Just show me the map");
+            .child("Just the map");
 
         if is_first_step {
             jump_btn = jump_btn
@@ -424,53 +424,61 @@ impl StorySheet {
         let on_jump = self.on_jump_to_map.clone();
         let on_quiz = self.on_take_quiz.clone();
 
-        // The last stop leads on: to the quiz first, to the Map second.
-        let next = main_pill(
-            "story-next-btn",
-            if is_last { "Quiz me" } else { "Next" },
-            theme,
-        )
-        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-            if is_last {
-                if let Some(cb) = &on_quiz {
-                    cb(window, cx);
-                }
-            } else {
-                this.story.update(cx, |s, cx| {
-                    s.next_step();
-                    cx.notify();
-                });
-            }
-        }));
-        let explore = is_last.then(|| {
-            quiet_pill("story-explore-map-btn", "Go to the map", theme).on_click(
-                move |_: &ClickEvent, window, cx| {
-                    if let Some(cb) = &on_jump {
-                        cb(window, cx);
+        let buttons =
+            story_footer_buttons(is_first, is_last)
+                .into_iter()
+                .map(|button| match button {
+                    StoryFooterButton::BackIdle => idle_pill("story-prev-btn", "Back", theme)
+                        .debug_selector(|| "story-prev-btn".to_string())
+                        .into_any_element(),
+                    StoryFooterButton::Back => quiet_pill("story-prev-btn", "Back", theme)
+                        .debug_selector(|| "story-prev-btn".to_string())
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.story.update(cx, |s, cx| {
+                                s.prev_step();
+                                cx.notify();
+                            });
+                        }))
+                        .into_any_element(),
+                    StoryFooterButton::Next | StoryFooterButton::QuizMe => {
+                        let on_quiz = on_quiz.clone();
+                        let label = if matches!(button, StoryFooterButton::QuizMe) {
+                            "Quiz me"
+                        } else {
+                            "Next"
+                        };
+                        main_pill("story-next-btn", label, theme)
+                            .debug_selector(|| "story-next-btn".to_string())
+                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                if is_last {
+                                    if let Some(cb) = &on_quiz {
+                                        cb(window, cx);
+                                    }
+                                } else {
+                                    this.story.update(cx, |s, cx| {
+                                        s.next_step();
+                                        cx.notify();
+                                    });
+                                }
+                            }))
+                            .into_any_element()
                     }
-                },
-            )
-        });
-
-        // Leaving the story is "Jump to Map", at the top of the panel.
-        let back = if is_first {
-            idle_pill("story-prev-btn", "Back", theme)
-        } else {
-            quiet_pill("story-prev-btn", "Back", theme).on_click(cx.listener(
-                |this, _: &ClickEvent, _, cx| {
-                    this.story.update(cx, |s, cx| {
-                        s.prev_step();
-                        cx.notify();
-                    });
-                },
-            ))
-        };
+                    StoryFooterButton::GoToMap => {
+                        let on_jump = on_jump.clone();
+                        quiet_pill("story-explore-map-btn", "Go to the map", theme)
+                            .debug_selector(|| "story-explore-map-btn".to_string())
+                            .on_click(move |_: &ClickEvent, window, cx| {
+                                if let Some(cb) = &on_jump {
+                                    cb(window, cx);
+                                }
+                            })
+                            .into_any_element()
+                    }
+                });
 
         actions_row()
             .flex_shrink_0()
-            .child(next)
-            .children(explore)
-            .child(back)
+            .children(buttons)
             .into_any_element()
     }
 }
@@ -546,5 +554,62 @@ impl Render for StorySheet {
                     .child(body),
             )
             .child(self.render_footer(&state, &theme, cx))
+    }
+}
+
+/// Buttons shown in the Story footer, in left-to-right slot order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StoryFooterButton {
+    BackIdle,
+    Back,
+    Next,
+    QuizMe,
+    GoToMap,
+}
+
+/// Returns the Story footer buttons in steady left-to-right order:
+/// "Back" always holds slot 0 to the left of the forward action ("Next" / "Quiz me")
+/// in slot 1, and "Go to the map" appends in slot 2 on the last stop.
+pub(crate) fn story_footer_buttons(is_first: bool, is_last: bool) -> Vec<StoryFooterButton> {
+    let mut buttons = vec![if is_first {
+        StoryFooterButton::BackIdle
+    } else {
+        StoryFooterButton::Back
+    }];
+    if is_last {
+        buttons.push(StoryFooterButton::QuizMe);
+        buttons.push(StoryFooterButton::GoToMap);
+    } else {
+        buttons.push(StoryFooterButton::Next);
+    }
+    buttons
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn story_footer_keeps_back_in_slot_zero_left_of_forward_action() {
+        let first = story_footer_buttons(true, false);
+        let middle = story_footer_buttons(false, false);
+        let last = story_footer_buttons(false, true);
+
+        assert_eq!(
+            first,
+            vec![StoryFooterButton::BackIdle, StoryFooterButton::Next]
+        );
+        assert_eq!(
+            middle,
+            vec![StoryFooterButton::Back, StoryFooterButton::Next]
+        );
+        assert_eq!(
+            last,
+            vec![
+                StoryFooterButton::Back,
+                StoryFooterButton::QuizMe,
+                StoryFooterButton::GoToMap,
+            ]
+        );
     }
 }
