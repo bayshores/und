@@ -96,7 +96,6 @@ Measured on this repository (383 files, 284 of them code) on an Apple Silicon Ma
 | First scan | **0.3 seconds** |
 | Scan again with no changes | **0.01 seconds** |
 | Program size | **15 MB**, one file, nothing else to install |
-| JavaScript in the browser map | **83 KB** (30 KB compressed) |
 
 **Languages:** TypeScript, JavaScript, Python, Rust and Go. Other files appear on the map without their functions.
 
@@ -114,7 +113,7 @@ Version 0.2 is still an early alpha. All files are on the [release page](https:/
 
 Then ask Claude about your project. [What the plugin adds](#claude-code-plugin).
 
-**Without Claude Code**, there are two programs. The desktop app shows the map in its own window. The command-line program `und` runs in a terminal (a window where you type commands), opens the map in your browser, and is the program a coding agent uses. You can use one without the other.
+**Without Claude Code**, there are two programs. The desktop app shows the map in its own window. The command-line program `und` runs in a terminal (a window where you type commands), and is the program a coding agent uses. You can use one without the other.
 
 | Your computer | Desktop app | Command-line program |
 |---|---|---|
@@ -153,7 +152,7 @@ irm https://raw.githubusercontent.com/bayshores/und/main/scripts/install.ps1 | i
 Then try it, with the path of your project in place of `my-project`:
 
 ```sh
-und serve my-project
+und scan my-project
 ```
 
 The command puts `und` in `~/.local/bin` (on Windows: `%LOCALAPPDATA%\Programs\und`). If your terminal does not find `und` afterward, the command's last lines say what to do. You can also download a file from the table by hand: make it runnable with `chmod +x <file>` in the folder where you saved it, and on Windows rename it to `und.exe`.
@@ -174,18 +173,14 @@ To get a new release, run `brew upgrade und`, or run `cargo binstall und-cli` ag
 
 ## Build it
 
-To build und from the source code instead, you need [Rust](https://rustup.rs/), [Node.js](https://nodejs.org/) 24 and [pnpm](https://pnpm.io/installation).
+To build und from the source code instead, you need [Rust](https://rustup.rs/).
 
 1. Download this repository and go into its folder:
    ```sh
    git clone https://github.com/bayshores/und.git
    cd und
    ```
-2. Build the browser map page:
-   ```sh
-   cd ui && pnpm install && pnpm build && cd ..
-   ```
-3. Build the program:
+2. Build the program:
    ```sh
    cargo build --release
    ```
@@ -193,7 +188,7 @@ To build und from the source code instead, you need [Rust](https://rustup.rs/), 
 The program is now at `target/release/und` (`und.exe` on Windows). Try it:
 
 ```sh
-target/release/und serve my-project
+target/release/und scan my-project
 ```
 
 ## Use it
@@ -203,13 +198,11 @@ Run these in a terminal, with the path of your project in place of `my-project`.
 | Command | What happens |
 |---|---|
 | `und scan my-project` | Reads the project and builds the map. When you run it again, it reads only the files that changed |
-| `und serve my-project` | Scans the project and opens the map in your browser |
 | `und rehearse my-project` | Asks 5 questions in the terminal |
 | `und diff my-project --since HEAD~1` | Lists what changed since the commit before the last one |
 | `und tour my-project` | Prints the tour |
 | `und explain my-project` | Shows what und has stored, which agent would run, and what it would cost. `--run` lets that agent explain the project |
 | `und explain my-project --update` | Asks your coding agent again only about the features whose files changed |
-| `und export my-project --format html` | Writes `und-map.html`, one page that works without internet |
 | `und export my-project --format svg` | Writes `und-map.svg`, a picture for your README |
 | `und export my-project --format mermaid` | Prints a diagram that GitHub draws inside a README |
 | `und query callers loginRedirect --path my-project` | Lists who calls a function. `def`, `callees`, `imports`, `importers` and `about` ask other questions |
@@ -417,9 +410,7 @@ There is one case where screenshots are lost. Say you copy a project together wi
 |---|---|
 | `crates/core` | Scanning, linking, the database, the map layout, tours, questions |
 | `crates/cli` | The `und` program |
-| `crates/server` | The small web server that shows the map in a browser |
 | `crates/app-gpui` | The desktop app |
-| `ui` | The browser map page (Preact and TypeScript) |
 | `plugin` | The Claude Code plugin |
 | `fixtures` | Tiny sample projects used by the tests |
 
@@ -438,4 +429,4 @@ Copyright (C) 2026 bayshores.
 
 und is free software under the GNU Affero General Public License, version 3. You may use, change and share it. If you share a changed version, or let people use one over a network, you must give them its source code under the same license. It comes with no warranty. The full text is in [LICENSE](LICENSE).
 
-Some logic is ported from Understand-Anything, which is MIT licensed. The desktop app and the web page of the map set their text in B612 and their code in JetBrains Mono, both under the SIL Open Font License. The small icons that show a file's language in the desktop app are from [Simple Icons](https://simpleicons.org), released under CC0 1.0; each logo belongs to its owner. Details are in [NOTICE](NOTICE).
+Some logic is ported from Understand-Anything, which is MIT licensed. The desktop app sets its text in B612 and their code in JetBrains Mono, both under the SIL Open Font License. The small icons that show a file's language in the desktop app are from [Simple Icons](https://simpleicons.org), released under CC0 1.0; each logo belongs to its owner. Details are in [NOTICE](NOTICE).

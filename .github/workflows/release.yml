@@ -66,17 +66,6 @@ jobs:
           - { os: windows-latest, target: x86_64-pc-windows-msvc, ext: ".exe" }
     steps:
       - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
-        with:
-          version: 12
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-          cache: pnpm
-          cache-dependency-path: ui/pnpm-lock.yaml
-      - name: Build the web UI
-        working-directory: ui
-        run: pnpm install --frozen-lockfile && pnpm build
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}

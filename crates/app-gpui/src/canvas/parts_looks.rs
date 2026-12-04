@@ -28,6 +28,7 @@ use und_core::view::GraphIndex;
 
 use crate::canvas::draw::shape::Pt;
 use crate::canvas::parts_features::{self as features, FeatureWords, SaidWarning, NAME_SIZE};
+use crate::canvas::parts_follow::{StopOn, Way};
 use crate::canvas::parts_frame::{DrawOp, FrameView, Measure, PartsColors, Piece, Thing};
 
 /// The picture by feature of `explained`, in the look its recipe says:
@@ -84,6 +85,45 @@ pub fn is_building(scene: &PartsScene) -> bool {
 /// along `x` or `z`.
 pub fn is_window(area: &Box3) -> bool {
     area.width <= WINDOW_DEPTH + 1e-3 || area.depth <= WINDOW_DEPTH + 1e-3
+}
+
+/// The camera turn (in degrees) that faces the left (`-x`) front face of
+/// the building while keeping the right (`-z`) face visible.
+pub const WALK_LEFT_FACE_TURN: f32 = 70.0;
+/// The camera turn (in degrees) that faces the right (`-z`) front face of
+/// the building while keeping the left (`-x`) face visible.
+pub const WALK_RIGHT_FACE_TURN: f32 = 20.0;
+
+/// `true` when window `a` sits on the building's left (`-x`) front face.
+fn window_on_left_face(area: &Box3) -> bool {
+    area.width <= WINDOW_DEPTH + 1e-3
+}
+
+/// `true` when two windows sit on the same front face of the building.
+pub fn same_window_face(a: &Box3, b: &Box3) -> bool {
+    is_window(a) && is_window(b) && window_on_left_face(a) == window_on_left_face(b)
+}
+
+/// The camera turn that faces the front of the building floor holding
+/// `stop` of `way`, or `None` when `scene` is not a building or no stop
+/// stands on a window.
+pub fn walk_turn(scene: &PartsScene, way: &Way, stop: usize) -> Option<f32> {
+    if !is_building(scene) {
+        return None;
+    }
+    let area = match way.flag_on(stop) {
+        StopOn::Block(at) => scene.block(at).area,
+        StopOn::Slab(at) => scene.slab(at).area,
+        StopOn::Nowhere => return None,
+    };
+    if !is_window(&area) {
+        return None;
+    }
+    Some(if window_on_left_face(&area) {
+        WALK_LEFT_FACE_TURN
+    } else {
+        WALK_RIGHT_FACE_TURN
+    })
 }
 
 /// `false` where the parts are not named below the grounds: on a picture
@@ -1751,10 +1791,508 @@ mod tests {
         assert!(fading(frame.ops, LOOK_CHANGE).is_empty());
     }
 
+    /// The frame of `picture` walking `way` at `stop`.
+    #[allow(clippy::too_many_arguments)]
+    fn walk_frame(
+        picture: &InLook,
+        way: &Way,
+        stop: usize,
+        came_from: Option<usize>,
+        since: f32,
+        walk_share: f32,
+        size: (f32, f32),
+        reduce_motion: bool,
+    ) -> Frame {
+        use crate::canvas::parts_follow::Following;
+        let colors = colors();
+        let features = &picture.features;
+        build_frame(
+            &FrameInput {
+                scene: &features.scene,
+                words: &features.words,
+                camera: FIRST_CAMERA,
+                colors: &colors,
+                size,
+                t: 30.0,
+                reduce_motion,
+                pointer: None,
+                press: None,
+                follow: [None; 3],
+                mode: PartsMode {
+                    can_follow: picture.can_follow,
+                    following: Some(Following {
+                        way,
+                        stop,
+                        since,
+                        came_from,
+                    }),
+                    walk_view: Some((way, stop, walk_share)),
+                    explained: Some(ExplainedMode {
+                        agent: "Claude Code",
+                        words: Some(&features.said),
+                        progress: Progress::Shown,
+                    }),
+                    ..PartsMode::default()
+                },
+            },
+            measure(),
+        )
+    }
+
+    /// The frame of `picture` gliding back out of a walk of `way` at `stop`.
+    fn walk_exit_frame(
+        picture: &InLook,
+        way: &Way,
+        stop: usize,
+        walk_share: f32,
+        size: (f32, f32),
+        reduce_motion: bool,
+    ) -> Frame {
+        let colors = colors();
+        let features = &picture.features;
+        build_frame(
+            &FrameInput {
+                scene: &features.scene,
+                words: &features.words,
+                camera: FIRST_CAMERA,
+                colors: &colors,
+                size,
+                t: 30.0,
+                reduce_motion,
+                pointer: None,
+                press: None,
+                follow: [None; 3],
+                mode: PartsMode {
+                    can_follow: picture.can_follow,
+                    walk_view: Some((way, stop, walk_share)),
+                    explained: Some(ExplainedMode {
+                        agent: "Claude Code",
+                        words: Some(&features.said),
+                        progress: Progress::Shown,
+                    }),
+                    ..PartsMode::default()
+                },
+            },
+            measure(),
+        )
+    }
+
+    /// The brightest polygon fill of block `at` in `frame`.
+    fn block_fill_max_l(frame: &Frame, at: BlockRef) -> Option<f32> {
+        frame
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                DrawOp::Polygon {
+                    fill,
+                    what: Thing::Block(b),
+                    ..
+                } if *b == at => Some(fill.l),
+                _ => None,
+            })
+            .reduce(f32::max)
+    }
+
+    /// The lowest screen y (furthest down) of any polygon matching `what`.
+    fn max_polygon_y(frame: &Frame, what: impl Fn(Thing) -> bool) -> Option<f32> {
+        frame
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                DrawOp::Polygon {
+                    points, what: w, ..
+                } if what(*w) => points.iter().map(|p| p.y).reduce(f32::max),
+                _ => None,
+            })
+            .reduce(f32::max)
+    }
+
+    #[test]
+    fn walking_on_islands_and_building_lights_each_stop_and_shows_its_code() {
+        use crate::canvas::parts_follow::{faces_for, Look};
+        let colors = colors();
+        for look in ["islands", "building"] {
+            let picture = picture(Project::Webapp, look);
+            let features = &picture.features;
+            let scene = &features.scene;
+            assert!(!features.walks.is_empty(), "{look}: walks exist");
+            let mut saw_server_stop = false;
+            for way in &features.walks {
+                assert!(!way.stops.is_empty(), "{look}: {} has stops", way.title);
+                for (stop_idx, stop) in way.stops.iter().enumerate() {
+                    let StopOn::Block(active_block) = stop.on else {
+                        continue;
+                    };
+                    let expected_side = block_side(scene, active_block);
+                    assert_eq!(
+                        stop.side,
+                        Some(expected_side),
+                        "{look} {} stop {stop_idx}: stop side matches its slab",
+                        way.title
+                    );
+                    if expected_side == GroundSide::Answers {
+                        saw_server_stop = true;
+                    }
+                    let base = match expected_side {
+                        GroundSide::Sends => colors.sends,
+                        GroundSide::Answers => colors.answers,
+                    };
+                    let now_faces = faces_for(Look::Now, base, &colors);
+                    let dim_faces = faces_for(Look::Dim, base, &colors);
+                    for size in SIZES {
+                        let frame = walk_frame(picture, way, stop_idx, None, 30.0, 1.0, size, true);
+                        // Active block is lit with Look::Now.
+                        let active_l = block_fill_max_l(&frame, active_block)
+                            .expect("active stop block is drawn");
+                        let expected_l =
+                            now_faces.top.l.max(now_faces.left.l).max(now_faces.right.l);
+                        assert!(
+                            (active_l - expected_l).abs() < 1e-3,
+                            "{look} {} stop {stop_idx} at {size:?}: active stop lit as Look::Now ({active_l} vs {expected_l})",
+                            way.title
+                        );
+                        assert!(
+                            active_l > dim_faces.top.l + 0.1,
+                            "{look} {} stop {stop_idx}: active stop brighter than dim",
+                            way.title
+                        );
+                        // Code tray is drawn with the active stop's file and code.
+                        let tray = frame.tray.expect("code tray is drawn while walking");
+                        assert!(
+                            frame.ops.iter().any(|op| op.what() == Thing::Tray),
+                            "{look}: tray glass is drawn"
+                        );
+                        assert!(
+                            frame.ops.iter().any(|op| op.what() == Thing::PanelBand),
+                            "{look}: active code line band is drawn"
+                        );
+                        let place = sentence(&frame, Thing::PanelPlace);
+                        assert!(
+                            place.contains(&stop.path),
+                            "{look} {} stop {stop_idx}: tray place {place:?} names {}",
+                            way.title,
+                            stop.path
+                        );
+                        let code_text = sentence(&frame, Thing::PanelCode);
+                        assert!(
+                            !code_text.is_empty(),
+                            "{look} {} stop {stop_idx}: tray shows code",
+                            way.title
+                        );
+                        // The active stop (and on the building its entire floor) sits above the tray.
+                        let block_bottom =
+                            max_polygon_y(&frame, |w| w == Thing::Block(active_block))
+                                .expect("active block polygon");
+                        assert!(
+                            block_bottom <= tray.origin.y + 0.5,
+                            "{look} {} stop {stop_idx} at {size:?}: active block bottom {block_bottom} hidden by tray at {}",
+                            way.title,
+                            tray.origin.y
+                        );
+                        if look == "building" {
+                            let floor_bottom =
+                                max_polygon_y(&frame, |w| w == Thing::Ground(active_block.ground))
+                                    .expect("active floor polygon");
+                            assert!(
+                                floor_bottom <= tray.origin.y + 0.5,
+                                "building {} stop {stop_idx} at {size:?}: active floor bottom {floor_bottom} hidden by tray at {}",
+                                way.title,
+                                tray.origin.y
+                            );
+                            // Active window name is drawn on its window at readable size.
+                            let window_name = frame.ops.iter().find_map(|op| match op {
+                                DrawOp::Text {
+                                    text,
+                                    size,
+                                    what: Thing::BlockName(b),
+                                    ..
+                                } if *b == active_block => Some((text.as_str(), *size)),
+                                _ => None,
+                            });
+                            let (name_text, name_size) = window_name.unwrap_or_else(|| {
+                                panic!(
+                                    "building {} stop {stop_idx} at {size:?}: active window name missing",
+                                    way.title
+                                )
+                            });
+                            assert!(
+                                !name_text.is_empty() && name_size >= 10.0 - 1e-3,
+                                "building {} stop {stop_idx} at {size:?}: name {name_text:?} size {name_size}",
+                                way.title
+                            );
+                        }
+                    }
+                }
+            }
+            assert!(saw_server_stop, "{look}: checked server-side stops too");
+        }
+    }
+
+    #[test]
+    fn a_shared_function_stop_lights_on_its_own_floor_and_island() {
+        use crate::canvas::parts_follow::{faces_for, Look};
+        let colors = colors();
+        for look in ["islands", "building"] {
+            let picture = picture(Project::Webapp, look);
+            let features = &picture.features;
+            let scene = &features.scene;
+            let upload = features
+                .walks
+                .iter()
+                .find(|w| w.title == "uploading a video")
+                .expect("uploading a video walk");
+            let StopOn::Block(first) = upload.stops[0].on else {
+                panic!("{look}: first stop stands on a block");
+            };
+            // `createScan` belongs to `keeping-scans-on-the-server` (home),
+            // so it stands on a different floor / island than stop 0.
+            let (shared_idx, shared_block) = upload
+                .stops
+                .iter()
+                .enumerate()
+                .find_map(|(i, s)| match s.on {
+                    StopOn::Block(at) if at.ground != first.ground => Some((i, at)),
+                    _ => None,
+                })
+                .unwrap_or_else(|| {
+                    panic!("{look}: expected a cross-floor/island shared-function stop")
+                });
+            let shared_stop = &upload.stops[shared_idx];
+            assert_eq!(shared_stop.name, "createScan", "{look}");
+
+            // At the shared-function stop, its block on the other floor/island
+            // lights as Look::Now while the earlier stop on the first floor is
+            // Look::Done and unrelated blocks on both floors are Look::Dim.
+            let frame = walk_frame(
+                picture,
+                upload,
+                shared_idx,
+                None,
+                30.0,
+                1.0,
+                (1424.0, 838.0),
+                true,
+            );
+            let expected_l = |at: BlockRef, kind: Look| {
+                let base = match block_side(scene, at) {
+                    GroundSide::Sends => colors.sends,
+                    GroundSide::Answers => colors.answers,
+                };
+                let f = faces_for(kind, base, &colors);
+                f.top.l.max(f.left.l).max(f.right.l)
+            };
+            assert!(
+                (block_fill_max_l(&frame, shared_block).unwrap()
+                    - expected_l(shared_block, Look::Now))
+                .abs()
+                    < 1e-3,
+                "{look}: shared stop on ground {} is Look::Now",
+                shared_block.ground
+            );
+            assert!(
+                (block_fill_max_l(&frame, first).unwrap() - expected_l(first, Look::Done)).abs()
+                    < 1e-3,
+                "{look}: earlier stop on ground {} is Look::Done",
+                first.ground
+            );
+            // Unrelated block on the shared stop's floor/island stays Look::Dim.
+            let on_way = |at: BlockRef| upload.stops.iter().any(|s| s.on == StopOn::Block(at));
+            let unrelated = (0..scene.grounds[shared_block.ground].slabs.len())
+                .flat_map(|s| {
+                    (0..scene.grounds[shared_block.ground].slabs[s].blocks.len()).map(move |b| {
+                        BlockRef {
+                            ground: shared_block.ground,
+                            slab: s,
+                            block: b,
+                        }
+                    })
+                })
+                .find(|&at| !on_way(at))
+                .expect("an unrelated block on the shared stop's floor/island");
+            assert!(
+                (block_fill_max_l(&frame, unrelated).unwrap() - expected_l(unrelated, Look::Dim))
+                    .abs()
+                    < 1e-3,
+                "{look}: unrelated block on ground {} stays Look::Dim",
+                shared_block.ground
+            );
+            // Tray shows the shared function's code below the active floor.
+            let tray = frame.tray.expect("tray is drawn");
+            assert!(sentence(&frame, Thing::PanelPlace).contains(&shared_stop.path));
+            assert!(sentence(&frame, Thing::PanelCode).contains("createScan"));
+            if look == "building" {
+                let floor_bottom =
+                    max_polygon_y(&frame, |w| w == Thing::Ground(shared_block.ground))
+                        .expect("shared stop floor polygon");
+                assert!(
+                    floor_bottom <= tray.origin.y + 0.5,
+                    "building: shared floor bottom {floor_bottom} is above tray {}",
+                    tray.origin.y
+                );
+            }
+
+            // Stepping on to the next stop returns focus cleanly to the first floor/island.
+            let next_idx = shared_idx + 1;
+            let StopOn::Block(next_block) = upload.stops[next_idx].on else {
+                panic!("{look}: next stop on a block");
+            };
+            assert_eq!(next_block.ground, first.ground);
+            let next_frame = walk_frame(
+                picture,
+                upload,
+                next_idx,
+                None,
+                30.0,
+                1.0,
+                (1424.0, 838.0),
+                true,
+            );
+            assert!(
+                (block_fill_max_l(&next_frame, next_block).unwrap()
+                    - expected_l(next_block, Look::Now))
+                .abs()
+                    < 1e-3,
+                "{look}: next stop on ground {} is Look::Now",
+                next_block.ground
+            );
+            assert!(
+                (block_fill_max_l(&next_frame, shared_block).unwrap()
+                    - expected_l(shared_block, Look::Done))
+                .abs()
+                    < 1e-3,
+                "{look}: passed shared stop on ground {} becomes Look::Done",
+                shared_block.ground
+            );
+        }
+    }
+
+    #[test]
+    fn walking_on_the_building_turns_toward_the_active_floor_front_face() {
+        use und_core::layout_stack::StackProjection;
+
+        let proj_turn_deg = |proj: &StackProjection| {
+            // project(1, 0, 0).0 = cos(turn), project(0, 0, -1).0 = sin(turn)
+            let cos_t = proj.project(1.0, 0.0, 0.0).0;
+            let sin_t = proj.project(0.0, 0.0, -1.0).0;
+            sin_t.atan2(cos_t).to_degrees()
+        };
+
+        let size = (1424.0, 838.0);
+        let picture = picture(Project::Webapp, "building");
+        let scene = &picture.features.scene;
+        let way = &picture.features.walks[0];
+        let stop = 0;
+        let target_turn = walk_turn(scene, way, stop).expect("building walk has a target turn");
+        assert_ne!(
+            (target_turn - FIRST_CAMERA.turn).abs(),
+            0.0,
+            "building walk turns away from the 45-degree rest camera"
+        );
+
+        let rest = shown(picture, size);
+        let rest_turn = proj_turn_deg(&rest.view.unwrap().projection);
+        assert!((rest_turn - FIRST_CAMERA.turn).abs() < 1e-2);
+
+        // Smooth glide in with motion enabled.
+        let at_start = walk_frame(picture, way, stop, None, 0.0, 0.0, size, false);
+        let at_mid = walk_frame(picture, way, stop, None, 0.2, 0.5, size, false);
+        let at_end = walk_frame(picture, way, stop, None, 30.0, 1.0, size, false);
+        let start_turn = proj_turn_deg(&at_start.view.unwrap().projection);
+        let mid_turn = proj_turn_deg(&at_mid.view.unwrap().projection);
+        let end_turn = proj_turn_deg(&at_end.view.unwrap().projection);
+        assert!((start_turn - FIRST_CAMERA.turn).abs() < 1e-2);
+        let expected_mid = (FIRST_CAMERA.turn + target_turn) / 2.0;
+        assert!(
+            (mid_turn - expected_mid).abs() < 1e-2,
+            "mid-glide turn {mid_turn} is halfway ({expected_mid}) between {} and {target_turn}",
+            FIRST_CAMERA.turn
+        );
+        assert!(
+            (end_turn - target_turn).abs() < 1e-2,
+            "settled walk turn {end_turn} faces active floor front ({target_turn})"
+        );
+        // Active window's front face projects wider per unit scale when turned toward it.
+        let StopOn::Block(active_block) = way.stops[stop].on else {
+            panic!("stop on a block");
+        };
+        let active_area = scene.block(active_block).area;
+        let face_unit_span = |view: &FrameView| {
+            let face = name_face(view, &active_area, active_area.y + active_area.height)
+                .expect("window front face visible");
+            let span = face.iter().map(|p| p.x).fold(f32::MIN, f32::max)
+                - face.iter().map(|p| p.x).fold(f32::MAX, f32::min);
+            span / view.scale
+        };
+        assert!(
+            face_unit_span(&at_end.view.unwrap()) > face_unit_span(&rest.view.unwrap()) * 1.2,
+            "turning toward the front face opens up the active window"
+        );
+
+        // Smooth return on walk exit with motion enabled.
+        let exit_mid = walk_exit_frame(picture, way, stop, 0.5, size, false);
+        let exit_done = walk_exit_frame(picture, way, stop, 0.0, size, false);
+        assert!(
+            (proj_turn_deg(&exit_mid.view.unwrap().projection) - expected_mid).abs() < 1e-2,
+            "walk exit glides smoothly back toward rest"
+        );
+        assert!(
+            (proj_turn_deg(&exit_done.view.unwrap().projection) - FIRST_CAMERA.turn).abs() < 1e-2,
+            "walk exit finishes back at rest turn"
+        );
+
+        // Under Motion: Less, both enter and exit snap immediately with no glide.
+        let less_enter = walk_frame(picture, way, stop, None, 0.0, 0.25, size, true);
+        let less_settled = walk_frame(picture, way, stop, None, 30.0, 1.0, size, true);
+        assert!(
+            (proj_turn_deg(&less_enter.view.unwrap().projection) - target_turn).abs() < 1e-2,
+            "Motion: Less snaps to target turn immediately on walk enter"
+        );
+        assert_eq!(
+            format!("{:?}", less_enter.ops),
+            format!("{:?}", less_settled.ops),
+            "Motion: Less enter frame equals settled walk frame"
+        );
+        let less_exit = walk_exit_frame(picture, way, stop, 0.5, size, true);
+        assert!(
+            (proj_turn_deg(&less_exit.view.unwrap().projection) - FIRST_CAMERA.turn).abs() < 1e-2,
+            "Motion: Less snaps back to rest turn immediately on walk exit"
+        );
+
+        // If any building sample has a feature spanning both front faces, verify
+        // mid-step turn glide between faces (smooth with motion, instant with Motion: Less).
+        for (_, sample_pic) in all("building") {
+            let s = &sample_pic.features.scene;
+            for w in &sample_pic.features.walks {
+                for pair in (0..w.stops.len()).collect::<Vec<_>>().windows(2) {
+                    let (a, b) = (pair[0], pair[1]);
+                    let (Some(ta), Some(tb)) = (walk_turn(s, w, a), walk_turn(s, w, b)) else {
+                        continue;
+                    };
+                    if (ta - tb).abs() > 1.0 {
+                        let mid = walk_frame(sample_pic, w, b, Some(a), 0.15, 1.0, size, false);
+                        let mt = proj_turn_deg(&mid.view.unwrap().projection);
+                        assert!(
+                            (mt - ta).abs() > 0.5 && (mt - tb).abs() > 0.5,
+                            "stepping across faces glides smoothly: {ta} -> {mt} -> {tb}"
+                        );
+                        let snap = walk_frame(sample_pic, w, b, Some(a), 0.05, 1.0, size, true);
+                        let st = proj_turn_deg(&snap.view.unwrap().projection);
+                        assert!(
+                            (st - tb).abs() < 1e-2,
+                            "Motion: Less snaps immediately across faces: {st} vs {tb}"
+                        );
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
     /// `UND_PARTS_OUT=<folder> cargo test -p und-app-gpui
     /// parts_looks_writes_the_stills -- --ignored` writes one SVG for each
     /// project in each look into `UND_PARTS_OUT/looks`, at 1424 wide, and
-    /// the web app also at 1100 and 1920.
+    /// the web app also at 1100 and 1920, plus walked states on islands and
+    /// the building.
     #[test]
     #[ignore]
     fn parts_looks_writes_the_stills() {
@@ -1809,6 +2347,43 @@ mod tests {
                         std::fs::write(folder.join(name), svg).unwrap();
                     }
                 }
+                // Walked states on islands and the building: stop 0 and the
+                // cross-floor/island stop on webapp, plus stop 0 on typescript
+                // and eight features.
+                if matches!(look, "islands" | "building")
+                    && matches!(
+                        project,
+                        Project::Webapp | Project::Typescript | Project::Many(8)
+                    )
+                {
+                    if let Some(way) = picture.features.walks.first() {
+                        let stops: &[usize] = if *project == Project::Webapp && way.stops.len() > 1
+                        {
+                            &[0, 1]
+                        } else {
+                            &[0]
+                        };
+                        for &stop in stops {
+                            for size in SIZES {
+                                if size.0 != 1424.0 && *project != Project::Webapp {
+                                    continue;
+                                }
+                                let frame =
+                                    walk_frame(picture, way, stop, None, 30.0, 1.0, size, true);
+                                let svg = crate::canvas::parts_svg::to_svg(
+                                    &frame.ops,
+                                    size.0,
+                                    size.1,
+                                    colors.canvas,
+                                    &fonts,
+                                );
+                                let name =
+                                    format!("{}-{look}-{}-walk-{stop}.svg", project.name(), size.0);
+                                std::fs::write(folder.join(name), svg).unwrap();
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -1816,9 +2391,10 @@ mod tests {
     /// `UND_PARTS_OUT=<folder> cargo test -p und-app-gpui
     /// parts_looks_writes_the_clip -- --ignored` writes one SVG a frame,
     /// at 30 frames a second, into `UND_PARTS_OUT/looks-frames`: the web
-    /// app sample as strips, then islands, then the building. At each
-    /// change the old look fades while the camera turns on, and the new
-    /// one's grounds settle and blocks rise as the camera comes round.
+    /// app sample as strips, then islands (with a short walk), then the
+    /// building (with a full walk across its floors, including the shared
+    /// function stop, and the camera turning toward the active floor's
+    /// front face and gliding back out at the end).
     #[test]
     #[ignore]
     fn parts_looks_writes_the_clip() {
@@ -1843,6 +2419,10 @@ mod tests {
         // The camera comes round in this long.
         const SWING_TIME: f32 = 1.2;
         const SWING: f32 = 10.0;
+        // Each walked stop shows this long, and entering/exiting glides over `GLIDE`.
+        const STEP_HOLD: f32 = 1.6;
+        const EXIT_HOLD: f32 = 0.8;
+        const GLIDE: f32 = crate::anim::CAMERA_GLIDE_MS as f32 / 1000.0;
         let camera = |turn: f32| StackCamera {
             turn,
             ..FIRST_CAMERA
@@ -1875,25 +2455,63 @@ mod tests {
                 measure(),
             )
         };
-        let total = (HOLD * looks.len() as f32 * FPS) as usize;
-        for i in 0..total {
-            let time = i as f32 / FPS;
-            let k = ((time / HOLD) as usize).min(looks.len() - 1);
-            let since = time - k as f32 * HOLD;
-            let share = ease_out_cubic((since / SWING_TIME).clamp(0.0, 1.0));
-            // The new look comes round to the first camera.
-            let turn = FIRST_CAMERA.turn - SWING * (1.0 - share) * f32::from(k > 0);
-            let new = frame_in(looks[k], since, turn);
-            let mut ops = Vec::new();
-            if k > 0 && since < CHANGE {
-                // The old look turns on and fades, as `PartsState::fading`
-                // has the app draw it.
-                let old = frame_in(looks[k - 1], 30.0, FIRST_CAMERA.turn + SWING * share);
-                ops = fading(old.ops, since);
+        let mut frame_index = 0usize;
+        let mut write_frame = |ops: &[DrawOp]| {
+            let svg = crate::canvas::parts_svg::to_svg(ops, size.0, size.1, colors.canvas, &fonts);
+            std::fs::write(folder.join(format!("f{frame_index:04}.svg")), svg).unwrap();
+            frame_index += 1;
+        };
+        let write_walk =
+            |look: &'static str, max_stops: usize, write: &mut dyn FnMut(&[DrawOp])| {
+                let pic = picture(Project::Webapp, look);
+                let Some(way) = pic.features.walks.first() else {
+                    return;
+                };
+                let count = way.stops.len().min(max_stops);
+                if count == 0 {
+                    return;
+                }
+                let walk_len = count as f32 * STEP_HOLD;
+                let total_walk = ((walk_len + EXIT_HOLD) * FPS) as usize;
+                for f in 0..total_walk {
+                    let elapsed = f as f32 / FPS;
+                    let frame = if elapsed < walk_len {
+                        let stop = ((elapsed / STEP_HOLD) as usize).min(count - 1);
+                        let since = elapsed - stop as f32 * STEP_HOLD;
+                        let came_from = stop.checked_sub(1);
+                        let share = ease_out_cubic((elapsed / GLIDE).clamp(0.0, 1.0));
+                        walk_frame(pic, way, stop, came_from, since, share, size, false)
+                    } else {
+                        let since_exit = elapsed - walk_len;
+                        let share = ease_out_cubic((1.0 - since_exit / GLIDE).clamp(0.0, 1.0));
+                        walk_exit_frame(pic, way, count - 1, share, size, false)
+                    };
+                    write(&frame.ops);
+                }
+            };
+        for (k, &look) in looks.iter().enumerate() {
+            let hold_frames = (HOLD * FPS) as usize;
+            for f in 0..hold_frames {
+                let since = f as f32 / FPS;
+                let share = ease_out_cubic((since / SWING_TIME).clamp(0.0, 1.0));
+                // The new look comes round to the first camera.
+                let turn = FIRST_CAMERA.turn - SWING * (1.0 - share) * f32::from(k > 0);
+                let new = frame_in(look, since, turn);
+                let mut ops = Vec::new();
+                if k > 0 && since < CHANGE {
+                    // The old look turns on and fades, as `PartsState::fading`
+                    // has the app draw it.
+                    let old = frame_in(looks[k - 1], 30.0, FIRST_CAMERA.turn + SWING * share);
+                    ops = fading(old.ops, since);
+                }
+                ops.extend(new.ops);
+                write_frame(&ops);
             }
-            ops.extend(new.ops);
-            let svg = crate::canvas::parts_svg::to_svg(&ops, size.0, size.1, colors.canvas, &fonts);
-            std::fs::write(folder.join(format!("f{i:04}.svg")), svg).unwrap();
+            if look == "islands" {
+                write_walk("islands", 2, &mut write_frame);
+            } else if look == "building" {
+                write_walk("building", usize::MAX, &mut write_frame);
+            }
         }
     }
 }

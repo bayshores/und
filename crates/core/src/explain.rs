@@ -33,8 +33,9 @@ mod update;
 mod way;
 
 pub use job::{
-    Job, JobEvent, JobReport, Kind, ALREADY_RUNNING, CHANGED_FILES, FEATURES_TIMEOUT,
-    RECIPE_TIMEOUT, STOPPED_FOR_CHANGED_FILES, WAYS_AT_ONCE, WAY_TIMEOUT,
+    continue_estimate, missing_ways, stopped_missing_ways, Job, JobEvent, JobReport, Kind,
+    ALREADY_RUNNING, CHANGED_FILES, FEATURES_TIMEOUT, RECIPE_TIMEOUT, STOPPED_FOR_CHANGED_FILES,
+    WAYS_AT_ONCE, WAY_TIMEOUT,
 };
 pub use lock::RunLock;
 pub use recipe::{
@@ -42,8 +43,8 @@ pub use recipe::{
     SENTENCE_LIMIT,
 };
 pub use task::{
-    estimate, features_task, way_task, Estimate, Task, ESTIMATE_LEAVES_OUT, FEATURES_TASK,
-    FUNCTIONS_LISTED, FUNCTIONS_SHOWN, LINES_SHOWN, WAY_TASK,
+    estimate, features_task, features_task_within, way_task, Estimate, Task, ESTIMATE_LEAVES_OUT,
+    FEATURES_TASK, FUNCTIONS_LISTED, FUNCTIONS_SHOWN, LINES_SHOWN, TASK_CHAR_LIMIT, WAY_TASK,
 };
 pub use update::{
     apply_update, apply_update_in_run, gone_features, map_looks_different, update_estimate,

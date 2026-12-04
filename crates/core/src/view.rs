@@ -692,6 +692,23 @@ impl GraphIndex {
         })
     }
 
+    /// Every view that can be reached from the top one. For the test
+    /// above.
+    #[cfg(test)]
+    fn all_views(&self) -> BTreeMap<String, View> {
+        let mut views = BTreeMap::new();
+        let mut todo = std::collections::VecDeque::from([ROOT_VIEW.to_string()]);
+        while let Some(id) = todo.pop_front() {
+            if views.contains_key(&id) {
+                continue;
+            }
+            let Some(view) = self.view(&id) else { continue };
+            todo.extend(view.nodes.iter().filter_map(|node| node.opens.clone()));
+            views.insert(id, view);
+        }
+        views
+    }
+
     /// The boxes of the view with this id, before they are laid out.
     fn frame(&self, id: &str) -> Option<Frame<'_>> {
         if id == ROOT_VIEW {

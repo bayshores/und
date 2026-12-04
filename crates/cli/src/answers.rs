@@ -7,7 +7,7 @@ use std::path::Path;
 use anyhow::{bail, Result};
 use clap::ValueEnum;
 use und_core::impact::{changed_paths, changes_since, ChangeStatus, Impact, Symbol};
-use und_core::model::Node;
+use und_core::model::{Node, NodeKind};
 use und_core::pack::{Pack, PackOptions};
 use und_core::pins::Pins;
 use und_core::store::{EdgeRow, Store};
@@ -62,16 +62,23 @@ pub fn rescan(root: &Path, db: Option<&Path>) -> Result<ScanReport> {
 }
 
 /// `query_text`, and when nothing is called `name`, up to three names
-/// on the map that hold it, so `create` leads to `createScan`.
+/// on the map that hold it (or closely match it on a typo), so `create`
+/// leads to `createScan` and `steady_sze` leads to `steady_size`.
 pub fn query_answer(what: QueryKind, store: &Store, name: &str) -> Result<String> {
     query_text(what, store, name).map_err(|error| {
-        let holding = store.names_holding(name, 3).unwrap_or_default();
-        if holding.is_empty() || store.find_nodes(name).is_ok_and(|nodes| !nodes.is_empty()) {
+        if store.find_nodes(name).is_ok_and(|nodes| !nodes.is_empty()) {
             return error;
         }
-        let names: Vec<String> = holding
+        let mut suggestions = store.names_holding(name, 3).unwrap_or_default();
+        if suggestions.is_empty() {
+            suggestions = fuzzy_suggestions(store, name, 3);
+        }
+        if suggestions.is_empty() {
+            return error;
+        }
+        let names: Vec<String> = suggestions
             .iter()
-            .map(|id| format!("`{}`", id.replace(['\n', '\r', '\t'], " ")))
+            .map(|id| format!("`{}`", shown_name(id)))
             .collect();
         let names = match names.split_last() {
             Some((last, [])) => last.clone(),
@@ -80,6 +87,138 @@ pub fn query_answer(what: QueryKind, store: &Store, name: &str) -> Result<String
         };
         anyhow::anyhow!("{error}. Did you mean {names}?")
     })
+}
+
+/// Up to `limit` node ids on the map whose name or id is within a small
+/// typo distance of `name` (Damerau-Levenshtein, case-insensitive).
+fn fuzzy_suggestions(store: &Store, name: &str, limit: usize) -> Vec<String> {
+    let trimmed = name.trim();
+    let query: Vec<char> = trimmed.to_lowercase().chars().collect();
+    let qlen = query.len();
+    if !(3..=200).contains(&qlen) {
+        return Vec::new();
+    }
+    let Ok(graph) = store.load_graph() else {
+        return Vec::new();
+    };
+    let max_dist = match qlen {
+        0..=4 => 1,
+        5..=7 => 2,
+        _ => (qlen / 3).min(4),
+    };
+    let query_letters = ascii_letters(&query);
+    let mut best_overall = max_dist + 1;
+    let mut matches: Vec<(usize, usize, usize, String)> = Vec::new();
+
+    for node in &graph.nodes {
+        if !matches!(
+            node.kind,
+            NodeKind::Function | NodeKind::Class | NodeKind::File | NodeKind::Data
+        ) {
+            continue;
+        }
+        let local = node
+            .id
+            .split_once('#')
+            .map(|(_, rest)| rest)
+            .filter(|rest| *rest != node.name);
+        let mut best_for_node: Option<(usize, usize)> = None;
+        for text in [Some(node.name.as_str()), local, Some(node.id.as_str())]
+            .into_iter()
+            .flatten()
+        {
+            let cand_len = text.chars().count();
+            let min_len = qlen.min(cand_len);
+            let allowed = max_dist
+                .min(if min_len <= 3 { 1 } else { min_len / 2 })
+                .min(best_overall.saturating_add(1));
+            if allowed == 0 || cand_len.abs_diff(qlen) > allowed {
+                continue;
+            }
+            let cand: Vec<char> = text.to_lowercase().chars().collect();
+            if fewest_letter_changes(&query_letters, &ascii_letters(&cand)) > allowed {
+                continue;
+            }
+            let dist = damerau_levenshtein(&query, &cand, allowed + 1);
+            if dist <= allowed {
+                let candidate = (dist, cand_len.abs_diff(qlen));
+                if best_for_node.is_none_or(|prev| candidate < prev) {
+                    best_for_node = Some(candidate);
+                }
+            }
+        }
+        if let Some((dist, len_diff)) = best_for_node {
+            if dist < best_overall {
+                best_overall = dist;
+            }
+            matches.push((dist, len_diff, node.id.len(), node.id.clone()));
+        }
+    }
+
+    // Keep only matches near the best distance found so a 1-edit typo does not
+    // get diluted with much farther names.
+    let cutoff = best_overall.saturating_add(1).min(max_dist);
+    matches.retain(|(dist, _, _, _)| *dist <= cutoff);
+    matches.sort();
+    let mut out = Vec::with_capacity(limit);
+    for (_, _, _, id) in matches {
+        if !out.contains(&id) {
+            out.push(id);
+            if out.len() == limit {
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn ascii_letters(text: &[char]) -> [u32; 129] {
+    let mut counts = [0u32; 129];
+    for &c in text {
+        counts[(c as usize).min(128)] += 1;
+    }
+    counts
+}
+
+fn fewest_letter_changes(a: &[u32; 129], b: &[u32; 129]) -> usize {
+    let (mut more, mut fewer) = (0usize, 0usize);
+    for (x, y) in a.iter().zip(b) {
+        more += x.saturating_sub(*y) as usize;
+        fewer += y.saturating_sub(*x) as usize;
+    }
+    more.max(fewer)
+}
+
+/// Optimal string alignment (Damerau-Levenshtein) distance with an upper
+/// `bound`: returns `bound` as soon as every alignment costs at least `bound`.
+fn damerau_levenshtein(a: &[char], b: &[char], bound: usize) -> usize {
+    let n = a.len();
+    let m = b.len();
+    if n.abs_diff(m) >= bound {
+        return bound;
+    }
+    let mut prev_prev = vec![0usize; m + 1];
+    let mut prev: Vec<usize> = (0..=m).collect();
+    let mut curr = vec![0usize; m + 1];
+    for i in 1..=n {
+        curr[0] = i;
+        let mut row_min = curr[0];
+        for j in 1..=m {
+            let cost = usize::from(a[i - 1] != b[j - 1]);
+            let mut val = (prev[j] + 1).min(curr[j - 1] + 1).min(prev[j - 1] + cost);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                val = val.min(prev_prev[j - 2] + 1);
+            }
+            curr[j] = val;
+            row_min = row_min.min(val);
+        }
+        if row_min >= bound {
+            return bound;
+        }
+        std::mem::swap(&mut prev_prev, &mut prev);
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[m].min(bound)
 }
 
 /// Answers one question about `name` from the map in `store`.
@@ -94,36 +233,188 @@ pub fn query_text(what: QueryKind, store: &Store, name: &str) -> Result<String> 
     if matches!(what, QueryKind::About) {
         return about_text(store, &nodes);
     }
+    if matches!(what, QueryKind::Imports | QueryKind::Importers) {
+        let file_nodes: Vec<&Node> = nodes
+            .iter()
+            .filter(|node| node.kind == NodeKind::File)
+            .collect();
+        if file_nodes.is_empty() {
+            return Ok(wrong_kind_for_imports(what, name, &nodes));
+        }
+        let mut out = String::new();
+        for node in file_nodes {
+            let text = match what {
+                QueryKind::Imports => edges_text(
+                    &store.edges_out_of(&node.id, "imports")?,
+                    node,
+                    false,
+                    "imports",
+                ),
+                QueryKind::Importers => edges_text(
+                    &store.edges_into(&node.id, "imports")?,
+                    node,
+                    true,
+                    "importers",
+                ),
+                _ => unreachable!(),
+            };
+            out.push_str(&text);
+        }
+        return Ok(out);
+    }
+    if matches!(what, QueryKind::Callers | QueryKind::Callees) {
+        let callable_nodes: Vec<&Node> = nodes
+            .iter()
+            .filter(|node| matches!(node.kind, NodeKind::Function | NodeKind::Class))
+            .collect();
+        if callable_nodes.is_empty() {
+            return Ok(wrong_kind_for_calls(what, name, &nodes));
+        }
+        let mut out = String::new();
+        for node in callable_nodes {
+            let text = match what {
+                QueryKind::Callers => {
+                    edges_text(&store.edges_into(&node.id, "calls")?, node, true, "callers")
+                }
+                QueryKind::Callees => edges_text(
+                    &store.edges_out_of(&node.id, "calls")?,
+                    node,
+                    false,
+                    "calls",
+                ),
+                _ => unreachable!(),
+            };
+            out.push_str(&text);
+        }
+        return Ok(out);
+    }
     let mut out = String::new();
     for node in &nodes {
-        let text = match what {
-            QueryKind::Def => format!("{}\n", describe(node)),
-            QueryKind::Callers => {
-                edges_text(&store.edges_into(&node.id, "calls")?, node, true, "callers")
-            }
-            QueryKind::Callees => edges_text(
-                &store.edges_out_of(&node.id, "calls")?,
-                node,
-                false,
-                "calls",
-            ),
-            QueryKind::Imports => edges_text(
-                &store.edges_out_of(&node.id, "imports")?,
-                node,
-                false,
-                "imports",
-            ),
-            QueryKind::Importers => edges_text(
-                &store.edges_into(&node.id, "imports")?,
-                node,
-                true,
-                "importers",
-            ),
-            QueryKind::About => String::new(),
-        };
-        out.push_str(&text);
+        if matches!(what, QueryKind::Def) {
+            out.push_str(&format!("{}\n", describe(node)));
+        }
     }
     Ok(out)
+}
+
+fn wrong_kind_for_imports(what: QueryKind, name: &str, nodes: &[Node]) -> String {
+    let tool = if matches!(what, QueryKind::Imports) {
+        "imports"
+    } else {
+        "importers"
+    };
+    if let [node] = nodes {
+        let kind = node.subkind.as_deref().unwrap_or(node.kind.as_str());
+        if matches!(
+            node.kind,
+            NodeKind::Function | NodeKind::Class | NodeKind::Data
+        ) {
+            if let Some(path) = &node.path {
+                return format!(
+                    "`{tool}` works on files; `{}` is a {kind} in `{}`. Try `{tool}` on `{}`.\n",
+                    shown_name(&node.name),
+                    shown_name(path),
+                    shown_name(path)
+                );
+            }
+            return format!(
+                "`{tool}` works on files; `{}` is a {kind}.\n",
+                shown_name(&node.name)
+            );
+        }
+        return format!(
+            "`{tool}` works on code files; `{}` is a {kind}.\n",
+            shown_name(&node.id)
+        );
+    }
+    const LISTED: usize = 10;
+    let mut out = String::new();
+    say!(
+        out,
+        "`{tool}` works on files; `{}` matches {} non-file items:",
+        shown_name(name),
+        nodes.len()
+    );
+    for node in nodes.iter().take(LISTED) {
+        let kind = node.subkind.as_deref().unwrap_or(node.kind.as_str());
+        match &node.path {
+            Some(path) if path != &node.id => {
+                say!(
+                    out,
+                    "  {}  ({kind} in {})",
+                    shown_name(&node.id),
+                    shown_name(path)
+                );
+            }
+            _ => say!(out, "  {}  ({kind})", shown_name(&node.id)),
+        }
+    }
+    if nodes.len() > LISTED {
+        say!(out, "  and {} more", nodes.len() - LISTED);
+    }
+    if let Some(path) = nodes.iter().find_map(|n| n.path.as_deref()) {
+        say!(
+            out,
+            "Try `{tool}` on a file path such as `{}`.",
+            shown_name(path)
+        );
+    }
+    out
+}
+
+fn wrong_kind_for_calls(what: QueryKind, name: &str, nodes: &[Node]) -> String {
+    let (tool, file_tool) = if matches!(what, QueryKind::Callers) {
+        ("callers", "importers")
+    } else {
+        ("callees", "imports")
+    };
+    if let [node] = nodes {
+        if node.kind == NodeKind::File {
+            let id = shown_name(&node.id);
+            return format!(
+                "`{tool}` works on functions; `{id}` is a file. Try `{file_tool}` or `about` on `{id}`, or pass a function id inside it.\n"
+            );
+        }
+        if node.kind == NodeKind::Data {
+            if let Some(path) = &node.path {
+                return format!(
+                    "`{tool}` works on functions; `{}` is data in `{}`. Try `about` on `{}` to see what reads or writes it.\n",
+                    shown_name(&node.name),
+                    shown_name(path),
+                    shown_name(&node.id)
+                );
+            }
+            return format!(
+                "`{tool}` works on functions; `{}` is data. Try `about` on `{}`.\n",
+                shown_name(&node.name),
+                shown_name(&node.id)
+            );
+        }
+        return format!(
+            "`{tool}` works on functions; `{}` is a {}.\n",
+            shown_name(&node.id),
+            node.kind.as_str()
+        );
+    }
+    const LISTED: usize = 10;
+    let mut out = String::new();
+    say!(
+        out,
+        "`{tool}` works on functions; `{}` matches {} non-function items:",
+        shown_name(name),
+        nodes.len()
+    );
+    for node in nodes.iter().take(LISTED) {
+        say!(out, "  {}  ({})", shown_name(&node.id), node.kind.as_str());
+    }
+    if nodes.len() > LISTED {
+        say!(out, "  and {} more", nodes.len() - LISTED);
+    }
+    say!(
+        out,
+        "Try `{file_tool}` or `about` on a file, or pass a function id inside it."
+    );
+    out
 }
 
 /// What changed since the commit `since`, and what else uses it.
@@ -183,6 +474,13 @@ fn missing_words(unmatched: &[String]) -> String {
 /// The first file is always shown.
 pub fn pack_text(pack: &Pack, max_tokens: usize) -> String {
     let mut out = String::new();
+    if !pack.has_code_files {
+        say!(
+            out,
+            "This project has no code that und reads (und reads TypeScript, JavaScript, Python, Rust, and Go)."
+        );
+        return out;
+    }
     if pack.words.is_empty() && pack.files.is_empty() {
         say!(
             out,
@@ -325,11 +623,24 @@ pub fn about_text(store: &Store, nodes: &[Node]) -> Result<String> {
         say!(out);
     }
     if nodes.len() > SHOWN {
+        const MORE_IDS: usize = 15;
+        let rest = &nodes[SHOWN..];
+        let noun = if rest.len() == 1 {
+            "thing has"
+        } else {
+            "things have"
+        };
         say!(
             out,
-            "{} more things have this name. Use a full id to pick one.",
-            nodes.len() - SHOWN
+            "{} more {noun} this name. Use a full id to pick one:",
+            rest.len()
         );
+        for node in rest.iter().take(MORE_IDS) {
+            say!(out, "  {}", shown_name(&node.id));
+        }
+        if rest.len() > MORE_IDS {
+            say!(out, "  and {} more", rest.len() - MORE_IDS);
+        }
     }
     Ok(out)
 }
@@ -456,7 +767,12 @@ pub fn describe(node: &Node) -> String {
 /// line: "callers", "calls", "imports" or "importers".
 pub fn edges_text(edges: &[EdgeRow], node: &Node, incoming: bool, what: &str) -> String {
     let mut out = String::new();
-    say!(out, "{} ({} {what}):", shown_name(&node.id), edges.len());
+    let label = if edges.len() == 1 {
+        what.strip_suffix('s').unwrap_or(what)
+    } else {
+        what
+    };
+    say!(out, "{} ({} {label}):", shown_name(&node.id), edges.len());
     for edge in edges {
         let other = if incoming { &edge.src } else { &edge.dst };
         let line = edge.line.map(|l| format!(", line {l}")).unwrap_or_default();
@@ -507,5 +823,44 @@ mod tests {
         ] {
             assert!(text.contains(line), "{line} is missing from:\n{text}");
         }
+    }
+
+    #[test]
+    fn edges_text_uses_singular_noun_for_one_edge() {
+        let node = Node {
+            id: "src/math.ts#add".to_string(),
+            kind: NodeKind::Function,
+            subkind: None,
+            name: "add".to_string(),
+            path: Some("src/math.ts".to_string()),
+            start_line: Some(1),
+            end_line: Some(3),
+            parent: Some("src/math.ts".to_string()),
+            exported: true,
+            signature: None,
+            doc: None,
+            summary: None,
+            loc: None,
+            body_hash: None,
+        };
+        let one = [EdgeRow {
+            src: "src/app.ts#main".to_string(),
+            dst: "src/math.ts#add".to_string(),
+            kind: "calls".to_string(),
+            confidence: "exact".to_string(),
+            line: Some(5),
+        }];
+        assert!(
+            edges_text(&one, &node, true, "callers").starts_with("src/math.ts#add (1 caller):\n")
+        );
+        assert!(edges_text(&one, &node, false, "calls").starts_with("src/math.ts#add (1 call):\n"));
+        assert!(
+            edges_text(&one, &node, false, "imports").starts_with("src/math.ts#add (1 import):\n")
+        );
+        assert!(edges_text(&one, &node, true, "importers")
+            .starts_with("src/math.ts#add (1 importer):\n"));
+        assert!(
+            edges_text(&[], &node, true, "callers").starts_with("src/math.ts#add (0 callers):\n")
+        );
     }
 }

@@ -202,7 +202,7 @@ pub fn is_read_only(error: &anyhow::Error) -> bool {
 
 /// The sentence und says when a project's map cannot be read as a map:
 /// a file that is not a database, or one that is cut short or damaged.
-pub const BROKEN_MAP: &str = "und's map of this project, in its .und folder, is broken, so und cannot read it. a copy that stopped halfway, a full disk or another program can do that. und can make a new map from the code, but the features, names and notes kept in the old one are lost";
+pub const BROKEN_MAP: &str = "The map of this project in its .und folder is broken, so und cannot read it. A copy that stopped halfway, a full disk, or another program can do that. Making a new map from the code will work, but the features, names, and notes kept in the old one are lost";
 
 /// The error of a map that cannot be read as a map (`BROKEN_MAP`).
 #[derive(Debug)]
@@ -210,7 +210,7 @@ pub struct BrokenMap;
 
 impl std::fmt::Display for BrokenMap {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{BROKEN_MAP}. run `{FRESH_COMMAND}` to make a new one")
+        write!(f, "{BROKEN_MAP}. Run `{FRESH_COMMAND}` to make a new one.")
     }
 }
 
