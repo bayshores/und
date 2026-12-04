@@ -162,6 +162,13 @@ impl Server {
     /// The reply to one message. A notification (a message without an
     /// `id`) gets no reply.
     pub fn handle(&self, message: &Value) -> Option<Value> {
+        if !message.is_object() {
+            return Some(error(
+                Value::Null,
+                -32600,
+                "the message must be a JSON object",
+            ));
+        }
         let id = message.get("id")?.clone();
         let params = message.get("params").cloned().unwrap_or(Value::Null);
         let reply = match message.get("method").and_then(Value::as_str) {
@@ -596,8 +603,16 @@ fn current_home_dir() -> Option<PathBuf> {
 /// The project folder, as an absolute path.
 pub fn project_root(path: &Path) -> Result<PathBuf> {
     use anyhow::Context;
-    path.canonicalize()
-        .with_context(|| format!("the folder {} does not exist", path.display()))
+    let root = path
+        .canonicalize()
+        .with_context(|| format!("the folder {} does not exist", path.display()))?;
+    if !root.is_dir() {
+        bail!(
+            "{} is a file, not a folder. Give the project's folder.",
+            path.display()
+        );
+    }
+    Ok(root)
 }
 
 #[cfg(test)]
@@ -1834,5 +1849,30 @@ mod tests {
             );
             std::fs::remove_dir_all(root).ok();
         }
+    }
+
+    #[test]
+    fn non_object_json_messages_return_invalid_request() {
+        let (server, _) = server();
+        for message in [
+            json!(42),
+            json!("hello"),
+            json!(true),
+            json!(null),
+            json!([]),
+        ] {
+            let reply = server
+                .handle(&message)
+                .expect("non-object gets error reply");
+            assert_eq!(reply["error"]["code"], -32600, "{message} -> {reply}");
+            assert_eq!(reply["id"], Value::Null, "{message} -> {reply}");
+        }
+    }
+
+    #[test]
+    fn project_root_refuses_a_regular_file() {
+        let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        let err = project_root(&file).unwrap_err().to_string();
+        assert!(err.contains("is a file, not a folder"), "{err}");
     }
 }

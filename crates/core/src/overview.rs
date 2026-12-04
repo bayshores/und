@@ -193,6 +193,13 @@ impl GraphIndex {
     /// kind of program and the names of what it is made with. The texts of
     /// the pieces make up the sentence exactly.
     pub fn summary_pieces(&self, voice: Voice) -> Vec<Piece> {
+        if self.parts.is_empty() {
+            let empty = match voice {
+                Voice::Written => "This folder holds no files that und reads.",
+                Voice::Spoken => "there are no files here that und can read",
+            };
+            return vec![Piece::plain(empty)];
+        }
         let programs = program_pieces(&self.parts);
         let (nothing, lead) = match voice {
             Voice::Written => (
@@ -397,5 +404,45 @@ mod tests {
         assert_eq!(files_line(40, 0), "40 files in all, all of them code");
         assert_eq!(files_line(1, 0), "1 file in all, and it's code");
         assert_eq!(files_line(0, 0), "0 files");
+    }
+
+    #[test]
+    fn an_empty_folder_does_not_claim_to_hold_documents_and_settings() {
+        use crate::voice::Voice;
+        let empty = crate::view::GraphIndex::new(crate::model::Graph::default());
+        assert_eq!(
+            empty.summary_in(Voice::Written),
+            "This folder holds no files that und reads."
+        );
+        assert_eq!(
+            empty.summary_in(Voice::Spoken),
+            "there are no files here that und can read"
+        );
+        let tour = empty.tour(None);
+        assert!(!tour.steps[0].text.contains("documents and settings"));
+
+        // A folder with docs/config still says "only documents and settings".
+        let mut graph = crate::model::Graph::default();
+        graph.nodes.push(crate::model::Node {
+            id: "README.md".to_string(),
+            kind: crate::model::NodeKind::Document,
+            subkind: None,
+            name: "README.md".to_string(),
+            path: Some("README.md".to_string()),
+            start_line: None,
+            end_line: None,
+            parent: None,
+            exported: false,
+            signature: None,
+            doc: None,
+            summary: None,
+            loc: Some(2),
+            body_hash: None,
+        });
+        let docs_only = crate::view::GraphIndex::new(graph);
+        assert_eq!(
+            docs_only.summary_in(Voice::Written),
+            "It holds no code that und reads, only documents and settings."
+        );
     }
 }
