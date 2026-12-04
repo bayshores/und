@@ -4808,3 +4808,682 @@ fn way_one_on_a_project_without_a_server_offers_then_shows_feature_areas(cx: &mu
 
     let _ = std::fs::remove_dir_all(&folder);
 }
+
+/// Copies `fixtures/webapp`, scans it, and stores `good.json` together with
+/// every feature's canned way (`way-*.json`), for board B6 update tests (#242).
+fn explained_webapp_with_ways(name: &str) -> SampleProject {
+    use crate::canvas::parts_explain::fake::KEYS;
+    let project = SampleProject::explained_webapp(name);
+    let repository = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let db = und_core::store::Store::default_path(&project.root);
+    let mut store = und_core::store::Store::open(&db).unwrap();
+    for key in KEYS {
+        let way = std::fs::read_to_string(
+            repository.join(format!("crates/core/tests/explain/way-{key}.json")),
+        )
+        .unwrap();
+        und_core::explain::apply_way(&mut store, key, &way).expect("canned way is stored");
+    }
+    project
+}
+
+/// Appends `searchScans` to `src/api.ts`, keeping earlier line numbers intact
+/// so all canned `update-*.json` answers remain valid.
+fn edit_webapp_api(root: &Path) {
+    let api = root.join("src/api.ts");
+    let text = std::fs::read_to_string(&api).unwrap();
+    std::fs::write(
+        &api,
+        format!(
+            "{text}\nexport function searchScans(text: string) {{\n  return getJson(`/scans?q=${{text}}`);\n}}\n"
+        ),
+    )
+    .unwrap();
+}
+
+/// Appends a comment to `src/main.tsx` (used only by `uploading-a-video`).
+fn edit_webapp_main(root: &Path, tag: &str) {
+    let main = root.join("src/main.tsx");
+    let text = std::fs::read_to_string(&main).unwrap();
+    std::fs::write(&main, format!("{text}\n// {tag}\n")).unwrap();
+}
+
+fn fake_command_words(
+    folder: &Path,
+    ways: &[(&str, Vec<crate::canvas::parts_explain::fake::Step>)],
+) -> Vec<String> {
+    let _ = std::fs::remove_dir_all(folder);
+    match crate::canvas::parts_explain::fake::agent(folder, &[], ways) {
+        und_core::agents::AgentCommand::Other(words) => words,
+        _ => unreachable!(),
+    }
+}
+
+fn read_log_lines(log: &Path) -> Vec<String> {
+    std::fs::read_to_string(log)
+        .unwrap_or_default()
+        .lines()
+        .map(|line| line.trim().to_string())
+        .filter(|line| !line.is_empty())
+        .collect()
+}
+
+/// Board B6 update flow (#242): changing a file used by one feature shows B6
+/// only on that feature; `Enter` asks the fake agent only about that feature,
+/// shows progress states in order (`Updating` -> `Reading` -> `Done` with
+/// headline `"your command is reading what changed"` while unchanged features
+/// stay normal), and ends on B3 with no gold edge. Clicking `"Update it"` also
+/// updates after `src/api.ts` changes.
+#[gpui::test]
+fn out_of_date_feature_updates_only_stale_feature_and_clears_gold_edge(cx: &mut TestAppContext) {
+    use crate::canvas::parts_explain::fake::{Step as Does, KEYS};
+    use crate::canvas::parts_features::Progress;
+    use crate::canvas::parts_frame::{ActionKey, DrawOp, Thing};
+    use crate::theme::{AgentChoice, SpendRule};
+
+    let _config = TestConfigFolder::new();
+    let project = explained_webapp_with_ways("b6-flow");
+    let folder = project.root.with_extension("agent");
+    let log = folder.join("log.txt");
+    let gate = folder.join("go-upload");
+    let ways: Vec<(&str, Vec<Does>)> = KEYS
+        .iter()
+        .map(|key| {
+            let mut steps = vec![Does::Log(log.clone())];
+            if *key == KEYS[0] {
+                steps.push(Does::WaitFor(gate.clone()));
+            }
+            steps.push(Does::Update);
+            (*key, steps)
+        })
+        .collect();
+    let words = fake_command_words(&folder, &ways);
+
+    let (window, cx) = open_by_feature(&project, true, cx);
+    cx.update(|_, cx| {
+        cx.set_global(agent_view::FoundAgents(Some(Vec::new())));
+        let store = cx.global_mut::<ThemeStore>();
+        store.set_agent(AgentChoice::Command(words));
+        store.set_spend(SpendRule::AskOncePerProject);
+    });
+    step(cx);
+    assert!(window.read_with(cx, |w, _| w.parts.active_out_of_date().is_none()));
+
+    // Edit `src/main.tsx` (used only by `uploading-a-video`) and reload.
+    edit_webapp_main(&project.root, "changed");
+    window.update(cx, |window, cx| window.reload_map(true, cx));
+    wait_for(&window, cx, "B6 shows on stale feature", |window| {
+        window.parts.active_out_of_date().is_some()
+    });
+    let out = window.read_with(cx, |w, _| w.parts.active_out_of_date().cloned().unwrap());
+    assert_eq!(out.features.len(), 1);
+    assert_eq!(out.features[0].0, KEYS[0]);
+    assert_eq!(out.features[0].1, vec!["src/main.tsx".to_string()]);
+    assert!(out.estimate > 0, "estimate is computed from store");
+
+    // B6 draws Update it / Later buttons and a gold edge on the stale ground only.
+    step(cx);
+    let _ = button_place(&window, cx, ActionKey::Update);
+    let _ = button_place(&window, cx, ActionKey::Later);
+    let frame = window.read_with(cx, |w, _| {
+        let root = &w.project.as_ref().unwrap().root;
+        crate::canvas::parts_explain::tests_frame_for_window(&w.parts, root)
+    });
+    let edges: Vec<usize> = frame
+        .ops
+        .iter()
+        .filter_map(|op| match op.what() {
+            Thing::Edge(g) => Some(g),
+            _ => None,
+        })
+        .collect();
+    assert!(!edges.is_empty(), "gold edge drawn on B6");
+
+    // B6 never shows on the exact picture.
+    cx.simulate_keystrokes("e");
+    step(cx);
+    assert!(window.read_with(cx, |w, _| !w.parts.shows_by_feature()));
+    assert!(window.read_with(cx, |w, _| w.parts.active_out_of_date().is_none()));
+    cx.simulate_keystrokes("e");
+    step(cx);
+    assert!(window.read_with(cx, |w, _| w.parts.shows_by_feature()));
+    assert!(window.read_with(cx, |w, _| w.parts.active_out_of_date().is_some()));
+
+    // Enter starts Job::update for ONLY the stale feature; B6 hides while running.
+    cx.simulate_keystrokes("enter");
+    wait_long(
+        &window,
+        cx,
+        "update is reading the stale feature",
+        |window| {
+            window.parts.active_out_of_date().is_none()
+                && window
+                    .parts
+                    .mode_now()
+                    .run
+                    .is_some_and(|run| run.is_update && run.reading.as_deref() == Some(KEYS[0]))
+        },
+    );
+    let running_frame = window.read_with(cx, |w, _| {
+        let root = &w.project.as_ref().unwrap().root;
+        let mode = w.parts.mode_now();
+        let run = mode.run.as_ref().unwrap();
+        assert_eq!(
+            run.progress(),
+            Some(Progress::Updating {
+                updating: &[KEYS[0].to_string()],
+                reading: Some(KEYS[0]),
+                done: &[],
+            })
+        );
+        crate::canvas::parts_explain::tests_frame_for_window(&w.parts, root)
+    });
+    let top_line: String = running_frame
+        .ops
+        .iter()
+        .filter(|op| op.what() == Thing::TopLine)
+        .filter_map(|op| match op {
+            DrawOp::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert_eq!(top_line, "your command is reading what changed");
+
+    // Release gate: update finishes on B3 with no gold edge, and fake agent got only KEYS[0].
+    std::fs::write(&gate, "").unwrap();
+    wait_long(&window, cx, "update finishes on B3", |window| {
+        window.parts.explain.is_none() && window.parts.shows_by_feature()
+    });
+    assert!(window.read_with(cx, |w, _| w.parts.active_out_of_date().is_none()));
+    assert_eq!(read_log_lines(&log), vec![KEYS[0].to_string()]);
+    let done_frame = window.read_with(cx, |w, _| {
+        let root = &w.project.as_ref().unwrap().root;
+        crate::canvas::parts_explain::tests_frame_for_window(&w.parts, root)
+    });
+    assert!(
+        !done_frame
+            .ops
+            .iter()
+            .any(|op| matches!(op.what(), Thing::Edge(_))),
+        "no gold edge on B3 after update"
+    );
+
+    // Now edit `src/api.ts` (all 3 features use it), reload, and click the "Update it" glass button.
+    let _ = std::fs::remove_file(&log);
+    edit_webapp_api(&project.root);
+    window.update(cx, |window, cx| window.reload_map(true, cx));
+    wait_for(&window, cx, "B6 shows after api.ts edit", |window| {
+        window.parts.active_out_of_date().is_some()
+    });
+    step(cx);
+    let btn = button_place(&window, cx, ActionKey::Update);
+    cx.simulate_click(btn, Modifiers::none());
+    wait_long(&window, cx, "click Update it finishes on B3", |window| {
+        window.parts.explain.is_none() && window.parts.active_out_of_date().is_none()
+    });
+    let mut called = read_log_lines(&log);
+    called.sort();
+    let mut expected: Vec<String> = KEYS.iter().map(|k| k.to_string()).collect();
+    expected.sort();
+    assert_eq!(called, expected);
+
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// Board B6 update (#242): user renames, hidden features, moved functions and
+/// chosen look stay the same after updating out-of-date features.
+#[gpui::test]
+fn update_keeps_renames_hidden_features_moves_and_chosen_look(cx: &mut TestAppContext) {
+    use crate::canvas::parts_explain::fake::{Step as Does, KEYS};
+    use crate::theme::{AgentChoice, SpendRule};
+    use und_core::explain::{Arrangement, RecipeEdits};
+
+    let _config = TestConfigFolder::new();
+    let project = explained_webapp_with_ways("b6-preserve");
+    let folder = project.root.with_extension("agent");
+    let log = folder.join("log.txt");
+    let ways: Vec<(&str, Vec<Does>)> = KEYS
+        .iter()
+        .map(|key| (*key, vec![Does::Log(log.clone()), Does::Update]))
+        .collect();
+    let words = fake_command_words(&folder, &ways);
+
+    // Apply rename, hide, function move, and look choice before opening.
+    {
+        let store =
+            und_core::store::Store::open(&und_core::store::Store::default_path(&project.root))
+                .unwrap();
+        store.rename_feature(KEYS[0], Some("send a clip")).unwrap();
+        store.hide_feature(KEYS[2], true).unwrap();
+        store
+            .move_function("src/api.ts#uploadVideo", KEYS[1])
+            .unwrap();
+        store
+            .set_recipe_edits(&RecipeEdits {
+                arrangement: Some(Arrangement::Islands),
+                ..RecipeEdits::default()
+            })
+            .unwrap();
+    }
+
+    let (window, cx) = open_by_feature(&project, true, cx);
+    cx.update(|_, cx| {
+        cx.set_global(agent_view::FoundAgents(Some(Vec::new())));
+        let store = cx.global_mut::<ThemeStore>();
+        store.set_agent(AgentChoice::Command(words));
+        store.set_spend(SpendRule::AskOncePerProject);
+    });
+    step(cx);
+
+    // Edit `src/api.ts` and reload: only the two shown features appear on B6.
+    edit_webapp_api(&project.root);
+    window.update(cx, |window, cx| window.reload_map(true, cx));
+    wait_for(&window, cx, "B6 shows for shown stale features", |window| {
+        window.parts.active_out_of_date().is_some()
+    });
+    let stale_keys: Vec<String> = window.read_with(cx, |w, _| {
+        w.parts
+            .active_out_of_date()
+            .unwrap()
+            .features
+            .iter()
+            .map(|(k, _)| k.clone())
+            .collect()
+    });
+    assert_eq!(stale_keys, vec![KEYS[0].to_string(), KEYS[1].to_string()]);
+
+    cx.simulate_keystrokes("enter");
+    wait_long(&window, cx, "update finishes on B3", |window| {
+        window.parts.explain.is_none() && window.parts.active_out_of_date().is_none()
+    });
+
+    // Hidden feature was never sent to the agent.
+    let mut called = read_log_lines(&log);
+    called.sort();
+    assert_eq!(called, vec![KEYS[1].to_string(), KEYS[0].to_string()]);
+
+    // Verify rename, hidden feature, moved function, and look all stayed.
+    window.read_with(cx, |w, _| {
+        let features = w.parts.features().expect("picture by feature");
+        assert_eq!(features.look, Arrangement::Islands, "chosen look stayed");
+        let explained = &features.said.explained;
+        let upload = explained
+            .features
+            .iter()
+            .find(|f| f.key == KEYS[0])
+            .expect("upload feature shown");
+        assert_eq!(upload.name, "send a clip", "rename stayed");
+        let past = explained
+            .features
+            .iter()
+            .find(|f| f.key == KEYS[1])
+            .expect("past scans feature shown");
+        assert!(
+            past.body
+                .functions
+                .iter()
+                .any(|id| id == "src/api.ts#uploadVideo"),
+            "moved function stayed in destination feature"
+        );
+        assert!(
+            explained.hidden.iter().any(|f| f.key == KEYS[2]),
+            "hidden feature stayed hidden"
+        );
+        assert!(
+            !explained.features.iter().any(|f| f.key == KEYS[2]),
+            "hidden feature not shown"
+        );
+    });
+
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// Board B6 (#242): `Esc` "Later" hides B6 until another file changes, and
+/// clicking the `"Later"` glass button does the same.
+#[gpui::test]
+fn esc_later_hides_b6_until_another_file_changes(cx: &mut TestAppContext) {
+    use crate::canvas::parts_frame::ActionKey;
+
+    let _config = TestConfigFolder::new();
+    let project = explained_webapp_with_ways("b6-later");
+    let (window, cx) = open_by_feature(&project, true, cx);
+
+    edit_webapp_main(&project.root, "first edit");
+    window.update(cx, |window, cx| window.reload_map(true, cx));
+    wait_for(&window, cx, "B6 shows after first edit", |window| {
+        window.parts.active_out_of_date().is_some()
+    });
+
+    // Esc hides B6; switching to exact and back keeps it hidden.
+    cx.simulate_keystrokes("escape");
+    step(cx);
+    assert!(window.read_with(cx, |w, _| w.parts.active_out_of_date().is_none()));
+    assert!(window.read_with(cx, |w, _| w.parts.dismissed_stale.is_some()));
+    cx.simulate_keystrokes("e");
+    step(cx);
+    cx.simulate_keystrokes("e");
+    step(cx);
+    assert!(window.read_with(cx, |w, _| w.parts.active_out_of_date().is_none()));
+
+    // Another file change brings B6 back.
+    edit_webapp_api(&project.root);
+    window.update(cx, |window, cx| window.reload_map(true, cx));
+    wait_for(
+        &window,
+        cx,
+        "B6 reappears after another file edit",
+        |window| window.parts.active_out_of_date().is_some(),
+    );
+
+    // Clicking the "Later" glass button hides B6 again.
+    step(cx);
+    let later = button_place(&window, cx, ActionKey::Later);
+    cx.simulate_click(later, Modifiers::none());
+    step(cx);
+    assert!(window.read_with(cx, |w, _| w.parts.active_out_of_date().is_none()));
+}
+
+/// Board B6 (#242): `Esc` during an update stops the fake agent (process gone)
+/// and keeps features that already finished updated.
+#[gpui::test]
+fn esc_mid_update_stops_fake_agent_and_keeps_finished_features(cx: &mut TestAppContext) {
+    use crate::canvas::parts_explain::fake::{Step as Does, KEYS};
+    use crate::theme::{AgentChoice, SpendRule};
+
+    let _config = TestConfigFolder::new();
+    let project = explained_webapp_with_ways("b6-stop");
+    let folder = project.root.with_extension("agent");
+    #[cfg(unix)]
+    let pids = folder.join("pids");
+    let hang = vec![
+        #[cfg(unix)]
+        Does::RecordPid(pids.clone()),
+        Does::Hang,
+    ];
+    let ways: Vec<(&str, Vec<Does>)> = vec![
+        (KEYS[0], vec![Does::Update]),
+        (KEYS[1], hang.clone()),
+        (KEYS[2], hang),
+    ];
+    let words = fake_command_words(&folder, &ways);
+
+    let (window, cx) = open_by_feature(&project, true, cx);
+    cx.update(|_, cx| {
+        cx.set_global(agent_view::FoundAgents(Some(Vec::new())));
+        let store = cx.global_mut::<ThemeStore>();
+        store.set_agent(AgentChoice::Command(words));
+        store.set_spend(SpendRule::AskOncePerProject);
+    });
+    step(cx);
+
+    // Edit `src/api.ts` so all 3 features are stale.
+    edit_webapp_api(&project.root);
+    window.update(cx, |window, cx| window.reload_map(true, cx));
+    wait_for(&window, cx, "B6 shows on all 3 features", |window| {
+        window
+            .parts
+            .active_out_of_date()
+            .is_some_and(|out| out.features.len() == 3)
+    });
+
+    // Start update; wait until KEYS[0] finished and another feature's process started.
+    cx.simulate_keystrokes("enter");
+    wait_long(
+        &window,
+        cx,
+        "first feature updated while next agent hangs",
+        |window| {
+            let done_first = window
+                .parts
+                .explain
+                .as_ref()
+                .is_some_and(|run| run.done.iter().any(|k| k == KEYS[0]));
+            #[cfg(unix)]
+            let pid_recorded = std::fs::read_to_string(&pids)
+                .map(|t| !t.trim().is_empty())
+                .unwrap_or(false);
+            #[cfg(not(unix))]
+            let pid_recorded = true;
+            done_first && pid_recorded
+        },
+    );
+    #[cfg(unix)]
+    let started: Vec<u32> = std::fs::read_to_string(&pids)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| line.trim().parse().ok())
+        .collect();
+
+    // Esc mid-update stops the running agent cleanly.
+    cx.simulate_keystrokes("escape");
+    wait_long(&window, cx, "Esc stops update run", |window| {
+        window.parts.explain.is_none()
+    });
+    assert!(window.read_with(cx, |w, _| w.parts.shows_by_feature()));
+
+    // Every hanging fake agent process is gone.
+    #[cfg(unix)]
+    for pid in started {
+        let alive = std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap()
+            .success();
+        assert!(!alive, "fake agent {pid} should be stopped");
+    }
+
+    // KEYS[0] stayed updated (not stale, new `about` stored), while unfinished features stay stale.
+    let store =
+        und_core::store::Store::open(&und_core::store::Store::default_path(&project.root)).unwrap();
+    let features = store.features().unwrap();
+    let upload = features.iter().find(|f| f.key == KEYS[0]).unwrap();
+    assert!(!upload.is_stale(), "finished feature stayed updated");
+    assert!(
+        upload.about.contains("asks the server for a new scan"),
+        "updated about text stayed: {}",
+        upload.about
+    );
+    assert!(
+        features
+            .iter()
+            .find(|f| f.key == KEYS[1])
+            .unwrap()
+            .is_stale(),
+        "stopped feature remains stale"
+    );
+
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// Board B6 (#242): under `SpendRule::GoAhead`, opening the picture by feature
+/// starts the update automatically when the last save is older than 60s and
+/// does not when it is newer (injected clock, zero real waiting).
+#[gpui::test]
+fn go_ahead_auto_updates_only_after_60s_quiet_on_open(cx: &mut TestAppContext) {
+    use crate::canvas::parts_explain::fake::{Step as Does, KEYS};
+    use crate::theme::{AgentChoice, SpendRule};
+
+    let _config = TestConfigFolder::new();
+    let project = explained_webapp_with_ways("b6-go-ahead");
+    let folder = project.root.with_extension("agent");
+    let log = folder.join("log.txt");
+    let ways: Vec<(&str, Vec<Does>)> = KEYS
+        .iter()
+        .map(|key| (*key, vec![Does::Log(log.clone()), Does::Update]))
+        .collect();
+    let words = fake_command_words(&folder, &ways);
+
+    // Edit `src/main.tsx` and rescan so `uploading-a-video` is already stale on open.
+    edit_webapp_main(&project.root, "quiet test");
+    und_core::scan(&und_core::ScanOptions {
+        root: project.root.clone(),
+        db_path: None,
+        force: false,
+    })
+    .unwrap();
+
+    let (window, cx) = open_window(&project, true, cx);
+    let now = 2_000_000_i64;
+    cx.update(|_, cx| {
+        cx.set_global(agent_view::FoundAgents(Some(Vec::new())));
+        let store = cx.global_mut::<ThemeStore>();
+        store.set_agent(AgentChoice::Command(words));
+        store.set_spend(SpendRule::GoAhead);
+    });
+    // Last save 30s ago (< 60s): opening picture by feature shows B6 without starting.
+    window.update(cx, |w, _| {
+        w.test_now_ms = Some(now);
+        w.last_save_ms = Some(now - 30_000);
+    });
+    step(cx);
+    cx.simulate_keystrokes("1");
+    wait_for(&window, cx, "picture by feature opens", |window| {
+        window.ways_in.is_none() && window.parts.shows_by_feature()
+    });
+    step(cx);
+    assert!(
+        window.read_with(cx, |w, _| w.parts.explain.is_none()
+            && w.parts.active_out_of_date().is_some()),
+        "recent save must not auto-start update"
+    );
+    assert!(!log.exists(), "no agent called while files recently saved");
+
+    // Under AskOncePerProject even an old save (120s) never auto-starts.
+    cx.simulate_keystrokes("e");
+    step(cx);
+    cx.update(|_, cx| {
+        cx.global_mut::<ThemeStore>()
+            .set_spend(SpendRule::AskOncePerProject);
+    });
+    window.update(cx, |w, _| {
+        w.test_now_ms = Some(now);
+        w.last_save_ms = Some(now - 120_000);
+    });
+    cx.simulate_keystrokes("e");
+    step(cx);
+    assert!(
+        window.read_with(cx, |w, _| w.parts.explain.is_none()
+            && w.parts.active_out_of_date().is_some()),
+        "AskOncePerProject must wait for Enter"
+    );
+    assert!(!log.exists());
+
+    // Under GoAhead with last save 61s ago (> 60s): entering picture by feature auto-starts!
+    cx.simulate_keystrokes("e");
+    step(cx);
+    cx.update(|_, cx| {
+        cx.global_mut::<ThemeStore>().set_spend(SpendRule::GoAhead);
+    });
+    window.update(cx, |w, _| {
+        w.test_now_ms = Some(now);
+        w.last_save_ms = Some(now - 61_000);
+    });
+    cx.simulate_keystrokes("e");
+    wait_long(
+        &window,
+        cx,
+        "GoAhead auto-update finishes on B3",
+        |window| {
+            window.parts.shows_by_feature()
+                && window.parts.explain.is_none()
+                && window.parts.active_out_of_date().is_none()
+        },
+    );
+    assert_eq!(read_log_lines(&log), vec![KEYS[0].to_string()]);
+
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// Board B6 (#242): a feature whose code is gone is removed from the picture
+/// with zero agent calls.
+#[gpui::test]
+fn gone_feature_is_removed_with_zero_agent_calls(cx: &mut TestAppContext) {
+    use crate::canvas::parts_explain::fake::{Step as Does, KEYS};
+    use crate::theme::{AgentChoice, SpendRule};
+
+    let _config = TestConfigFolder::new();
+    let project = SampleProject::fixture_webapp("b6-gone");
+    let extra_file = project.root.join("src/extra.ts");
+    std::fs::write(&extra_file, "export function cleanup() {\n  return 1;\n}\n").unwrap();
+    let report = und_core::scan(&und_core::ScanOptions {
+        root: project.root.clone(),
+        db_path: None,
+        force: true,
+    })
+    .unwrap();
+    let mut store = und_core::store::Store::open(&report.db_path).unwrap();
+    let repository = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut good: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(repository.join("crates/core/tests/explain/good.json")).unwrap(),
+    )
+    .unwrap();
+    good["features"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({
+            "name": "cleaning up",
+            "about": "removes old temporary files",
+            "functions": ["src/extra.ts#cleanup"]
+        }));
+    good["recipe"]["order"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!("cleaning-up"));
+    und_core::explain::apply_features(&mut store, &good.to_string(), "Claude Code")
+        .expect("four features stored");
+    for key in KEYS {
+        let way = std::fs::read_to_string(
+            repository.join(format!("crates/core/tests/explain/way-{key}.json")),
+        )
+        .unwrap();
+        und_core::explain::apply_way(&mut store, key, &way).unwrap();
+    }
+    drop(store);
+
+    let folder = project.root.with_extension("agent");
+    let log = folder.join("log.txt");
+    let ways: Vec<(&str, Vec<Does>)> = KEYS
+        .iter()
+        .map(|key| (*key, vec![Does::Log(log.clone()), Does::Update]))
+        .collect();
+    let words = fake_command_words(&folder, &ways);
+
+    let (window, cx) = open_by_feature(&project, true, cx);
+    cx.update(|_, cx| {
+        cx.set_global(agent_view::FoundAgents(Some(Vec::new())));
+        let store = cx.global_mut::<ThemeStore>();
+        store.set_agent(AgentChoice::Command(words));
+        store.set_spend(SpendRule::AskOncePerProject);
+    });
+    step(cx);
+    assert_eq!(shown_features(&window, cx).len(), 4);
+
+    // Delete `src/extra.ts` and reload: only `cleaning-up` is gone, none are stale.
+    std::fs::remove_file(&extra_file).unwrap();
+    window.update(cx, |window, cx| window.reload_map(true, cx));
+    wait_for(&window, cx, "B6 shows gone feature", |window| {
+        window
+            .parts
+            .active_out_of_date()
+            .is_some_and(|out| out.gone == ["cleaning-up"] && out.features.is_empty())
+    });
+    assert_eq!(
+        window.read_with(cx, |w, _| w.parts.active_out_of_date().unwrap().estimate),
+        0
+    );
+
+    // Enter runs Job::update -> handles JobEvent::Gone with zero agent calls!
+    cx.simulate_keystrokes("enter");
+    wait_long(
+        &window,
+        cx,
+        "gone feature update finishes on B3",
+        |window| window.parts.explain.is_none() && window.parts.active_out_of_date().is_none(),
+    );
+    assert_eq!(shown_features(&window, cx), KEYS);
+    assert!(!log.exists(), "zero agent calls for a gone feature");
+
+    let _ = std::fs::remove_dir_all(&folder);
+}

@@ -236,6 +236,14 @@ pub enum Progress<'a> {
     /// The features are shown with what the person explained lit (board
     /// C2, `canvas::lights`).
     Lights(&'a crate::canvas::lights::LightsView),
+    /// The agent updates only `updating` (out-of-date features): `reading`
+    /// is being read now, `done` are updated, the rest of `updating` wait
+    /// (dim), and features not in `updating` stay as they are.
+    Updating {
+        updating: &'a [String],
+        reading: Option<&'a str>,
+        done: &'a [String],
+    },
 }
 
 /// The picture by feature, for the frame (`PartsMode::explained`).
@@ -249,6 +257,11 @@ pub struct ExplainedMode<'a> {
 }
 
 impl<'a> ExplainedMode<'a> {
+    /// `true` while an update of out-of-date features is running.
+    pub fn is_update(&self) -> bool {
+        matches!(self.progress, Progress::Updating { .. })
+    }
+
     /// The key of the feature of ground `g`, on a feature ground.
     fn key_of(&self, scene: &PartsScene, g: usize) -> Option<&'a str> {
         let feature = scene.grounds.get(g)?.feature?;
@@ -274,6 +287,16 @@ impl<'a> ExplainedMode<'a> {
                 Some(key) if done.iter().any(|d| d == key) => Look::Done,
                 _ => Look::Dim,
             }),
+            Progress::Updating {
+                updating,
+                reading,
+                done,
+            } => match key {
+                Some(key) if reading == Some(key) => Some(Look::Now),
+                Some(key) if done.iter().any(|d| d == key) => Some(Look::Done),
+                Some(key) if updating.iter().any(|u| u == key) => Some(Look::Dim),
+                _ => None,
+            },
         }
     }
 
@@ -372,7 +395,9 @@ impl<'a> ExplainedMode<'a> {
     /// The first block of each done feature, for its check flag.
     pub fn checked(&self, scene: &PartsScene) -> Vec<BlockRef> {
         let done = match self.progress {
-            Progress::Reading { done, .. } | Progress::Done(done) => done,
+            Progress::Reading { done, .. }
+            | Progress::Done(done)
+            | Progress::Updating { done, .. } => done,
             Progress::Shown | Progress::Waiting | Progress::OutOfDate(_) | Progress::Lights(_) => {
                 return Vec::new()
             }
@@ -384,8 +409,12 @@ impl<'a> ExplainedMode<'a> {
 
     /// The block the "reading this now" note stands on.
     pub fn reading_block(&self, scene: &PartsScene) -> Option<BlockRef> {
-        let Progress::Reading { key, .. } = self.progress else {
-            return None;
+        let key = match self.progress {
+            Progress::Reading { key, .. } => key,
+            Progress::Updating {
+                reading: Some(key), ..
+            } => key,
+            _ => return None,
         };
         self.feature_blocks(scene, key).first().copied()
     }
@@ -394,7 +423,9 @@ impl<'a> ExplainedMode<'a> {
     /// of its strip nearest the gap.
     pub fn last_done(&self, scene: &PartsScene) -> Option<(String, BlockRef)> {
         let done = match self.progress {
-            Progress::Reading { done, .. } | Progress::Done(done) => done,
+            Progress::Reading { done, .. }
+            | Progress::Done(done)
+            | Progress::Updating { done, .. } => done,
             Progress::Shown | Progress::Waiting | Progress::OutOfDate(_) | Progress::Lights(_) => {
                 return None
             }
@@ -576,6 +607,10 @@ pub fn top_line_pieces(
             size,
         )
         .bold()],
+        (Progress::Updating { .. }, _) => vec![
+            Piece::plain(agent, colors.accent, size).bold(),
+            Piece::plain("is reading what changed", colors.text, size).bold(),
+        ],
         (Progress::OutOfDate(_), _) => vec![
             Piece::plain("your code changed since", colors.text, size).bold(),
             Piece::plain(agent, colors.accent, size).bold(),
@@ -2857,5 +2892,59 @@ mod tests {
         let frame = shown(&picture);
         let names = texts(&frame, |what| matches!(what, Thing::FeatureName(_)));
         assert_eq!(names.len(), 8);
+    }
+
+    #[test]
+    fn updating_progress_dims_only_targeted_stale_features_and_uses_update_headline() {
+        let picture = webapp();
+        let colors = PartsColors::of(&ThemeTokens::static_noir());
+        let updating = vec![UPLOAD.to_string(), PAST.to_string()];
+        let done = vec![UPLOAD.to_string()];
+        let mode = ExplainedMode {
+            agent: "Claude Code",
+            words: Some(&picture.said),
+            progress: Progress::Updating {
+                updating: &updating,
+                reading: Some(PAST),
+                done: &done,
+            },
+        };
+        assert!(mode.is_update());
+        // Headline says who is reading what changed, with agent name in accent color.
+        let drawn = frame(&picture.scene, &picture.words, mode, 30.0, true);
+        assert_eq!(
+            joined(&drawn, |what| what == Thing::TopLine),
+            "Claude Code is reading what changed"
+        );
+        let first_top_color = drawn.ops.iter().find_map(|op| match op {
+            DrawOp::Text {
+                color,
+                what: Thing::TopLine,
+                ..
+            } => Some(*color),
+            _ => None,
+        });
+        assert_eq!(first_top_color, Some(colors.accent));
+        // Done targeted feature gets Look::Done and a check flag; reading
+        // targeted feature gets Look::Now and "reading this now"; unchanged
+        // feature (`KEEP`, not in `updating`) keeps its normal look (`None`).
+        assert_eq!(mode.feature_look(Some(UPLOAD)), Some(Look::Done));
+        assert_eq!(mode.feature_look(Some(PAST)), Some(Look::Now));
+        assert_eq!(mode.feature_look(Some(KEEP)), None);
+        assert!(mode.reading_block(&picture.scene).is_some());
+        assert_eq!(mode.checked(&picture.scene).len(), 1);
+        // Waiting targeted feature (not reading, not done, in `updating`) is dim.
+        let waiting = ExplainedMode {
+            agent: "Claude Code",
+            words: Some(&picture.said),
+            progress: Progress::Updating {
+                updating: &updating,
+                reading: None,
+                done: &[],
+            },
+        };
+        assert_eq!(waiting.feature_look(Some(UPLOAD)), Some(Look::Dim));
+        assert_eq!(waiting.feature_look(Some(PAST)), Some(Look::Dim));
+        assert_eq!(waiting.feature_look(Some(KEEP)), None);
     }
 }
