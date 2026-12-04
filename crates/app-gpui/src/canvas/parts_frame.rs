@@ -105,6 +105,12 @@ const MIN_NAME_SHRINK: f32 = 8.0 / BLOCK_NAME_SIZE;
 const FILE_NAME_SIZE: f32 = 11.0;
 const TAG_SIZE: f32 = 11.5;
 const TAG_HEIGHT: f32 = 19.0;
+/// How much room two bridge tags keep between them, in pixels.
+const TAG_GAP: f32 = 6.0;
+/// How far a bridge tag keeps from any block, file, ground or feature name.
+const TAG_NAME_GAP: f32 = 4.0;
+/// How far a bridge tag keeps from any block's outline.
+const TAG_BLOCK_CLEAR: f32 = 2.0;
 /// How far above its bridge's middle a tag's middle stands.
 const TAG_RISE: f32 = 26.0;
 const GROUND_NAME_SIZE: f32 = 18.0;
@@ -2178,17 +2184,35 @@ fn file_name_place(
     outlines: &[Vec<Pt>],
     sides: (f32, f32),
 ) -> Option<Pt> {
+    file_name_place_if(corners, width, outlines, sides, |_| true)
+}
+
+/// Like `file_name_place`, also requiring `extra_free` to hold for the
+/// full name box (so a file name moved off a tray's leader stays off the
+/// leader and off every other name, #512).
+fn file_name_place_if(
+    corners: &[Pt; 4],
+    width: f32,
+    outlines: &[Vec<Pt>],
+    sides: (f32, f32),
+    extra_free: impl Fn(&Bounds<f32>) -> bool,
+) -> Option<Pt> {
     let place = |corner: Pt| point(corner.x - width / 2.0, corner.y + 14.0 - 9.0);
     let free = |at: Pt| {
         let r = Bounds {
             origin: point(at.x, at.y + 3.0),
             size: size(width, 12.0),
         };
+        let full = Bounds {
+            origin: at,
+            size: size(width, 18.0),
+        };
         at.x >= sides.0
             && at.x + width <= sides.1
             && !outlines
                 .iter()
                 .any(|outline| rect_meets_outline(&r, outline))
+            && extra_free(&full)
     };
     let mut order: Vec<Pt> = corners.to_vec();
     // The corner farthest left first, the lower one of two alike.
@@ -2564,6 +2588,17 @@ pub(crate) fn length_inside(hull: &[Pt], from: Pt, to: Pt) -> f32 {
 /// How far a block's leader to the tray keeps from a name it passes.
 const LEADER_CLEAR: f32 = 6.0;
 
+fn padded_hull(b: &Bounds<f32>, clear: f32) -> Vec<Pt> {
+    rect_hull(&Bounds {
+        origin: point(b.origin.x - clear, b.origin.y - clear),
+        size: size(b.size.width + 2.0 * clear, b.size.height + 2.0 * clear),
+    })
+}
+
+fn line_meets_box(from: Pt, to: Pt, b: &Bounds<f32>, clear: f32) -> bool {
+    length_inside(&padded_hull(b, clear), from, to) > 0.0
+}
+
 /// Where the leader from a chosen block's dot at `from` meets the tray's
 /// top edge, at height `y` between `edge.0` and `edge.1`: straight down
 /// when that line crosses none of `names` (with `LEADER_CLEAR` room),
@@ -2571,18 +2606,7 @@ const LEADER_CLEAR: f32 = 6.0;
 /// (#507). `None` when no place does.
 fn leader_end(from: Pt, y: f32, edge: (f32, f32), names: &[Bounds<f32>]) -> Option<Pt> {
     let straight = from.x.clamp(edge.0, edge.1);
-    let hulls: Vec<Vec<Pt>> = names
-        .iter()
-        .map(|b| {
-            rect_hull(&Bounds {
-                origin: point(b.origin.x - LEADER_CLEAR, b.origin.y - LEADER_CLEAR),
-                size: size(
-                    b.size.width + 2.0 * LEADER_CLEAR,
-                    b.size.height + 2.0 * LEADER_CLEAR,
-                ),
-            })
-        })
-        .collect();
+    let hulls: Vec<Vec<Pt>> = names.iter().map(|b| padded_hull(b, LEADER_CLEAR)).collect();
     let free = |x: f32| {
         (edge.0..=edge.1).contains(&x)
             && !hulls
@@ -2601,6 +2625,62 @@ fn leader_end(from: Pt, y: f32, edge: (f32, f32), names: &[Bounds<f32>]) -> Opti
     None
 }
 
+/// Like `leader_end`, clearing every box in `must_clear` (ground names)
+/// and as many in `prefer_clear` (file names) as one straight line can
+/// (#512): prefers zero crossings, else the place clearing `must_clear`
+/// with the fewest `prefer_clear` crossings, nearest straight down.
+fn leader_end_avoiding(
+    from: Pt,
+    y: f32,
+    edge: (f32, f32),
+    must_clear: &[Bounds<f32>],
+    prefer_clear: &[Bounds<f32>],
+) -> Option<Pt> {
+    let mut all = Vec::with_capacity(must_clear.len() + prefer_clear.len());
+    all.extend_from_slice(must_clear);
+    all.extend_from_slice(prefer_clear);
+    if let Some(to) = leader_end(from, y, edge, &all) {
+        return Some(to);
+    }
+    let straight = from.x.clamp(edge.0, edge.1);
+    let must_hulls: Vec<Vec<Pt>> = must_clear
+        .iter()
+        .map(|b| padded_hull(b, LEADER_CLEAR))
+        .collect();
+    let prefer_hulls: Vec<Vec<Pt>> = prefer_clear
+        .iter()
+        .map(|b| padded_hull(b, LEADER_CLEAR))
+        .collect();
+    let mut best: Option<(usize, Pt)> = None;
+    let mut step = 0.0;
+    while step <= edge.1 - edge.0 {
+        for x in [straight - step, straight + step] {
+            if !(edge.0..=edge.1).contains(&x) {
+                continue;
+            }
+            let to = point(x, y);
+            if must_hulls
+                .iter()
+                .any(|hull| length_inside(hull, from, to) > 0.0)
+            {
+                continue;
+            }
+            let hits = prefer_hulls
+                .iter()
+                .filter(|hull| length_inside(hull, from, to) > 0.0)
+                .count();
+            if best.is_none_or(|(prev, _)| hits < prev) {
+                best = Some((hits, to));
+                if hits == 0 {
+                    return Some(to);
+                }
+            }
+        }
+        step += 4.0;
+    }
+    best.map(|(_, to)| to)
+}
+
 /// The shapes of the picture at rest, as the first view puts them.
 fn busy_shapes(
     scene: &PartsScene,
@@ -2610,8 +2690,12 @@ fn busy_shapes(
     sides: (f32, f32),
 ) -> Vec<Busy> {
     let mut busy = Vec::new();
-    // Each bridge's tag, where it lies.
-    for (_, _, tag) in tag_shares_at_rest(scene, view, words, &[], measure) {
+    // Each bridge's tag, where it lies at rest.
+    for place in tag_places_at_rest(scene, view, words, &[], Some(sides), measure)
+        .into_iter()
+        .flatten()
+    {
+        let tag = place.bounds;
         let (o, z) = (tag.origin, tag.size);
         let hull = hull_of(vec![
             o,
@@ -3068,133 +3152,283 @@ fn rest_block_names(
     names
 }
 
-/// Where along its bridge each tag lies, how far it is moved up or down
-/// from there on the screen, and its place on the screen when the picture
-/// is at rest: on no block's name, no other tag and nothing of `avoid`
-/// (the features' names), as near as it can to the gap between the
-/// grounds. A bridge too short for any free place along it (on an island)
-/// has its tag a row or two above or below it, or beside it.
-fn tag_shares_at_rest(
+/// A bridge tag placed on the screen: its text (full, or shortened with
+/// `…` when a long path only fits shorter) and its pill box.
+#[derive(Clone)]
+struct TagPlace {
+    bounds: Bounds<f32>,
+    text: String,
+}
+
+/// Full text of a bridge tag, then progressively shorter forms ending in
+/// `…` for long paths so a wide route like `POST /password-recovery-html-content/*`
+/// can fit cleanly in the gap between grounds (#512). Prefers natural
+/// separator boundaries (`/`, `-`, `_`, `.`) before mid-word cuts and only
+/// shortens when doing so meaningfully trims the tag (at least 3 chars).
+fn tag_candidates(tag: &str) -> Vec<String> {
+    let mut out = vec![tag.to_string()];
+    let (head, path) = match tag.split_once(' ') {
+        Some((method, rest)) => (format!("{method} "), rest),
+        None => (String::new(), tag),
+    };
+    let chars: Vec<char> = path.chars().collect();
+    const MIN_PATH: usize = 6;
+    const MIN_SAVED: usize = 3;
+    if chars.len() < MIN_PATH + MIN_SAVED + 1 {
+        return out;
+    }
+    let full_len = tag.chars().count();
+    let mut push_cut = |cut: usize| {
+        let prefix: String = chars[..cut].iter().collect();
+        let trimmed = prefix.trim_end_matches(['/', '-', '_', '.']);
+        if trimmed.chars().count() < MIN_PATH {
+            return;
+        }
+        let candidate = format!("{head}{trimmed}…");
+        if candidate.chars().count() + MIN_SAVED <= full_len && !out.contains(&candidate) {
+            out.push(candidate);
+        }
+    };
+    // Natural word/segment boundaries first, longest to shortest.
+    let mut boundaries: Vec<usize> = chars
+        .iter()
+        .enumerate()
+        .filter(|&(i, ch)| matches!(ch, '/' | '-' | '_' | '.') && i >= MIN_PATH)
+        .map(|(i, _)| i)
+        .collect();
+    boundaries.reverse();
+    for cut in boundaries {
+        push_cut(cut);
+    }
+    // Fallback steady character cuts for long unsegmented paths.
+    let mut len = chars.len().saturating_sub(MIN_SAVED + 1);
+    while len >= MIN_PATH {
+        push_cut(len);
+        len = len.saturating_sub(3);
+    }
+    out
+}
+
+/// Where each bridge's tag sits on the screen: clear of other tags (by
+/// `TAG_GAP`), clear of all names in `avoid` (by `TAG_NAME_GAP`), and off
+/// every block's outline (by `TAG_BLOCK_CLEAR`), trying the full name
+/// first and shorter forms of long paths next (#512). A non-lit bridge
+/// with no free place gets `None` (its full tag still shows while hovered,
+/// chosen or followed).
+#[allow(clippy::too_many_arguments)]
+fn place_tags(
     scene: &PartsScene,
     view: &FrameView,
     words: &PartsWords,
     avoid: &[Bounds<f32>],
+    sides: Option<(f32, f32)>,
+    order: &[usize],
+    lit: impl Fn(usize) -> bool,
+    lift_of: impl Fn(usize) -> f32,
     measure: &dyn Measure,
-) -> Vec<(f32, Pt, Bounds<f32>)> {
-    let mut names = rest_block_names(scene, view, words, measure);
-    names.extend_from_slice(avoid);
-    let block_hulls: Vec<Vec<Pt>> =
-        if features::by_feature(scene) && !looks::shows_part_names(scene) {
-            scene
-                .grounds
-                .iter()
-                .flat_map(|ground| &ground.slabs)
-                .flat_map(|slab| &slab.blocks)
-                .map(|block| {
-                    hull_of(
-                        block
-                            .area
-                            .corners()
-                            .into_iter()
-                            .map(|(x, y, z)| view.at(x, y, z))
-                            .collect(),
-                    )
-                })
-                .collect()
+) -> Vec<Option<TagPlace>> {
+    let block_hulls: Vec<Vec<Pt>> = scene
+        .grounds
+        .iter()
+        .flat_map(|ground| &ground.slabs)
+        .flat_map(|slab| &slab.blocks)
+        .map(|block| box_outline(view, &block.area))
+        .collect();
+    let island = features::by_feature(scene) && !looks::shows_part_names(scene);
+    let mut placed: Vec<Option<TagPlace>> = vec![None; scene.bridges.len()];
+    let mut kept: Vec<Bounds<f32>> = Vec::new();
+    for &b in order {
+        let bridge = &scene.bridges[b];
+        let is_lit = lit(b);
+        let lift = lift_of(b);
+        let shares = tag_shares(scene, bridge.area);
+        let texts = if is_lit {
+            vec![words.tags[b].clone()]
         } else {
-            Vec::new()
+            tag_candidates(&words.tags[b])
         };
-    // Nor where a numbered flag stands, when a block is a stop.
-    for ground in &scene.grounds {
-        for slab in &ground.slabs {
-            for block in &slab.blocks {
-                names.push(crate::canvas::parts_found::flag_bounds(flag_foot(
-                    view,
-                    &block.area,
-                )));
-            }
-        }
-    }
-    let mut placed: Vec<(f32, Pt, Bounds<f32>)> = Vec::new();
-    for (b, bridge) in scene.bridges.iter().enumerate() {
-        let width = measure.width(&words.tags[b], TAG_SIZE, FontWeight::NORMAL, true) + 18.0;
-        let bounds_at = |share: f32, by: Pt| {
+        let bounds_for = |width: f32, share: f32, by: Pt| {
             let (x, y, z) = bridge_point(bridge.area, share);
             let middle = view.at(x, y, z);
             Bounds {
-                origin: point(middle.x - width / 2.0 + by.x, middle.y - TAG_RISE + by.y),
+                origin: point(
+                    middle.x - width / 2.0 + by.x,
+                    middle.y - lift - TAG_RISE + by.y,
+                ),
                 size: size(width, TAG_HEIGHT),
             }
         };
-        let free = |mine: &Bounds<f32>| {
-            !names
-                .iter()
-                .chain(placed.iter().map(|(_, _, other)| other))
-                .any(|other| overlaps(mine, other, 2.0))
+        let inside = |mine: &Bounds<f32>| {
+            sides
+                .is_none_or(|(lo, hi)| mine.origin.x >= lo && mine.origin.x + mine.size.width <= hi)
         };
-        let shares = tag_shares(scene, bridge.area);
-        let (row, side) = (TAG_HEIGHT + 4.0, width / 2.0 + 8.0);
-        let tries: Vec<(f32, Pt)> = [
-            (0.0, 0.0),
-            (0.0, -row),
-            (0.0, row),
-            (-side, 0.0),
-            (side, 0.0),
-            (0.0, -2.0 * row),
-            (0.0, 2.0 * row),
-            (-side, -row),
-            (side, row),
-        ]
-        .into_iter()
-        .flat_map(|(x, y)| shares.iter().map(move |&share| (share, point(x, y))))
-        .collect();
-        // Where no place is free, the one that covers the least.
-        let covered = |mine: &Bounds<f32>| -> f32 {
-            names
+        let free_of_tags =
+            |mine: &Bounds<f32>| !kept.iter().any(|other| overlaps(mine, other, TAG_GAP));
+        let free_of_names = |mine: &Bounds<f32>| {
+            !avoid
                 .iter()
-                .chain(placed.iter().map(|(_, _, other)| other))
-                .map(|other| {
-                    let w = (mine.origin.x + mine.size.width)
-                        .min(other.origin.x + other.size.width)
-                        - mine.origin.x.max(other.origin.x);
-                    let h = (mine.origin.y + mine.size.height)
-                        .min(other.origin.y + other.size.height)
-                        - mine.origin.y.max(other.origin.y);
-                    w.max(0.0) * h.max(0.0)
-                })
-                .sum()
+                .any(|other| overlaps(mine, other, TAG_NAME_GAP))
         };
-        // On islands a tag also keeps off the blocks, where it can.
         let off_blocks = |mine: &Bounds<f32>| {
+            let padded = Bounds {
+                origin: point(
+                    mine.origin.x - TAG_BLOCK_CLEAR,
+                    mine.origin.y - TAG_BLOCK_CLEAR,
+                ),
+                size: size(
+                    mine.size.width + 2.0 * TAG_BLOCK_CLEAR,
+                    mine.size.height + 2.0 * TAG_BLOCK_CLEAR,
+                ),
+            };
             !block_hulls
                 .iter()
-                .any(|hull| rect_meets_outline(mine, hull))
+                .any(|hull| rect_meets_outline(&padded, hull))
         };
-        let (share, dy) = tries
-            .iter()
-            .copied()
-            .find(|&(share, dy)| {
-                let mine = bounds_at(share, dy);
-                free(&mine) && off_blocks(&mine)
-            })
-            .or_else(|| {
-                tries
-                    .iter()
-                    .copied()
-                    .find(|&(share, dy)| free(&bounds_at(share, dy)))
-            })
-            .unwrap_or_else(|| {
-                tries
-                    .iter()
-                    .copied()
-                    .min_by(|p, q| {
-                        covered(&bounds_at(p.0, p.1)).total_cmp(&covered(&bounds_at(q.0, q.1)))
+        let offsets_for = |width: f32| -> Vec<Pt> {
+            if island {
+                let (row, side) = (TAG_HEIGHT + TAG_GAP, width / 2.0 + 8.0);
+                vec![
+                    point(0.0, 0.0),
+                    point(0.0, -row),
+                    point(0.0, row),
+                    point(-side, 0.0),
+                    point(side, 0.0),
+                    point(0.0, -2.0 * row),
+                    point(0.0, 2.0 * row),
+                    point(-side, -row),
+                    point(side, row),
+                ]
+            } else {
+                // Keep each tag centered on its own bridge; when zoomed out
+                // and blocks above crowd the usual TAG_RISE, allow sitting a
+                // little closer down toward the bridge centerline.
+                vec![point(0.0, 0.0), point(0.0, 8.0), point(0.0, 16.0)]
+            }
+        };
+        let mut chosen: Option<TagPlace> = None;
+        // First pass: free of tags, free of names, and off all blocks.
+        for text in &texts {
+            let width = measure.width(text, TAG_SIZE, FontWeight::NORMAL, true) + 18.0;
+            let offsets = offsets_for(width);
+            'search: for by in &offsets {
+                for &share in &shares {
+                    let mine = bounds_for(width, share, *by);
+                    if inside(&mine)
+                        && free_of_tags(&mine)
+                        && free_of_names(&mine)
+                        && off_blocks(&mine)
+                    {
+                        chosen = Some(TagPlace {
+                            bounds: mine,
+                            text: text.clone(),
+                        });
+                        break 'search;
+                    }
+                }
+            }
+            if chosen.is_some() {
+                break;
+            }
+        }
+        // On islands a bridge can be too short to sit completely off its
+        // own island's blocks; allow a spot off all tags and names.
+        if chosen.is_none() && island {
+            for text in &texts {
+                let width = measure.width(text, TAG_SIZE, FontWeight::NORMAL, true) + 18.0;
+                let offsets = offsets_for(width);
+                'island_search: for by in &offsets {
+                    for &share in &shares {
+                        let mine = bounds_for(width, share, *by);
+                        if inside(&mine) && free_of_tags(&mine) && free_of_names(&mine) {
+                            chosen = Some(TagPlace {
+                                bounds: mine,
+                                text: text.clone(),
+                            });
+                            break 'island_search;
+                        }
+                    }
+                }
+                if chosen.is_some() {
+                    break;
+                }
+            }
+        }
+        // A hovered, chosen or followed bridge always shows its full tag,
+        // picking the spot on it that covers the least.
+        if chosen.is_none() && is_lit {
+            let text = &words.tags[b];
+            let width = measure.width(text, TAG_SIZE, FontWeight::NORMAL, true) + 18.0;
+            let overlap_area = |mine: &Bounds<f32>, list: &[Bounds<f32>]| -> f32 {
+                list.iter()
+                    .map(|other| {
+                        let w = (mine.origin.x + mine.size.width)
+                            .min(other.origin.x + other.size.width)
+                            - mine.origin.x.max(other.origin.x);
+                        let h = (mine.origin.y + mine.size.height)
+                            .min(other.origin.y + other.size.height)
+                            - mine.origin.y.max(other.origin.y);
+                        w.max(0.0) * h.max(0.0)
                     })
-                    .unwrap_or((gap_share(scene, bridge.area), point(0.0, 0.0)))
+                    .sum()
+            };
+            let score = |mine: &Bounds<f32>| -> (u8, f32) {
+                let tier = if free_of_names(mine) && off_blocks(mine) {
+                    0
+                } else if free_of_names(mine) {
+                    1
+                } else {
+                    2
+                };
+                let area = overlap_area(mine, avoid) + overlap_area(mine, &kept);
+                (tier, area)
+            };
+            let best = shares
+                .iter()
+                .map(|&share| bounds_for(width, share, point(0.0, 0.0)))
+                .min_by(|a, b| {
+                    let (ta, aa) = score(a);
+                    let (tb, ab) = score(b);
+                    ta.cmp(&tb).then_with(|| aa.total_cmp(&ab))
+                })
+                .unwrap_or_else(|| {
+                    bounds_for(width, gap_share(scene, bridge.area), point(0.0, 0.0))
+                });
+            chosen = Some(TagPlace {
+                bounds: best,
+                text: text.clone(),
             });
-        placed.push((share, dy, bounds_at(share, dy)));
+        }
+        if let Some(place) = chosen {
+            kept.push(place.bounds);
+            placed[b] = Some(place);
+        }
     }
     placed
+}
+
+/// Where each bridge's tag sits when the picture is at rest.
+fn tag_places_at_rest(
+    scene: &PartsScene,
+    view: &FrameView,
+    words: &PartsWords,
+    avoid: &[Bounds<f32>],
+    sides: Option<(f32, f32)>,
+    measure: &dyn Measure,
+) -> Vec<Option<TagPlace>> {
+    let mut names = rest_block_names(scene, view, words, measure);
+    names.extend_from_slice(avoid);
+    let order: Vec<usize> = (0..scene.bridges.len()).collect();
+    place_tags(
+        scene,
+        view,
+        words,
+        &names,
+        sides,
+        &order,
+        |_| false,
+        |_| 0.0,
+        measure,
+    )
 }
 
 /// Where ground `g`'s name starts on the screen: below the ground's
@@ -5340,9 +5574,9 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
             if signed.is_some() {
                 return None;
             }
-            tag_shares_at_rest(scene, view, words, &[], measure)
+            tag_places_at_rest(scene, view, words, &[], Some(name_sides), measure)
                 .iter()
-                .position(|(_, _, tag)| contains(tag, at))
+                .position(|place| place.as_ref().is_some_and(|p| contains(&p.bounds, at)))
                 .map(Target::Bridge)
         })
         .or_else(|| {
@@ -6248,20 +6482,21 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 }
             }
         }
-        let shown = |slab: usize| {
+        let shown = |slab: usize| -> (f32, f32) {
             if left_out.get(slab).copied().unwrap_or(false) {
-                return 0.0;
+                return (0.0, 0.0);
             }
             let (_, raw) = rise(PartsItem::Block(BlockRef {
                 ground: 0,
                 slab,
                 block: 0,
             }));
-            let alpha = ((raw - 0.55) / 0.45).clamp(0.0, 1.0);
-            match lit_slab {
-                Some(lit) if lit != slab => alpha * SIGN_DIM,
-                _ => alpha,
-            }
+            let come_in = ((raw - 0.55) / 0.45).clamp(0.0, 1.0);
+            let alpha = match lit_slab {
+                Some(lit) if lit != slab => come_in * SIGN_DIM,
+                _ => come_in,
+            };
+            (alpha, come_in)
         };
         let places =
             crate::canvas::parts_commands::sign_ops(&mut ops, places, said, colors, &shown);
@@ -6270,7 +6505,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
             .enumerate()
             .map(|(slab, place)| {
                 place
-                    .filter(|_| shown(slab) > 0.0)
+                    .filter(|_| shown(slab).0 > 0.0)
                     .map(|place| point(place.top.x, place.bounds.origin.y))
             })
             .collect();
@@ -6299,53 +6534,64 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         }
     }
 
-    // A tag on each bridge: its method and path, where it covers no
-    // block's name, as near as it can to the gap between the grounds.
-    // The tags keep off the features' names.
-    let feature_names: Vec<Bounds<f32>> = explained
-        .and_then(|ex| ex.words)
-        .map(|said| {
-            let mut probe = Vec::new();
-            looks::feature_name_ops(
-                &mut probe,
-                scene,
-                &view,
-                said,
-                colors,
-                measure,
-                None,
-                |_| 1.0,
-            )
-            .into_iter()
-            .map(|(_, area)| area)
-            .collect()
-        })
-        .unwrap_or_default();
-    let tag_at = tag_shares_at_rest(scene, &view, words, &feature_names, measure);
+    // A tag on each bridge: its method and path, where it covers no block,
+    // no name and no other tag, as near as it can to the gap between the
+    // grounds. A long path is shortened if that lets it fit; a tag with no
+    // free place is left out at rest and still shows on hover (#512).
     // A command-line tool's bridges carry no tag: the signs name them.
     let tagged = if signed.is_some() {
         0
     } else {
         scene.bridges.len()
     };
-    // On a crowded picture a tag that would cover another tag or a name
-    // is left out; it shows while its bridge is pointed at or chosen. The
-    // lit bridges' tags are placed first.
-    let names_here: Vec<Bounds<f32>> = ops
+    let mut names_here: Vec<Bounds<f32>> = ops
         .iter()
         .filter(|op| {
             matches!(
                 op.what(),
-                Thing::BlockName(_) | Thing::FileName(_) | Thing::GroundName(_)
+                Thing::BlockName(_)
+                    | Thing::FileName(_)
+                    | Thing::GroundName(_)
+                    | Thing::FeatureName(_)
             )
         })
         .filter_map(|op| op_bounds(op, measure))
         .collect();
-    let mut kept_tags: Vec<Bounds<f32>> = Vec::new();
+    for plan in &plans {
+        let (w, h) = plan.laid.size();
+        names_here.push(Bounds {
+            origin: note_origin(plan.text_at, plan.on_left, plan.laid.width),
+            size: size(w, h),
+        });
+    }
+    if let Some(following) = &following {
+        for number in 0..following.way.stops.len() {
+            let area = match following.way.flag_on(number) {
+                StopOn::Block(at) => scene.block(at).area,
+                StopOn::Slab(at) => scene.slab(at).area,
+                StopOn::Nowhere => continue,
+            };
+            names_here.push(crate::canvas::parts_found::flag_bounds(flag_foot(
+                &view, &area,
+            )));
+        }
+    }
+    let followed_bridge = following.as_ref().and_then(|f| f.way.bridge());
+    let must_show_tag = |b: usize| lit_bridge(b) || followed_bridge == Some(b);
     let mut tag_order: Vec<usize> = (0..scene.bridges.len().min(tagged)).collect();
-    tag_order.sort_by_key(|&b| !lit_bridge(b));
+    tag_order.sort_by_key(|&b| !must_show_tag(b));
+    let placed_tags = place_tags(
+        scene,
+        &view,
+        words,
+        &names_here,
+        Some(name_sides),
+        &tag_order,
+        must_show_tag,
+        |b| if lit_bridge(b) { BRIDGE_LIFT_PX } else { 0.0 },
+        measure,
+    );
     for b in tag_order {
-        let bridge = &scene.bridges[b];
         let rank = bridge_rank(b) as f32;
         let arrive = if rm {
             1.0
@@ -6355,30 +6601,14 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         if arrive <= 0.0 {
             continue;
         }
-        let tag = &words.tags[b];
-        let width = measure.width(tag, TAG_SIZE, FontWeight::NORMAL, true) + 18.0;
-        let lift = if lit_bridge(b) { BRIDGE_LIFT_PX } else { 0.0 };
-        let origin_at = |share: f32| {
-            let (x, y, z) = bridge_point(bridge.area, share);
-            let middle = view.at(x, y, z);
-            point(middle.x - width / 2.0, middle.y - lift - TAG_RISE)
-        };
-        let mut origin = origin_at(tag_at[b].0);
-        origin.x += tag_at[b].1.x;
-        origin.y += tag_at[b].1.y + (1.0 - arrive) * 3.0;
-        let lit = lit_bridge(b);
-        let bounds = Bounds {
-            origin,
-            size: size(width, TAG_HEIGHT),
-        };
-        let crowded = kept_tags
-            .iter()
-            .chain(names_here.iter())
-            .any(|other| overlaps(&bounds, other, 0.0));
-        if crowded && !lit {
+        let Some(place) = &placed_tags[b] else {
             continue;
-        }
-        kept_tags.push(bounds);
+        };
+        let mut bounds = place.bounds;
+        bounds.origin.y += (1.0 - arrive) * 3.0;
+        let origin = bounds.origin;
+        let tag = &place.text;
+        let lit = lit_bridge(b);
         // A click on a tag follows its request.
         hits.push(Hit {
             target: Target::Bridge(b),
@@ -6878,9 +7108,11 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
             if let (TrayFrom::Block(_), Some((shape, _, glass))) = (tray.from, shape) {
                 let landed = (tray.code * glass).min(1.0);
                 if landed > 0.0 && origin.y < shape.origin.y {
-                    // Not through a ground's name: the line leans along
-                    // the tray's edge as little as it takes to pass it, and
-                    // past the files' names too where one line can.
+                    // Not through a ground's name or a file's name: the line
+                    // leans along the tray's edge as little as it takes to
+                    // pass them all, and if every line crosses some file
+                    // name, any crossed file name moves to another free
+                    // place around its slab or is left out (#507, #512).
                     let names_of = |what: fn(Thing) -> bool| -> Vec<Bounds<f32>> {
                         ops.iter()
                             .filter(|op| what(op.what()))
@@ -6888,16 +7120,93 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                             .collect()
                     };
                     let grounds = names_of(|what| matches!(what, Thing::GroundName(_)));
-                    let all =
-                        names_of(|what| matches!(what, Thing::GroundName(_) | Thing::FileName(_)));
+                    let files = names_of(|what| matches!(what, Thing::FileName(_)));
                     let edge = (
                         shape.origin.x + 12.0,
                         shape.origin.x + shape.size.width - 12.0,
                     );
                     let y = shape.origin.y;
-                    let to = leader_end(origin, y, edge, &all)
-                        .or_else(|| leader_end(origin, y, edge, &grounds))
+                    let to = leader_end_avoiding(origin, y, edge, &grounds, &files)
                         .unwrap_or(point(origin.x.clamp(edge.0, edge.1), y));
+                    let crossed: Vec<(usize, SlabRef)> = ops
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, op)| match op.what() {
+                            Thing::FileName(at) => {
+                                let b = op_bounds(op, measure)?;
+                                line_meets_box(origin, to, &b, LEADER_CLEAR).then_some((i, at))
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    if !crossed.is_empty() {
+                        let crossed_idx: Vec<usize> = crossed.iter().map(|(i, _)| *i).collect();
+                        let mut obstacles: Vec<Bounds<f32>> = ops
+                            .iter()
+                            .enumerate()
+                            .filter(|(i, op)| {
+                                !crossed_idx.contains(i)
+                                    && matches!(
+                                        op.what(),
+                                        Thing::BlockName(_)
+                                            | Thing::FileName(_)
+                                            | Thing::GroundName(_)
+                                            | Thing::FeatureName(_)
+                                            | Thing::Tag(_)
+                                            | Thing::Sign(_)
+                                            | Thing::Note(_)
+                                            | Thing::Flag(_)
+                                    )
+                            })
+                            .filter_map(|(_, op)| op_bounds(op, measure))
+                            .collect();
+                        // Keep moved file names clear of the code tray too.
+                        obstacles.push(Bounds {
+                            origin: point(shape.origin.x - 4.0, shape.origin.y - 4.0),
+                            size: size(shape.size.width + 8.0, shape.size.height + 8.0),
+                        });
+                        let mut drop_idx: Vec<usize> = Vec::new();
+                        for (i, slab_at) in crossed {
+                            let slab = &scene.grounds[slab_at.ground].slabs[slab_at.slab];
+                            let a = slab.area;
+                            let corners = [
+                                view.at(a.x, a.y, a.z),
+                                view.at(a.x + a.width, a.y, a.z),
+                                view.at(a.x + a.width, a.y, a.z + a.depth),
+                                view.at(a.x, a.y, a.z + a.depth),
+                            ];
+                            let width = match &ops[i] {
+                                DrawOp::Text { text, .. } => {
+                                    measure.width(text, FILE_NAME_SIZE, FontWeight::NORMAL, true)
+                                }
+                                _ => continue,
+                            };
+                            let moved = file_name_place_if(
+                                &corners,
+                                width,
+                                &outlines,
+                                name_sides,
+                                |cand| {
+                                    !line_meets_box(origin, to, cand, LEADER_CLEAR)
+                                        && !obstacles.iter().any(|o| overlaps(cand, o, 0.0))
+                                },
+                            );
+                            if let Some(new_at) = moved {
+                                if let DrawOp::Text { at, .. } = &mut ops[i] {
+                                    *at = new_at;
+                                }
+                                obstacles.push(Bounds {
+                                    origin: new_at,
+                                    size: size(width, 18.0),
+                                });
+                            } else {
+                                drop_idx.push(i);
+                            }
+                        }
+                        for i in drop_idx.into_iter().rev() {
+                            ops.remove(i);
+                        }
+                    }
                     ops.push(DrawOp::Line {
                         from: origin,
                         to,
@@ -7164,7 +7473,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         match (block, edit.carrying, edit.typing) {
             (Some(_), true, _) => &[ActionKey::PutHere, ActionKey::PutBack],
             (Some(_), false, _) => &[ActionKey::Move],
-            (None, _, Some(_)) => &[ActionKey::KeepName],
+            (None, _, Some(_)) => &[ActionKey::KeepName, ActionKey::PutBack],
             // Under the pointer a click already walks the feature: its
             // buttons are the other two.
             (None, _, None) if hovering => &[ActionKey::Rename, ActionKey::Hide],
@@ -8680,27 +8989,47 @@ fn beside_name_ops(
         }
         x += 5.0;
     }
-    // A refused name, hide or move says why, in place of the keys until
-    // the next key.
+    // A refused name, hide or move says why in warning color; while typing a
+    // name, keep Cancel clickable beside the message so mouse users can exit
+    // rename mode (#532).
+    let mut keys = keys;
+    let mut refused_hull: Option<Vec<Pt>> = None;
     if let Some(refused) = edit.refused {
+        let refused_x = x + BESIDE_GAP;
+        let refused_y = middle - KEY_WORDS_HEIGHT / 2.0;
+        let refused_w = measure.width(refused, KEY_WORDS_SIZE, FontWeight::NORMAL, false);
         ops.push(DrawOp::Text {
             text: refused.to_string(),
-            at: point(x + BESIDE_GAP, middle - KEY_WORDS_HEIGHT / 2.0),
+            at: point(refused_x, refused_y),
             size: KEY_WORDS_SIZE,
             line_height: KEY_WORDS_HEIGHT,
-            color: colors.text,
+            color: colors.warning,
             weight: FontWeight::NORMAL,
             mono: false,
             halo: None,
             what: Thing::Refused,
         });
-        return Vec::new();
+        if edit.typing.is_none() {
+            return Vec::new();
+        }
+        refused_hull = Some(rect_hull(&Bounds {
+            origin: point(refused_x, refused_y),
+            size: size(refused_w, KEY_WORDS_HEIGHT),
+        }));
+        x = refused_x + refused_w;
+        keys = &[ActionKey::PutBack];
     }
     x += BESIDE_GAP;
     // Each button, as one piece on the line.
     let plans: Vec<ButtonPlan> = keys
         .iter()
-        .map(|&key| ButtonPlan::plain(key, measure))
+        .map(|&key| {
+            if key == ActionKey::PutBack && edit.typing.is_some() {
+                ButtonPlan::new(key, "Cancel".to_string(), measure)
+            } else {
+                ButtonPlan::plain(key, measure)
+            }
+        })
         .collect();
     let pieces: Vec<f32> = plans.iter().map(|plan| plan.width).collect();
     let band = |x: f32, width: f32, middle: f32| Bounds {
@@ -8750,7 +9079,11 @@ fn beside_name_ops(
                         size: size(width, line),
                     }
                 };
-                piece.origin.y >= 0.0 && !obstacles.iter().any(|o| box_meets_outline(&piece, o))
+                piece.origin.y >= 0.0
+                    && !obstacles
+                        .iter()
+                        .chain(refused_hull.iter())
+                        .any(|o| box_meets_outline(&piece, o))
             })
     };
     // First on the name's line, right of it: every piece past anything it
@@ -11178,6 +11511,351 @@ mod tests {
         assert!(rect_meets_outline(&at(4.0, 4.0), &diamond));
     }
 
+    /// A crowded React + FastAPI web app modeled after
+    /// `full-stack-fastapi-template`: many adjacent user/auth bridges
+    /// (including repeated `/users/me` paths and a long password-recovery
+    /// route) and many frontend component files (#512).
+    fn crowded_fastapi() -> PartsPicture {
+        static PICTURE: std::sync::OnceLock<PartsPicture> = std::sync::OnceLock::new();
+        PICTURE
+            .get_or_init(|| {
+                let sdk = "\
+export async function loginAccessToken() { return fetch('/login/access-token', { method: 'POST' }); }
+export async function testToken() { return fetch('/login/test-token', { method: 'POST' }); }
+export async function resetPassword() { return fetch('/reset-password', { method: 'POST' }); }
+export async function recoverPassword() { return fetch('/password-recovery/1', { method: 'POST' }); }
+export async function recoverHtml() { return fetch('/password-recovery-html-content/1', { method: 'POST' }); }
+export async function readUsers() { return fetch('/users', { method: 'GET' }); }
+export async function readUserMe() { return fetch('/users/me', { method: 'GET' }); }
+export async function readUserMeAgain() { return fetch('/users/me', { method: 'GET' }); }
+export async function updateUserMe() { return fetch('/users/me', { method: 'PATCH' }); }
+export async function deleteUserMe() { return fetch('/users/me', { method: 'DELETE' }); }
+export async function deleteUserMeAgain() { return fetch('/users/me', { method: 'DELETE' }); }
+";
+                let users_py = "\
+from fastapi import APIRouter
+
+router = APIRouter()
+
+@router.get(\"/users\")
+def read_users():
+    return []
+
+@router.get(\"/users/me\")
+def read_user_me():
+    return {}
+
+@router.patch(\"/users/me\")
+def update_user_me():
+    return {}
+
+@router.delete(\"/users/me\")
+def delete_user_me():
+    return {}
+
+@router.post(\"/users/signup\")
+def register_user():
+    return {}
+
+@router.get(\"/users/{user_id}\")
+def read_user_by_id():
+    return {}
+";
+                let login_py = "\
+from fastapi import APIRouter
+
+router = APIRouter()
+
+@router.post(\"/login/access-token\")
+def login_access_token():
+    return {}
+
+@router.post(\"/login/test-token\")
+def test_token():
+    return {}
+
+@router.post(\"/reset-password\")
+def reset_password():
+    return {}
+
+@router.post(\"/password-recovery/{email}\")
+def recover_password():
+    return {}
+
+@router.post(\"/password-recovery-html-content/{email}\")
+def recover_password_html_content():
+    return {}
+";
+                let items_py = "\
+from fastapi import APIRouter
+
+router = APIRouter()
+
+@router.get(\"/items\")
+def read_items():
+    return []
+
+@router.get(\"/items/{id}\")
+def read_item():
+    return {}
+
+@router.post(\"/items\")
+def create_item():
+    return {}
+
+@router.put(\"/items/{id}\")
+def update_item():
+    return {}
+
+@router.delete(\"/items/{id}\")
+def delete_item():
+    return {}
+";
+                let files: Vec<(&str, &str)> = vec![
+                    (
+                        "package.json",
+                        "{ \"name\": \"fastapi-web\", \"dependencies\": { \"react\": \"^19.0.0\" } }\n",
+                    ),
+                    (
+                        "frontend/src/main.tsx",
+                        "import { Admin } from './Admin';\nimport { EditUser } from './EditUser';\nimport { DeleteUser } from './DeleteUser';\nimport { UserActionsMenu } from './UserActionsMenu';\nimport { AppSidebar } from './AppSidebar';\nimport { UserSettings } from './UserSettings';\nimport { Dashboard } from './Dashboard';\nimport { Login } from './Login';\nexport function start() { Admin(); EditUser(); DeleteUser(); UserActionsMenu(); AppSidebar(); UserSettings(); Dashboard(); Login(); }\nstart();\n",
+                    ),
+                    ("frontend/src/sdk.gen.ts", sdk),
+                    (
+                        "frontend/src/Admin.tsx",
+                        "import { readUsers, updateUserMe } from './sdk.gen';\nexport function Admin() { readUsers(); updateUserMe(); }\n",
+                    ),
+                    (
+                        "frontend/src/EditUser.tsx",
+                        "import { updateUserMe, readUserMe } from './sdk.gen';\nexport function EditUser() { updateUserMe(); readUserMe(); }\nexport function EditUserForm() { return readUserMe(); }\n",
+                    ),
+                    (
+                        "frontend/src/DeleteUser.tsx",
+                        "import { deleteUserMe, deleteUserMeAgain } from './sdk.gen';\nexport function DeleteUser() { deleteUserMe(); deleteUserMeAgain(); }\nexport function DeleteUserConfirm() { return deleteUserMe(); }\n",
+                    ),
+                    (
+                        "frontend/src/UserActionsMenu.tsx",
+                        "import { readUserMeAgain } from './sdk.gen';\nexport function UserActionsMenu() { readUserMeAgain(); }\nexport function MenuItems() { return readUserMeAgain(); }\n",
+                    ),
+                    (
+                        "frontend/src/AppSidebar.tsx",
+                        "import { testToken } from './sdk.gen';\nexport function AppSidebar() { testToken(); }\nexport function SidebarLinks() { return testToken(); }\n",
+                    ),
+                    (
+                        "frontend/src/UserSettings.tsx",
+                        "import { recoverPassword, recoverHtml } from './sdk.gen';\nexport function UserSettings() { recoverPassword(); recoverHtml(); }\nexport function ChangePassword() { return recoverPassword(); }\n",
+                    ),
+                    (
+                        "frontend/src/Dashboard.tsx",
+                        "import { resetPassword } from './sdk.gen';\nexport function Dashboard() { resetPassword(); }\nexport function Summary() { return resetPassword(); }\n",
+                    ),
+                    (
+                        "frontend/src/Login.tsx",
+                        "import { loginAccessToken } from './sdk.gen';\nexport function Login() { loginAccessToken(); }\nexport function LoginForm() { return loginAccessToken(); }\n",
+                    ),
+                    (
+                        "backend/pyproject.toml",
+                        "[project]\nname = \"fastapi-server\"\nversion = \"0.1.0\"\ndependencies = [\"fastapi>=0.115\"]\n",
+                    ),
+                    ("backend/app/__init__.py", ""),
+                    (
+                        "backend/app/main.py",
+                        "from fastapi import FastAPI\nfrom .users import router as users\nfrom .login import router as login\nfrom .items import router as items\napp = FastAPI()\napp.include_router(users)\napp.include_router(login)\napp.include_router(items)\n",
+                    ),
+                    ("backend/app/users.py", users_py),
+                    ("backend/app/login.py", login_py),
+                    ("backend/app/items.py", items_py),
+                ];
+                sample::picture_of("crowded-fastapi", &[&files]).1
+            })
+            .clone()
+    }
+
+    #[test]
+    fn on_crowded_web_apps_request_names_stay_apart_and_off_blocks_and_show_on_hover() {
+        // #512: No two request names overlap (with clear room between pills),
+        // no request name covers a block or a block/file/ground name, and
+        // every bridge's full request name still shows on hover.
+        let measure =
+            crate::canvas::parts_svg::FontMeasure::new(&crate::canvas::parts_svg::fonts_folder());
+        let colors = colors();
+        for (label, picture) in [("crowded", crowded()), ("fastapi", crowded_fastapi())] {
+            assert!(
+                picture.scene.bridges.len() >= 10,
+                "{label}: {} bridges",
+                picture.scene.bridges.len()
+            );
+            for room in [(1100.0, 720.0), (1424.0, 838.0), (1920.0, 1080.0)] {
+                let frame = build_frame(
+                    &FrameInput {
+                        scene: &picture.scene,
+                        words: &picture.words,
+                        camera: FIRST_CAMERA,
+                        colors: &colors,
+                        size: room,
+                        t: 30.0,
+                        reduce_motion: true,
+                        pointer: None,
+                        press: None,
+                        follow: [None; 3],
+                        mode: PartsMode {
+                            can_follow: true,
+                            ..PartsMode::default()
+                        },
+                    },
+                    &measure,
+                );
+                let view = frame.view.as_ref().expect("a view");
+                let block_hulls: Vec<Vec<Pt>> = picture
+                    .scene
+                    .grounds
+                    .iter()
+                    .flat_map(|g| g.slabs.iter())
+                    .flat_map(|s| s.blocks.iter())
+                    .map(|block| box_outline(view, &block.area))
+                    .collect();
+                let tags: Vec<(usize, Bounds<f32>)> = frame
+                    .ops
+                    .iter()
+                    .filter_map(|op| match op {
+                        DrawOp::Rect {
+                            bounds,
+                            what: Thing::Tag(b),
+                            ..
+                        } => Some((*b, *bounds)),
+                        _ => None,
+                    })
+                    .collect();
+                assert!(!tags.is_empty(), "{label} {room:?}: some tags still show");
+                let names: Vec<(String, Bounds<f32>)> = frame
+                    .ops
+                    .iter()
+                    .filter(|op| {
+                        matches!(
+                            op.what(),
+                            Thing::BlockName(_)
+                                | Thing::FileName(_)
+                                | Thing::GroundName(_)
+                                | Thing::FeatureName(_)
+                        )
+                    })
+                    .filter_map(|op| match op {
+                        DrawOp::Text { text, .. } if !text.trim().is_empty() => {
+                            op_bounds(op, &measure).map(|b| (text.clone(), b))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                for (i, (bi, a)) in tags.iter().enumerate() {
+                    for (bj, b) in &tags[i + 1..] {
+                        assert!(
+                            !overlaps(a, b, 4.0),
+                            "{label} {room:?}: tags for bridge {bi} ({}) and {bj} ({}) crowd each other: {a:?} vs {b:?}",
+                            picture.words.tags[*bi],
+                            picture.words.tags[*bj]
+                        );
+                    }
+                    for (text, b) in &names {
+                        assert!(
+                            !overlaps(a, b, 0.0),
+                            "{label} {room:?}: tag {} covers name {text:?}",
+                            picture.words.tags[*bi]
+                        );
+                    }
+                    for hull in &block_hulls {
+                        assert!(
+                            !rect_meets_outline(a, hull),
+                            "{label} {room:?}: tag {} covers a block",
+                            picture.words.tags[*bi]
+                        );
+                    }
+                }
+                // Hovering any bridge (even one whose tag was shortened or
+                // left out at rest) shows its full request name.
+                for b in 0..picture.scene.bridges.len() {
+                    let hovered = build_frame(
+                        &FrameInput {
+                            scene: &picture.scene,
+                            words: &picture.words,
+                            camera: FIRST_CAMERA,
+                            colors: &colors,
+                            size: room,
+                            t: 30.0,
+                            reduce_motion: true,
+                            pointer: None,
+                            press: None,
+                            follow: [None; 3],
+                            mode: PartsMode {
+                                can_follow: true,
+                                selected: Some(Target::Bridge(b)),
+                                ..PartsMode::default()
+                            },
+                        },
+                        &measure,
+                    );
+                    let shown = said(&hovered, Thing::Tag(b));
+                    assert_eq!(
+                        shown, picture.words.tags[b],
+                        "{label} {room:?}: bridge {b} shows its full tag when chosen"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn long_request_tags_shorten_on_word_boundaries_and_short_ones_stay_whole() {
+        // Short routes are not pointlessly trimmed.
+        assert_eq!(tag_candidates("GET /users"), vec!["GET /users"]);
+        assert_eq!(tag_candidates("GET /users/me"), vec!["GET /users/me"]);
+        // Long routes prefer clean segment/hyphen boundaries before mid-word cuts.
+        let long = tag_candidates("POST /password-recovery-html-content/*");
+        assert_eq!(long[0], "POST /password-recovery-html-content/*");
+        assert!(
+            long.contains(&"POST /password-recovery…".to_string()),
+            "{long:?}"
+        );
+        assert!(long.contains(&"POST /password…".to_string()), "{long:?}");
+        let reset = tag_candidates("POST /reset-password");
+        assert_eq!(reset[0], "POST /reset-password");
+        assert_eq!(reset[1], "POST /reset…");
+    }
+
+    #[test]
+    fn leader_end_avoiding_picks_the_ray_with_fewest_file_crossings() {
+        let from = point(450.0, 300.0);
+        let edge = (300.0, 900.0);
+        // A ground name right below and two file names covering the whole edge:
+        // the left file covers 300..520, the right two overlap on 520..900.
+        let ground = Bounds {
+            origin: point(445.0, 440.0),
+            size: size(55.0, 26.0),
+        };
+        let left_file = Bounds {
+            origin: point(300.0, 380.0),
+            size: size(200.0, 18.0),
+        };
+        let right_file_a = Bounds {
+            origin: point(480.0, 360.0),
+            size: size(450.0, 18.0),
+        };
+        let right_file_b = Bounds {
+            origin: point(480.0, 400.0),
+            size: size(450.0, 18.0),
+        };
+        let to = leader_end_avoiding(
+            from,
+            480.0,
+            edge,
+            &[ground],
+            &[left_file, right_file_a, right_file_b],
+        )
+        .expect("a ray clearing the ground");
+        // Clears the ground name and picks the left side (1 file hit vs 2 on right).
+        assert!(!line_meets_box(from, to, &ground, LEADER_CLEAR), "{to:?}");
+        assert!(to.x < 450.0, "prefers 1 file crossing over 2: {to:?}");
+    }
+
     #[test]
     fn explain_file_button_and_lesson_run_rows_render_mono_path_without_dimming_or_overlap() {
         let picture = picture();
@@ -11952,6 +12630,109 @@ mod tests {
         assert!(
             dist(b_p_mid, b_p_end) > 2.0,
             "strips -> building glides smoothly: {b_p_mid:?} -> {b_p_end:?}"
+        );
+    }
+
+    #[test]
+    fn renaming_a_feature_shows_clickable_cancel_and_warning_color_on_refusal() {
+        // #532: While typing a feature name, a clickable Cancel button stands
+        // alongside Keep this name; when the typed name is refused, the
+        // refusal message uses warning color and Cancel stays clickable.
+        let measure =
+            crate::canvas::parts_svg::FontMeasure::new(&crate::canvas::parts_svg::fonts_folder());
+        let colors = colors();
+        let (_, picture) = sample::explained("rename-cancel-test", |_| {});
+        let features = picture.features.as_ref().expect("features");
+        let build = |edit: EditView| {
+            build_frame(
+                &FrameInput {
+                    scene: &features.scene,
+                    words: &features.words,
+                    camera: FIRST_CAMERA,
+                    colors: &colors,
+                    size: (1424.0, 838.0),
+                    t: 30.0,
+                    reduce_motion: true,
+                    pointer: None,
+                    press: None,
+                    follow: [None; 3],
+                    mode: PartsMode {
+                        explained: Some(ExplainedMode {
+                            agent: "Claude Code",
+                            words: Some(&features.said),
+                            progress: features::Progress::Shown,
+                        }),
+                        edit: Some(edit),
+                        ..PartsMode::default()
+                    },
+                },
+                &measure,
+            )
+        };
+        let typing = build(EditView {
+            ground: 0,
+            typing: Some("old scans"),
+            refused: None,
+            block: None,
+            lift: 0.0,
+            carrying: false,
+        });
+        assert_eq!(
+            said(&typing, Thing::KeyWords(ActionKey::KeepName)),
+            "Keep this name"
+        );
+        assert_eq!(
+            said(&typing, Thing::KeyWords(ActionKey::PutBack)),
+            "Cancel",
+            "typing state shows a Cancel button"
+        );
+        assert!(
+            typing
+                .hits
+                .iter()
+                .any(|hit| hit.target == Target::Key(ActionKey::PutBack)),
+            "Cancel button is clickable while typing"
+        );
+        let refused = build(EditView {
+            ground: 0,
+            typing: Some("looking at past scans"),
+            refused: Some("another feature is already called looking at past scans"),
+            block: None,
+            lift: 0.0,
+            carrying: false,
+        });
+        let refused_color = refused
+            .ops
+            .iter()
+            .find_map(|op| match op {
+                DrawOp::Text {
+                    color,
+                    what: Thing::Refused,
+                    ..
+                } => Some(*color),
+                _ => None,
+            })
+            .expect("refused text");
+        assert_eq!(
+            refused_color, colors.warning,
+            "refused text uses warning color"
+        );
+        assert_eq!(
+            said(&refused, Thing::KeyWords(ActionKey::KeepName)),
+            "",
+            "Keep this name stays hidden on refusal"
+        );
+        assert_eq!(
+            said(&refused, Thing::KeyWords(ActionKey::PutBack)),
+            "Cancel",
+            "Cancel stays visible on refusal"
+        );
+        assert!(
+            refused
+                .hits
+                .iter()
+                .any(|hit| hit.target == Target::Key(ActionKey::PutBack)),
+            "Cancel stays clickable on refusal"
         );
     }
 }

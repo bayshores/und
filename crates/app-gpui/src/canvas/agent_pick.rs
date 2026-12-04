@@ -36,6 +36,7 @@ pub const SPEND_QUESTION: &str = "when may it spend tokens?";
 pub const LOOKING: &str = "looking for agents";
 pub const NONE_FOUND: &str = "und found no coding agent on this computer";
 pub const OTHER: &str = "Another program";
+pub const KEEP_COMMAND: &str = "Use command";
 pub const NO_AGENT: &str = "No agent";
 /// Under the spend rules, explaining what "tokens" means once in plain words.
 pub const TOKEN_GLOSS: &str = "tokens are word-chunks your agent bills by";
@@ -84,6 +85,8 @@ pub enum AgentKey {
     Agent(usize),
     /// `O`: "other command".
     Other,
+    /// `Enter`: keep the typed "other command".
+    KeepCommand,
     /// `N`: no agent.
     Off,
     Spend(SpendRule),
@@ -96,6 +99,7 @@ impl AgentKey {
         match self {
             AgentKey::Agent(n) => NUMBERS[n.min(MOST_AGENTS - 1)],
             AgentKey::Other => "O",
+            AgentKey::KeepCommand => "Enter",
             AgentKey::Off => "N",
             AgentKey::Spend(SpendRule::AskOncePerProject) => "Q",
             AgentKey::Spend(SpendRule::AskEveryTime) => "W",
@@ -359,14 +363,24 @@ pub fn build_agent_pick(input: &AgentInput, measure: &dyn Measure) -> AgentFrame
         parts.resize(ops.len(), part);
     };
 
+    let spend_active = input.current != Current::Off;
     // The two questions, word by word, on one baseline.
     let count = HEADLINE.split_whitespace().count() + SPEND_QUESTION.split_whitespace().count();
     let word = std::cell::Cell::new(0);
-    for (question, x, part) in [
-        (HEADLINE, LEFT, Part::Headline),
-        (SPEND_QUESTION, layout.spend_x, Part::SpendQuestion),
+    for (question, x, part, question_color) in [
+        (HEADLINE, LEFT, Part::Headline, colors.text),
+        (
+            SPEND_QUESTION,
+            layout.spend_x,
+            Part::SpendQuestion,
+            if spend_active {
+                colors.text
+            } else {
+                colors.text_quiet
+            },
+        ),
     ] {
-        let pieces = [Piece::plain(question, colors.text, TITLE_SIZE).bold()];
+        let pieces = [Piece::plain(question, question_color, TITLE_SIZE).bold()];
         let laid = lay_out(&pieces, input.size.0 - x - LEFT, TITLE_HEIGHT, measure);
         text_ops(
             &mut ops,
@@ -439,10 +453,11 @@ pub fn build_agent_pick(input: &AgentInput, measure: &dyn Measure) -> AgentFrame
     let lit = |key: AgentKey| match (key, input.current) {
         (AgentKey::Agent(n), Current::Agent(at)) => n == at,
         (AgentKey::Other, Current::Command) | (AgentKey::Off, Current::Off) => true,
-        (AgentKey::Spend(rule), _) => rule == input.spend,
+        (AgentKey::Spend(rule), _) => spend_active && rule == input.spend,
         _ => false,
     };
     let mut words_x_of_other = LEFT;
+    let mut other_end = LEFT;
     let spend_rows = SPEND_RULES
         .iter()
         .zip(layout.spend)
@@ -456,6 +471,7 @@ pub fn build_agent_pick(input: &AgentInput, measure: &dyn Measure) -> AgentFrame
     let left_room = layout.spend_x - COLUMN_GAP;
     for (index, &(key, x, y)) in rows.iter().enumerate() {
         let main = lit(key);
+        let can = !matches!(key, AgentKey::Spend(_)) || spend_active;
         let alpha = words_in(index);
         let (words, after) = match key {
             AgentKey::Agent(n) => match input.listed {
@@ -479,6 +495,7 @@ pub fn build_agent_pick(input: &AgentInput, measure: &dyn Measure) -> AgentFrame
             words,
             (x, y),
             main,
+            can,
             input,
             arrival(index),
             measure,
@@ -486,6 +503,7 @@ pub fn build_agent_pick(input: &AgentInput, measure: &dyn Measure) -> AgentFrame
         let words_x = x;
         if key == AgentKey::Other {
             words_x_of_other = words_x;
+            other_end = x + width;
         }
         let mut end = x + width;
         if let Some(after) = after {
@@ -547,7 +565,7 @@ pub fn build_agent_pick(input: &AgentInput, measure: &dyn Measure) -> AgentFrame
             );
             tag(&ops, &mut parts, Part::Fact(key));
         }
-        if arrival(index).0 > 0.0 {
+        if can && arrival(index).0 > 0.0 {
             hits.push(AgentHit {
                 key,
                 area: hit_box(x, y, width),
@@ -569,11 +587,32 @@ pub fn build_agent_pick(input: &AgentInput, measure: &dyn Measure) -> AgentFrame
     ));
     tag(&ops, &mut parts, Part::SpendGloss);
 
-    // The typed line of "other command", and its sentence.
+    // The typed line of "Another program", an inline confirm button beside
+    // it, and its sentence.
     if let (Some(line), Some(&(_, y))) = (
         input.line,
         layout.rows.iter().find(|(key, _)| *key == AgentKey::Other),
     ) {
+        let keep_x = other_end + VERSION_GAP;
+        let can_keep = !line.text.trim().is_empty();
+        let keep_w = agent_button(
+            &mut ops,
+            &mut parts,
+            AgentKey::KeepCommand,
+            KEEP_COMMAND,
+            (keep_x, y),
+            can_keep,
+            can_keep,
+            input,
+            (1.0, 0.0),
+            measure,
+        );
+        if can_keep {
+            hits.push(AgentHit {
+                key: AgentKey::KeepCommand,
+                area: hit_box(keep_x, y, keep_w),
+            });
+        }
         let at = point(words_x_of_other, y + LINE_BELOW);
         let room = LINE_WIDTH.min(left_room - words_x_of_other);
         let (typed, caret) = typing_ops(
@@ -642,6 +681,7 @@ pub fn build_agent_pick(input: &AgentInput, measure: &dyn Measure) -> AgentFrame
         DONE,
         (LEFT, layout.bottom_y),
         false,
+        true,
         input,
         arrival(first_row_key),
         measure,
@@ -689,6 +729,7 @@ fn agent_button(
     words: &str,
     at: (f32, f32),
     main: bool,
+    can: bool,
     input: &AgentInput,
     arrival: (f32, f32),
     measure: &dyn Measure,
@@ -723,7 +764,7 @@ fn agent_button(
         mark: None,
         width,
         main,
-        can: true,
+        can,
         beat,
         reduce_motion: input.reduce_motion,
         colors: &button_colors,
@@ -1223,6 +1264,19 @@ mod tests {
         now.current = Current::Off;
         let frame = build_agent_pick(&now, &measure);
         assert!(key(&frame, AgentKey::Off).1.main);
+        // With "No agent", the right-column spend rules are dimmed and disabled.
+        assert_eq!(texts(&frame, Part::SpendQuestion)[0].5, colors.text_quiet);
+        for (rule, _) in SPEND_RULES {
+            let spend = AgentKey::Spend(rule);
+            assert!(
+                !key(&frame, spend).1.main,
+                "spend rule {rule:?} is not lit when No agent is chosen"
+            );
+            assert!(
+                !frame.hits.iter().any(|hit| hit.key == spend),
+                "spend rule {rule:?} is not clickable when No agent is chosen"
+            );
+        }
         now.current = Current::Command;
         now.command = Some(("/opt/agent --json", "agent"));
         let frame = build_agent_pick(&now, &measure);

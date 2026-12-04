@@ -290,6 +290,90 @@ fn cut(runs: Vec<(String, SyntaxToken)>, most: usize) -> Vec<(String, SyntaxToke
     out
 }
 
+/// Clips rendered code runs starting at `x0` so they never cross `max_x`,
+/// ending trimmed lines with `"…"` (#529).
+fn fit_runs(
+    runs: &[(String, SyntaxToken)],
+    x0: f32,
+    max_x: f32,
+    weight: FontWeight,
+    measure: &dyn Measure,
+) -> Vec<(String, SyntaxToken)> {
+    let available = max_x - x0;
+    if available <= 0.0 {
+        return Vec::new();
+    }
+    let total: f32 = runs
+        .iter()
+        .map(|(text, _)| measure.width(text, CODE_SIZE, weight, true))
+        .sum();
+    if total <= available + 0.01 {
+        return runs.to_vec();
+    }
+    let ellipsis = "…";
+    let ellipsis_w = measure.width(ellipsis, CODE_SIZE, weight, true);
+    if available < ellipsis_w {
+        return Vec::new();
+    }
+    let budget = available - ellipsis_w;
+    let mut used = 0.0_f32;
+    let mut out: Vec<(String, SyntaxToken)> = Vec::new();
+    for (text, token) in runs {
+        let w = measure.width(text, CODE_SIZE, weight, true);
+        if used + w <= budget + 0.01 {
+            used += w;
+            out.push((text.clone(), *token));
+        } else {
+            let mut prefix = String::new();
+            for ch in text.chars() {
+                let mut next = prefix.clone();
+                next.push(ch);
+                let nw = measure.width(&next, CODE_SIZE, weight, true);
+                if used + nw <= budget + 0.01 {
+                    prefix = next;
+                } else {
+                    break;
+                }
+            }
+            if !prefix.is_empty() {
+                out.push((prefix, *token));
+            }
+            break;
+        }
+    }
+    let ends_ellipsis = out.last().is_some_and(|(text, _)| text.ends_with(ellipsis));
+    if !ends_ellipsis {
+        out.push((ellipsis.to_string(), SyntaxToken::Plain));
+    }
+    out
+}
+
+/// Clips a right-aligned header path on the left with `"…"` when it would
+/// exceed `max_width`, keeping the filename and line range visible (#529).
+fn fit_place(place: &str, max_width: f32, measure: &dyn Measure) -> String {
+    if max_width <= 0.0 {
+        return String::new();
+    }
+    if measure.width(place, PLACE_SIZE, FontWeight::NORMAL, true) <= max_width + 0.01 {
+        return place.to_string();
+    }
+    let ellipsis = "…";
+    let ellipsis_w = measure.width(ellipsis, PLACE_SIZE, FontWeight::NORMAL, true);
+    if max_width < ellipsis_w {
+        return String::new();
+    }
+    let chars: Vec<char> = place.chars().collect();
+    for start in 1..chars.len() {
+        let candidate: String = std::iter::once('…')
+            .chain(chars[start..].iter().copied())
+            .collect();
+        if measure.width(&candidate, PLACE_SIZE, FontWeight::NORMAL, true) <= max_width + 0.01 {
+            return candidate;
+        }
+    }
+    ellipsis.to_string()
+}
+
 /// The width of the line numbers' column.
 fn number_width(measure: &dyn Measure) -> f32 {
     measure.width("0000", CODE_SIZE, FontWeight::NORMAL, true)
@@ -778,23 +862,35 @@ pub fn inside_ops(
         border: None,
         what: Thing::PanelBand,
     });
-    let place_w = measure.width(&content.place, PLACE_SIZE, FontWeight::NORMAL, true);
-    ops.push(DrawOp::Text {
-        text: content.place.clone(),
-        at: point(
-            well.origin.x + well.size.width - WELL_PAD - place_w,
-            well.origin.y + WELL_PAD - 4.0,
-        ),
-        size: PLACE_SIZE,
-        line_height: PLACE_ROW,
-        color: a(colors.accent),
-        weight: FontWeight::NORMAL,
-        mono: true,
-        halo: None,
-        what: Thing::PanelPlace,
-    });
+    let max_place_w = (well.size.width - 2.0 * WELL_PAD).max(0.0);
+    let place = fit_place(&content.place, max_place_w, measure);
+    if !place.is_empty() {
+        let place_w = measure.width(&place, PLACE_SIZE, FontWeight::NORMAL, true);
+        ops.push(DrawOp::Text {
+            text: place,
+            at: point(
+                well.origin.x + well.size.width - WELL_PAD - place_w,
+                well.origin.y + WELL_PAD - 4.0,
+            ),
+            size: PLACE_SIZE,
+            line_height: PLACE_ROW,
+            color: a(colors.accent),
+            weight: FontWeight::NORMAL,
+            mono: true,
+            halo: None,
+            what: Thing::PanelPlace,
+        });
+    }
     let numbers = number_width(measure);
     let x0 = well.origin.x + WELL_PAD + numbers + 14.0;
+    let right_pad = if content.scroll.is_some() {
+        WELL_PAD + BAR_ROOM
+    } else {
+        WELL_PAD
+    };
+    let max_x = well.origin.x + well.size.width - right_pad;
+    let show_numbers =
+        well.origin.x + WELL_PAD + numbers <= well.origin.x + well.size.width - WELL_PAD;
     let top = well.origin.y + WELL_PAD + PLACE_ROW;
     let band_width = (well.size.width
         - 8.0
@@ -822,7 +918,7 @@ pub fn inside_ops(
                 what: Thing::PanelBand,
             });
         }
-        if content.numbers && !line.lit && line.number > 0 {
+        if show_numbers && content.numbers && !line.lit && line.number > 0 {
             let number = line.number.to_string();
             let w = measure.width(&number, CODE_SIZE, FontWeight::NORMAL, true);
             ops.push(DrawOp::Text {
@@ -848,19 +944,21 @@ pub fn inside_ops(
                 border: None,
                 what: Thing::PanelBand,
             });
-            let number = line.number.to_string();
-            let w = measure.width(&number, CODE_SIZE, FontWeight::NORMAL, true);
-            ops.push(DrawOp::Text {
-                text: number,
-                at: point(well.origin.x + WELL_PAD + numbers - w, y),
-                size: CODE_SIZE,
-                line_height: CODE_ROW,
-                color: a(colors.accent),
-                weight: FontWeight::NORMAL,
-                mono: true,
-                halo: None,
-                what: Thing::PanelCode,
-            });
+            if show_numbers {
+                let number = line.number.to_string();
+                let w = measure.width(&number, CODE_SIZE, FontWeight::NORMAL, true);
+                ops.push(DrawOp::Text {
+                    text: number,
+                    at: point(well.origin.x + WELL_PAD + numbers - w, y),
+                    size: CODE_SIZE,
+                    line_height: CODE_ROW,
+                    color: a(colors.accent),
+                    weight: FontWeight::NORMAL,
+                    mono: true,
+                    halo: None,
+                    what: Thing::PanelCode,
+                });
+            }
         }
         let weight = if line.lit {
             FontWeight::BOLD
@@ -868,7 +966,8 @@ pub fn inside_ops(
             FontWeight::NORMAL
         };
         let mut x = x0;
-        for (text, token) in &line.runs {
+        let runs = fit_runs(&line.runs, x0, max_x, weight, measure);
+        for (text, token) in &runs {
             let base = match token {
                 SyntaxToken::Plain if line.lit => colors.white,
                 _ => code.of_token(*token),
@@ -2033,11 +2132,139 @@ mod tests {
                     continue;
                 };
                 for op in &shown.ops {
-                    if !matches!(op.what(), Thing::GroundName(_)) {
+                    if !matches!(op.what(), Thing::GroundName(_) | Thing::FileName(_)) {
                         continue;
                     }
                     let b = crate::canvas::parts_frame::op_bounds(op, &measure).unwrap();
                     // Sample the line: no point of it inside the name.
+                    for k in 0..=100 {
+                        let s = k as f32 / 100.0;
+                        let p = (from.x + (to.x - from.x) * s, from.y + (to.y - from.y) * s);
+                        assert!(
+                            !(p.0 > b.origin.x
+                                && p.0 < b.origin.x + b.size.width
+                                && p.1 > b.origin.y
+                                && p.1 < b.origin.y + b.size.height),
+                            "{} {room:?}: the leader runs through {op:?}",
+                            code.path
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_leader_to_the_tray_crosses_no_file_name_on_a_crowded_app() {
+        // #512: When many file names lie between a chosen block and the code
+        // tray so no straight ray avoids them all, the leader still crosses
+        // no file name or ground name (any crossed file name moves or is left
+        // out).
+        let measure = FontMeasure::new(&fonts_folder());
+        let mut owned: Vec<(String, String)> = Vec::new();
+        let mut imports = String::new();
+        let mut calls = String::new();
+        for name in [
+            "UserActionsMenu",
+            "AppSidebar",
+            "DeleteUser",
+            "EditUser",
+            "UserSettings",
+            "DeleteAccount",
+            "Dashboard",
+            "Login",
+            "SignUp",
+            "Admin",
+            "Items",
+            "Layout",
+        ] {
+            imports.push_str(&format!("import {{ {name} }} from './{name}';\n"));
+            calls.push_str(&format!("  {name}();\n"));
+            owned.push((
+                format!("src/{name}.tsx"),
+                format!(
+                    "import {{ fetchUsers }} from './sdk.gen';\n\
+                     export function {name}() {{ return fetchUsers(); }}\n\
+                     export function {name}Detail() {{ return fetchUsers(); }}\n"
+                ),
+            ));
+        }
+        let main = format!("{imports}export function start() {{\n{calls}}}\nstart();\n");
+        let mut files: Vec<(&str, &str)> = vec![
+            (
+                "package.json",
+                "{ \"name\": \"many-files-tray\", \"dependencies\": { \"react\": \"^19.0.0\" } }\n",
+            ),
+            ("src/main.tsx", main.as_str()),
+            (
+                "src/sdk.gen.ts",
+                "export async function fetchUsers() { return fetch('/users'); }\n\
+                 export async function updateUser() { return fetch('/users/me', { method: 'PATCH' }); }\n",
+            ),
+            (
+                "backend/pyproject.toml",
+                "[project]\nname = \"srv\"\nversion = \"0.1.0\"\ndependencies = [\"fastapi>=0.115\"]\n",
+            ),
+            ("backend/app/__init__.py", ""),
+            (
+                "backend/app/main.py",
+                "from fastapi import FastAPI\nfrom .users import router\napp = FastAPI()\napp.include_router(router)\n",
+            ),
+            (
+                "backend/app/users.py",
+                "from fastapi import APIRouter\nrouter = APIRouter()\n@router.get('/users')\ndef read_users(): return []\n@router.patch('/users/me')\ndef update_user(): return {}\n",
+            ),
+        ];
+        for (path, text) in &owned {
+            files.push((path.as_str(), text.as_str()));
+        }
+        let (_root, picture, index) =
+            crate::canvas::parts::sample::picture_and_index("many-files-tray", &[&files]);
+        let mut codes = Vec::new();
+        for (g, ground) in picture.scene.grounds.iter().enumerate() {
+            for (s, slab) in ground.slabs.iter().enumerate() {
+                for (b, block) in slab.blocks.iter().enumerate() {
+                    let node = &index.nodes()[block.node];
+                    let Some(path) = node.path.as_deref() else {
+                        continue;
+                    };
+                    let Some((_, text)) = files.iter().find(|(p, _)| *p == path) else {
+                        continue;
+                    };
+                    codes.push(BlockCode::of(
+                        und_core::layout_parts::BlockRef {
+                            ground: g,
+                            slab: s,
+                            block: b,
+                        },
+                        path,
+                        text,
+                        node.start_line,
+                        node.end_line,
+                    ));
+                }
+            }
+        }
+        assert!(codes.len() >= 10, "{} codes", codes.len());
+        for room in [(1100.0_f32, 720.0_f32), (1424.0, 838.0), (1920.0, 1080.0)] {
+            for code in &codes {
+                let shown = block_frame(&picture, code, 0, 30.0, false, room, true, &measure);
+                let Some((from, to)) = shown.ops.iter().find_map(|op| match op {
+                    DrawOp::Line {
+                        from,
+                        to,
+                        what: Thing::TrayLeader,
+                        ..
+                    } => Some((*from, *to)),
+                    _ => None,
+                }) else {
+                    continue;
+                };
+                for op in &shown.ops {
+                    if !matches!(op.what(), Thing::GroundName(_) | Thing::FileName(_)) {
+                        continue;
+                    }
+                    let b = crate::canvas::parts_frame::op_bounds(op, &measure).unwrap();
                     for k in 0..=100 {
                         let s = k as f32 / 100.0;
                         let p = (from.x + (to.x - from.x) * s, from.y + (to.y - from.y) * s);
@@ -2748,5 +2975,156 @@ mod tests {
         assert_eq!(scrolled.height, top_content.height);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn code_lines_and_header_stay_inside_a_narrow_tray_well() {
+        // #529: When the tray narrows (1100 px window or a shrink transition),
+        // every rendered code run and the header path stay within the well's
+        // inner bounds, truncating long lines with `…`.
+        let measure = FontMeasure::new(&fonts_folder());
+        let colors = colors();
+        let long_line = "export async function postJson<T>(path: string, body?: unknown, options?: RequestInit): Promise<T> {";
+        let code = BlockCode::of(
+            und_core::layout_parts::BlockRef {
+                ground: 0,
+                slab: 0,
+                block: 0,
+            },
+            "frontend/src/very/deep/nested/directory/structure/client/sdk.gen.ts",
+            &format!("{long_line}\n  return fetch(path) as unknown as Promise<T>;\n}}\n"),
+            Some(1),
+            Some(3),
+        );
+        let content = block_content(&code, 0, (1100.0, 838.0), &colors, &measure);
+        // Test narrow tray widths (both with a 1100 px window and a shrunk
+        // tray during a step transition) with and without scroll bars.
+        for (tray_w, buttons) in [(540.0_f32, NO_BUTTONS), (460.0, 220.0), (1036.0, 220.0)] {
+            let tray = tray_box(tray_w, content.height, (1100.0, 838.0));
+            let well = places(tray, buttons).well;
+            let ops = inside_ops(
+                tray,
+                buttons,
+                &content,
+                1.0,
+                &colors,
+                &colors.code,
+                &measure,
+            );
+            let right_limit = well.origin.x + well.size.width
+                - WELL_PAD
+                - if content.scroll.is_some() {
+                    BAR_ROOM
+                } else {
+                    0.0
+                };
+            let mut saw_ellipsis = false;
+            for op in &ops {
+                let DrawOp::Text {
+                    text,
+                    at,
+                    size,
+                    weight,
+                    mono,
+                    what,
+                    ..
+                } = op
+                else {
+                    continue;
+                };
+                let w = measure.width(text, *size, *weight, *mono);
+                match what {
+                    Thing::PanelCode => {
+                        if text.contains('…') {
+                            saw_ellipsis = true;
+                        }
+                        assert!(
+                            at.x + w <= right_limit + 0.5,
+                            "tray_w={tray_w} buttons={buttons}: code run {text:?} ends at {:.1} past well inner right {:.1}",
+                            at.x + w,
+                            right_limit
+                        );
+                    }
+                    Thing::PanelPlace => {
+                        assert!(
+                            at.x >= well.origin.x + WELL_PAD - 0.5,
+                            "tray_w={tray_w}: place {text:?} starts at {:.1} before well inner left {:.1}",
+                            at.x,
+                            well.origin.x + WELL_PAD
+                        );
+                        assert!(
+                            at.x + w <= well.origin.x + well.size.width - WELL_PAD + 0.5,
+                            "tray_w={tray_w}: place {text:?} ends at {:.1} past well inner right {:.1}",
+                            at.x + w,
+                            well.origin.x + well.size.width - WELL_PAD
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            if tray_w <= 540.0 {
+                assert!(saw_ellipsis, "tray_w={tray_w}: trimmed line ends with …");
+            }
+        }
+        // Also check the real feature-walk transition at 1100 px (board B4),
+        // where the outgoing wider step crossfades inside the narrower tray.
+        let (root, picture) = crate::canvas::parts::sample::explained("tray-clip-b4", |_| {});
+        let mut state = crate::canvas::parts::PartsState::new();
+        state.open(&root, Some(picture.clone()));
+        assert!(state.show_by_feature());
+        assert!(state.run_feature_action(crate::canvas::parts_frame::ActionKey::Walk));
+        for _ in 0..3 {
+            assert!(state.step(1));
+        }
+        let room = (1100.0_f32, 838.0_f32);
+        let mode = state.mode_now();
+        let (scene, words) = mode.scene(&picture);
+        let frame = crate::canvas::parts_frame::build_frame(
+            &crate::canvas::parts_frame::FrameInput {
+                scene,
+                words,
+                camera: crate::canvas::parts_frame::FIRST_CAMERA,
+                colors: &colors,
+                size: room,
+                t: 30.0,
+                reduce_motion: true,
+                pointer: None,
+                press: None,
+                follow: [None; 3],
+                mode: mode.with(&picture, room.0, true),
+            },
+            &measure,
+        );
+        let well = frame
+            .ops
+            .iter()
+            .find_map(|op| match op {
+                DrawOp::Rect {
+                    bounds,
+                    what: Thing::Tray,
+                    ..
+                } => Some(*bounds),
+                _ => None,
+            })
+            .expect("the code well");
+        for op in &frame.ops {
+            if let DrawOp::Text {
+                text,
+                at,
+                size,
+                weight,
+                mono,
+                what: Thing::PanelCode,
+                ..
+            } = op
+            {
+                let end = at.x + measure.width(text, *size, *weight, *mono);
+                assert!(
+                    end <= well.origin.x + well.size.width - WELL_PAD + 0.5,
+                    "b4 1100px: {text:?} ends at {end:.1} past well right {:.1}",
+                    well.origin.x + well.size.width - WELL_PAD
+                );
+            }
+        }
     }
 }

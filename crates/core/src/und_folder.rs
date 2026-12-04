@@ -50,11 +50,11 @@ fn refuse_linked_folder(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// An error when the database, its `-wal` or `-shm` file, or (in a `.und`
-/// folder) the folder or its `.gitignore` is a link, or when `.und` is not
-/// a plain folder. Nothing is written before this is checked.
+/// An error when the database, its `-wal`, `-shm` or `-lock` file, or (in a
+/// `.und` folder) the folder or its `.gitignore` is a link, or when `.und` is
+/// not a plain folder. Nothing is written before this is checked.
 pub(crate) fn refuse_links(db_path: &Path) -> Result<()> {
-    for suffix in ["", "-wal", "-shm"] {
+    for suffix in ["", "-wal", "-shm", "-lock"] {
         let mut path = db_path.as_os_str().to_owned();
         path.push(suffix);
         if is_link(Path::new(&path)) {
@@ -256,12 +256,45 @@ pub(crate) fn disk_wait(conn: &Connection) -> Result<DiskWait> {
     })
 }
 
+/// Exclusive advisory lock held across initial database open, stale
+/// `-wal`/`-shm` cleanup, WAL transition, and schema/seal setup.
+///
+/// The lock file (`<db_path>-lock`) is intentionally left on disk when
+/// dropped so concurrent waiters always lock the same inode.
+pub(crate) struct OpenLock {
+    _file: std::fs::File,
+}
+
+fn lock_database_open(db_path: &Path) -> Result<OpenLock> {
+    refuse_links(db_path)?;
+    let mut lock_os = db_path.as_os_str().to_owned();
+    lock_os.push("-lock");
+    let lock_path = std::path::PathBuf::from(lock_os);
+    let (file, _) = open_no_link(&lock_path)?;
+    if !same_file(&file, &lock_path) {
+        return Err(LinkedMap.into());
+    }
+    match file.lock() {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::Unsupported => {}
+        Err(error) => {
+            return Err(anyhow::Error::new(error)
+                .context(format!("could not lock the database {}", db_path.display())));
+        }
+    }
+    Ok(OpenLock { _file: file })
+}
+
 /// Opens (or makes) the SQLite database at `db_path`, whose folder is
 /// there already, and says whether this open made the file. No part of
 /// it is followed when it is a link, and the file is opened as one that
 /// may come from someone else.
-pub(crate) fn open_database(db_path: &Path) -> Result<(Connection, bool)> {
-    refuse_links(db_path)?;
+///
+/// Returns an [`OpenLock`] that the caller must keep alive until WAL mode,
+/// schema setup, and ownership sealing have finished, so another opener
+/// cannot remove `-wal`/`-shm` out from under an initializing database.
+pub(crate) fn open_database(db_path: &Path) -> Result<(Connection, bool, OpenLock)> {
+    let lock = lock_database_open(db_path)?;
     // The database file is opened, or made, without following a link,
     // and SQLite must then open that same file. (SQLite's own
     // `SQLITE_OPEN_NOFOLLOW` refuses a link anywhere in the path, such
@@ -292,7 +325,7 @@ pub(crate) fn open_database(db_path: &Path) -> Result<(Connection, bool)> {
     conn.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_TRIGGER, false)?;
     conn.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_VIEW, false)?;
     conn.set_limit(Limit::SQLITE_LIMIT_LENGTH, VALUE_LIMIT)?;
-    Ok((conn, made_now))
+    Ok((conn, made_now, lock))
 }
 
 /// Why `read_plain` did not read a file.
@@ -514,11 +547,15 @@ pub(crate) fn remove(path: &Path) -> Result<()> {
 /// map that is there is opened (as a scan would), a missing one is not
 /// made.
 pub fn map_if_mine(root: &Path) -> Result<Option<String>> {
-    let db = Store::default_path(root);
-    if std::fs::symlink_metadata(&db).is_err() {
+    map_if_mine_at(&Store::default_path(root))
+}
+
+/// Like `map_if_mine`, for a map at `db` instead of `<root>/.und/graph.db`.
+pub fn map_if_mine_at(db: &Path) -> Result<Option<String>> {
+    if std::fs::symlink_metadata(db).is_err() {
         return Ok(None);
     }
-    let store = match Store::open(&db) {
+    let store = match Store::open(db) {
         Ok(store) => store,
         Err(err) if crate::trust::is_read_only(&err) => return Ok(None),
         Err(err) => return Err(err),
@@ -535,13 +572,18 @@ pub(crate) fn own_map(root: &Path) -> Result<String> {
     if project_is_read_only(root)? {
         return Err(crate::trust::ReadOnlyMap::at(&Store::default_path(root)).into());
     }
-    if std::fs::symlink_metadata(Store::default_path(root)).is_err() {
+    own_map_at(&Store::default_path(root))
+}
+
+/// Like `own_map`, for a map at `db` instead of `<root>/.und/graph.db`.
+pub(crate) fn own_map_at(db: &Path) -> Result<String> {
+    if std::fs::symlink_metadata(db).is_err() {
         bail!("this project has no map yet. run `und scan` first");
     }
-    if let Some(id) = map_if_mine(root)? {
+    if let Some(id) = map_if_mine_at(db)? {
         return Ok(id);
     }
-    Err(Store::open(&Store::default_path(root))?.refusal())
+    Err(Store::open(db)?.refusal())
 }
 
 /// Base cache folder for und's private cached maps: `UND_CACHE_DIR` when

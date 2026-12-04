@@ -130,7 +130,7 @@ enum Command {
         #[arg(long, conflicts_with = "batch")]
         groups: bool,
         /// Print the whole plan as JSON, for other programs to read.
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["batch", "groups"])]
         json: bool,
     },
     /// Store descriptions that an AI wrote. It reads the AI's JSON answer
@@ -181,16 +181,16 @@ enum Command {
         yes: bool,
         /// Print the task for any AI, so you can copy and paste it by hand:
         /// the list of functions, or with --feature the code of one feature.
-        #[arg(long, conflicts_with_all = ["answer", "agents"])]
+        #[arg(long, group = "feature_mode", conflicts_with_all = ["answer", "agents"])]
         task: bool,
         /// The feature for --task and --answer, by its key, like
         /// `uploading-a-video`. Run `und explain --json` to list every
         /// feature's key.
-        #[arg(long)]
+        #[arg(long, requires = "feature_mode")]
         feature: Option<String>,
         /// Check and store an AI's answer. Read it from standard input (a
         /// pipe), or from a file with --file.
-        #[arg(long, conflicts_with = "agents")]
+        #[arg(long, group = "feature_mode", conflicts_with = "agents")]
         answer: bool,
         /// With --answer: read the answer from this file.
         #[arg(long, requires = "answer")]
@@ -386,6 +386,9 @@ enum PinCommand {
         /// The project folder. Defaults to the current folder.
         #[arg(long, default_value = ".")]
         path: PathBuf,
+        /// Use this map file instead of <path>/.und/graph.db.
+        #[arg(long)]
+        db: Option<PathBuf>,
     },
     /// Show what is pinned.
     List {
@@ -922,7 +925,9 @@ fn run_pin(
         PinCommand::Add { files, path, db } => {
             pins::add(&mcp::project_root(&path)?, &files, db.as_deref())?
         }
-        PinCommand::Remove { files, path } => pins::remove(&mcp::project_root(&path)?, &files)?,
+        PinCommand::Remove { files, path, db } => {
+            pins::remove(&mcp::project_root(&path)?, &files, db.as_deref())?
+        }
         PinCommand::List { path, db } => pins::list(&mcp::project_root(&path)?, db.as_deref())?,
     };
     print!("{said}");
@@ -1002,11 +1007,14 @@ fn run_trail(command: TrailCommand) -> Result<()> {
             if und_core::trail::Trail::is_turned_off(&root)? {
                 return Err(und_core::trust::TrailOffReadOnly.into());
             }
-            let deleted = match trail::open(&root)? {
-                Some(trail) => trail.clear()?,
-                None => 0,
-            };
-            println!("Deleted {deleted} recorded events.");
+            match und_core::trail::Trail::clear_project(&root)? {
+                und_core::trail::ClearTrail::Events(deleted) => {
+                    println!("Deleted {deleted} recorded events.");
+                }
+                und_core::trail::ClearTrail::RemovedBroken => {
+                    println!("Deleted the broken agent trail.");
+                }
+            }
             Ok(())
         }
     }
@@ -1819,5 +1827,47 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn only_large_files_does_not_also_say_no_code_was_found() {
+        let root = std::env::temp_dir().join(format!("und-only-large-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("huge.ts"), vec![b'a'; 1_050_000]).unwrap();
+
+        let report = scan(&ScanOptions {
+            root: root.clone(),
+            db_path: None,
+            force: false,
+        })
+        .unwrap();
+        let text = format_report(&report);
+        assert!(
+            text.contains("und left out 1 file over 1 MB: huge.ts"),
+            "got:\n{text}"
+        );
+        assert!(
+            !text.contains("und found no code it reads in this folder."),
+            "got:\n{text}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn invalid_flag_combinations_are_rejected() {
+        for args in [
+            vec!["und", "explain", "--feature", "uploading-a-video"],
+            vec!["und", "enrich-plan", "--batch", "1", "--json"],
+            vec!["und", "enrich-plan", "--groups", "--json"],
+        ] {
+            assert!(
+                Cli::try_parse_from(&args).is_err(),
+                "expected parse error for {args:?}"
+            );
+        }
+        assert!(Cli::try_parse_from(["und", "explain", "--task", "--feature", "x"]).is_ok());
+        assert!(Cli::try_parse_from(["und", "explain", "--answer", "--feature", "x"]).is_ok());
     }
 }

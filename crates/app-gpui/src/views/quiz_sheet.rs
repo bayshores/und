@@ -977,7 +977,7 @@ fn render_empty_quiz_sheet(theme: &ThemeTokens, on_back: QuizUnitAction) -> AnyE
                 .font_weight(FontWeight::BOLD)
                 .text_color(rgb(theme.primary_cta_text))
                 .on_click(move |_: &ClickEvent, window, cx| on_back(window, cx))
-                .child("back to the map"),
+                .child("Back to the map"),
         )
         .into_any_element()
 }

@@ -186,6 +186,19 @@ fn is_word_key(key: &str) -> bool {
 /// connection in `Store::open`, and only there.
 pub const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
+fn is_sqlite_busy(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<rusqlite::Error>(),
+            Some(rusqlite::Error::SqliteFailure(failure, _))
+                if matches!(
+                    failure.code,
+                    rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                )
+        )
+    })
+}
+
 pub struct Store {
     conn: Connection,
     path: PathBuf,
@@ -465,12 +478,31 @@ impl Store {
 
     /// `Store::open` as the person with `key`.
     pub fn open_as(db_path: &Path, key: &PersonKey) -> Result<Store> {
+        // Concurrent opens on a brand-new database can hit transient
+        // SQLITE_BUSY/SQLITE_LOCKED during WAL journal-mode transition or
+        // initial DDL where SQLite does not wait for `busy_timeout`. Retry
+        // up to `BUSY_TIMEOUT`.
+        let started = std::time::Instant::now();
+        let mut wait = std::time::Duration::from_millis(10);
+        loop {
+            match Store::open_as_once(db_path, key) {
+                Ok(store) => return Ok(store),
+                Err(error) if is_sqlite_busy(&error) && started.elapsed() < BUSY_TIMEOUT => {
+                    std::thread::sleep(wait);
+                    wait = (wait * 2).min(std::time::Duration::from_millis(50));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    fn open_as_once(db_path: &Path, key: &PersonKey) -> Result<Store> {
         // A `.und` folder that came with a project could point und, through
         // a link, at any file of the person.
         if let Some(dir) = db_path.parent() {
             make_folder(dir)?;
         }
-        let (conn, made_now) = open_database(db_path)?;
+        let (conn, made_now, _open_lock) = open_database(db_path)?;
         // Before the first statement: switching to WAL is a write too.
         conn.busy_timeout(BUSY_TIMEOUT)?;
         set_disk_wait(&conn, DiskWait::Full)?;
@@ -662,11 +694,32 @@ impl Store {
         // Upgrade a `screens` table from before `screens.label`.
         store.screens_label = store.give_screens_a_label()?;
 
-        // Facts made by an older extractor are no longer trusted.
+        // Facts made by an older extractor are no longer trusted. Check and
+        // update inside an immediate transaction so two concurrent opens
+        // never clear files that the other just saved.
         let current = EXTRACTOR_VERSION.to_string();
         if store.meta("extractor_version")?.as_deref() != Some(current.as_str()) {
-            store.conn.execute("DELETE FROM files", [])?;
-            store.set_meta("extractor_version", &current)?;
+            let tx = store
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let stored: Option<String> = {
+                let mut stmt =
+                    tx.prepare("SELECT value FROM meta WHERE key = 'extractor_version'")?;
+                let mut rows = stmt.query([])?;
+                match rows.next()? {
+                    Some(row) => Some(row.get(0)?),
+                    None => None,
+                }
+            };
+            if stored.as_deref() != Some(current.as_str()) {
+                tx.execute("DELETE FROM files", [])?;
+                tx.execute(
+                    "INSERT INTO meta (key, value) VALUES ('extractor_version', ?1)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    params![current],
+                )?;
+            }
+            tx.commit()?;
         }
         // From here on, every commit waits until it is on the disk, except
         // the scan's own (`save_scan`): the words, edits, screenshots and
@@ -682,24 +735,47 @@ impl Store {
         Ok(store)
     }
 
+    /// Reads `map_id`, `map_seal`, and `map_home` in a single query so callers
+    /// always observe one consistent snapshot across concurrent seals/binds.
+    fn seal_meta(conn: &Connection) -> Result<(Option<String>, Option<String>, Option<String>)> {
+        let mut stmt = conn.prepare(
+            "SELECT key, value FROM meta WHERE key IN ('map_id', 'map_seal', 'map_home')",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut id = None;
+        let mut seal = None;
+        let mut home = None;
+        while let Some(row) = rows.next()? {
+            let key: String = row.get(0)?;
+            let value: String = row.get(1)?;
+            match key.as_str() {
+                "map_id" => id = Some(value),
+                "map_seal" => seal = Some(value),
+                "map_home" => home = Some(value),
+                _ => {}
+            }
+        }
+        Ok((id, seal, home))
+    }
+
     /// Whether the database is the person's with `key`: its seal fits. A
     /// database made before seals existed is sealed now when it holds
     /// nothing an agent or a person wrote in the explain tables, as every
     /// database of und 0.1.0; one that holds such words is not.
     fn whose(&mut self, key: &PersonKey, made_now: bool) -> Result<bool> {
-        match (self.meta("map_id")?, self.meta("map_seal")?) {
-            (Some(id), Some(seal)) if is_map_id(&id) => {
-                let Some(text) = self.meta("map_home")? else {
+        let judge_sealed =
+            |this: &mut Self, id: &str, seal: &str, home_text: Option<&str>| -> Result<bool> {
+                let Some(text) = home_text else {
                     // Sealed before maps had a home: the next scan binds it
                     // here when it is this project's code (`settle_home`).
-                    let mine = key.seal(&id) == seal;
-                    self.unbound = mine && root_of(&self.path).is_some();
+                    let mine = key.seal(id) == seal;
+                    this.unbound = mine && root_of(&this.path).is_some();
                     return Ok(mine);
                 };
-                if key.seal_home(&id, &text) != seal {
+                if key.seal_home(id, text) != seal {
                     return Ok(false);
                 }
-                let (Some(home), Some(root)) = (Home::from_text(&text), root_of(&self.path)) else {
+                let (Some(home), Some(root)) = (Home::from_text(text), root_of(&this.path)) else {
                     return Ok(true);
                 };
                 if home.path == path_text(&root) {
@@ -707,11 +783,37 @@ impl Store {
                 }
                 // The folder moved, or the map was copied: the next scan
                 // tells (`settle_home`); until then nothing of it shows.
-                self.home_from = Some(home.path);
+                this.home_from = Some(home.path);
                 Ok(false)
+            };
+        match Self::seal_meta(&self.conn)? {
+            (Some(id), Some(seal), home_text) if is_map_id(&id) => {
+                judge_sealed(self, &id, &seal, home_text.as_deref())
             }
-            (None, None) => {
-                let words: i64 = self.conn.query_row(
+            (None, None, _) => {
+                // Take the write lock and re-read `map_id`/`map_seal` so two
+                // concurrent opens on a brand-new database never race to
+                // write mismatched seals or overwrite each other's id.
+                let beside = if made_now {
+                    Vec::new()
+                } else {
+                    self.beside_unknown_files()
+                };
+                let files_there = beside
+                    .iter()
+                    .any(|path| std::fs::symlink_metadata(path).is_ok());
+                let tx = self
+                    .conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)?;
+                match Self::seal_meta(&tx)? {
+                    (Some(id), Some(seal), home_text) if is_map_id(&id) => {
+                        drop(tx);
+                        return judge_sealed(self, &id, &seal, home_text.as_deref());
+                    }
+                    (None, None, _) => {}
+                    _ => return Ok(false),
+                }
+                let words: i64 = tx.query_row(
                     "SELECT (SELECT COUNT(*) FROM features) + (SELECT COUNT(*) FROM feature_edits)
                           + (SELECT COUNT(*) FROM function_moves)
                           + (SELECT COUNT(*) FROM explain_runs)
@@ -725,11 +827,39 @@ impl Store {
                     return Ok(false);
                 }
                 if !made_now {
-                    self.drop_unknown_words()?;
+                    let old_words: i64 = tx.query_row(
+                        "SELECT (SELECT COUNT(*) FROM summaries) + (SELECT COUNT(*) FROM lessons)
+                              + (SELECT COUNT(*) FROM group_names)
+                              + (SELECT COUNT(*) FROM meta WHERE key = 'tour' OR key LIKE 'change_explain:%')
+                              + (SELECT COUNT(*) FROM screens)",
+                        [],
+                        |row| row.get(0),
+                    )?;
+                    tx.execute_batch(
+                        "DELETE FROM files; DELETE FROM other_files; DELETE FROM summaries; DELETE FROM lessons;
+                         DELETE FROM group_names; DELETE FROM meta WHERE key IN ('tour', 'scan_started_ns', 'scan_summary') OR key LIKE 'change_explain:%';
+                         DELETE FROM screens;",
+                    )?;
+                    if old_words > 0 || files_there {
+                        tx.execute(
+                            "INSERT OR REPLACE INTO meta (key, value) VALUES ('words_dropped', '1')",
+                            [],
+                        )?;
+                    }
                 }
                 let id = new_map_id();
-                self.set_meta("map_seal", &key.seal(&id))?;
-                self.set_meta("map_id", &id)?;
+                for (k, value) in [("map_seal", key.seal(&id)), ("map_id", id)] {
+                    tx.execute(
+                        "INSERT INTO meta (key, value) VALUES (?1, ?2)
+                         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                        params![k, value],
+                    )?;
+                }
+                tx.commit()?;
+                for path in &beside {
+                    // A link is removed itself; what it points at stays.
+                    remove(path)?;
+                }
                 Ok(true)
             }
             _ => Ok(false),
@@ -737,9 +867,11 @@ impl Store {
     }
 
     /// Binds the map with `id` to `home`: its home and seal are written.
-    fn bind(&self, key: &PersonKey, id: &str, home: &Home) -> Result<()> {
+    fn bind(&mut self, key: &PersonKey, id: &str, home: &Home) -> Result<()> {
         let text = home.text();
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         for (k, value) in [
             ("map_home", text.clone()),
             ("map_seal", key.seal_home(id, &text)),
@@ -837,15 +969,16 @@ impl Store {
             // this project's code. Else it was made for another project,
             // which nothing names.
             self.unbound = false;
+            let key = self.key.clone();
             if found_here(self)? {
-                return self.bind(&self.key, &id, &Home::of(root));
+                return self.bind(&key, &id, &Home::of(root));
             }
             let unknown = Home {
                 path: String::new(),
                 git_root: None,
                 git_sub: None,
             };
-            self.bind(&self.key, &id, &unknown)?;
+            self.bind(&key, &id, &unknown)?;
             self.mine = false;
             self.home_from = Some(String::new());
             return Ok(());
@@ -854,7 +987,8 @@ impl Store {
             if home.is_some_and(|home| home.path == path_text(root)) {
                 return Ok(());
             }
-            return self.bind(&self.key, &id, &Home::of(root));
+            let key = self.key.clone();
+            return self.bind(&key, &id, &Home::of(root));
         }
         let (Some(home), Some(_)) = (home, &self.home_from) else {
             return Ok(());
@@ -866,23 +1000,17 @@ impl Store {
             None => found_here(self)?,
         };
         if same {
-            self.bind(&self.key, &id, &here)?;
+            let key = self.key.clone();
+            self.bind(&key, &id, &here)?;
             self.mine = true;
             self.home_from = None;
         }
         Ok(())
     }
 
-    /// Before a database of unknown origin is sealed: keep the exact map,
-    /// and drop what a scan does not check. The file cache is emptied (the
-    /// next scan reads every file again), and the words of `und enrich`
-    /// (summaries, lessons, names, tour) are deleted. So are the trail, the
-    /// pins and the marks next to it in `.und` (`trail.db`, `pins.json`,
-    /// `understood.json`): they hold no map id, so nothing tells whose
-    /// they are. When any of these was there, `take_dropped_words` says so
-    /// once. (Next to a database und makes new, the folder is left as it
-    /// is: und may have written a trail a moment before.)
-    fn drop_unknown_words(&mut self) -> Result<()> {
+    /// Files next to an older database in `.und` that hold no map id and
+    /// are deleted when that database is adopted (`whose`).
+    fn beside_unknown_files(&self) -> Vec<PathBuf> {
         const BESIDE: [&str; 5] = [
             "trail.db",
             "trail.db-wal",
@@ -890,45 +1018,14 @@ impl Store {
             "pins.json",
             "understood.json",
         ];
-        let beside: Vec<PathBuf> = match self
+        match self
             .path
             .parent()
             .filter(|dir| dir.file_name().is_some_and(|n| n == DATA_DIR))
         {
             Some(dir) => BESIDE.iter().map(|name| dir.join(name)).collect(),
             None => Vec::new(),
-        };
-        let files_there = beside
-            .iter()
-            .any(|path| std::fs::symlink_metadata(path).is_ok());
-        let words: i64 = self.conn.query_row(
-            "SELECT (SELECT COUNT(*) FROM summaries) + (SELECT COUNT(*) FROM lessons)
-                  + (SELECT COUNT(*) FROM group_names)
-                  + (SELECT COUNT(*) FROM meta WHERE key = 'tour' OR key LIKE 'change_explain:%')
-                  + (SELECT COUNT(*) FROM screens)",
-            [],
-            |row| row.get(0),
-        )?;
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute_batch(
-            "DELETE FROM files; DELETE FROM other_files; DELETE FROM summaries; DELETE FROM lessons;
-             DELETE FROM group_names; DELETE FROM meta WHERE key IN ('tour', 'scan_started_ns', 'scan_summary') OR key LIKE 'change_explain:%';
-             DELETE FROM screens;",
-        )?;
-        if words > 0 || files_there {
-            tx.execute(
-                "INSERT OR REPLACE INTO meta (key, value) VALUES ('words_dropped', '1')",
-                [],
-            )?;
         }
-        tx.commit()?;
-        for path in &beside {
-            // A link is removed itself; what it points at stays.
-            remove(path)?;
-        }
-        Ok(())
     }
 
     /// True once after und sealed an older database and deleted the words
@@ -2992,7 +3089,7 @@ mod tests {
     }
 
     fn remove_db(db: &Path) {
-        for suffix in ["", "-wal", "-shm"] {
+        for suffix in ["", "-wal", "-shm", "-lock"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", db.display()));
         }
     }
@@ -3239,5 +3336,96 @@ mod tests {
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", db.display()));
         }
+    }
+
+    #[test]
+    fn concurrent_scans_on_a_fresh_project_all_succeed_and_keep_one_valid_seal() {
+        let base = std::env::temp_dir().join(format!("und-concurrent-scan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        for round in 0..5 {
+            let root = base.join(format!("round-{round}"));
+            std::fs::create_dir_all(root.join("src")).unwrap();
+            std::fs::write(
+                root.join("src/math.ts"),
+                "export function add(a: number, b: number) { return a + b; }\n",
+            )
+            .unwrap();
+            std::fs::write(
+                root.join("src/app.ts"),
+                "import { add } from './math';\nexport function run() { return add(1, 2); }\n",
+            )
+            .unwrap();
+            let barrier = std::sync::Barrier::new(6);
+            let errors: Vec<String> = std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..6)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            barrier.wait();
+                            crate::scan(&crate::ScanOptions {
+                                root: root.clone(),
+                                db_path: None,
+                                force: true,
+                            })
+                            .map(|_| ())
+                            .map_err(|err| format!("{err:#}"))
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .filter_map(|handle| handle.join().unwrap().err())
+                    .collect()
+            });
+            assert!(
+                errors.is_empty(),
+                "round {round} had scan errors: {errors:?}"
+            );
+            let store = Store::open(&Store::default_path(&root)).unwrap();
+            assert!(store.is_mine(), "round {round} lost ownership seal");
+            assert!(
+                !store.find_nodes("add").unwrap().is_empty(),
+                "round {round} missing scanned nodes"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn concurrent_opens_on_a_fresh_database_all_succeed_and_share_one_seal() {
+        let base = std::env::temp_dir().join(format!("und-concurrent-open-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let key = PersonKey::random();
+        for round in 0..10 {
+            let db = base.join(format!("round-{round}/.und/graph.db"));
+            let barrier = std::sync::Barrier::new(8);
+            let results: Vec<Result<(bool, Option<String>), String>> =
+                std::thread::scope(|scope| {
+                    let handles: Vec<_> = (0..8)
+                        .map(|_| {
+                            scope.spawn(|| {
+                                barrier.wait();
+                                Store::open_as(&db, &key)
+                                    .and_then(|store| Ok((store.is_mine(), store.meta("map_id")?)))
+                                    .map_err(|err| format!("{err:#}"))
+                            })
+                        })
+                        .collect();
+                    handles.into_iter().map(|h| h.join().unwrap()).collect()
+                });
+            let mut ids = BTreeSet::new();
+            for result in results {
+                let (mine, id) = result.unwrap_or_else(|err| panic!("round {round} failed: {err}"));
+                assert!(mine, "round {round} opened as not mine");
+                ids.insert(id.expect("round has map_id"));
+            }
+            assert_eq!(
+                ids.len(),
+                1,
+                "round {round} produced multiple map_ids: {ids:?}"
+            );
+            let store = Store::open_as(&db, &key).unwrap();
+            assert!(store.is_mine(), "round {round} final check failed");
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

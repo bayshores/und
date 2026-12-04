@@ -83,3 +83,30 @@ fn cli_help_shows_friendly_names_and_hides_hook_plumbing() {
     assert!(trail_help.contains("\n  clear "), "{trail_help}");
     assert!(!trail_help.contains("\n  record "), "{trail_help}");
 }
+
+#[test]
+fn unknown_agent_is_refused_with_answer_and_mcp_refuses_a_file_path() {
+    let root = project("flags");
+    let answer = Path::new(env!("CARGO_MANIFEST_DIR")).join("../core/tests/explain/good.json");
+    let said = stderr_of(
+        &root,
+        &[
+            "explain",
+            "--agent",
+            "bogus",
+            "--answer",
+            "--file",
+            answer.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        said.contains("und does not know an agent called \"bogus\""),
+        "got: {said}"
+    );
+    let mcp_said = stderr_of(&root, &["mcp", "--path", "README.md"]);
+    assert!(
+        mcp_said.contains("is a file, not a folder"),
+        "got: {mcp_said}"
+    );
+    let _ = fs::remove_dir_all(&root);
+}

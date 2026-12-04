@@ -327,7 +327,7 @@ pub fn render_catch_up_sheet(
                     )
                 }))
                 .into_any_element();
-            (body, actions_row().child(leave("back to the map", true)))
+            (body, actions_row().child(leave("Back to the map", true)))
         }
     };
 

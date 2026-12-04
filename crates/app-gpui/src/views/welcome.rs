@@ -193,6 +193,10 @@ pub struct ShellWindow {
     /// The new picture of a project with a web app and a server, which
     /// the Map shows instead of the Stack when the project fits it.
     parts: PartsState,
+    /// `true` when the docked code sheet was explicitly opened over the
+    /// parts picture (via Find, Story, Quiz, or Changes), so Esc closes it
+    /// without disturbing a file selected on the building behind it.
+    parts_code_sheet: bool,
     /// "what did you come for?": shown on the Map tab once each time a
     /// project is opened, until a way is chosen or Esc is pressed.
     ways_in: Option<ways_view::WaysIn>,
@@ -360,6 +364,7 @@ impl ShellWindow {
             stack: StackState::new(StackSettings::from_env()),
             map_flat: false,
             parts: PartsState::new(),
+            parts_code_sheet: false,
             ways_in: None,
             agent_screen: None,
             make_yours: None,
@@ -729,13 +734,13 @@ impl ShellWindow {
                     );
                 }
                 (
-                    format!("und {} is ready to install.", release.version),
+                    format!("und {} is ready to install", release.version),
                     news,
                     true,
                 )
             }
             Phase::Installing(version) => (
-                format!("und is downloading and checking {version}."),
+                format!("und is downloading and checking {version}"),
                 Vec::new(),
                 false,
             ),
@@ -860,6 +865,7 @@ impl ShellWindow {
         };
 
         let folder_name = folder_display_name(&folder);
+        self.agent_screen = None;
         self.error_message = None;
         self.scan_count += 1;
         let id = self.scan_count;
@@ -1038,6 +1044,7 @@ impl ShellWindow {
                         }
                         view.change_run = None;
                         view.change_run_hash = None;
+                        view.parts_code_sheet = false;
                         let mut state = ProjectState::new(
                             bundle.root,
                             bundle.name,
@@ -1705,10 +1712,12 @@ impl ShellWindow {
 
     fn return_to_welcome(&mut self, cx: &mut Context<Self>) {
         self.project = None;
+        self.agent_screen = None;
         // Leaving the project stops its agent.
         self.stop_explain();
         self.ways_in = None;
         self.make_yours = None;
+        self.parts_code_sheet = false;
         self.stop_agent_watch();
         self.story_state = None;
         self.story_sheet = None;
@@ -1717,6 +1726,7 @@ impl ShellWindow {
         self.expanded_neighbors = None;
         self.show_full_file = false;
         self.error_message = None;
+        self.broken_map = None;
         self.folder_gone = false;
         self.foreign_fresh_asked = false;
         self.last_save_ms = None;
@@ -1753,6 +1763,7 @@ impl ShellWindow {
         let prev_sel = proj.selected_file_id.clone();
         proj.activate_card(&card);
         proj.notice_message = None;
+        self.parts_code_sheet = false;
         if proj.selected_file_id != prev_sel {
             sound::play(Moment::Select);
             self.sheet_anim_gen = self.sheet_anim_gen.wrapping_add(1);
@@ -1762,6 +1773,7 @@ impl ShellWindow {
     }
 
     fn jump_to_file(&mut self, file_id: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.agent_screen = None;
         let old_tab = self
             .project
             .as_ref()
@@ -1778,6 +1790,7 @@ impl ShellWindow {
         }
         self.search_closing = false;
         self.ways_in = None;
+        self.parts_code_sheet = self.shows_parts();
         if self.catch_up.take().is_some() {
             self.stack.look_at(None);
         }
@@ -1979,6 +1992,7 @@ impl ShellWindow {
     }
 
     fn select_tab(&mut self, tab: ActiveTab, cx: &mut Context<Self>) {
+        self.agent_screen = None;
         let old_tab = self
             .project
             .as_ref()
@@ -2005,6 +2019,7 @@ impl ShellWindow {
         if tab != ActiveTab::Map {
             self.ways_in = None;
             self.make_yours = None;
+            self.parts_code_sheet = false;
         }
         if let Some(proj) = self.project.as_mut() {
             proj.set_tab(tab);
@@ -2112,17 +2127,24 @@ impl ShellWindow {
             self.press_key(event.keystroke.key.as_str(), modifiers.shift, window, cx);
             return;
         }
+        // The Projects popover covers what is behind it too: Esc closes it
+        // (`CloseOverlay`), while other keys do not act on the map behind it.
+        if self.projects_open {
+            return;
+        }
         if self.agent_typing(event, cx) {
             return;
         }
-        if self.agent_screen.is_none() && self.make_yours_typing(event, cx) {
+        let search_open = self.project.as_ref().is_some_and(|proj| proj.search_open);
+        if self.agent_screen.is_none() && !search_open && self.make_yours_typing(event, cx) {
             return;
         }
-        // The agent and "make it yours" screens cover the window too: way 3's
-        // line and a feature's typed name behind them get no key; the screens'
-        // own keys do (`press_key`).
+        // The agent, "make it yours", and Find screens cover the window too:
+        // way 3's line and a feature's typed name behind them get no key; the
+        // screens' own keys do (`press_key`).
         if self.agent_screen.is_none()
             && self.make_yours.is_none()
+            && !search_open
             && (self.ways_in_typing(event, cx) || self.parts_typing(event, cx))
         {
             return;
@@ -2202,6 +2224,7 @@ impl ShellWindow {
         let error_shows =
             self.project.is_some() && self.agent_screen.is_none() && self.make_yours.is_none();
         if error_shows && self.error_message.take().is_some() {
+            self.broken_map = None;
             sound::play(Moment::View);
             cx.notify();
             return;
@@ -2228,13 +2251,24 @@ impl ShellWindow {
             cx.notify();
             return;
         }
-        // The picture had nothing left to leave. The building waits
-        // behind it: its selection and folders are not the picture's.
+        // The picture had nothing left to leave. Close a code sheet that was
+        // opened over it (from Find, Story, Quiz, or Changes); otherwise the
+        // building waits behind it and keeps its selection and folders.
         let on_map = self
             .project
             .as_ref()
             .is_some_and(|proj| proj.active_tab == ActiveTab::Map);
         if on_map && self.shows_parts() {
+            if self.parts_code_sheet {
+                if let Some(proj) = self.project.as_mut() {
+                    proj.clear_selection();
+                }
+                self.cached_proof = None;
+                self.expanded_neighbors = None;
+                self.parts_code_sheet = false;
+                sound::play(Moment::View);
+                cx.notify();
+            }
             return;
         }
         let Some(proj) = self.project.as_mut() else {
@@ -2257,6 +2291,9 @@ impl ShellWindow {
             ActiveTab::Map => {
                 self.stack.close_folder();
                 proj.set_stack_folders(self.stack.opened_folders());
+            }
+            ActiveTab::Changes if proj.changes.commit_picker_open => {
+                proj.changes.commit_picker_open = false;
             }
             ActiveTab::Changes => {
                 proj.changes.selected_file = None;
@@ -2469,6 +2506,7 @@ impl ShellWindow {
         }
         self.list_keys = false;
         self.stack.cursor = None;
+        self.parts_code_sheet = false;
         self.refresh_cached_proof();
         cx.notify();
     }
@@ -2684,7 +2722,9 @@ impl ShellWindow {
             .w_full()
             .flex_shrink_0()
             .px(px(20.0))
-            .py(px(10.0))
+            // Room above glass buttons so their hover key hint ("Esc") never clips.
+            .pt(px(26.0))
+            .pb(px(12.0))
             .flex()
             .flex_col()
             .gap(px(8.0))
@@ -2734,14 +2774,37 @@ impl ShellWindow {
                     )
                     .child(scan_progress_bar(theme, scan.fraction))
             }
-            (None, Some(message)) => strip
-                .debug_selector(|| "scan-error-over-project".to_string())
-                .child(scan_error_line(theme, message))
-                .children(
-                    self.broken_map
-                        .as_ref()
-                        .map(|_| make_new_map_row(theme, cx)),
-                ),
+            (None, Some(message)) => {
+                let dismiss = glass_button(
+                    "dismiss-scan-error-btn",
+                    "Dismiss",
+                    "Esc",
+                    false,
+                    theme,
+                    window,
+                    cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.error_message = None;
+                        this.broken_map = None;
+                        sound::play(Moment::View);
+                        cx.notify();
+                    }),
+                );
+                strip
+                    .debug_selector(|| "scan-error-over-project".to_string())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(14.0))
+                            .child(scan_error_line(theme, message).flex_1().min_w_0())
+                            .child(dismiss),
+                    )
+                    .children(
+                        self.broken_map
+                            .as_ref()
+                            .map(|_| make_new_map_row(theme, cx)),
+                    )
+            }
             (None, None) => {
                 let name = self.project.as_ref()?.name.clone();
                 let back = glass_button(
@@ -3590,9 +3653,9 @@ impl ShellWindow {
             .children((!shows_parts && !building_explain).then_some(view_switch))
             .children(building_overlay);
 
-        let code_sheet_el = proj
-            .selected_file_id
-            .as_deref()
+        let code_sheet_el = (!shows_parts || self.parts_code_sheet)
+            .then_some(proj.selected_file_id.as_deref())
+            .flatten()
             .and_then(|id| proj.index.node_detail(id))
             .and_then(|detail| {
                 let proof = self.cached_proof.as_ref()?;
@@ -3632,6 +3695,7 @@ impl ShellWindow {
                                 }
                                 this.cached_proof = None;
                                 this.expanded_neighbors = None;
+                                this.parts_code_sheet = false;
                                 cx.notify();
                             });
                         }),

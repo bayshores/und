@@ -162,6 +162,13 @@ impl Server {
     /// The reply to one message. A notification (a message without an
     /// `id`) gets no reply.
     pub fn handle(&self, message: &Value) -> Option<Value> {
+        if !message.is_object() {
+            return Some(error(
+                Value::Null,
+                -32600,
+                "the message must be a JSON object",
+            ));
+        }
         let id = message.get("id")?.clone();
         let params = message.get("params").cloned().unwrap_or(Value::Null);
         let reply = match message.get("method").and_then(Value::as_str) {
@@ -253,7 +260,7 @@ impl Server {
             let max_tokens = args
                 .get("max_tokens")
                 .and_then(Value::as_u64)
-                .map_or(PACK_TOKENS, |n| n as usize);
+                .map_or(PACK_TOKENS, |n| usize::try_from(n).unwrap_or(usize::MAX));
             let pack = pack_of(&self.root, task, self.db.as_deref())?;
             return Ok(pack_text(&pack, max_tokens));
         }
@@ -596,8 +603,16 @@ fn current_home_dir() -> Option<PathBuf> {
 /// The project folder, as an absolute path.
 pub fn project_root(path: &Path) -> Result<PathBuf> {
     use anyhow::Context;
-    path.canonicalize()
-        .with_context(|| format!("the folder {} does not exist", path.display()))
+    let root = path
+        .canonicalize()
+        .with_context(|| format!("the folder {} does not exist", path.display()))?;
+    if !root.is_dir() {
+        bail!(
+            "{} is a file, not a folder. Give the project's folder.",
+            path.display()
+        );
+    }
+    Ok(root)
 }
 
 #[cfg(test)]
@@ -802,6 +817,19 @@ mod tests {
         );
         // No task is a tool error.
         assert_eq!(call(json!({}))["isError"], true);
+        // A very large max_tokens does not overflow or crash the server.
+        let huge = call(json!({
+            "task": "the store keeps a circle",
+            "max_tokens": 5_000_000_000_000_000_000_u64
+        }));
+        assert!(huge.get("isError").is_none(), "{huge}");
+        let huge_text = huge["content"][0]["text"].as_str().unwrap();
+        assert!(huge_text.contains("\n1. src/store.ts"), "{huge_text}");
+        assert!(huge_text.contains("\n2. "), "{huge_text}");
+        assert!(
+            !huge_text.contains("left out to keep this short"),
+            "{huge_text}"
+        );
         std::fs::remove_dir_all(dir).ok();
     }
 
@@ -1821,5 +1849,30 @@ mod tests {
             );
             std::fs::remove_dir_all(root).ok();
         }
+    }
+
+    #[test]
+    fn non_object_json_messages_return_invalid_request() {
+        let (server, _) = server();
+        for message in [
+            json!(42),
+            json!("hello"),
+            json!(true),
+            json!(null),
+            json!([]),
+        ] {
+            let reply = server
+                .handle(&message)
+                .expect("non-object gets error reply");
+            assert_eq!(reply["error"]["code"], -32600, "{message} -> {reply}");
+            assert_eq!(reply["id"], Value::Null, "{message} -> {reply}");
+        }
+    }
+
+    #[test]
+    fn project_root_refuses_a_regular_file() {
+        let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        let err = project_root(&file).unwrap_err().to_string();
+        assert!(err.contains("is a file, not a folder"), "{err}");
     }
 }
