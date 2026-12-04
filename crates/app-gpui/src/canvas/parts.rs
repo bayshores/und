@@ -3986,7 +3986,7 @@ mod feature_screens {
         );
         assert_eq!(
             texts(&frame.ops, |what| matches!(what, Thing::KeyWords(_))),
-            "How it works Exact picture"
+            "How it works Exact picture Make it yours"
         );
         assert!(frame
             .ops

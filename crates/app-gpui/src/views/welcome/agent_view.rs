@@ -469,6 +469,7 @@ impl ShellWindow {
         };
         if screen.line.take().is_none() {
             self.agent_screen = None;
+            self.sync_make_yours_agent(cx);
             crate::sound::play(crate::sound::Moment::View);
         } else {
             crate::sound::play(crate::sound::Moment::Press);
@@ -503,6 +504,7 @@ impl ShellWindow {
                 cx.update_global::<ThemeStore, _>(|store, _| {
                     store.set_agent(AgentChoice::Known(id));
                 });
+                self.sync_make_yours_agent(cx);
             }
             AgentKey::Other => {
                 let text = match &cx.global::<ThemeStore>().settings.agent {
@@ -518,12 +520,15 @@ impl ShellWindow {
             AgentKey::Off => {
                 screen.line = None;
                 cx.update_global::<ThemeStore, _>(|store, _| store.set_agent(AgentChoice::Off));
+                self.sync_make_yours_agent(cx);
             }
             AgentKey::Spend(rule) => {
                 cx.update_global::<ThemeStore, _>(|store, _| store.set_spend(rule));
+                self.sync_make_yours_agent(cx);
             }
             AgentKey::Done => {
                 self.agent_screen = None;
+                self.sync_make_yours_agent(cx);
             }
         }
         cx.notify();
@@ -557,6 +562,7 @@ impl ShellWindow {
             screen.line = None;
         }
         cx.update_global::<ThemeStore, _>(|store, _| store.set_agent(AgentChoice::Command(words)));
+        self.sync_make_yours_agent(cx);
         cx.notify();
     }
 }

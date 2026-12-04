@@ -192,6 +192,8 @@ pub struct ShellWindow {
     ways_in: Option<ways_view::WaysIn>,
     /// The screen that chooses the agent, while it shows.
     agent_screen: Option<agent_view::AgentScreen>,
+    /// The "make it yours" screen (board B5), while it shows.
+    make_yours: Option<make_yours_view::MakeYoursScreen>,
     /// The arrow keys walk the outline list (after the O key), and do
     /// not step from block to block in the building.
     list_keys: bool,
@@ -340,6 +342,7 @@ impl ShellWindow {
             parts: PartsState::new(),
             ways_in: None,
             agent_screen: None,
+            make_yours: None,
             list_keys: false,
             outline_scroll: ScrollHandle::new(),
             pins: Pins::default(),
@@ -981,6 +984,7 @@ impl ShellWindow {
                             state.set_tab(ActiveTab::Map);
                         }
                         view.ways_in = (!asked_tab).then(ways_view::WaysIn::new);
+                        view.make_yours = None;
                         // The picture plays its own build and "ready"
                         // when it first shows; the building is there at
                         // once.
@@ -1599,6 +1603,7 @@ impl ShellWindow {
         // Leaving the project stops its agent.
         self.parts.explain = None;
         self.ways_in = None;
+        self.make_yours = None;
         self.stop_agent_watch();
         self.story_state = None;
         self.story_sheet = None;
@@ -1850,6 +1855,7 @@ impl ShellWindow {
         // switch of tabs.
         if tab != ActiveTab::Map {
             self.ways_in = None;
+            self.make_yours = None;
         }
         if let Some(proj) = self.project.as_mut() {
             proj.set_tab(tab);
@@ -1924,10 +1930,14 @@ impl ShellWindow {
         if self.agent_typing(event, cx) {
             return;
         }
-        // The agent screen covers the window too: way 3's line and a
-        // feature's typed name behind it get no key; the screen's own
-        // keys do (`press_key`).
+        if self.agent_screen.is_none() && self.make_yours_typing(event, cx) {
+            return;
+        }
+        // The agent and "make it yours" screens cover the window too: way 3's
+        // line and a feature's typed name behind them get no key; the screens'
+        // own keys do (`press_key`).
         if self.agent_screen.is_none()
+            && self.make_yours.is_none()
             && (self.ways_in_typing(event, cx) || self.parts_typing(event, cx))
         {
             return;
@@ -1948,6 +1958,9 @@ impl ShellWindow {
             return;
         }
         if self.agent_key(key, cx) {
+            return;
+        }
+        if self.make_yours_key(key, back, cx) {
             return;
         }
         let Some(proj) = self.project.as_ref() else {
@@ -2001,7 +2014,8 @@ impl ShellWindow {
             return;
         }
         // First away: the sentence that another project could not be read.
-        let error_shows = self.project.is_some() && self.agent_screen.is_none();
+        let error_shows =
+            self.project.is_some() && self.agent_screen.is_none() && self.make_yours.is_none();
         if error_shows && self.error_message.take().is_some() {
             sound::play(Moment::View);
             cx.notify();
@@ -2014,7 +2028,7 @@ impl ShellWindow {
             self.return_to_welcome(cx);
             return;
         }
-        if self.agent_escape(cx) || self.ways_in_escape(cx) {
+        if self.agent_escape(cx) || self.make_yours_escape(cx) || self.ways_in_escape(cx) {
             return;
         }
         if self.parts_escape(cx) {
@@ -4184,6 +4198,8 @@ impl Render for ShellWindow {
         let agent_screen = self.agent_screen_element(&theme, window, cx);
         let body = if let Some(screen) = agent_screen {
             workspace(&theme, screen, None)
+        } else if let Some(screen) = self.make_yours_element(&theme, window, cx) {
+            workspace(&theme, screen, None)
         } else if self.project.is_none() {
             self.render_welcome(&theme, &recent_projects, window, cx)
         } else {
@@ -5379,6 +5395,7 @@ fn pinch_step(magnification: f32, over_picture: bool, covered: bool) -> Option<f
 
 mod agent_view;
 mod explain_view;
+mod make_yours_view;
 pub(crate) use agent_view::agent_said;
 mod parts_view;
 mod ways_view;

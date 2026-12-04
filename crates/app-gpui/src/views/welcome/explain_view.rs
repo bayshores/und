@@ -138,6 +138,9 @@ impl ShellWindow {
             return;
         };
         let is_update = run.is_update();
+        if run.is_recipe() {
+            return;
+        }
         let found = agent_view::found_agents(cx).unwrap_or(&[]);
         match crate::theme::chosen_agent(&cx.global::<ThemeStore>().settings, found) {
             Some(agent) if is_update => {
@@ -154,7 +157,7 @@ impl ShellWindow {
     }
 
     /// Runs the agent, and reads its news until the run ends.
-    fn start_explain(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn start_explain(&mut self, cx: &mut Context<Self>) {
         let Some(run) = self.parts.explain.as_mut() else {
             return;
         };
@@ -191,7 +194,24 @@ impl ShellWindow {
         else {
             return false;
         };
+        let was_recipe = self
+            .parts
+            .explain
+            .as_ref()
+            .is_some_and(ExplainRun::is_recipe);
         let polled = self.parts.poll_explain(&index, &name);
+        let mut recipe_error = None;
+        if was_recipe {
+            if polled.ended == Some(Ended::Stopped) {
+                self.parts.by_feature = Some(true);
+            } else if polled.ended == Some(Ended::Failed) {
+                recipe_error = self.parts.explain.take().and_then(|run| match run.step {
+                    Step::Failed(error) => Some(error),
+                    _ => None,
+                });
+            }
+        }
+        self.sync_make_yours_run(&polled, was_recipe, recipe_error, cx);
         // The token count moves between the events that store too.
         cx.notify();
         match polled.ended {

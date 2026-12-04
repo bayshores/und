@@ -5487,3 +5487,489 @@ fn gone_feature_is_removed_with_zero_agent_calls(cx: &mut TestAppContext) {
 
     let _ = std::fs::remove_dir_all(&folder);
 }
+
+fn fake_command_words_full(
+    folder: &Path,
+    task_a: &[crate::canvas::parts_explain::fake::Step],
+    ways: &[(&str, Vec<crate::canvas::parts_explain::fake::Step>)],
+) -> Vec<String> {
+    let _ = std::fs::remove_dir_all(folder);
+    match crate::canvas::parts_explain::fake::agent(folder, task_a, ways) {
+        und_core::agents::AgentCommand::Other(words) => words,
+        _ => unreachable!(),
+    }
+}
+
+/// Board B5 (#238): `M` opens B5, `2` stores `Islands`, `Esc` shows `Islands`
+/// on B3, and reopening the project keeps `Islands`.
+#[gpui::test]
+fn make_yours_look_persists_across_project_reopen(cx: &mut TestAppContext) {
+    use crate::canvas::parts_frame::{ActionKey, Thing};
+    use und_core::explain::{Arrangement, ShownBy};
+
+    let _config = TestConfigFolder::new();
+    let project = SampleProject::explained_webapp("b5-look");
+    let (window, cx) = open_by_feature(&project, true, cx);
+
+    // Board B3 shows the "Make it yours" button (`M`).
+    let frame = window.read_with(cx, |w, _| {
+        let root = &w.project.as_ref().unwrap().root;
+        crate::canvas::parts_explain::tests_frame_for_window(&w.parts, root)
+    });
+    assert!(
+        frame
+            .ops
+            .iter()
+            .any(|op| op.what() == Thing::Key(ActionKey::MakeYours)),
+        "B3 action row includes MakeYours"
+    );
+
+    // M opens B5 on Strips.
+    cx.simulate_keystrokes("m");
+    wait_for(&window, cx, "M opens B5", |w| w.make_yours.is_some());
+    assert_eq!(
+        window.read_with(cx, |w, _| w.make_yours.as_ref().unwrap().screen.look),
+        Arrangement::Strips
+    );
+
+    // 2 stores Islands in recipe_edits and resets grouping to WhatItDoes.
+    cx.simulate_keystrokes("2");
+    step(cx);
+    assert_eq!(
+        window.read_with(cx, |w, _| w.make_yours.as_ref().unwrap().screen.look),
+        Arrangement::Islands
+    );
+    let store =
+        und_core::store::Store::open(&und_core::store::Store::default_path(&project.root)).unwrap();
+    assert_eq!(
+        store.recipe_edits().unwrap().arrangement,
+        Some(Arrangement::Islands)
+    );
+    assert_eq!(store.shown_by().unwrap(), ShownBy::WhatItDoes);
+    drop(store);
+
+    // Esc returns to B3 showing Islands.
+    cx.simulate_keystrokes("escape");
+    wait_for(&window, cx, "Esc closes B5", |w| w.make_yours.is_none());
+    let look_after_esc = window.read_with(cx, |w, _| {
+        let root = &w.project.as_ref().unwrap().root;
+        w.parts
+            .picture(root)
+            .unwrap()
+            .features
+            .as_ref()
+            .unwrap()
+            .said
+            .explained
+            .recipe
+            .arrangement
+    });
+    assert_eq!(look_after_esc, Arrangement::Islands);
+
+    // Reopening the project in a fresh window keeps Islands.
+    let (window2, cx2) = open_by_feature(&project, true, cx);
+    let look_after_reopen = window2.read_with(cx2, |w, _| {
+        let root = &w.project.as_ref().unwrap().root;
+        w.parts
+            .picture(root)
+            .unwrap()
+            .features
+            .as_ref()
+            .unwrap()
+            .said
+            .explained
+            .recipe
+            .arrangement
+    });
+    assert_eq!(look_after_reopen, Arrangement::Islands);
+}
+
+/// Board B5 (#238): `Tab` to "plain words", `Space`, `Enter` runs
+/// `Job::update_all` with the fake agent for every shown feature, and the
+/// "ask again" sentence end goes away when done.
+#[gpui::test]
+fn make_yours_words_change_runs_update_all_with_fake_agent(cx: &mut TestAppContext) {
+    use crate::canvas::parts_explain::fake::{Step as Does, KEYS};
+    use crate::theme::{AgentChoice, SpendRule};
+    use und_core::explain::Words;
+
+    let _config = TestConfigFolder::new();
+    let project = explained_webapp_with_ways("b5-words");
+    let folder = project.root.with_extension("agent");
+    let log = folder.join("log.txt");
+    let ways: Vec<(&str, Vec<Does>)> = KEYS
+        .iter()
+        .map(|key| (*key, vec![Does::Log(log.clone()), Does::Update]))
+        .collect();
+    let words = fake_command_words(&folder, &ways);
+
+    let (window, cx) = open_by_feature(&project, true, cx);
+    cx.update(|_, cx| {
+        cx.set_global(agent_view::FoundAgents(Some(Vec::new())));
+        let store = cx.global_mut::<ThemeStore>();
+        store.set_agent(AgentChoice::Command(words));
+        store.set_spend(SpendRule::AskOncePerProject);
+    });
+    step(cx);
+
+    cx.simulate_keystrokes("m");
+    wait_for(&window, cx, "M opens B5", |w| w.make_yours.is_some());
+
+    // Tab to "plain words" (stop 1), Space switches to programmer words and sets ask_again.
+    cx.simulate_keystrokes("tab space");
+    step(cx);
+    assert!(window.read_with(cx, |w, _| {
+        let my = w.make_yours.as_ref().unwrap();
+        my.screen.at == 1 && my.screen.ask_again.is_some()
+    }));
+    let store =
+        und_core::store::Store::open(&und_core::store::Store::default_path(&project.root)).unwrap();
+    assert_eq!(store.words().unwrap(), Words::Programmer);
+    drop(store);
+
+    // Enter starts Job::update_all across every shown feature.
+    cx.simulate_keystrokes("enter");
+    wait_long(&window, cx, "Job::update_all finishes on B3", |w| {
+        w.make_yours.is_none() && w.parts.explain.is_none() && w.parts.shows_by_feature()
+    });
+
+    let mut asked = read_log_lines(&log);
+    asked.sort();
+    let mut expected: Vec<String> = KEYS.iter().map(|k| k.to_string()).collect();
+    expected.sort();
+    assert_eq!(
+        asked, expected,
+        "every shown feature received an update task"
+    );
+
+    // Reopening B5 has no ask_again sentence end.
+    cx.simulate_keystrokes("m");
+    wait_for(&window, cx, "B5 reopens clean", |w| w.make_yours.is_some());
+    assert!(window.read_with(cx, |w, _| {
+        w.make_yours.as_ref().unwrap().screen.ask_again.is_none()
+    }));
+
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// Board B5 (#238): typing "draw it like a subway map" and pressing `Enter`
+/// runs `Job::recipe`; the fake agent answers `recipe-subway.json`, storing
+/// `ways: lines` on the picture and showing und's `SaidRecipe` sentence.
+#[gpui::test]
+fn make_yours_typed_subway_map_runs_recipe_and_shows_said_sentence(cx: &mut TestAppContext) {
+    use crate::canvas::parts_explain::fake::Step as Does;
+    use crate::theme::{AgentChoice, SpendRule};
+    use und_core::explain::Ways;
+
+    let _config = TestConfigFolder::new();
+    let project = explained_webapp_with_ways("b5-subway");
+    let folder = project.root.with_extension("agent");
+    let words = fake_command_words_full(&folder, &[Does::Recipe("recipe-subway.json")], &[]);
+
+    let (window, cx) = open_by_feature(&project, true, cx);
+    cx.update(|_, cx| {
+        cx.set_global(agent_view::FoundAgents(Some(Vec::new())));
+        let store = cx.global_mut::<ThemeStore>();
+        store.set_agent(AgentChoice::Command(words));
+        store.set_spend(SpendRule::AskEveryTime);
+    });
+    step(cx);
+
+    cx.simulate_keystrokes("m");
+    wait_for(&window, cx, "M opens B5", |w| w.make_yours.is_some());
+
+    // Tab 4 times to reach the typed line, type the wish, press Enter.
+    cx.simulate_keystrokes("tab tab tab tab");
+    step(cx);
+    assert!(window.read_with(cx, |w, _| w.make_yours.as_ref().unwrap().screen.typing()));
+    cx.simulate_keystrokes("d r a w space i t space l i k e space a space s u b w a y space m a p");
+    step(cx);
+    assert_eq!(
+        window.read_with(cx, |w, _| w
+            .make_yours
+            .as_ref()
+            .unwrap()
+            .screen
+            .typed
+            .clone()),
+        "draw it like a subway map"
+    );
+
+    cx.simulate_keystrokes("enter");
+    wait_long(
+        &window,
+        cx,
+        "Job::recipe finishes and shows SaidRecipe sentence",
+        |w| {
+            w.parts.explain.is_none()
+                && w.make_yours
+                    .as_ref()
+                    .is_some_and(|my| !my.screen.running_recipe && my.screen.said_recipe.is_some())
+        },
+    );
+
+    let said = window.read_with(cx, |w, _| {
+        w.make_yours
+            .as_ref()
+            .unwrap()
+            .screen
+            .said_recipe
+            .clone()
+            .unwrap()
+    });
+    assert_eq!(said, "strips, with each feature's way drawn as a line");
+
+    let store =
+        und_core::store::Store::open(&und_core::store::Store::default_path(&project.root)).unwrap();
+    assert_eq!(store.explained().unwrap().unwrap().recipe.ways, Ways::Lines);
+    drop(store);
+
+    let picture_ways = window.read_with(cx, |w, _| {
+        let root = &w.project.as_ref().unwrap().root;
+        w.parts
+            .picture(root)
+            .unwrap()
+            .features
+            .as_ref()
+            .unwrap()
+            .said
+            .explained
+            .recipe
+            .ways
+    });
+    assert_eq!(picture_ways, Ways::Lines);
+
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// Board B5 (#238): while a run is active on the project, B5 shows
+/// `"und is already asking {agent} about this project"` in place of the cost
+/// and refuses to start a second concurrent run.
+#[gpui::test]
+fn make_yours_refuses_concurrent_run_with_sentence(cx: &mut TestAppContext) {
+    use crate::canvas::parts_explain::fake::{Step as Does, KEYS};
+    use crate::canvas::parts_explain::Step;
+    use crate::theme::{AgentChoice, SpendRule};
+
+    let _config = TestConfigFolder::new();
+    let project = explained_webapp_with_ways("b5-concurrent");
+    let folder = project.root.with_extension("agent");
+    let gate = folder.join("go-update");
+    let recipe_log = folder.join("recipe.log");
+    let ways: Vec<(&str, Vec<Does>)> = KEYS
+        .iter()
+        .map(|key| {
+            let mut steps = Vec::new();
+            if *key == KEYS[0] {
+                steps.push(Does::WaitFor(gate.clone()));
+            }
+            steps.push(Does::Update);
+            (*key, steps)
+        })
+        .collect();
+    let words = fake_command_words_full(
+        &folder,
+        &[
+            Does::Log(recipe_log.clone()),
+            Does::Recipe("recipe-subway.json"),
+        ],
+        &ways,
+    );
+
+    let (window, cx) = open_by_feature(&project, true, cx);
+    cx.update(|_, cx| {
+        cx.set_global(agent_view::FoundAgents(Some(Vec::new())));
+        let store = cx.global_mut::<ThemeStore>();
+        store.set_agent(AgentChoice::Command(words));
+        store.set_spend(SpendRule::AskOncePerProject);
+    });
+    step(cx);
+
+    // Make one feature stale and start its update run (blocked on `gate`).
+    edit_webapp_main(&project.root, "busy");
+    window.update(cx, |w, cx| w.reload_map(true, cx));
+    wait_for(&window, cx, "B6 shows stale feature", |w| {
+        w.parts.active_out_of_date().is_some()
+    });
+    cx.simulate_keystrokes("enter");
+    wait_for(&window, cx, "update run is active", |w| {
+        w.parts
+            .explain
+            .as_ref()
+            .is_some_and(|run| run.step == Step::Running)
+    });
+
+    // Open B5 while the update run is active.
+    window.update(cx, |w, cx| w.open_make_yours(cx));
+    step(cx);
+    assert_eq!(
+        window.read_with(cx, |w, _| {
+            w.make_yours
+                .as_ref()
+                .unwrap()
+                .screen
+                .already_running
+                .clone()
+        }),
+        Some("your command".to_string())
+    );
+
+    // Type a recipe wish and press Enter: refused, no second run starts.
+    cx.simulate_keystrokes("tab tab tab tab i s l a n d s enter");
+    step(cx);
+    assert!(window.read_with(cx, |w, _| {
+        let my = w.make_yours.as_ref().unwrap();
+        !my.screen.running_recipe
+            && my.screen.already_running.as_deref() == Some("your command")
+            && w.parts
+                .explain
+                .as_ref()
+                .is_some_and(|run| !run.is_recipe() && run.step == Step::Running)
+    }));
+    assert!(!recipe_log.exists(), "second run must not start");
+
+    // Release the gate and let the first run finish cleanly.
+    std::fs::write(&gate, "go").unwrap();
+    wait_long(&window, cx, "first run finishes", |w| {
+        w.parts.explain.is_none()
+    });
+    assert!(window.read_with(cx, |w, _| {
+        w.make_yours
+            .as_ref()
+            .unwrap()
+            .screen
+            .already_running
+            .is_none()
+    }));
+
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// Board B5 (#238): with "no agent", the typed line says "choose an agent
+/// first", `Space` opens the agent screen, and closing the agent screen
+/// returns straight to B5 with the newly chosen agent.
+#[gpui::test]
+fn make_yours_with_no_agent_says_choose_an_agent_first_and_returns_from_agent_screen(
+    cx: &mut TestAppContext,
+) {
+    use crate::theme::AgentChoice;
+
+    let _config = TestConfigFolder::new();
+    let project = SampleProject::explained_webapp("b5-no-agent");
+    let (window, cx) = open_by_feature(&project, true, cx);
+    let claude = und_core::agents::Found {
+        agent: und_core::agents::known("claude").unwrap(),
+        path: PathBuf::from("/usr/local/bin/claude"),
+        version: Some("2.0.14 (Claude Code)".to_string()),
+    };
+    cx.update(|_, cx| {
+        cx.set_global(agent_view::FoundAgents(Some(vec![claude])));
+        cx.global_mut::<ThemeStore>().set_agent(AgentChoice::Off);
+    });
+    step(cx);
+
+    cx.simulate_keystrokes("m");
+    wait_for(&window, cx, "M opens B5 with no agent", |w| {
+        w.make_yours.is_some()
+    });
+    assert!(window.read_with(cx, |w, _| {
+        let my = w.make_yours.as_ref().unwrap();
+        my.screen.no_agent && my.screen.agent == "no agent"
+    }));
+
+    // Tab to typed line and press Space: opens the agent screen over B5.
+    cx.simulate_keystrokes("tab tab tab tab space");
+    wait_for(&window, cx, "Space on typed line opens agent screen", |w| {
+        w.agent_screen.is_some() && w.make_yours.is_some()
+    });
+
+    // Pick Claude Code (1) and Esc: returns to B5 with updated agent name.
+    cx.simulate_keystrokes("1 escape");
+    wait_for(
+        &window,
+        cx,
+        "Esc on agent screen returns to B5 with Claude Code",
+        |w| w.agent_screen.is_none() && w.make_yours.is_some(),
+    );
+    assert!(window.read_with(cx, |w, _| {
+        let my = w.make_yours.as_ref().unwrap();
+        !my.screen.no_agent && my.screen.agent == "Claude Code"
+    }));
+}
+
+/// Board B5 (#238): hidden features appear on B5 and unhiding via `Space` or
+/// a mouse click restores them on B3.
+#[gpui::test]
+fn make_yours_unhides_hidden_feature_with_space_or_click(cx: &mut TestAppContext) {
+    use crate::canvas::make_yours::MakeYoursTarget;
+    use crate::canvas::parts_explain::fake::KEYS;
+
+    let _config = TestConfigFolder::new();
+    let project = SampleProject::explained_webapp("b5-hidden");
+    {
+        let store =
+            und_core::store::Store::open(&und_core::store::Store::default_path(&project.root))
+                .unwrap();
+        store.hide_feature(KEYS[1], true).unwrap();
+        store.hide_feature(KEYS[2], true).unwrap();
+    }
+
+    let (window, cx) = open_by_feature(&project, true, cx);
+    assert_eq!(shown_features(&window, cx), vec![KEYS[0].to_string()]);
+
+    cx.simulate_keystrokes("m");
+    wait_for(&window, cx, "M opens B5 with two hidden features", |w| {
+        w.make_yours
+            .as_ref()
+            .is_some_and(|my| my.screen.hidden.len() == 2)
+    });
+
+    // 1. Space on the first hidden feature (stop 4) restores it.
+    cx.simulate_keystrokes("tab tab tab tab space");
+    step(cx);
+    assert_eq!(
+        window.read_with(cx, |w, _| w
+            .make_yours
+            .as_ref()
+            .unwrap()
+            .screen
+            .hidden
+            .len()),
+        1
+    );
+
+    // 2. Click on the remaining hidden feature word (stop 4) restores it too.
+    wait_for(&window, cx, "B5 painted hidden word hit box", |w| {
+        w.make_yours.as_ref().is_some_and(|my| {
+            my.memo
+                .borrow()
+                .hits
+                .iter()
+                .any(|h| h.target == MakeYoursTarget::Word(4))
+        })
+    });
+    let click_at = window
+        .read_with(cx, |w, _| {
+            let memo = w.make_yours.as_ref()?.memo.borrow();
+            let origin = memo.origin?;
+            let hit = memo
+                .hits
+                .iter()
+                .find(|h| h.target == MakeYoursTarget::Word(4))?;
+            Some(gpui::point(
+                gpui::px(origin.x + hit.area.origin.x + hit.area.size.width / 2.0),
+                gpui::px(origin.y + hit.area.origin.y + hit.area.size.height / 2.0),
+            ))
+        })
+        .expect("hidden word hit box exists");
+    cx.simulate_click(click_at, Modifiers::none());
+    step(cx);
+    assert!(window.read_with(cx, |w, _| {
+        w.make_yours.as_ref().unwrap().screen.hidden.is_empty()
+    }));
+
+    // Esc returns to B3 with all 3 features visible again.
+    cx.simulate_keystrokes("escape");
+    wait_for(&window, cx, "Esc closes B5", |w| w.make_yours.is_none());
+    assert_eq!(shown_features(&window, cx), KEYS);
+}

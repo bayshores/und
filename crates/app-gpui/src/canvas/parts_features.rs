@@ -1578,10 +1578,10 @@ mod tests {
         let line = texts(&frame, |what| what == Thing::TopLine).join(" ");
         assert!(line.starts_with("scan-videos lets you"), "{line}");
         assert_eq!(texts(&frame, |what| what == Thing::Mark).join(" "), "");
-        // With no way to walk, only the key for the exact picture.
+        // With no way to walk, the keys for the exact picture and make it yours.
         assert_eq!(
             texts(&frame, |what| matches!(what, Thing::KeyWords(_))),
-            ["Exact picture"]
+            ["Exact picture", "Make it yours"]
         );
     }
 

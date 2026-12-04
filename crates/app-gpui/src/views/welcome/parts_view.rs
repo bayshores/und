@@ -368,6 +368,19 @@ impl ShellWindow {
                 }
             }
         }
+        // On board B3 (picture by feature), M opens "make it yours" (board B5).
+        if key == "m"
+            && self.parts.shows_by_feature()
+            && self.parts.follow.is_none()
+            && self.parts.found.is_none()
+            && self.parts.edit.selected.is_none()
+            && self.parts.active_out_of_date().is_none()
+            && self.parts.explain.is_none()
+            && !self.project.as_ref().is_some_and(|proj| proj.foreign)
+        {
+            self.press_action(ActionKey::MakeYours, cx);
+            return true;
+        }
         // The picture by feature, a feature walked, and the exact picture
         // shown in its place have keys of their own.
         if let Some(action) = self.parts.feature_key(key) {
@@ -903,6 +916,7 @@ impl ShellWindow {
                     cx.notify();
                 }
             }
+            ActionKey::MakeYours => self.open_make_yours(cx),
             ActionKey::NextRequest | ActionKey::NextCommand => {
                 if self.parts.go_to_next_request() {
                     cx.notify();

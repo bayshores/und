@@ -14,17 +14,18 @@
 //! `Change` and nothing else. Storing a change and asking the agent is
 //! the app's part (#238).
 
-// The app shows this screen from #238 on; until then only the tests use it.
-#![allow(dead_code, reason = "the app wires it in #238")]
-
 use gpui::{point, size, Bounds, FontWeight, Hsla};
 use und_core::explain::{Arrangement, Explained, ShownBy, Words};
 use und_core::requests::Requests;
 use und_core::view::GraphIndex;
 
+use crate::anim::button::ButtonBeat;
 use crate::anim::ease_out_cubic;
 use crate::anim::motion::{key_drop, span, word_arrival, WordTiming};
-use crate::canvas::draw::button::{HEIGHT as BUTTON_HEIGHT, WORDS_PAD, WORDS_SIZE as BUTTON_WORDS};
+use crate::canvas::draw::button::{
+    hit_box, ButtonLight, CHOSEN_TINT, HEIGHT as BUTTON_HEIGHT, WORDS_PAD,
+    WORDS_SIZE as BUTTON_WORDS,
+};
 use crate::canvas::draw::shape::Pt;
 use crate::canvas::parts::FeaturePicture;
 use crate::canvas::parts_buttons::{button_commands, key_press_beat, ButtonLook};
@@ -32,7 +33,7 @@ use crate::canvas::parts_frame::{
     build_frame, lay_out, mix, piece_boxes, text_ops, DrawOp, FrameInput, Measure, PartsColors,
     PartsMode, Piece, Thing, FIRST_CAMERA,
 };
-use crate::theme::ThemeMode;
+use crate::theme::SpendRule;
 
 pub const HEADLINE: &str = "make it yours, it stays when the AI updates";
 /// The words of the three looks, under their keys.
@@ -62,8 +63,6 @@ const QUIET_STRENGTH: f32 = 0.55;
 const PICTURE_TO_KEY: f32 = 52.0;
 /// The words of a look start this far right of its key.
 const WORDS_AFTER_KEY: f32 = 14.0;
-const LOOK_SIZE: f32 = 20.0;
-const LOOK_HEIGHT: f32 = 28.0;
 /// From the middle of the look keys to the top of the sentence.
 const KEY_TO_SENTENCE: f32 = 50.0;
 const SENTENCE_SIZE: f32 = 18.0;
@@ -108,29 +107,53 @@ const KEY_STEP: f32 = 0.12;
 const LINES_START: f32 = 1.4;
 const LINE_STEP: f32 = 0.14;
 const LINE_LEN: f32 = 0.3;
-/// How much of its tint the button of the chosen look shows.
-use crate::canvas::draw::button::CHOSEN_TINT;
 /// The time a picture takes to light when its look is chosen.
 const CHOOSE_LEN: f32 = 0.25;
 
-/// When und may spend the agent's tokens. The same choices as the agent
-/// screen's setting (#203); the app maps one to the other.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum SpendRule {
-    #[default]
-    AskOncePerProject,
-    AskEveryTime,
-    GoAhead,
+/// The next spend rule in the cycle.
+fn next_spend(rule: SpendRule) -> SpendRule {
+    match rule {
+        SpendRule::AskOncePerProject => SpendRule::AskEveryTime,
+        SpendRule::AskEveryTime => SpendRule::GoAhead,
+        SpendRule::GoAhead => SpendRule::AskOncePerProject,
+    }
 }
 
-impl SpendRule {
-    fn next(self) -> Self {
+/// A glass button of the screen, for hover and press states.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MakeYoursButton {
+    Look(usize),
+    Row(&'static str),
+}
+
+/// What a click or hover on the screen can land on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MakeYoursTarget {
+    Look(usize),
+    Picture(usize),
+    Word(usize),
+    TypedLine,
+    Row(&'static str),
+}
+
+impl MakeYoursTarget {
+    /// The glass button this target belongs to, when it is one.
+    pub fn button(self) -> Option<MakeYoursButton> {
         match self {
-            SpendRule::AskOncePerProject => SpendRule::AskEveryTime,
-            SpendRule::AskEveryTime => SpendRule::GoAhead,
-            SpendRule::GoAhead => SpendRule::AskOncePerProject,
+            MakeYoursTarget::Look(column) => Some(MakeYoursButton::Look(column)),
+            MakeYoursTarget::Row(label) => Some(MakeYoursButton::Row(label)),
+            MakeYoursTarget::Picture(_) | MakeYoursTarget::Word(_) | MakeYoursTarget::TypedLine => {
+                None
+            }
         }
     }
+}
+
+/// An area a click or hover on the screen hits.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MakeYoursHit {
+    pub target: MakeYoursTarget,
+    pub area: Bounds<f32>,
 }
 
 /// A changeable word of the screen, a stop of `Tab`.
@@ -166,6 +189,8 @@ pub enum Change {
     Ask(String),
     /// Ask the agent again now, after the words changed.
     AskAgain,
+    /// Stop the running recipe call.
+    Stop,
     Done,
 }
 
@@ -205,6 +230,16 @@ pub struct MakeYours {
     /// The words changed and the agent has not read the project again:
     /// what asking now would cost, about.
     pub ask_again: Option<u64>,
+    /// `true` while a recipe call is running from the typed line.
+    pub running_recipe: bool,
+    /// und's own sentence from `SaidRecipe`, shown where the typed text was.
+    pub said_recipe: Option<String>,
+    /// Why the recipe call failed, shown on the typed line in the warning color.
+    pub recipe_error: Option<String>,
+    /// Another run is already active on this project: the running agent's name.
+    pub already_running: Option<String>,
+    /// No coding agent is chosen or found.
+    pub no_agent: bool,
 }
 
 impl MakeYours {
@@ -236,9 +271,43 @@ impl MakeYours {
             agent: agent.to_string(),
             has_parts,
             ask_again: None,
+            running_recipe: false,
+            said_recipe: None,
+            recipe_error: None,
+            already_running: None,
+            no_agent: false,
         };
         screen.list_hidden();
         screen
+    }
+
+    /// Updates the grouping word in place.
+    pub fn set_shown_by(&mut self, shown_by: ShownBy) {
+        if let Some(word) = self
+            .words
+            .iter_mut()
+            .find(|w| matches!(w, Word::ShownBy(_)))
+        {
+            *word = Word::ShownBy(shown_by);
+        }
+    }
+
+    /// The current grouping word.
+    pub fn shown_by(&self) -> ShownBy {
+        self.words
+            .iter()
+            .find_map(|w| match w {
+                Word::ShownBy(shown) => Some(*shown),
+                _ => None,
+            })
+            .unwrap_or(ShownBy::WhatItDoes)
+    }
+
+    /// Updates the spend-rule word in place.
+    pub fn set_spend(&mut self, spend: SpendRule) {
+        if let Some(word) = self.words.iter_mut().find(|w| matches!(w, Word::Spend(_))) {
+            *word = Word::Spend(spend);
+        }
     }
 
     /// The hidden features as words after the others.
@@ -269,6 +338,12 @@ impl MakeYours {
 /// screen itself only moves `Tab`, edits the typed line and keeps the
 /// values it shows in step.
 pub fn key(screen: &mut MakeYours, key: Key) -> Option<Change> {
+    if screen.running_recipe {
+        return match key {
+            Key::Esc => Some(Change::Stop),
+            _ => None,
+        };
+    }
     let stops = screen.words.len() + 1;
     match key {
         Key::Esc => Some(Change::Done),
@@ -281,26 +356,46 @@ pub fn key(screen: &mut MakeYours, key: Key) -> Option<Change> {
             None
         }
         Key::Enter => {
-            let wish = screen.typed.trim();
-            if !wish.is_empty() {
-                Some(Change::Ask(wish.to_string()))
-            } else if screen.ask_again.is_some() {
-                Some(Change::AskAgain)
+            if screen.no_agent {
+                if screen.typing() || screen.ask_again.is_some() {
+                    Some(Change::OpenAgentScreen)
+                } else {
+                    None
+                }
             } else {
-                None
+                let wish = screen.typed.trim();
+                if !wish.is_empty() {
+                    Some(Change::Ask(wish.to_string()))
+                } else if screen.ask_again.is_some() {
+                    Some(Change::AskAgain)
+                } else {
+                    None
+                }
             }
         }
         Key::Backspace if screen.typing() => {
-            screen.typed.pop();
+            if !screen.no_agent {
+                screen.said_recipe = None;
+                screen.recipe_error = None;
+                screen.typed.pop();
+            }
             None
         }
         Key::Backspace => None,
         Key::Space if screen.typing() => {
-            screen.typed.push(' ');
-            None
+            if screen.no_agent {
+                Some(Change::OpenAgentScreen)
+            } else {
+                screen.said_recipe = None;
+                screen.recipe_error = None;
+                screen.typed.push(' ');
+                None
+            }
         }
         Key::Char(ch) if screen.typing() => {
-            if !ch.is_control() {
+            if !screen.no_agent && !ch.is_control() {
+                screen.said_recipe = None;
+                screen.recipe_error = None;
                 screen.typed.push(ch);
             }
             None
@@ -308,10 +403,58 @@ pub fn key(screen: &mut MakeYours, key: Key) -> Option<Change> {
         Key::Char(ch @ '1'..='3') => {
             let look = LOOKS[ch as usize - '1' as usize];
             screen.look = look;
+            screen.set_shown_by(ShownBy::WhatItDoes);
             Some(Change::Look(look))
         }
         Key::Char(_) => None,
         Key::Space => step_word(screen),
+    }
+}
+
+/// Handles one click on `target`, returning the same `Change` its key would.
+pub fn click(screen: &mut MakeYours, target: MakeYoursTarget) -> Option<Change> {
+    if screen.running_recipe {
+        return match target {
+            MakeYoursTarget::Row("Esc") => Some(Change::Stop),
+            _ => None,
+        };
+    }
+    match target {
+        MakeYoursTarget::Look(column) | MakeYoursTarget::Picture(column) if column < 3 => {
+            let look = LOOKS[column];
+            screen.look = look;
+            screen.set_shown_by(ShownBy::WhatItDoes);
+            Some(Change::Look(look))
+        }
+        MakeYoursTarget::Look(_) | MakeYoursTarget::Picture(_) => None,
+        MakeYoursTarget::Word(at) if at < screen.words.len() => {
+            screen.at = at;
+            step_word(screen)
+        }
+        MakeYoursTarget::Word(_) => None,
+        MakeYoursTarget::TypedLine => {
+            screen.at = screen.typed_stop();
+            if screen.no_agent {
+                Some(Change::OpenAgentScreen)
+            } else {
+                None
+            }
+        }
+        MakeYoursTarget::Row("Tab") => key(screen, Key::Tab),
+        MakeYoursTarget::Row("Space") => {
+            if screen.typing() {
+                if screen.no_agent {
+                    Some(Change::OpenAgentScreen)
+                } else {
+                    None
+                }
+            } else {
+                key(screen, Key::Space)
+            }
+        }
+        MakeYoursTarget::Row("Enter") => key(screen, Key::Enter),
+        MakeYoursTarget::Row("Esc") => key(screen, Key::Esc),
+        MakeYoursTarget::Row(_) => None,
     }
 }
 
@@ -337,7 +480,7 @@ fn step_word(screen: &mut MakeYours) -> Option<Change> {
         }
         Word::Agent => Some(Change::OpenAgentScreen),
         Word::Spend(rule) => {
-            let next = rule.next();
+            let next = next_spend(rule);
             screen.words[at] = Word::Spend(next);
             Some(Change::Spend(next))
         }
@@ -397,7 +540,6 @@ pub struct MakeYoursInput<'a> {
     pub screen: &'a MakeYours,
     pub scenes: &'a Scenes,
     pub colors: &'a PartsColors,
-    pub mode: ThemeMode,
     /// Width and height of the screen, in pixels.
     pub size: (f32, f32),
     /// Seconds since the screen appeared.
@@ -408,9 +550,14 @@ pub struct MakeYoursInput<'a> {
     pub was: Option<(Arrangement, f32)>,
     /// A key going down: its label, and seconds since it was pressed.
     pub press: Option<(&'static str, f32)>,
+    /// What the pointer is doing to each button it touched lately.
+    pub buttons: &'a [(MakeYoursButton, ButtonBeat)],
+    /// The non-button target currently under the pointer, if any.
+    pub hovered: Option<MakeYoursTarget>,
 }
 
 /// What a drawing command is part of, for the tests.
+#[cfg_attr(not(test), allow(dead_code, reason = "read by the tests"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Part {
     Headline,
@@ -435,9 +582,13 @@ pub enum Part {
 pub struct MakeYoursFrame {
     pub ops: Vec<DrawOp>,
     /// What each command of `ops` is part of.
+    #[cfg_attr(not(test), allow(dead_code, reason = "read by the tests"))]
     pub parts: Vec<Part>,
     /// Where the three pictures were drawn, by `LOOKS`.
+    #[cfg_attr(not(test), allow(dead_code, reason = "read by the tests"))]
     pub pictures: [Option<Bounds<f32>>; 3],
+    /// Clickable and hoverable areas on the screen.
+    pub hits: Vec<MakeYoursHit>,
 }
 
 /// "3,140".
@@ -522,11 +673,15 @@ fn choices_sentence(screen: &MakeYours, colors: &PartsColors) -> Said {
         }
     }
     if screen.ask_again.is_some() {
-        said.row(
-            &format!("the words change when {} reads it again", screen.agent),
-            colors,
-            size,
-        );
+        if screen.no_agent {
+            said.row("choose an agent first", colors, size);
+        } else {
+            said.row(
+                &format!("the words change when {} reads it again", screen.agent),
+                colors,
+                size,
+            );
+        }
     }
     said
 }
@@ -575,22 +730,46 @@ fn tokens_pieces(used: u64, colors: &PartsColors) -> Vec<Piece> {
 /// The keys of the bottom row with their words. `Enter` is the main key
 /// when it is there, else `Tab`.
 fn row_keys(screen: &MakeYours) -> Vec<(&'static str, String, Option<String>)> {
-    let about = |cost: Option<u64>| cost.map(|cost| format!("about {} tokens", with_commas(cost)));
+    if screen.running_recipe {
+        return vec![("Esc", "Stop".to_string(), None)];
+    }
+    let enter_tail = |cost: Option<u64>| -> Option<String> {
+        if let Some(running) = &screen.already_running {
+            Some(format!(
+                "und is already asking {running} about this project"
+            ))
+        } else {
+            cost.map(|cost| format!("about {} tokens", with_commas(cost)))
+        }
+    };
     let mut row = vec![("Tab", "Next choice".to_string(), None)];
-    if !screen.typed.trim().is_empty() {
+    if !screen.no_agent && screen.recipe_error.is_some() {
+        row.push((
+            "Enter",
+            "Try again".to_string(),
+            enter_tail(screen.estimate),
+        ));
+    } else if !screen.no_agent && !screen.typed.trim().is_empty() {
         row.push((
             "Enter",
             format!("Ask {}", screen.agent),
-            about(screen.estimate),
+            enter_tail(screen.estimate),
         ));
     } else {
-        row.push(("Space", "Change it".to_string(), None));
-        if let Some(cost) = screen.ask_again {
-            row.push((
-                "Enter",
-                format!("Ask {} again", screen.agent),
-                about(Some(cost)),
-            ));
+        let space_words = if screen.no_agent && screen.typing() {
+            "Choose an agent"
+        } else {
+            "Change it"
+        };
+        row.push(("Space", space_words.to_string(), None));
+        if !screen.no_agent {
+            if let Some(cost) = screen.ask_again {
+                row.push((
+                    "Enter",
+                    format!("Ask {} again", screen.agent),
+                    enter_tail(Some(cost)),
+                ));
+            }
         }
     }
     row.push(("Esc", "Done".to_string(), None));
@@ -818,6 +997,7 @@ fn polygon_bounds(ops: &[DrawOp]) -> Option<Bounds<f32>> {
 #[allow(clippy::too_many_arguments, reason = "what one button needs")]
 fn word_button(
     under: &[DrawOp],
+    button_id: MakeYoursButton,
     label: &'static str,
     words: &str,
     at: (f32, f32),
@@ -828,10 +1008,19 @@ fn word_button(
 ) -> (Vec<DrawOp>, f32) {
     let words_width = measure.width(words, BUTTON_WORDS, FontWeight::NORMAL, false);
     let width = (words_width + 2.0 * WORDS_PAD).max(BUTTON_HEIGHT);
-    let beat = match input.press {
-        Some((down, since)) if down == label => key_press_beat(since, input.reduce_motion),
-        _ => Default::default(),
-    };
+    let mut beat = input
+        .buttons
+        .iter()
+        .find(|(of, _)| *of == button_id)
+        .map(|(_, beat)| *beat)
+        .unwrap_or_default();
+    if let Some((down, since)) = input.press {
+        if down == label {
+            let pressed = key_press_beat(since, input.reduce_motion);
+            beat.sink = beat.sink.max(pressed.sink);
+            beat.lit = beat.lit.max(pressed.lit);
+        }
+    }
     // The look that is chosen is a lit button, clearly lighter than the
     // two others (it says which one is on, as well as being the main one).
     let mut button_colors = input.colors.buttons;
@@ -853,7 +1042,7 @@ fn word_button(
         words_what: Thing::TopLine,
         hint_what: Thing::TopLine,
         lens_what: Thing::TopLine,
-        light: crate::canvas::draw::button::ButtonLight::REST,
+        light: ButtonLight::REST,
         stretch: 0.0,
     };
     let mut ops = Vec::new();
@@ -886,16 +1075,18 @@ fn text_op(text: &str, at: Pt, size: f32, height: f32, color: Hsla, bold: bool) 
 }
 
 /// Draws a sentence with changeable words at `origin`: the lit box behind
-/// the current word, then the words, then the underlines.
+/// the current (or hovered) word, then the words, then the underlines.
 #[allow(clippy::too_many_arguments, reason = "the sentence and where it goes")]
 fn sentence_ops(
     ops: &mut Vec<DrawOp>,
     parts: &mut Vec<Part>,
+    hits: &mut Vec<MakeYoursHit>,
     said: &Said,
     part: Part,
     origin: Pt,
     width: f32,
     current: Option<usize>,
+    hovered: Option<MakeYoursTarget>,
     alpha: f32,
     colors: &PartsColors,
     measure: &dyn Measure,
@@ -903,24 +1094,36 @@ fn sentence_ops(
     let laid = lay_out(&said.pieces, width, SENTENCE_HEIGHT, measure);
     let boxes = piece_boxes(&laid);
     for (piece, bounds) in &boxes {
-        if let Some(word) = said.words[*piece].filter(|w| Some(*w) == current) {
-            ops.push(DrawOp::Rect {
-                bounds: Bounds {
-                    origin: point(
-                        origin.x + bounds.origin.x - LIT_PAD_X,
-                        origin.y + bounds.origin.y + LIT_PAD_Y,
-                    ),
-                    size: size(
-                        bounds.size.width + 2.0 * LIT_PAD_X,
-                        bounds.size.height - 2.0 * LIT_PAD_Y,
-                    ),
-                },
-                radius: 4.0,
-                fill: colors.accent.opacity(0.2 * alpha),
-                border: None,
-                what: Thing::TopLine,
-            });
-            parts.resize(ops.len(), Part::Word(word));
+        if let Some(word) = said.words[*piece] {
+            let area = Bounds {
+                origin: point(
+                    origin.x + bounds.origin.x - LIT_PAD_X,
+                    origin.y + bounds.origin.y + LIT_PAD_Y,
+                ),
+                size: size(
+                    bounds.size.width + 2.0 * LIT_PAD_X,
+                    bounds.size.height - 2.0 * LIT_PAD_Y,
+                ),
+            };
+            if alpha > 0.0 {
+                hits.push(MakeYoursHit {
+                    target: MakeYoursTarget::Word(word),
+                    area,
+                });
+            }
+            let is_current = Some(word) == current;
+            let is_hovered = hovered == Some(MakeYoursTarget::Word(word));
+            if is_current || is_hovered {
+                let strength = if is_current { 0.2 } else { 0.12 };
+                ops.push(DrawOp::Rect {
+                    bounds: area,
+                    radius: 4.0,
+                    fill: colors.accent.opacity(strength * alpha),
+                    border: None,
+                    what: Thing::TopLine,
+                });
+                parts.resize(ops.len(), Part::Word(word));
+            }
         }
     }
     // Each text run belongs to the word of its piece.
@@ -962,6 +1165,36 @@ fn sentence_ops(
     laid.size().1
 }
 
+/// The pieces of the typed line when a special state replaces the prompt:
+/// running a recipe, showing a recipe error, having no agent, or showing
+/// und's `SaidRecipe` sentence. `None` for the regular prompt + typed text.
+fn typed_state_pieces(screen: &MakeYours, colors: &PartsColors) -> Option<Vec<Piece>> {
+    let size = SENTENCE_SIZE;
+    if screen.running_recipe {
+        return Some(vec![
+            Piece::plain(&screen.agent, colors.accent, size),
+            Piece::plain("is thinking about it", colors.text, size),
+        ]);
+    }
+    if let Some(error) = &screen.recipe_error {
+        return Some(vec![Piece::plain(error, colors.warning, size)]);
+    }
+    if screen.no_agent {
+        return Some(vec![Piece::plain(
+            "choose an agent first",
+            colors.accent,
+            size,
+        )
+        .whole()]);
+    }
+    if let Some(said) = &screen.said_recipe {
+        if screen.typed.is_empty() {
+            return Some(vec![Piece::plain(said, colors.text, size)]);
+        }
+    }
+    None
+}
+
 /// Builds the whole screen.
 pub fn build_make_yours(input: &MakeYoursInput, measure: &dyn Measure) -> MakeYoursFrame {
     let screen = input.screen;
@@ -972,6 +1205,7 @@ pub fn build_make_yours(input: &MakeYoursInput, measure: &dyn Measure) -> MakeYo
     let text_width = width - 2.0 * LEFT;
     let mut ops: Vec<DrawOp> = Vec::new();
     let mut parts: Vec<Part> = Vec::new();
+    let mut hits: Vec<MakeYoursHit> = Vec::new();
     let tag = |ops: &Vec<DrawOp>, parts: &mut Vec<Part>, part: Part| {
         parts.resize(ops.len(), part);
     };
@@ -985,7 +1219,14 @@ pub fn build_make_yours(input: &MakeYoursInput, measure: &dyn Measure) -> MakeYo
             .size()
             .1
     };
-    let mut lines = rows(&choices) + LINE_GAP + SENTENCE_HEIGHT + LINE_GAP + TOKENS_HEIGHT;
+    let typed_pieces = typed_state_pieces(screen, colors);
+    let typed_height = typed_pieces.as_ref().map_or(SENTENCE_HEIGHT, |pieces| {
+        lay_out(pieces, text_width, SENTENCE_HEIGHT, measure)
+            .size()
+            .1
+            .max(SENTENCE_HEIGHT)
+    });
+    let mut lines = rows(&choices) + LINE_GAP + typed_height + LINE_GAP + TOKENS_HEIGHT;
     if let Some(hidden) = &hidden {
         lines += rows(hidden) + LINE_GAP;
     }
@@ -1035,6 +1276,12 @@ pub fn build_make_yours(input: &MakeYoursInput, measure: &dyn Measure) -> MakeYo
         );
         ops.extend(picture_ops);
         tag(&ops, &mut parts, Part::Picture(column));
+        if let Some(area) = landed {
+            hits.push(MakeYoursHit {
+                target: MakeYoursTarget::Picture(column),
+                area,
+            });
+        }
         pictures[column] = landed;
     }
 
@@ -1055,14 +1302,16 @@ pub fn build_make_yours(input: &MakeYoursInput, measure: &dyn Measure) -> MakeYo
     for column in 0..3 {
         let label = KEY_LABELS[column];
         let current = LOOKS[column] == screen.look;
-        let (button, _) = word_button(
+        let arrival = key_arrival(column);
+        let (button, btn_width) = word_button(
             &ops,
+            MakeYoursButton::Look(column),
             label,
             LOOK_WORDS[column],
             (layout.columns[column], layout.key_y),
             current,
             input,
-            key_arrival(column),
+            arrival,
             measure,
         );
         let (shapes, words) = crate::canvas::ways_in::split_at_button(button);
@@ -1070,6 +1319,12 @@ pub fn build_make_yours(input: &MakeYoursInput, measure: &dyn Measure) -> MakeYo
         tag(&ops, &mut parts, Part::LookKey(column));
         ops.extend(words);
         tag(&ops, &mut parts, Part::LookWords(column));
+        if arrival.0 > 0.0 {
+            hits.push(MakeYoursHit {
+                target: MakeYoursTarget::Look(column),
+                area: hit_box(layout.columns[column], layout.key_y, btn_width),
+            });
+        }
     }
 
     // The lines: the choices, the hidden features, the typed line, the
@@ -1081,11 +1336,13 @@ pub fn build_make_yours(input: &MakeYoursInput, measure: &dyn Measure) -> MakeYo
     y += sentence_ops(
         &mut ops,
         &mut parts,
+        &mut hits,
         &choices,
         Part::Sentence,
         point(LEFT, y),
         text_width,
         current,
+        input.hovered,
         alpha,
         colors,
         measure,
@@ -1096,11 +1353,13 @@ pub fn build_make_yours(input: &MakeYoursInput, measure: &dyn Measure) -> MakeYo
         y += sentence_ops(
             &mut ops,
             &mut parts,
+            &mut hits,
             hidden,
             Part::Hidden,
             point(LEFT, y),
             text_width,
             current,
+            input.hovered,
             alpha,
             colors,
             measure,
@@ -1108,8 +1367,18 @@ pub fn build_make_yours(input: &MakeYoursInput, measure: &dyn Measure) -> MakeYo
         line += 1;
     }
     let alpha = fade_in(LINES_START + LINE_STEP * line as f32);
-    typed_line(&mut ops, &mut parts, input, point(LEFT, y), alpha, measure);
-    y += SENTENCE_HEIGHT + LINE_GAP;
+    let used_typed_height = typed_line(
+        &mut ops,
+        &mut parts,
+        &mut hits,
+        input,
+        typed_pieces.as_deref(),
+        point(LEFT, y),
+        text_width,
+        alpha,
+        measure,
+    );
+    y += used_typed_height + LINE_GAP;
     line += 1;
     let alpha = fade_in(LINES_START + LINE_STEP * line as f32);
     let tokens = tokens_pieces(screen.used, colors);
@@ -1125,8 +1394,9 @@ pub fn build_make_yours(input: &MakeYoursInput, measure: &dyn Measure) -> MakeYo
     tag(&ops, &mut parts, Part::Tokens);
 
     // The row of buttons. On a narrow window the gaps close up a little,
-    // and if that is not enough "Change it" leaves while "Ask" is there.
-    // What asking costs stands after its button, in quiet words.
+    // and if that is not enough "Change it" (then "Next choice") leaves
+    // while "Ask" is there. What asking costs stands after its button, in
+    // quiet words.
     let mut row = row_keys(screen);
     let has_enter = row.iter().any(|(label, ..)| *label == "Enter");
     let tail_width = |tail: &Option<String>| {
@@ -1142,7 +1412,7 @@ pub fn build_make_yours(input: &MakeYoursInput, measure: &dyn Measure) -> MakeYo
                 width.max(BUTTON_HEIGHT) + tail_width(tail)
             })
             .sum::<f32>()
-            + gap * (row.len() - 1) as f32
+            + gap * row.len().saturating_sub(1) as f32
     };
     let mut gap = ROW_GAP;
     if row_width(&row, gap) > text_width {
@@ -1150,23 +1420,30 @@ pub fn build_make_yours(input: &MakeYoursInput, measure: &dyn Measure) -> MakeYo
         if row_width(&row, gap) > text_width && has_enter {
             row.retain(|(label, ..)| *label != "Space");
         }
+        if row_width(&row, gap) > text_width && has_enter {
+            row.retain(|(label, ..)| *label != "Tab");
+        }
     }
     let mut x = LEFT;
     for (number, (label, words, tail)) in row.into_iter().enumerate() {
-        let main = if has_enter {
+        let main = if screen.running_recipe {
+            false
+        } else if has_enter {
             label == "Enter"
         } else {
             number == 0
         };
         let index = 3 + number;
-        let (button, width) = word_button(
+        let arrival = key_arrival(index);
+        let (button, btn_width) = word_button(
             &ops,
+            MakeYoursButton::Row(label),
             label,
             &words,
             (x, layout.row_y),
             main,
             input,
-            key_arrival(index),
+            arrival,
             measure,
         );
         let (shapes, inside) = crate::canvas::ways_in::split_at_button(button);
@@ -1174,7 +1451,13 @@ pub fn build_make_yours(input: &MakeYoursInput, measure: &dyn Measure) -> MakeYo
         tag(&ops, &mut parts, Part::RowKey(label));
         ops.extend(inside);
         tag(&ops, &mut parts, Part::RowWords(label));
-        x += width;
+        if arrival.0 > 0.0 {
+            hits.push(MakeYoursHit {
+                target: MakeYoursTarget::Row(label),
+                area: hit_box(x, layout.row_y, btn_width),
+            });
+        }
+        x += btn_width;
         if let Some(tail) = tail {
             let alpha = fade_in(KEYS_START + KEY_STEP * index as f32 + 0.08);
             if alpha > 0.0 {
@@ -1197,25 +1480,109 @@ pub fn build_make_yours(input: &MakeYoursInput, measure: &dyn Measure) -> MakeYo
         ops,
         parts,
         pictures,
+        hits,
     }
 }
 
-/// "or say it in your own words", what was typed and the caret. What
+/// "or say it in your own words", what was typed and the caret — or the
+/// active recipe state (thinking, error, no agent, `SaidRecipe`). What
 /// asking costs stands in the key row only. Only the end of a long text
 /// shows, as in a field that scrolls.
+#[allow(clippy::too_many_arguments, reason = "the line and where it goes")]
 fn typed_line(
     ops: &mut Vec<DrawOp>,
     parts: &mut Vec<Part>,
+    hits: &mut Vec<MakeYoursHit>,
     input: &MakeYoursInput,
+    state_pieces: Option<&[Piece]>,
     at: Pt,
+    room: f32,
     alpha: f32,
     measure: &dyn Measure,
-) {
+) -> f32 {
     if alpha <= 0.0 {
-        return;
+        return state_pieces.map_or(SENTENCE_HEIGHT, |pieces| {
+            lay_out(pieces, room, SENTENCE_HEIGHT, measure)
+                .size()
+                .1
+                .max(SENTENCE_HEIGHT)
+        });
     }
     let screen = input.screen;
     let colors = input.colors;
+    if let Some(pieces) = state_pieces {
+        let laid = lay_out(pieces, room, SENTENCE_HEIGHT, measure);
+        let height = laid.size().1.max(SENTENCE_HEIGHT);
+        if screen.no_agent {
+            let boxes = piece_boxes(&laid);
+            if let Some((_, bounds)) = boxes.first() {
+                let area = Bounds {
+                    origin: point(
+                        at.x + bounds.origin.x - LIT_PAD_X,
+                        at.y + bounds.origin.y + LIT_PAD_Y,
+                    ),
+                    size: size(
+                        bounds.size.width + 2.0 * LIT_PAD_X,
+                        bounds.size.height - 2.0 * LIT_PAD_Y,
+                    ),
+                };
+                hits.push(MakeYoursHit {
+                    target: MakeYoursTarget::TypedLine,
+                    area,
+                });
+                if screen.typing() || input.hovered == Some(MakeYoursTarget::TypedLine) {
+                    let strength = if screen.typing() { 0.2 } else { 0.12 };
+                    ops.push(DrawOp::Rect {
+                        bounds: area,
+                        radius: 4.0,
+                        fill: colors.accent.opacity(strength * alpha),
+                        border: None,
+                        what: Thing::TopLine,
+                    });
+                    parts.resize(ops.len(), Part::Typed);
+                }
+            }
+            text_ops(ops, &laid, pieces, at, |_| (alpha, 0.0), Thing::TopLine);
+            parts.resize(ops.len(), Part::Typed);
+            if let Some((_, bounds)) = boxes.first() {
+                ops.push(DrawOp::Rect {
+                    bounds: Bounds {
+                        origin: point(
+                            at.x + bounds.origin.x,
+                            at.y + bounds.origin.y + UNDERLINE_FROM_TOP,
+                        ),
+                        size: size(bounds.size.width, UNDERLINE),
+                    },
+                    radius: 0.0,
+                    fill: colors.accent.opacity(0.7 * alpha),
+                    border: None,
+                    what: Thing::TopLine,
+                });
+                parts.resize(ops.len(), Part::Typed);
+            }
+        } else {
+            if !screen.running_recipe {
+                hits.push(MakeYoursHit {
+                    target: MakeYoursTarget::TypedLine,
+                    area: Bounds {
+                        origin: at,
+                        size: size(room, height),
+                    },
+                });
+            }
+            text_ops(ops, &laid, pieces, at, |_| (alpha, 0.0), Thing::TopLine);
+            parts.resize(ops.len(), Part::Typed);
+        }
+        return height;
+    }
+
+    hits.push(MakeYoursHit {
+        target: MakeYoursTarget::TypedLine,
+        area: Bounds {
+            origin: at,
+            size: size(room, SENTENCE_HEIGHT),
+        },
+    });
     let width = |text: &str, bold: bool| {
         let weight = if bold {
             FontWeight::BOLD
@@ -1224,7 +1591,6 @@ fn typed_line(
         };
         measure.width(text, SENTENCE_SIZE, weight, false)
     };
-    let room = input.size.0 - 2.0 * LEFT;
     ops.push(text_op(
         TYPED_PROMPT,
         at,
@@ -1269,6 +1635,7 @@ fn typed_line(
         });
         parts.resize(ops.len(), Part::Caret);
     }
+    SENTENCE_HEIGHT
 }
 
 #[cfg(test)]
@@ -1395,12 +1762,13 @@ mod tests {
                 screen,
                 scenes: scenes(project),
                 colors: colors(),
-                mode: ThemeMode::Dark,
                 size,
                 t,
                 reduce_motion,
                 was: None,
                 press: None,
+                buttons: &[],
+                hovered: None,
             },
             measure(),
         )
@@ -2191,12 +2559,13 @@ mod tests {
                     screen: &screen,
                     scenes: scenes(Project::Webapp),
                     colors: colors(),
-                    mode: ThemeMode::Dark,
                     size: ROOM,
                     t: 8.0,
                     reduce_motion: false,
                     was: Some((Arrangement::Strips, since)),
                     press: None,
+                    buttons: &[],
+                    hovered: None,
                 },
                 measure(),
             )
@@ -2208,6 +2577,121 @@ mod tests {
         let (start, middle, end) = (at(0.0), at(CHOOSE_LEN / 2.0), at(1.0));
         assert!(area(&start, 1) < area(&middle, 1) && area(&middle, 1) < area(&end, 1));
         assert!(area(&start, 0) > area(&middle, 0) && area(&middle, 0) > area(&end, 0));
+    }
+
+    #[test]
+    fn recipe_states_render_and_handle_keys_and_clicks() {
+        // 1. running_recipe: "{agent} is thinking about it" + Esc "Stop".
+        let mut running = with_typed();
+        running.running_recipe = true;
+        let frame = settled(&running, Project::Webapp);
+        assert_eq!(
+            said(&frame, |p| p == Part::Typed),
+            "Claude Code is thinking about it"
+        );
+        assert_eq!(row(&frame), [("Esc", "Stop".to_string())]);
+        assert_eq!(key(&mut running, Key::Esc), Some(Change::Stop));
+        assert_eq!(key(&mut running, Key::Enter), None);
+        assert_eq!(
+            click(&mut running, MakeYoursTarget::Row("Esc")),
+            Some(Change::Stop)
+        );
+        assert_eq!(click(&mut running, MakeYoursTarget::Look(1)), None);
+
+        // 2. said_recipe: und's own sentence stands on the typed line.
+        let mut said_screen = webapp();
+        said_screen.said_recipe = Some("strips, with each feature's way drawn as a line".into());
+        let frame = settled(&said_screen, Project::Webapp);
+        assert_eq!(
+            said(&frame, |p| p == Part::Typed),
+            "strips, with each feature's way drawn as a line"
+        );
+
+        // 3. recipe_error: shown in warning color with Enter "Try again".
+        let mut failed = with_typed();
+        failed.recipe_error = Some("the model is not available".into());
+        let frame = settled(&failed, Project::Webapp);
+        let typed_runs = runs(&frame, |p| p == Part::Typed);
+        assert_eq!(
+            said(&frame, |p| p == Part::Typed),
+            "the model is not available"
+        );
+        assert_eq!(typed_runs[0].3.h, colors().warning.h);
+        assert_eq!(
+            row(&frame),
+            [
+                ("Tab", "Next choice".to_string()),
+                ("Enter", "Try again, about 800 tokens".to_string()),
+                ("Esc", "Done".to_string()),
+            ]
+        );
+        assert_eq!(
+            click(&mut failed, MakeYoursTarget::Row("Enter")),
+            Some(Change::Ask("draw it like a subway map".to_string()))
+        );
+
+        // 4. already_running: replaces cost on Enter actions.
+        let mut busy = with_typed();
+        busy.already_running = Some("Claude Code".into());
+        let frame = settled(&busy, Project::Webapp);
+        assert_eq!(
+            row(&frame),
+            [
+                ("Tab", "Next choice".to_string()),
+                (
+                    "Enter",
+                    "Ask Claude Code, und is already asking Claude Code about this project"
+                        .to_string()
+                ),
+                ("Esc", "Done".to_string()),
+            ]
+        );
+
+        // 5. no_agent: typed line and words change say "choose an agent first",
+        // Space or click opens agent screen.
+        let mut none = after_words();
+        none.no_agent = true;
+        none.agent = "no agent".into();
+        none.at = none.typed_stop();
+        let frame = settled(&none, Project::Webapp);
+        assert_eq!(said(&frame, |p| p == Part::Typed), "choose an agent first");
+        assert!(sentence(&frame).ends_with("choose an agent first"));
+        assert_eq!(key(&mut none, Key::Space), Some(Change::OpenAgentScreen));
+        assert_eq!(
+            click(&mut none, MakeYoursTarget::TypedLine),
+            Some(Change::OpenAgentScreen)
+        );
+    }
+
+    #[test]
+    fn clickable_hits_cover_looks_words_typed_line_and_row_buttons() {
+        let mut screen = two_hidden();
+        let frame = settled(&screen, Project::Webapp);
+        let has = |target: MakeYoursTarget| frame.hits.iter().any(|h| h.target == target);
+        for c in 0..3 {
+            assert!(has(MakeYoursTarget::Look(c)), "look button {c}");
+            assert!(has(MakeYoursTarget::Picture(c)), "picture {c}");
+        }
+        for w in 0..screen.words.len() {
+            assert!(has(MakeYoursTarget::Word(w)), "word {w}");
+        }
+        assert!(has(MakeYoursTarget::TypedLine));
+        assert!(has(MakeYoursTarget::Row("Tab")));
+        assert!(has(MakeYoursTarget::Row("Space")));
+        assert!(has(MakeYoursTarget::Row("Esc")));
+
+        // Clicking look 2 stores Islands and resets grouping to WhatItDoes.
+        screen.set_shown_by(ShownBy::Folder);
+        assert_eq!(
+            click(&mut screen, MakeYoursTarget::Picture(1)),
+            Some(Change::Look(Arrangement::Islands))
+        );
+        assert_eq!(screen.shown_by(), ShownBy::WhatItDoes);
+        // Clicking hidden feature unhides it.
+        assert_eq!(
+            click(&mut screen, MakeYoursTarget::Word(4)),
+            Some(Change::Show("deleting-a-scan".to_string()))
+        );
     }
 
     /// `UND_PARTS_OUT=<folder> cargo test -p und-app-gpui
@@ -2282,12 +2766,13 @@ mod tests {
                     screen: &screen,
                     scenes: scenes(Project::Webapp),
                     colors: colors(),
-                    mode: ThemeMode::Dark,
                     size: ROOM,
                     t,
                     reduce_motion: false,
                     was: was.map(|(look, at)| (look, t - at)),
                     press: press.map(|(label, at)| (label, t - at)),
+                    buttons: &[],
+                    hovered: None,
                 },
                 measure(),
             );
