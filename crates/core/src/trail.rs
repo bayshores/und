@@ -23,7 +23,47 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::store::DATA_DIR;
-use crate::und_folder::{map_if_mine, open_database, set_disk_wait, switch_to_wal, DiskWait};
+use crate::und_folder::{
+    map_if_mine, open_database, remove, set_disk_wait, switch_to_wal, DiskWait,
+};
+
+/// The sentence und says when a project's agent trail (`.und/trail.db`)
+/// cannot be read as a SQLite database: a file that is damaged or cut
+/// short.
+pub const BROKEN_TRAIL: &str = "the agent trail of this project, in .und/trail.db, is broken, so und cannot read it. run `und trail clear` to delete it and start fresh";
+
+/// The error of a trail file that cannot be read as a SQLite database
+/// (`BROKEN_TRAIL`). Does not wrap the SQLite error, so it is never
+/// mistaken for a broken `graph.db` (`trust::is_broken_map`).
+#[derive(Debug)]
+pub struct BrokenTrail;
+
+impl std::fmt::Display for BrokenTrail {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(BROKEN_TRAIL)
+    }
+}
+
+impl std::error::Error for BrokenTrail {}
+
+/// What `Trail::clear_project` deleted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClearTrail {
+    /// Deleted this many recorded events from a working trail.
+    Events(usize),
+    /// Removed a broken `.und/trail.db` (and any `-wal`/`-shm` beside it).
+    RemovedBroken,
+}
+
+fn map_broken<T>(result: Result<T>) -> Result<T> {
+    result.map_err(|error| {
+        if crate::trust::is_broken_map(&error) {
+            BrokenTrail.into()
+        } else {
+            error
+        }
+    })
+}
 
 /// The longest text kept for a search or a question. Longer text is cut.
 const DETAIL_CHARS: usize = 200;
@@ -153,24 +193,63 @@ impl Trail {
             Err(err) if crate::trust::is_read_only(&err) => return Ok(None),
             Err(err) => return Err(err),
         };
-        let kept_for: Option<String> = trail
-            .conn
-            .query_row(
-                "SELECT value FROM trail_meta WHERE key = 'map'",
-                [],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if kept_for.as_deref() != Some(map.as_str()) {
-            let tx = trail.conn.unchecked_transaction()?;
-            tx.execute("DELETE FROM events", [])?;
-            tx.execute(
-                "INSERT OR REPLACE INTO trail_meta (key, value) VALUES ('map', ?1)",
-                params![map],
-            )?;
-            tx.commit()?;
-        }
+        map_broken((|| -> Result<()> {
+            let kept_for: Option<String> = trail
+                .conn
+                .query_row(
+                    "SELECT value FROM trail_meta WHERE key = 'map'",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if kept_for.as_deref() != Some(map.as_str()) {
+                let tx = trail.conn.unchecked_transaction()?;
+                tx.execute("DELETE FROM events", [])?;
+                tx.execute(
+                    "INSERT OR REPLACE INTO trail_meta (key, value) VALUES ('map', ?1)",
+                    params![map],
+                )?;
+                tx.commit()?;
+            }
+            Ok(())
+        })())?;
         Ok(Some(trail))
+    }
+
+    /// Delete every recorded event of the project in `root`. When the
+    /// project's own `.und/trail.db` is broken, remove the damaged file
+    /// (and its `-wal`/`-shm` files) without touching `graph.db`. Does
+    /// nothing when the project has no map of the person's own.
+    pub fn clear_project(root: &Path) -> Result<ClearTrail> {
+        let data = root.join(DATA_DIR);
+        if !std::fs::symlink_metadata(&data).is_ok_and(|meta| meta.is_dir()) {
+            return Ok(ClearTrail::Events(0));
+        }
+        if map_if_mine(root)?.is_none() {
+            return Ok(ClearTrail::Events(0));
+        }
+        let remove_broken = || -> Result<ClearTrail> {
+            let base = Trail::default_path(root);
+            for suffix in ["", "-wal", "-shm"] {
+                let mut file = base.as_os_str().to_owned();
+                file.push(suffix);
+                remove(Path::new(&file))?;
+            }
+            Ok(ClearTrail::RemovedBroken)
+        };
+        match Trail::of_project(root) {
+            Ok(Some(trail)) => match trail.clear() {
+                Ok(deleted) => Ok(ClearTrail::Events(deleted)),
+                Err(error) if error.downcast_ref::<BrokenTrail>().is_some() => {
+                    drop(trail);
+                    remove_broken()
+                }
+                Err(error) => Err(error),
+            },
+            Ok(None) => Ok(ClearTrail::Events(0)),
+            Err(error) if error.downcast_ref::<BrokenTrail>().is_some() => remove_broken(),
+            Err(error) => Err(error),
+        }
     }
 
     /// Open the trail file at `path`, creating it if needed, without
@@ -178,6 +257,10 @@ impl Trail {
     /// trail is only kept for a project und was used on. No part of it is
     /// followed when it is a link.
     pub(crate) fn open(path: &Path) -> Result<Trail> {
+        map_broken(Trail::open_inner(path))
+    }
+
+    fn open_inner(path: &Path) -> Result<Trail> {
         let (conn, _) = open_database(path)
             .with_context(|| format!("could not open the trail {}", path.display()))?;
         // Several hooks can write at the same moment: wait for each other.
@@ -213,44 +296,48 @@ impl Trail {
     }
 
     pub fn record_at(&self, event: &NewEvent, at_ms: i64) -> Result<i64> {
-        self.conn.execute(
-            "INSERT INTO events (at_ms, session, agent, kind, path, detail)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![
-                at_ms,
-                event.session,
-                event.agent,
-                event.kind.as_str(),
-                event.path,
-                event.detail.as_deref().map(cut),
-            ],
-        )?;
-        Ok(self.conn.last_insert_rowid())
+        map_broken((|| {
+            self.conn.execute(
+                "INSERT INTO events (at_ms, session, agent, kind, path, detail)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    at_ms,
+                    event.session,
+                    event.agent,
+                    event.kind.as_str(),
+                    event.path,
+                    event.detail.as_deref().map(cut),
+                ],
+            )?;
+            Ok(self.conn.last_insert_rowid())
+        })())
     }
 
     /// Every session, newest first.
     pub fn sessions(&self) -> Result<Vec<TrailSession>> {
-        let mut statement = self.conn.prepare(
-            "SELECT session,
-                    (SELECT agent FROM events first WHERE first.session = e.session
-                     ORDER BY first.id LIMIT 1),
-                    MIN(at_ms), MAX(at_ms), COUNT(*),
-                    COUNT(DISTINCT CASE WHEN kind = 'read' THEN path END),
-                    COUNT(DISTINCT CASE WHEN kind = 'edit' THEN path END)
-             FROM events e GROUP BY session ORDER BY MAX(id) DESC",
-        )?;
-        let rows = statement.query_map([], |row| {
-            Ok(TrailSession {
-                session: row.get(0)?,
-                agent: row.get(1)?,
-                first_ms: row.get(2)?,
-                last_ms: row.get(3)?,
-                events: row.get::<_, i64>(4)? as usize,
-                files_read: row.get::<_, i64>(5)? as usize,
-                files_edited: row.get::<_, i64>(6)? as usize,
-            })
-        })?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        map_broken((|| {
+            let mut statement = self.conn.prepare(
+                "SELECT session,
+                        (SELECT agent FROM events first WHERE first.session = e.session
+                         ORDER BY first.id LIMIT 1),
+                        MIN(at_ms), MAX(at_ms), COUNT(*),
+                        COUNT(DISTINCT CASE WHEN kind = 'read' THEN path END),
+                        COUNT(DISTINCT CASE WHEN kind = 'edit' THEN path END)
+                 FROM events e GROUP BY session ORDER BY MAX(id) DESC",
+            )?;
+            let rows = statement.query_map([], |row| {
+                Ok(TrailSession {
+                    session: row.get(0)?,
+                    agent: row.get(1)?,
+                    first_ms: row.get(2)?,
+                    last_ms: row.get(3)?,
+                    events: row.get::<_, i64>(4)? as usize,
+                    files_read: row.get::<_, i64>(5)? as usize,
+                    files_edited: row.get::<_, i64>(6)? as usize,
+                })
+            })?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })())
     }
 
     /// The events of one session, in the order they happened.
@@ -284,38 +371,44 @@ impl Trail {
 
     /// Delete every event.
     pub fn clear(&self) -> Result<usize> {
-        Ok(self.conn.execute("DELETE FROM events", [])?)
+        map_broken(
+            self.conn
+                .execute("DELETE FROM events", [])
+                .map_err(anyhow::Error::from),
+        )
     }
 
     fn select(&self, rest: &str, values: impl rusqlite::Params) -> Result<Vec<TrailEvent>> {
-        let mut statement = self.conn.prepare(&format!(
-            "SELECT id, at_ms, session, agent, kind, path, detail FROM events {rest}"
-        ))?;
-        let rows = statement.query_map(values, |row| {
-            let kind: String = row.get(4)?;
-            Ok((
-                TrailEvent {
-                    id: row.get(0)?,
-                    at_ms: row.get(1)?,
-                    session: row.get(2)?,
-                    agent: row.get(3)?,
-                    kind: TrailKind::Read,
-                    path: row.get(5)?,
-                    detail: row.get(6)?,
-                },
-                kind,
-            ))
-        })?;
-        let mut events = Vec::new();
-        for row in rows {
-            let (mut event, kind) = row?;
-            // A kind written by a newer und is skipped, not an error.
-            if let Some(kind) = TrailKind::from_text(&kind) {
-                event.kind = kind;
-                events.push(event);
+        map_broken((|| {
+            let mut statement = self.conn.prepare(&format!(
+                "SELECT id, at_ms, session, agent, kind, path, detail FROM events {rest}"
+            ))?;
+            let rows = statement.query_map(values, |row| {
+                let kind: String = row.get(4)?;
+                Ok((
+                    TrailEvent {
+                        id: row.get(0)?,
+                        at_ms: row.get(1)?,
+                        session: row.get(2)?,
+                        agent: row.get(3)?,
+                        kind: TrailKind::Read,
+                        path: row.get(5)?,
+                        detail: row.get(6)?,
+                    },
+                    kind,
+                ))
+            })?;
+            let mut events = Vec::new();
+            for row in rows {
+                let (mut event, kind) = row?;
+                // A kind written by a newer und is skipped, not an error.
+                if let Some(kind) = TrailKind::from_text(&kind) {
+                    event.kind = kind;
+                    events.push(event);
+                }
             }
-        }
-        Ok(events)
+            Ok(events)
+        })())
     }
 }
 
@@ -698,5 +791,52 @@ mod tests {
         assert_eq!(detail.chars().count(), DETAIL_CHARS);
         assert!(detail.starts_with("first second x") && detail.ends_with('…'));
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_broken_trail_reports_broken_trail_and_clear_project_removes_it() {
+        let root = std::env::temp_dir().join(format!("und-broken-trail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let db = crate::store::Store::default_path(&root);
+        crate::store::Store::open(&db).unwrap();
+
+        let trail_path = Trail::default_path(&root);
+        std::fs::write(&trail_path, "not sqlite bytes").unwrap();
+
+        let err = match Trail::of_project(&root) {
+            Ok(_) => panic!("expected broken trail error"),
+            Err(err) => err,
+        };
+        assert!(err.downcast_ref::<BrokenTrail>().is_some(), "{err:#}");
+        assert!(!crate::trust::is_broken_map(&err), "{err:#}");
+
+        assert_eq!(
+            Trail::clear_project(&root).unwrap(),
+            ClearTrail::RemovedBroken
+        );
+        assert!(!trail_path.exists());
+        assert!(db.exists());
+
+        // After clearing, a fresh trail works cleanly.
+        let trail = Trail::of_project(&root).unwrap().unwrap();
+        assert!(trail.sessions().unwrap().is_empty());
+
+        // A corrupt trail next to a foreign map is never removed.
+        std::fs::write(&trail_path, "foreign broken trail").unwrap();
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute(
+                "UPDATE meta SET value = ?1 WHERE key = 'map_seal'",
+                [&"ab".repeat(32)],
+            )
+            .unwrap();
+        assert_eq!(Trail::clear_project(&root).unwrap(), ClearTrail::Events(0));
+        assert_eq!(
+            std::fs::read_to_string(&trail_path).unwrap(),
+            "foreign broken trail"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

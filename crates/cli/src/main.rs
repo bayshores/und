@@ -1002,11 +1002,14 @@ fn run_trail(command: TrailCommand) -> Result<()> {
             if und_core::trail::Trail::is_turned_off(&root)? {
                 return Err(und_core::trust::TrailOffReadOnly.into());
             }
-            let deleted = match trail::open(&root)? {
-                Some(trail) => trail.clear()?,
-                None => 0,
-            };
-            println!("Deleted {deleted} recorded events.");
+            match und_core::trail::Trail::clear_project(&root)? {
+                und_core::trail::ClearTrail::Events(deleted) => {
+                    println!("Deleted {deleted} recorded events.");
+                }
+                und_core::trail::ClearTrail::RemovedBroken => {
+                    println!("Deleted the broken agent trail.");
+                }
+            }
             Ok(())
         }
     }

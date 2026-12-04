@@ -63,3 +63,62 @@ fn a_broken_map_is_said_plainly_and_scan_fresh_makes_a_new_one() {
         let _ = fs::remove_dir_all(&root);
     }
 }
+
+#[test]
+fn a_broken_trail_is_reported_as_trail_and_cleared_without_touching_the_map() {
+    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("und-broken-trail");
+    let _ = fs::remove_dir_all(&root);
+    copy_folder(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/webapp"),
+        &root,
+    );
+    let und = |args: &[&str]| {
+        crate::common::und_program()
+            .args(args)
+            .current_dir(&root)
+            .output()
+            .unwrap()
+    };
+    assert!(und(&["scan", "."]).status.success());
+    let map_id_before = crate::common::store_of(&root.join(".und/graph.db"))
+        .meta("map_id")
+        .unwrap();
+
+    fs::write(root.join(".und/trail.db"), "not a trail database").unwrap();
+
+    let show = und(&["trail", "show"]);
+    assert!(!show.status.success());
+    let stderr = String::from_utf8_lossy(&show.stderr);
+    assert!(
+        stderr.contains(".und/trail.db") && stderr.contains("und trail clear"),
+        "expected broken trail message, got: {stderr}"
+    );
+    assert!(
+        !stderr.contains("und scan --fresh"),
+        "must not tell the user to wipe graph.db: {stderr}"
+    );
+
+    let clear = und(&["trail", "clear"]);
+    assert!(
+        clear.status.success(),
+        "clear failed: {}",
+        String::from_utf8_lossy(&clear.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&clear.stdout).contains("Deleted the broken agent trail."),
+        "got: {}",
+        String::from_utf8_lossy(&clear.stdout)
+    );
+
+    // The healthy map was not replaced or touched.
+    assert_eq!(
+        crate::common::store_of(&root.join(".und/graph.db"))
+            .meta("map_id")
+            .unwrap(),
+        map_id_before
+    );
+    assert!(und(&["query", "def", "createScan"]).status.success());
+    assert!(und(&["trail", "show"]).status.success());
+
+    let _ = fs::remove_dir_all(&root);
+}
