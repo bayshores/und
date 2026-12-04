@@ -77,7 +77,11 @@ pub fn for_prompt(root: &Path, prompt: &str) -> Result<Option<String>> {
     }
     // und does not make its folder in a project just because an agent
     // works there.
-    if !root.join(DATA_DIR).is_dir() {
+    let has_cached_map = und_core::und_folder::cache_map_path_for(root)
+        .ok()
+        .flatten()
+        .is_some_and(|path| path.is_file());
+    if !root.join(DATA_DIR).is_dir() && !has_cached_map {
         return Ok(None);
     }
     let start: String = prompt.chars().take(READ_CHARS).collect();

@@ -13,10 +13,12 @@
 //! leaves.
 
 use std::collections::{BTreeSet, HashMap};
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
+
+use crate::explain::{find_answer, strip_controls, Refused};
 
 use crate::lang::is_test_path;
 use crate::model::{EdgeKind, GroupName, NodeKind};
@@ -458,6 +460,15 @@ pub struct Segment {
     pub text: String,
 }
 
+/// One stored file lesson, checked against the file as it is on disk now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Lesson {
+    pub path: String,
+    pub parts: Vec<Segment>,
+    /// The file's UTF-8 text on disk when the lesson was checked.
+    pub text: String,
+}
+
 /// The most parts a lesson has, and the longest text of one part.
 const SEGMENT_LIMIT: usize = 30;
 const SEGMENT_TEXT_LIMIT: usize = 500;
@@ -474,8 +485,7 @@ fn check_lesson(segments: Vec<Segment>, line_count: Option<u32>) -> Result<Vec<S
     let mut checked = Vec::new();
     let mut previous_end = 0;
     for segment in segments {
-        let text = segment
-            .text
+        let text = strip_controls(&segment.text)
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ");
@@ -507,6 +517,153 @@ fn check_lesson(segments: Vec<Segment>, line_count: Option<u32>) -> Result<Vec<S
         });
     }
     Ok(checked)
+}
+
+/// Normalizes a relative path returned by an AI (`./src/a.ts` -> `src/a.ts`).
+fn normalize_rel_path(path: &str) -> String {
+    path.trim().trim_start_matches("./").to_string()
+}
+
+/// Resolves `path` inside `root` only when it is relative, has no `..`
+/// components, and its canonical target stays inside `root`.
+fn safe_file_path(root: &Path, path: &str) -> Option<PathBuf> {
+    let relative = Path::new(path);
+    if relative.as_os_str().is_empty()
+        || !relative
+            .components()
+            .all(|part| matches!(part, Component::Normal(_)))
+    {
+        return None;
+    }
+    let full = root.join(relative);
+    let (Ok(canonical_full), Ok(canonical_root)) = (full.canonicalize(), root.canonicalize())
+    else {
+        return None;
+    };
+    canonical_full.starts_with(canonical_root).then_some(full)
+}
+
+/// Reads a UTF-8 file inside `root` whose bytes match `expected_hash`.
+fn read_checked_file(root: &Path, path: &str, expected_hash: &str) -> Option<String> {
+    let full = safe_file_path(root, path)?;
+    let bytes = std::fs::read(&full).ok()?;
+    if blake3::hash(&bytes).to_hex().as_str() != expected_hash {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
+
+/// Validates `segments` against `line_count` and saves the lesson for `path`
+/// tied to `hash`. Outer `Err` is a storage error; inner `Err` is why the
+/// lesson was refused.
+fn save_checked_lesson(
+    store: &Store,
+    path: &str,
+    hash: &str,
+    segments: Vec<Segment>,
+    line_count: Option<u32>,
+) -> Result<std::result::Result<Vec<Segment>, String>> {
+    let parts = match check_lesson(segments, line_count) {
+        Ok(parts) => parts,
+        Err(reason) => return Ok(Err(reason)),
+    };
+    store.save_lesson(path, hash, &serde_json::to_string(&parts)?)?;
+    Ok(Ok(parts))
+}
+
+/// Reads the stored lesson for `path`, checking that the map is owned, the
+/// file on disk stays inside `root`, is valid UTF-8, still matches its
+/// scanned hash, and the stored lesson is valid JSON whose segments pass
+/// `check_lesson`. Any mismatch or bad data returns `Ok(None)`.
+pub fn lesson_of(store: &Store, root: &Path, path: &str) -> Result<Option<Lesson>> {
+    let Some(raw) = store.lesson(path)? else {
+        return Ok(None);
+    };
+    let Some(expected_hash) = store.file_hash(path)? else {
+        return Ok(None);
+    };
+    let Some(text) = read_checked_file(root, path, &expected_hash) else {
+        return Ok(None);
+    };
+    let Ok(segments) = serde_json::from_str::<Vec<Segment>>(&raw) else {
+        return Ok(None);
+    };
+    let line_count = u32::try_from(text.lines().count()).unwrap_or(u32::MAX);
+    let Ok(parts) = check_lesson(segments, Some(line_count)) else {
+        return Ok(None);
+    };
+    Ok(Some(Lesson {
+        path: path.to_string(),
+        parts,
+        text,
+    }))
+}
+
+/// Extracts the segments for `target` from an agent's JSON answer.
+/// Accepts `{"lessons":[{"path":"...","segments":[...]}]}` (ignoring entries
+/// for other paths) or a single-file object `{"path":"...","segments":[...]}` /
+/// `{"segments":[...]}`.
+fn parse_lesson_segments(answer: &str, target: &str) -> std::result::Result<Vec<Segment>, String> {
+    if let Ok(object) = find_answer(answer, "lessons") {
+        let Some(entries) = object.get("lessons").and_then(serde_json::Value::as_array) else {
+            return Err("`lessons` is not a list".to_string());
+        };
+        let found = entries.iter().find(|entry| {
+            entry
+                .get("path")
+                .and_then(serde_json::Value::as_str)
+                .map(normalize_rel_path)
+                .is_some_and(|p| p == target)
+        });
+        let Some(entry) = found else {
+            return Err(format!("the answer has no lesson for {target}"));
+        };
+        let Some(segments) = entry.get("segments") else {
+            return Err("the lesson has no `segments` list".to_string());
+        };
+        return serde_json::from_value::<Vec<Segment>>(segments.clone())
+            .map_err(|error| format!("invalid `segments` list: {error}"));
+    }
+    match find_answer(answer, "segments") {
+        Ok(object) => {
+            if let Some(raw_path) = object.get("path") {
+                let Some(given) = raw_path.as_str().map(normalize_rel_path) else {
+                    return Err("`path` must be text".to_string());
+                };
+                if given != target {
+                    return Err(format!("the answer is about {given}, not {target}"));
+                }
+            }
+            let Some(segments) = object.get("segments") else {
+                return Err("the answer has no `segments` list".to_string());
+            };
+            serde_json::from_value::<Vec<Segment>>(segments.clone())
+                .map_err(|error| format!("invalid `segments` list: {error}"))
+        }
+        Err(reason) => Err(reason),
+    }
+}
+
+/// Checks an agent's answer and stores only the lesson for `path`.
+/// Refused answers return an error holding `explain::Refused`.
+pub fn apply_lesson(store: &mut Store, root: &Path, path: &str, answer: &str) -> Result<Lesson> {
+    let Some(hash) = store.file_hash(path)? else {
+        bail!("no source file of the project has this path: {path}");
+    };
+    let Some(text) = read_checked_file(root, path, &hash) else {
+        bail!("the file could not be read or changed since the scan: {path}");
+    };
+    let segments = parse_lesson_segments(answer, path).map_err(Refused)?;
+    let line_count = u32::try_from(text.lines().count()).unwrap_or(u32::MAX);
+    let parts = match save_checked_lesson(store, path, &hash, segments, Some(line_count))? {
+        Ok(parts) => parts,
+        Err(reason) => return Err(Refused(reason).into()),
+    };
+    Ok(Lesson {
+        path: path.to_string(),
+        parts,
+        text,
+    })
 }
 
 #[derive(Debug, Deserialize)]
@@ -638,7 +795,7 @@ pub fn apply(store: &mut Store, root: &Path, answer: &str) -> Result<ApplyReport
     }
 
     for lesson in answer.lessons {
-        let path = lesson.path.trim().trim_start_matches("./").to_string();
+        let path = normalize_rel_path(&lesson.path);
         let Some(hash) = hashes.get(&path) else {
             report.rejected.push((
                 path,
@@ -646,14 +803,11 @@ pub fn apply(store: &mut Store, root: &Path, answer: &str) -> Result<ApplyReport
             ));
             continue;
         };
-        let line_count = std::fs::read_to_string(root.join(&path))
-            .ok()
-            .map(|text| text.lines().count() as u32);
-        match check_lesson(lesson.segments, line_count) {
-            Ok(segments) => {
-                store.save_lesson(&path, hash, &serde_json::to_string(&segments)?)?;
-                report.lessons += 1;
-            }
+        let line_count = safe_file_path(root, &path)
+            .and_then(|full| std::fs::read_to_string(full).ok())
+            .map(|text| u32::try_from(text.lines().count()).unwrap_or(u32::MAX));
+        match save_checked_lesson(store, &path, hash, lesson.segments, line_count)? {
+            Ok(_) => report.lessons += 1,
             Err(reason) => report.rejected.push((path, reason)),
         }
     }

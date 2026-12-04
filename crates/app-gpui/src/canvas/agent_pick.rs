@@ -35,8 +35,10 @@ pub const HEADLINE: &str = "which agent should explain your code?";
 pub const SPEND_QUESTION: &str = "when may it spend tokens?";
 pub const LOOKING: &str = "looking for agents";
 pub const NONE_FOUND: &str = "und found no coding agent on this computer";
-pub const OTHER: &str = "Other command";
-pub const NO_AGENT: &str = "No agent, show me the exact picture";
+pub const OTHER: &str = "Another program";
+pub const NO_AGENT: &str = "No agent";
+/// Under the spend rules, explaining what "tokens" means once in plain words.
+pub const TOKEN_GLOSS: &str = "tokens are word-chunks your agent bills by";
 /// Under the typed line of "other command".
 pub const HOW_IT_RUNS: &str =
     "und sends the task to this program and reads its answer back as JSON";
@@ -215,6 +217,8 @@ pub enum Part {
     After(AgentKey),
     /// The line under a row: the cost, or the kept command.
     Fact(AgentKey),
+    /// The plain-English explanation of "tokens" under the spend rules.
+    SpendGloss,
     /// "looking for agents" or "und found no coding agent on this computer".
     Status,
     Typed,
@@ -388,7 +392,11 @@ pub fn build_agent_pick(input: &AgentInput, measure: &dyn Measure) -> AgentFrame
         if rm {
             1.0
         } else {
-            crate::anim::ease_out_cubic(span(t, KEYS_START + KEY_STEP * index as f32 + 0.08, 0.26))
+            crate::anim::ease_out_cubic(span(
+                t,
+                KEYS_START + KEY_STEP * index as f32 + crate::anim::POINT_IN_MS / 1000.0,
+                crate::anim::SINK_OUT_MS / 1000.0,
+            ))
         }
     };
     let text =
@@ -546,6 +554,20 @@ pub fn build_agent_pick(input: &AgentInput, measure: &dyn Measure) -> AgentFrame
             });
         }
     }
+
+    // Explain "tokens" once in plain words under the three spend rules.
+    ops.push(text(
+        TOKEN_GLOSS,
+        layout.spend_x,
+        layout.spend[2] + FACT_BELOW,
+        LINE_SIZE,
+        LINE_HEIGHT,
+        colors
+            .text_quiet
+            .opacity(words_in(rows.len().saturating_sub(1))),
+        false,
+    ));
+    tag(&ops, &mut parts, Part::SpendGloss);
 
     // The typed line of "other command", and its sentence.
     if let (Some(line), Some(&(_, y))) = (
@@ -1008,6 +1030,10 @@ mod tests {
         assert_eq!(fact[4].5, colors.accent);
         let codex = texts(&frame, Part::Fact(AgentKey::Agent(1)));
         assert_eq!(codex[1].0, "39,400");
+        // Plain-English explanation of "tokens" sits under the spend rules.
+        let gloss = texts(&frame, Part::SpendGloss);
+        assert_eq!(gloss.len(), 1);
+        assert_eq!(gloss[0].0, TOKEN_GLOSS);
         // The picture is under the lists and above the key row.
         let picture_top = frame
             .ops

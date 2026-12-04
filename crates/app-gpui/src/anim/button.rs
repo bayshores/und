@@ -17,20 +17,18 @@
 //! The events (`ButtonEvent`) are for whatever wants to react to a button.
 //! This module plays no sound.
 
-use crate::anim::ease_out_cubic;
+use crate::anim::{ease_out_cubic, spring_settle};
+pub use crate::anim::{
+    CANNOT_MS, CANNOT_SHAKE_PX, POINT_IN_MS, POINT_OUT_MS, SINK_IN_MS, SINK_OUT_MS,
+};
 
-/// The button lights up this long after the pointer came onto it.
-pub const POINT_IN_MS: f32 = 80.0;
-/// The light fades this long after the pointer left.
-pub const POINT_OUT_MS: f32 = 120.0;
-/// A pressed button squashes in this long, and springs back in
-/// `SINK_OUT_MS` after the mouse button went up.
-pub const SINK_IN_MS: f32 = 70.0;
-pub const SINK_OUT_MS: f32 = 260.0;
-/// An action that cannot be done dims and shakes this long.
-pub const CANNOT_MS: f32 = 240.0;
-/// How far a button that cannot be pressed shakes sideways, at most.
-pub const CANNOT_SHAKE_PX: f32 = 2.0;
+/// Shared beat state for non-button interactive canvas items (blocks,
+/// bridges, feature names, words, screenshots), using the exact same
+/// curves and timings as glass buttons.
+pub type ItemBeat = ButtonBeat;
+
+/// Shared interaction tracker for non-button interactive canvas items.
+pub type ItemTracker<K> = ButtonTracker<K>;
 
 /// The pointer is on the button since `since_ms`: how lit it is, 0 to 1.
 pub fn pointed_in(since_ms: f32, reduce_motion: bool) -> f32 {
@@ -68,8 +66,7 @@ pub fn sink(
     match since_release_ms {
         Some(since) if (0.0..SINK_OUT_MS).contains(&since) => {
             // A damped spring: 1 at the start, past 0 once, then 0.
-            let x = since / SINK_OUT_MS;
-            (-4.5 * x).exp() * (7.0 * x).cos() * (1.0 - x * x * x)
+            spring_settle(since / SINK_OUT_MS)
         }
         _ => 0.0,
     }
@@ -300,13 +297,32 @@ impl<K: Copy + PartialEq> ButtonTracker<K> {
             .collect()
     }
 
+    /// Cancels an active press without firing `Released` (for example,
+    /// when a mouse press on a canvas item turns into a camera drag).
+    pub fn cancel_press(&mut self, now: Ms) {
+        if let Some((pressed, _)) = self.down.take() {
+            self.up = Some((pressed, now));
+        }
+    }
+
     /// `true` while any button is lit, sinking or shaking, so the frame is
     /// asked for again.
     pub fn moving(&self, now: Ms) -> bool {
+        self.moving_for(now, false)
+    }
+
+    /// `true` while any tracked item still needs animation frames at `now`.
+    /// Under Motion: Less, hover and press transitions snap immediately, so
+    /// only a `cannot` color dip continues animating until `CANNOT_MS`.
+    pub fn moving_for(&self, now: Ms, reduce_motion: bool) -> bool {
         let recent = |at: Ms, len: f32| (0.0..f64::from(len)).contains(&(now - at));
+        let cannot = self.cannot.is_some_and(|(_, at)| recent(at, CANNOT_MS));
+        if reduce_motion {
+            return cannot;
+        }
         self.down.is_some()
             || self.up.is_some_and(|(_, at)| recent(at, SINK_OUT_MS))
-            || self.cannot.is_some_and(|(_, at)| recent(at, CANNOT_MS))
+            || cannot
             || self.over.is_some_and(|(_, at)| recent(at, POINT_IN_MS))
             || self.left.is_some_and(|(_, at, _)| recent(at, POINT_OUT_MS))
     }
@@ -462,5 +478,31 @@ mod tests {
         tracker.pointer_moved(Some(Id::Exact), hours, false);
         let lit = tracker.beat(Id::Exact, hours + 40.0, false).lit;
         assert!(lit > 0.5 && lit < 1.0, "{lit}");
+    }
+
+    #[test]
+    fn item_tracker_cancels_press_on_drag_and_snaps_moving_for_less_motion() {
+        let mut tracker = ItemTracker::new();
+        tracker.pointer_moved(Some(Id::Walk), 0.0, true);
+        // Under Motion: Less, hover snaps immediately so moving_for is false.
+        assert!(!tracker.moving_for(10.0, true));
+        tracker.mouse_down(Some(Id::Walk), 20.0, |_| true);
+        assert!(!tracker.moving_for(30.0, true));
+        // A cannot-do color dip still ticks under Motion: Less until CANNOT_MS.
+        tracker.cannot_do(Id::Exact, 50.0);
+        assert!(tracker.moving_for(100.0, true));
+        assert!(!tracker.moving_for(50.0 + ms(CANNOT_MS) + 1.0, true));
+
+        // Under Full Motion, cancelling a press on drag springs back without firing Released.
+        let mut full = ItemTracker::new();
+        full.mouse_down(Some(Id::Walk), 0.0, |_| true);
+        assert!(full.beat(Id::Walk, ms(SINK_IN_MS), false).sink > 0.99);
+        full.cancel_press(100.0);
+        assert!(full.moving_for(150.0, false));
+        assert!(full.mouse_up(Some(Id::Walk), 160.0).is_empty());
+        assert_eq!(
+            full.beat(Id::Walk, 100.0 + ms(SINK_OUT_MS), false).sink,
+            0.0
+        );
     }
 }

@@ -17,7 +17,10 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::store::DATA_DIR;
-use crate::und_folder::{map_if_mine, own_map, read_text, remove, write_text};
+use crate::trust::{is_read_only, PinsOffReadOnly};
+use crate::und_folder::{
+    map_if_mine, own_map, project_is_read_only, read_text, remove, write_text,
+};
 
 /// What is written to `pins.json`.
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -40,6 +43,12 @@ impl Pins {
     /// Where the pins of the project in `root` are kept.
     pub fn default_path(root: &Path) -> PathBuf {
         root.join(DATA_DIR).join("pins.json")
+    }
+
+    /// True when pins are turned off for `root` because its `.und` folder
+    /// (or map file) is read-only.
+    pub fn is_turned_off(root: &Path) -> Result<bool> {
+        project_is_read_only(root)
     }
 
     /// The pins of the project in `root`. A project without the file
@@ -67,16 +76,27 @@ impl Pins {
     /// file is written beside its place first and then moved there, so a
     /// reader never sees half of it.
     pub fn save(&self, root: &Path) -> Result<()> {
+        if project_is_read_only(root)? {
+            return Err(PinsOffReadOnly.into());
+        }
         let map = own_map(root)?;
         let path = Pins::default_path(root);
-        if self.paths.is_empty() {
-            return remove(&path);
-        }
-        let file = PinsFile {
-            map: Some(map),
-            pins: self.paths.iter().cloned().collect(),
+        let outcome = if self.paths.is_empty() {
+            remove(&path)
+        } else {
+            let file = PinsFile {
+                map: Some(map),
+                pins: self.paths.iter().cloned().collect(),
+            };
+            write_text(&path, &(serde_json::to_string_pretty(&file)? + "\n"))
         };
-        write_text(&path, &(serde_json::to_string_pretty(&file)? + "\n"))
+        outcome.map_err(|err| {
+            if is_read_only(&err) {
+                PinsOffReadOnly.into()
+            } else {
+                err
+            }
+        })
     }
 
     /// Pins a file or folder. `false` when it was pinned already.

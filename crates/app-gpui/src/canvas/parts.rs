@@ -6,7 +6,7 @@
 //! it out; any other project keeps the building (`stack.rs`).
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -17,16 +17,25 @@ use und_core::requests::{requests_in_store, Requests};
 use und_core::store::Store;
 use und_core::view::GraphIndex;
 
-use crate::anim::button::{ButtonBeat, ButtonTracker, Ms};
+use crate::anim::button::{ButtonBeat, ButtonTracker, ItemBeat, ItemTracker, Ms};
 use crate::anim::motion::{Spring, LIGHT_TRIP, SPRING_NOTE_FOLLOW};
-use crate::anim::{ease_out_cubic, lerp, CAMERA_GLIDE_MS};
+use crate::anim::{
+    ease_out_cubic, lerp, spring_settle, CAMERA_GLIDE_MS, HOVER_GRACE_MS, LIGHT_TRAIL_SECS,
+    PARALLAX_TRAIL_SECS, SINK_OUT_MS, VIEW_TRANSITION_SECS,
+};
+pub use crate::anim::{CLOSE_LEN, HIDE_LEN, LAND_LEN, LIFT_LEN, PRESS_DOWN};
 use crate::canvas::draw::shape::Pt;
 use crate::canvas::parts_buttons::Glass;
-use crate::canvas::parts_commands::{parts_words, program_name, CommandWords};
-use crate::canvas::parts_explain::{Ended, ExplainRun, Polled, RunNow, Step};
-use crate::canvas::parts_features::{ExplainedMode, FeatureWords, Progress};
+use crate::canvas::parts_commands::{
+    command_code_spans, parts_words, program_name, CommandCodeSpan, CommandWords,
+};
+use crate::canvas::parts_explain::{
+    agent_overhead, out_of_date_from_store, Ended, ExplainRun, Polled, RunNow, Step,
+};
+use crate::canvas::parts_features::{ExplainedMode, FeatureWords, OutOfDate, Progress};
 use crate::canvas::parts_follow::{
-    command_ways, glide_width, walks_of, ways_of, Following, StopOn, Way, WayStop,
+    command_ways, glide_width, walks_of, ways_of, Following, StopOn, WalkExplainView, Way,
+    WaySource, WayStop,
 };
 use crate::canvas::parts_found::{FoundPlace, FoundState};
 use crate::canvas::parts_frame::{
@@ -36,9 +45,6 @@ use crate::canvas::stack::StackCamera;
 
 /// The mouse may move this far between press and release and still click.
 const CLICK_SLACK: f32 = 3.0;
-/// A button's action runs when it has gone down: the down stroke of a
-/// press (`anim::button`).
-pub const PRESS_DOWN: Duration = Duration::from_millis(90);
 
 /// The picture of one project: its layout, its words, and the way of
 /// each bridge's request.
@@ -62,6 +68,28 @@ pub struct PartsPicture {
     /// The person's own map, made for the project in this other folder
     /// (`Store::made_for_folder`); `foreign` is set too.
     pub from_folder: Option<String>,
+    /// Screenshots standing in the picture (board B7), loaded from the
+    /// person's shelf when this map is theirs.
+    pub screens: Vec<crate::canvas::screens::LoadedScreen>,
+    /// True when the project has a web, phone, or desktop app part.
+    pub has_app: bool,
+    /// Keys of shown features still missing a way after the last explain run
+    /// stopped early (`und_core::explain::stopped_missing_ways`, issue #427).
+    pub stopped_missing: Vec<String>,
+}
+
+/// True when the project holds a web, phone, or desktop app part (where B3's
+/// changing fourth button prioritizes `S` "Add a screenshot" until a
+/// screenshot exists).
+fn has_app(index: &GraphIndex) -> bool {
+    index.parts().iter().any(|part| {
+        matches!(
+            part.kind,
+            und_core::parts::PartKind::WebApp
+                | und_core::parts::PartKind::PhoneApp
+                | und_core::parts::PartKind::DesktopApp
+        )
+    })
 }
 
 /// The pages of a command-line tool's picture (board A3), and the one
@@ -79,6 +107,9 @@ pub struct CommandPage {
     pub words: PartsWords,
     pub said: CommandWords,
     pub ways: Vec<Option<Way>>,
+    /// By slab of the tool's ground: the file and line range to show in the
+    /// code tray when that command's block or sign is clicked.
+    pub code_spans: Vec<Option<CommandCodeSpan>>,
 }
 
 impl CommandsPicture {
@@ -87,7 +118,13 @@ impl CommandsPicture {
     /// name on the signs is the one its manifest gives, else its part's
     /// folder name, else the project's.
     pub fn of(index: &GraphIndex, store: &Store, project: &str, root: &Path) -> Option<Self> {
-        let commands = und_core::commands::find_commands(index, store).ok()?;
+        let facts: Vec<(String, und_core::model::FileFacts)> = store
+            .cached_files()
+            .ok()?
+            .into_iter()
+            .filter_map(|(path, file)| Some((path, serde_json::from_str(&file.facts_json).ok()?)))
+            .collect();
+        let commands = und_core::commands::commands_from_facts(index, &facts);
         let first = commands.commands.first()?;
         let part = &index.parts()[first.handler.part];
         let folder = part.folder.rsplit('/').find(|name| !name.is_empty());
@@ -112,11 +149,13 @@ impl CommandsPicture {
                 let words = parts_words(index, &scene, project);
                 let said = CommandWords::of(index, &scene, &commands, &program, page);
                 let ways = command_ways(index, &scene, &commands, page, &said.signs, Some(root));
+                let code_spans = command_code_spans(index, &commands, &facts, page);
                 Some(CommandPage {
                     scene,
                     words,
                     said,
                     ways,
+                    code_spans,
                 })
             })
             .collect::<Option<Vec<_>>>()?;
@@ -228,6 +267,9 @@ impl PartsPicture {
             commands: None,
             foreign: false,
             from_folder: None,
+            screens: Vec::new(),
+            has_app: has_app(index),
+            stopped_missing: Vec::new(),
         })
     }
 
@@ -250,6 +292,9 @@ impl PartsPicture {
             commands: Some(commands),
             foreign: false,
             from_folder: None,
+            screens: Vec::new(),
+            has_app: has_app(index),
+            stopped_missing: Vec::new(),
         })
     }
 
@@ -268,6 +313,9 @@ impl PartsPicture {
             commands: Some(commands),
             foreign: self.foreign,
             from_folder: self.from_folder.clone(),
+            screens: self.screens.clone(),
+            has_app: self.has_app,
+            stopped_missing: self.stopped_missing.clone(),
         })
     }
 
@@ -293,32 +341,58 @@ impl PartsPicture {
     }
 
     /// The picture of a scanned project, from the requests its store
-    /// keeps.
+    /// keeps, its command-line tool's commands, or the features an agent
+    /// stored when the exact picture does not fit.
     pub fn from_store(
         index: &GraphIndex,
         store: &Store,
         project: &str,
         root: &Path,
     ) -> Option<Self> {
+        let shelf = crate::canvas::screens::app_shelf();
+        Self::from_store_with_shelf(index, store, project, root, shelf.as_ref())
+    }
+
+    /// `from_store` reading screenshots from `shelf` when provided (skipping
+    /// cleanly on foreign maps per `trust::NotYours`).
+    pub fn from_store_with_shelf(
+        index: &GraphIndex,
+        store: &Store,
+        project: &str,
+        root: &Path,
+        shelf: Option<&und_core::screens::Shelf>,
+    ) -> Option<Self> {
         let requests = requests_in_store(index, store).ok()?;
+        let screens = shelf
+            .map(|shelf| crate::canvas::screens::load_screens(index, store, shelf))
+            .unwrap_or_default();
         // A project with no web app and server may be a command-line tool.
-        let mut picture = Self::of(index, &requests, project, Some(root))
-            .or_else(|| Self::of_commands(index, store, &requests, project, root))?;
-        if let Ok(Some(explained)) = store.explained() {
-            picture.features =
-                FeaturePicture::of(index, &requests, &explained, project, Some(root));
+        if let Some(mut picture) = Self::of(index, &requests, project, Some(root))
+            .or_else(|| Self::of_commands(index, store, &requests, project, root))
+        {
+            if let Ok(Some(explained)) = store.explained() {
+                picture.features =
+                    FeaturePicture::of(index, &requests, &explained, project, Some(root));
+            }
+            picture.foreign = !store.is_mine();
+            picture.from_folder = store.made_for_folder().map(str::to_string);
+            picture.screens = screens;
+            picture.stopped_missing = if store.is_mine() {
+                und_core::explain::stopped_missing_ways(store).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            return Some(picture);
         }
-        picture.foreign = !store.is_mine();
-        picture.from_folder = store.made_for_folder().map(str::to_string);
+        let mut picture = Self::by_feature_from_store(index, store, project, root)?;
+        picture.screens = screens;
         Some(picture)
     }
 
     /// The picture of a scanned project that the exact picture does not
     /// fit (one with no server), when an agent explained it: the picture
     /// by feature, laid out as areas, and nothing to show in its place.
-    /// `None` when no features are stored. Only the tests and the check
-    /// pictures open such a project for now; way 1 opens it with #205.
-    #[cfg(test)]
+    /// `None` when no features are stored.
     pub fn by_feature_from_store(
         index: &GraphIndex,
         store: &Store,
@@ -328,6 +402,14 @@ impl PartsPicture {
         let requests = requests_in_store(index, store).ok()?;
         let explained = store.explained().ok()??;
         let features = FeaturePicture::of(index, &requests, &explained, project, Some(root))?;
+        let screens = crate::canvas::screens::app_shelf()
+            .map(|shelf| crate::canvas::screens::load_screens(index, store, &shelf))
+            .unwrap_or_default();
+        let stopped_missing = if store.is_mine() {
+            und_core::explain::stopped_missing_ways(store).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         Some(Self {
             scene: features.scene.clone(),
             words: features.words.clone(),
@@ -335,8 +417,11 @@ impl PartsPicture {
             requests,
             features: Some(features),
             commands: None,
-            foreign: false,
-            from_folder: None,
+            foreign: !store.is_mine(),
+            from_folder: store.made_for_folder().map(str::to_string),
+            screens,
+            has_app: has_app(index),
+            stopped_missing,
         })
     }
 
@@ -379,6 +464,62 @@ pub enum FeatureKey {
     Nothing,
 }
 
+/// Cached "lights on" state (board C2) for the open project, rebuilt when
+/// the project opens, rescans, or the person explains a feature.
+#[derive(Clone, Debug)]
+pub struct LightsCache {
+    pub lights: und_core::lights::Lights,
+    pub paragraph: und_core::lights::Paragraph,
+    pub view: crate::canvas::lights::LightsView,
+}
+
+impl LightsCache {
+    /// Computes the lights view and spoken paragraph for `picture` using
+    /// `understood` and any agent edits recorded in the project's trail.
+    pub fn of(
+        root: &Path,
+        index: &GraphIndex,
+        picture: &PartsPicture,
+        understood: &und_core::catchup::Understood,
+    ) -> Option<Self> {
+        let explained = &picture.features.as_ref()?.said.explained;
+        let trail = understood
+            .explanations
+            .values()
+            .map(|said| said.at_ms)
+            .min()
+            .and_then(|since| {
+                let path = und_core::trail::Trail::default_path(root);
+                path.is_file().then_some(())?;
+                und_core::trail::Trail::of_project(root)
+                    .ok()
+                    .flatten()?
+                    .edits_since(since)
+                    .ok()
+            })
+            .unwrap_or_default();
+        let lights =
+            und_core::lights::lights(index, &picture.requests, explained, understood, &trail);
+        let paragraph = und_core::lights::say_out_loud(index, explained, &lights, understood);
+        let view = crate::canvas::lights::LightsView::of(index, explained, &lights, &paragraph);
+        Some(Self {
+            lights,
+            paragraph,
+            view,
+        })
+    }
+}
+
+/// The person's own words typed at the last stop of a feature's walk
+/// (board B4 -> C2).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WalkExplain {
+    /// What the person has typed so far.
+    pub typing: String,
+    /// Why the sentence was not kept (`BadSentence`), until the next key.
+    pub refused: Option<String>,
+}
+
 /// What is chosen on the picture at one moment (`PartsState::mode_now`).
 #[derive(Debug, Clone, Default)]
 pub struct ModeNow {
@@ -397,6 +538,11 @@ pub struct ModeNow {
     /// The requests are followed one after the other, and one more comes
     /// after this one.
     pub next_request: bool,
+    /// A previous request or command comes before this one in the sequence.
+    pub prev_request: bool,
+    /// Following a sequence of commands or a tour of requests, so the tray
+    /// keeps one steady size across all of them.
+    pub in_sequence: bool,
     /// The places that match typed words.
     pub found: Option<Rc<FoundState>>,
     /// The walked feature, and how far the view has come to frame its
@@ -425,6 +571,15 @@ pub struct ModeNow {
     pub carrying: bool,
     /// What the pointer is doing to each button it touched lately.
     pub buttons: Vec<(ActionKey, ButtonBeat)>,
+    /// What the pointer is doing to each non-button canvas item (block,
+    /// bridge, feature name, word, screenshot) it touched lately.
+    pub items: Vec<(Target, ItemBeat)>,
+    /// Smooth look/view transition: old picture, whether it was by-feature,
+    /// and eased progress `0.0..1.0` (`exact <-> by-feature`,
+    /// `strips <-> islands <-> building`).
+    pub transition: Option<(Rc<PartsPicture>, bool, f32)>,
+    /// Grounds on the picture by feature whose feature has no walk yet.
+    pub walkless_grounds: Vec<usize>,
     /// The feature the pointer is on (`PartsState::hover_feature`).
     pub hover_feature: Option<usize>,
     /// How far its buttons have grown out of their drop (`None`: fully).
@@ -445,6 +600,26 @@ pub struct ModeNow {
     pub offer_back: bool,
     /// "Start fresh" was pressed once: the row asks "Yes, start fresh".
     pub fresh_asked: bool,
+    /// Board C2 ("lights on") is active on the picture by feature.
+    pub lights_on: bool,
+    /// Seconds since the person entered "lights on".
+    pub lights_since: Option<f32>,
+    /// Cached lights data for the open project's features.
+    pub lights: Option<Rc<LightsCache>>,
+    /// At the last stop of a feature's walk: the inline typed explanation.
+    pub walk_explain: Option<WalkExplain>,
+    /// Point-at-code state while adding a screenshot (#285).
+    pub pending_screen: Option<crate::canvas::screens::PendingScreen>,
+    /// Project screenshot candidate picker (#286).
+    pub candidate_picker: Option<crate::canvas::screens::CandidatePicker>,
+    /// Warning sentence shown next to the action row when a screenshot is refused (#285).
+    pub screen_warning: Option<String>,
+    /// How many shown features still lack a way after an earlier explain
+    /// run stopped early (issue #427).
+    pub stopped_missing: usize,
+    /// `Continue` can finish the missing ways (`stopped_missing > 0`, an
+    /// agent is chosen, and the map is ours).
+    pub can_continue: bool,
 }
 
 /// How high a selected block stands, as a share of a lifted one's
@@ -517,10 +692,10 @@ impl ModeNow {
             .filter(|_| self.by_feature == Some(true));
         // While the agent works: the exact picture, dim, until its
         // features are stored, then the picture by feature filling in.
-        let working = self
-            .run
-            .as_ref()
-            .and_then(|run| Some((run, run.progress()?)));
+        let active_run = self.run.as_ref().filter(|run| run.out_of_date.is_none());
+        let out_of_date = self.run.as_ref().and_then(|run| run.out_of_date.as_ref());
+        let working = active_run.and_then(|run| Some((run, run.progress()?)));
+        let lights_active = self.lights_on && self.follow.is_none();
         let explained = match (working, features) {
             (Some((run, progress)), Some(features)) if run.features_known => Some(ExplainedMode {
                 agent: &run.agent_name,
@@ -535,7 +710,11 @@ impl ModeNow {
             (None, features) => features.map(|features| ExplainedMode {
                 agent: &features.said.explained.agent,
                 words: Some(&features.said),
-                progress: Progress::Shown,
+                progress: match (lights_active, self.lights.as_deref(), out_of_date) {
+                    (true, Some(lights), _) => Progress::Lights(&lights.view),
+                    (_, _, Some(out)) if active_run.is_none() => Progress::OutOfDate(out),
+                    _ => Progress::Shown,
+                },
             }),
         };
         PartsMode {
@@ -552,14 +731,15 @@ impl ModeNow {
                 .map(|(from, share)| glide_width(from, width, share)),
             bare: false,
             next_request: self.next_request,
+            prev_request: self.prev_request,
             found: self.found.as_deref(),
             now_ms: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |since| since.as_millis() as i64),
             explained,
-            run: self.run.as_ref().map(RunNow::row),
+            run: self.run.as_ref().and_then(RunNow::row),
             walk: features
-                .filter(|_| self.run.is_none())
+                .filter(|_| active_run.is_none() && out_of_date.is_none())
                 .and_then(|features| {
                     Some(
                         features.said.explained.features[features.lead()?]
@@ -579,6 +759,7 @@ impl ModeNow {
                 .filter(|(_, _, share)| *share > 0.0)
                 .and_then(|(at, stop, share)| Some((picture.way(at)?, stop, share))),
             edit: features
+                .filter(|_| out_of_date.is_none())
                 .zip(self.edit.as_ref())
                 .and_then(|(features, edit)| {
                     let explained = &features.said.explained;
@@ -628,6 +809,19 @@ impl ModeNow {
                 .filter(|_| features.is_none())
                 .map(|commands| &commands.pages[commands.page].said),
             buttons: &self.buttons,
+            items: &self.items,
+            transition: self.transition.as_ref().filter(|_| !reduce_motion).map(
+                |(old_pic, old_by_feature, share)| {
+                    let (old_scene, old_words) = match old_pic.features.as_ref() {
+                        Some(old_features) if *old_by_feature => {
+                            (&old_features.scene, &old_features.words)
+                        }
+                        _ => (&old_pic.scene, &old_pic.words),
+                    };
+                    (old_scene, old_words, *share)
+                },
+            ),
+            walkless_grounds: &self.walkless_grounds,
             hover_feature: self.hover_feature,
             hover_morph: self.hover_morph,
             pointed_inert: self.pointed_inert,
@@ -644,7 +838,39 @@ impl ModeNow {
                     .map(|(code, scroll, since, closing)| {
                         (code.as_ref(), *scroll, *since, *closing)
                     }),
+                sequence: if self.in_sequence { &picture.ways } else { &[] },
             },
+            has_lit: self
+                .lights
+                .as_deref()
+                .is_some_and(|cache| !cache.lights.lit_features.is_empty()),
+            lights_since: self.lights_since.filter(|_| lights_active),
+            walk_explain: following
+                .as_ref()
+                .filter(|f| matches!(f.way.source, WaySource::Feature(_)) && f.at_last())
+                .and_then(|_| {
+                    self.walk_explain.as_ref().map(|we| WalkExplainView {
+                        typing: &we.typing,
+                        refused: we.refused.as_deref(),
+                    })
+                }),
+            screens: &picture.screens,
+            has_app: picture.has_app,
+            pending_screen: self
+                .pending_screen
+                .as_ref()
+                .and_then(|pending| pending.as_view()),
+            candidate_picker: self
+                .candidate_picker
+                .as_ref()
+                .map(|picker| picker.as_view()),
+            screen_warning: self.screen_warning.as_deref(),
+            stopped_missing: if picture.foreign {
+                0
+            } else {
+                self.stopped_missing
+            },
+            can_continue: !picture.foreign && self.can_continue,
         }
     }
 
@@ -655,6 +881,59 @@ impl ModeNow {
             Some(features) if self.by_feature == Some(true) => (&features.scene, &features.words),
             _ => (&picture.scene, &picture.words),
         }
+    }
+
+    /// The file path and line range to show in the bottom code tray when
+    /// `block` is clicked on the currently displayed scene.
+    ///
+    /// On a command-line tool's picture, each command block resolves to that
+    /// command's own match arm or handler lines rather than the whole
+    /// enclosing dispatcher function or file.
+    pub fn block_code_span(
+        &self,
+        picture: &PartsPicture,
+        index: &GraphIndex,
+        block: BlockRef,
+    ) -> Option<(String, Option<u32>, Option<u32>)> {
+        let showing_features = picture.features.is_some() && self.by_feature == Some(true);
+        if !showing_features && block.ground == 0 && block.block == 0 {
+            if let Some(span) = picture
+                .commands
+                .as_ref()
+                .and_then(|commands| commands.pages.get(commands.page))
+                .and_then(|page| page.code_spans.get(block.slab))
+                .and_then(|span| span.as_ref())
+            {
+                return Some((span.path.clone(), Some(span.start_line), span.end_line));
+            }
+        }
+        let (scene, _) = self.scene(picture);
+        let at = scene
+            .grounds
+            .get(block.ground)?
+            .slabs
+            .get(block.slab)?
+            .blocks
+            .get(block.block)?;
+        let node = index.nodes().get(at.node)?;
+        let path = node.path.clone()?;
+        Some((path, node.start_line, node.end_line))
+    }
+
+    /// Reads the code of `block` on the currently displayed scene for the
+    /// bottom code tray.
+    pub fn block_code(
+        &self,
+        picture: &PartsPicture,
+        index: &GraphIndex,
+        root: &Path,
+        block: BlockRef,
+    ) -> Option<crate::canvas::parts_tray::BlockCode> {
+        let (path, start_line, end_line) = self.block_code_span(picture, index, block)?;
+        let text = std::fs::read_to_string(root.join(&path)).ok()?;
+        Some(crate::canvas::parts_tray::BlockCode::of(
+            block, &path, &text, start_line, end_line,
+        ))
     }
 }
 
@@ -787,6 +1066,11 @@ fn chosen_again(
             let now = words.tags.iter().position(|t| t == tag)?;
             (now < scene.bridges.len()).then_some(Target::Bridge(now))
         }
+        Target::Screen(id) => after
+            .screens
+            .iter()
+            .any(|s| s.id == id)
+            .then_some(Target::Screen(id)),
         _ => None,
     }
 }
@@ -821,14 +1105,14 @@ struct MorphState {
     from: f32,
 }
 
-/// How long the buttons of a hovered name stay after the pointer left
-/// their corridor.
-const HOVER_GRACE_MS: Ms = 300.0;
-/// How long the buttons take to grow out of the drop and back.
-const MORPH_MS: f32 = 260.0;
-/// How the light trails the pointer, and the parallax (seconds).
-const LIGHT_TRAIL: f32 = 0.12;
-const PARALLAX_TRAIL: f32 = 0.2;
+/// Smooth look/view transition state (`exact <-> by-feature`,
+/// `strips <-> islands <-> building`).
+#[derive(Clone)]
+struct ViewTransition {
+    old_picture: Rc<PartsPicture>,
+    old_by_feature: bool,
+    began: Instant,
+}
 
 /// What the last painted frame left for the next one and for the mouse.
 #[derive(Default)]
@@ -929,6 +1213,16 @@ pub enum PartsClick {
     Target(Option<Target>),
 }
 
+/// The stale paths and gone feature markers represented by `out`, kept in
+/// `PartsState::dismissed_stale` when the person presses `Esc` "Later".
+fn stale_markers(out: &OutOfDate) -> BTreeSet<String> {
+    out.features
+        .iter()
+        .flat_map(|(_, paths)| paths.iter().cloned())
+        .chain(out.gone.iter().map(|key| format!("gone:{key}")))
+        .collect()
+}
+
 /// The state of the picture between frames.
 pub struct PartsState {
     picture: Option<(PathBuf, Rc<PartsPicture>)>,
@@ -941,6 +1235,9 @@ pub struct PartsState {
     /// by feature came in another one: it fades while the new one builds
     /// (`parts_looks::fading`).
     old_look: Option<Rc<PartsPicture>>,
+    /// Smooth matching-node transition across look/view switches
+    /// (`exact <-> by-feature`, `strips <-> islands <-> building`).
+    view_transition: Option<ViewTransition>,
     /// Where the camera is going; `camera_now` is where it is.
     pub camera: StackCamera,
     glide: Option<(StackCamera, Instant)>,
@@ -961,6 +1258,9 @@ pub struct PartsState {
     /// What the pointer does to the buttons: on, down, up, and the ones
     /// that could not do their action.
     buttons: ButtonTracker<ActionKey>,
+    /// What the pointer does to non-button canvas items (blocks, bridges,
+    /// feature names, words, screenshots): shared hover/press/cannot feel.
+    items: ItemTracker<Target>,
     /// Where the tracker's clock starts.
     clock: Instant,
     /// A test holds the clock still and moves it by hand (`freeze_clock`).
@@ -1045,15 +1345,36 @@ pub struct PartsState {
     /// "Start fresh" was pressed once on a map someone else made: the row
     /// asks for a yes before the map is moved aside.
     pub fresh_asked: bool,
+    /// What changed in the code since the agent explained the project
+    /// (board B6). Computed from `Explained` on load, reload, edit and
+    /// after a run; never shown during a run or on the exact picture.
+    pub out_of_date: Option<OutOfDate>,
+    /// The set of stale paths (and gone markers) the person dismissed with
+    /// `Esc` "Later", kept for this session until another file changes.
+    pub dismissed_stale: Option<BTreeSet<String>>,
+    /// Keys of gone features already handled by an update run
+    /// (`JobEvent::Gone`), so B6 does not reappear for them while they
+    /// stay absent from the map.
+    acknowledged_gone: BTreeSet<String>,
+    /// `true` right after entering the picture by feature, until checked
+    /// for auto-update under `SpendRule::GoAhead`.
+    entered_by_feature: bool,
+    /// Board C2 ("lights on") is toggled on for the open project.
+    pub lights_on: bool,
+    /// When the person entered "lights on", for the block-by-block reveal.
+    lights_since: Option<Instant>,
+    /// Cached lights data for the open project's features.
+    pub lights: Option<Rc<LightsCache>>,
+    /// The person's own words typed at the last stop of a feature's walk.
+    pub walk_explain: WalkExplain,
+    /// Point-at-code state while adding a screenshot (#285).
+    pub pending_screen: Option<crate::canvas::screens::PendingScreen>,
+    /// Project screenshot candidate picker (#286).
+    pub candidate_picker: Option<crate::canvas::screens::CandidatePicker>,
+    /// Plain sentence shown in warning color next to the row when a screenshot
+    /// was refused (#275, #285).
+    pub screen_warning: Option<String>,
 }
-
-/// How long a block takes to rise when it is lifted, and to land.
-pub const LIFT_LEN: Duration = Duration::from_millis(220);
-pub const LAND_LEN: Duration = Duration::from_millis(480);
-
-/// How long a hidden feature takes to sink, and the others to close up.
-pub const HIDE_LEN: Duration = Duration::from_millis(450);
-pub const CLOSE_LEN: Duration = Duration::from_millis(500);
 
 impl Default for PartsState {
     fn default() -> Self {
@@ -1068,6 +1389,7 @@ impl PartsState {
             building: HashSet::new(),
             shown_since: Cell::new(None),
             old_look: None,
+            view_transition: None,
             camera: FIRST_CAMERA,
             glide: None,
             drag: None,
@@ -1077,6 +1399,7 @@ impl PartsState {
             hover_feature: None,
             press: None,
             buttons: ButtonTracker::new(),
+            items: ItemTracker::new(),
             clock: crate::clock::now(),
             frozen_ms: Cell::new(None),
             glass_state: RefCell::new(GlassSmooth::default()),
@@ -1107,6 +1430,17 @@ impl PartsState {
             landed: None,
             carry_pictures: Vec::new(),
             fresh_asked: false,
+            out_of_date: None,
+            dismissed_stale: None,
+            acknowledged_gone: BTreeSet::new(),
+            entered_by_feature: false,
+            lights_on: false,
+            lights_since: None,
+            lights: None,
+            walk_explain: WalkExplain::default(),
+            pending_screen: None,
+            candidate_picker: None,
+            screen_warning: None,
         }
     }
 
@@ -1123,6 +1457,7 @@ impl PartsState {
         self.tray_left = None;
         self.shown_since.set(None);
         self.old_look = None;
+        self.view_transition = None;
         self.camera = FIRST_CAMERA;
         self.glide = None;
         self.drag = None;
@@ -1130,6 +1465,7 @@ impl PartsState {
         self.pointed = None;
         self.press = None;
         self.buttons = ButtonTracker::new();
+        self.items = ItemTracker::new();
         self.follow = None;
         self.tour = false;
         self.found = None;
@@ -1139,7 +1475,7 @@ impl PartsState {
         self.tray_left = None;
         self.block_code = None;
         self.reframe = None;
-        self.by_feature = None;
+        self.by_feature = self.by_feature_only().then_some(true);
         self.explain = None;
         self.edit = Default::default();
         self.hiding = None;
@@ -1149,6 +1485,18 @@ impl PartsState {
         self.landed = None;
         self.carry_pictures.clear();
         self.fresh_asked = false;
+        self.pending_screen = None;
+        self.candidate_picker = None;
+        self.screen_warning = None;
+        self.dismissed_stale = None;
+        self.acknowledged_gone.clear();
+        self.entered_by_feature = self.by_feature == Some(true);
+        self.lights_on = false;
+        self.lights_since = None;
+        self.lights = None;
+        self.walk_explain = WalkExplain::default();
+        let out = self.picture_out_of_date();
+        self.apply_out_of_date(out, false);
         self.memo.borrow_mut().reset();
     }
 
@@ -1171,6 +1519,11 @@ impl PartsState {
         let old = self.picture.take();
         if old.as_ref().is_none_or(|(built_for, _)| built_for != root) {
             self.hid = None;
+            self.dismissed_stale = None;
+            self.acknowledged_gone.clear();
+            self.lights_on = false;
+            self.lights_since = None;
+            self.lights = None;
         }
         self.picture = picture.map(|picture| (root.to_path_buf(), Rc::new(picture)));
         // A saved file often leaves the followed request and the chosen
@@ -1214,11 +1567,25 @@ impl PartsState {
             _ => (None, None),
         };
         if old_look.is_some() && look(&self.picture) != old_look {
-            self.shown_since.set(None);
-            self.old_look = old
+            self.old_look = None;
+            let old_pic = old
                 .filter(|(built_for, _)| built_for == root)
                 .map(|(_, picture)| picture);
+            // Smoothly glide matching items from the previous look when the
+            // picture by feature is showing; keep `shown_since` settled so
+            // nothing vanishes or rebuilds once `VIEW_TRANSITION_SECS` ends.
+            self.view_transition =
+                if self.by_feature == Some(true) && !crate::platform::reduce_motion_enabled() {
+                    old_pic.map(|old_picture| ViewTransition {
+                        old_picture,
+                        old_by_feature: true,
+                        began: crate::clock::now(),
+                    })
+                } else {
+                    None
+                };
         }
+        self.items = ItemTracker::new();
         self.pointed = None;
         // A request that is gone ends its walk, and the tour with it.
         self.tour = self.tour && kept.is_some();
@@ -1229,8 +1596,23 @@ impl PartsState {
             .picture
             .as_ref()
             .is_some_and(|(_, p)| p.features.is_some());
-        self.by_feature = self.by_feature.filter(|_| explained);
+        self.by_feature = if self.by_feature_only() {
+            Some(true)
+        } else {
+            self.by_feature.filter(|_| explained)
+        };
+        if !explained {
+            self.lights_on = false;
+            self.lights_since = None;
+            self.lights = None;
+        }
+        if self.follow.is_none() {
+            self.walk_explain = WalkExplain::default();
+        }
         self.fresh_asked = false;
+        self.pending_screen = None;
+        self.candidate_picker = None;
+        self.screen_warning = None;
         // A block's code stays in the tray only while its place in the
         // picture still holds the same file: the file may be gone, or
         // another block may stand there now.
@@ -1251,6 +1633,8 @@ impl PartsState {
             self.block_code = None;
         }
         self.keep_edit();
+        let out = self.picture_out_of_date();
+        self.apply_out_of_date(out, true);
     }
 
     /// The person renamed or hid a feature: the picture by feature as it
@@ -1259,11 +1643,41 @@ impl PartsState {
     /// their old places.
     pub fn features_changed(&mut self, root: &Path, picture: Option<PartsPicture>, closes: bool) {
         let old = self.picture(root);
+        let old_look = old
+            .as_ref()
+            .and_then(|p| p.features.as_ref())
+            .map(|f| f.look);
         self.picture = picture.map(|picture| (root.to_path_buf(), Rc::new(picture)));
+        let new_look = self
+            .picture
+            .as_ref()
+            .and_then(|(_, p)| p.features.as_ref())
+            .map(|f| f.look);
         self.hiding = None;
-        self.closing = old.filter(|_| closes).map(|old| (old, crate::clock::now()));
+        self.closing = old
+            .as_ref()
+            .filter(|_| closes)
+            .map(|old| (old.clone(), crate::clock::now()));
+        if !closes && old_look.is_some() && new_look != old_look {
+            self.old_look = None;
+            self.view_transition =
+                if self.by_feature == Some(true) && !crate::platform::reduce_motion_enabled() {
+                    old.map(|old_picture| ViewTransition {
+                        old_picture,
+                        old_by_feature: true,
+                        began: crate::clock::now(),
+                    })
+                } else {
+                    None
+                };
+        } else if closes || crate::platform::reduce_motion_enabled() {
+            self.view_transition = None;
+        }
+        self.items = ItemTracker::new();
         self.pointed = None;
         self.keep_edit();
+        let out = self.picture_out_of_date();
+        self.apply_out_of_date(out, false);
     }
 
     /// Drops a selection whose feature no longer shows.
@@ -1307,7 +1721,14 @@ impl PartsState {
         key: crate::canvas::parts_edit::EditKey,
     ) -> crate::canvas::parts_edit::Answer {
         use crate::canvas::parts_edit::Answer;
-        if !self.shows_by_feature() || self.follow.is_some() || self.found.is_some() {
+        if !self.shows_by_feature()
+            || self.follow.is_some()
+            || self.found.is_some()
+            || self.active_out_of_date().is_some()
+            || self.lights_on
+            || self.pending_screen.is_some()
+            || self.candidate_picker.is_some()
+        {
             return Answer::Pass;
         }
         let shown = self.shown_features();
@@ -1403,6 +1824,8 @@ impl PartsState {
         self.pointed = None;
         self.land();
         self.keep_edit();
+        let out = self.picture_out_of_date();
+        self.apply_out_of_date(out, false);
     }
 
     /// Feature `key` begins to sink; the view hides it in the store once
@@ -1541,6 +1964,188 @@ impl PartsState {
         self.found = None;
         self.selected = None;
         self.reframe = None;
+        self.lights_on = false;
+        self.lights_since = None;
+        self.walk_explain = WalkExplain::default();
+        self.pending_screen = None;
+        self.candidate_picker = None;
+        self.screen_warning = None;
+        true
+    }
+
+    /// Replaces the loaded screenshots on the open project's picture in place
+    /// without resetting camera or feature-view state.
+    pub fn set_screens(&mut self, root: &Path, screens: Vec<crate::canvas::screens::LoadedScreen>) {
+        let Some((built_for, picture)) = self.picture.as_ref() else {
+            return;
+        };
+        if built_for != root {
+            return;
+        }
+        let mut updated = (**picture).clone();
+        updated.screens = screens;
+        if let Some(Target::Screen(id)) = self.selected {
+            if !updated.screens.iter().any(|s| s.id == id) {
+                self.selected = None;
+            }
+        }
+        self.press = None;
+        self.picture = Some((built_for.clone(), Rc::new(updated)));
+    }
+
+    /// Opens the `"found in your project"` candidate picker (#286).
+    pub fn begin_candidate_picker(&mut self, picker: crate::canvas::screens::CandidatePicker) {
+        self.selected = None;
+        self.pointed = None;
+        self.press = None;
+        self.edit = Default::default();
+        self.block_code = None;
+        self.found = None;
+        self.lights_on = false;
+        self.lights_since = None;
+        self.screen_warning = None;
+        self.pending_screen = None;
+        self.candidate_picker = Some(picker);
+    }
+
+    /// Closes the `"found in your project"` candidate picker without adding anything.
+    pub fn cancel_candidate_picker(&mut self) -> bool {
+        self.candidate_picker.take().is_some()
+    }
+
+    /// Moves the highlighted candidate in the project picker by `by` (+1 or -1).
+    pub fn step_candidate_picker(&mut self, by: isize) -> bool {
+        let Some(picker) = self.candidate_picker.as_mut() else {
+            return false;
+        };
+        let len = picker.candidates.len();
+        if len <= 1 {
+            return false;
+        }
+        let next = (picker.chosen as isize + by).rem_euclid(len as isize) as usize;
+        picker.chosen = next;
+        true
+    }
+
+    /// Consumes the candidate picker and returns the path at `idx`.
+    pub fn take_candidate_at(&mut self, idx: usize) -> Option<PathBuf> {
+        let path = self
+            .candidate_picker
+            .as_ref()
+            .and_then(|picker| picker.candidates.get(idx))
+            .map(|cand| cand.path.clone())?;
+        self.candidate_picker = None;
+        Some(path)
+    }
+
+    /// Consumes the candidate picker and returns the currently highlighted path.
+    pub fn take_chosen_candidate(&mut self) -> Option<PathBuf> {
+        let path = self
+            .candidate_picker
+            .as_ref()
+            .and_then(|picker| picker.current())
+            .map(|cand| cand.path.clone())?;
+        self.candidate_picker = None;
+        Some(path)
+    }
+
+    /// Enters point-at-code mode for a chosen, pasted, or dropped screenshot (#285).
+    pub fn begin_pending_screen(&mut self, pending: crate::canvas::screens::PendingScreen) {
+        self.selected = None;
+        self.pointed = None;
+        self.press = None;
+        self.edit = Default::default();
+        self.block_code = None;
+        self.found = None;
+        self.lights_on = false;
+        self.lights_since = None;
+        self.screen_warning = None;
+        self.candidate_picker = None;
+        self.pending_screen = Some(pending);
+    }
+
+    /// Cancels point-at-code mode without writing anything.
+    pub fn cancel_pending_screen(&mut self) -> bool {
+        self.pending_screen.take().is_some()
+    }
+
+    /// Moves the suggested block in point-at-code mode by `by` (+1 or -1).
+    pub fn step_pending_screen(&mut self, by: isize) -> bool {
+        let Some(pending) = self.pending_screen.as_mut() else {
+            return false;
+        };
+        let len = pending.candidates.len();
+        if len <= 1 {
+            return false;
+        }
+        let next = (pending.chosen as isize + by).rem_euclid(len as isize) as usize;
+        pending.chosen = next;
+        true
+    }
+
+    /// Moves the suggested block in point-at-code mode directly to `block` on click.
+    pub fn select_pending_block(&mut self, block: BlockRef) -> bool {
+        let Some(pending) = self.pending_screen.as_mut() else {
+            return false;
+        };
+        let Some(idx) = pending.candidates.iter().position(|c| c.block == block) else {
+            return false;
+        };
+        pending.chosen = idx;
+        true
+    }
+
+    /// The id of the currently selected screenshot, if one is selected and
+    /// present on the active picture.
+    pub fn selected_screen_id(&self) -> Option<i64> {
+        let Target::Screen(id) = self.selected? else {
+            return None;
+        };
+        let (_, picture) = self.picture.as_ref()?;
+        picture.screens.iter().any(|s| s.id == id).then_some(id)
+    }
+
+    /// Active screenshot ids on the current scene, in deterministic order.
+    pub fn active_screen_ids(&self) -> Vec<i64> {
+        let Some((_, picture)) = self.picture.as_ref() else {
+            return Vec::new();
+        };
+        if picture.screens.is_empty() {
+            return Vec::new();
+        }
+        let scene = match picture.features.as_ref() {
+            Some(features) if self.by_feature == Some(true) => &features.scene,
+            _ => &picture.scene,
+        };
+        crate::canvas::screens::active_screens(scene, &picture.screens)
+            .into_iter()
+            .map(|(s, _)| s.id)
+            .collect()
+    }
+
+    /// Moves keyboard selection across active screenshots (`+1` or `-1`).
+    pub fn select_screen_step(&mut self, by: isize) -> bool {
+        let ids = self.active_screen_ids();
+        if ids.is_empty() {
+            return false;
+        }
+        let next_idx = match self.selected {
+            Some(Target::Screen(id)) => match ids.iter().position(|&x| x == id) {
+                Some(idx) if ids.len() > 1 => {
+                    (idx as isize + by).rem_euclid(ids.len() as isize) as usize
+                }
+                Some(_) => return false,
+                None => 0,
+            },
+            _ => {
+                if by < 0 {
+                    ids.len() - 1
+                } else {
+                    0
+                }
+            }
+        };
+        self.selected = Some(Target::Screen(ids[next_idx]));
         true
     }
 
@@ -1587,7 +2192,9 @@ impl PartsState {
         let press = self
             .press_now()
             .is_some_and(|(_, since)| !reduce_motion && since < 0.3);
-        let buttons = self.buttons.moving(self.now_ms());
+        let buttons = self.buttons.moving_for(self.now_ms(), reduce_motion);
+        let items = self.items.moving_for(self.now_ms(), reduce_motion);
+        let transition = self.transition_share(reduce_motion).is_some();
         let glass = self.glass_moves.get();
         let step = self.follow.is_some_and(|follow| {
             !reduce_motion
@@ -1605,18 +2212,31 @@ impl PartsState {
                 .block_code
                 .as_ref()
                 .is_some_and(|(_, _, when, _)| crate::clock::since(*when).as_secs_f32() < 1.0);
+        let lights_anim = self.shows_lights()
+            && !reduce_motion
+            && self.lights_since.is_some_and(|since| {
+                let lit = self.lights.as_ref().map_or(0, |c| c.view.lit.len());
+                let end = crate::canvas::lights::LIGHT_STEP * lit as f32
+                    + crate::canvas::lights::LIGHT_LEN
+                    + 0.8;
+                crate::clock::since(since).as_secs_f32() < end
+            });
         build
             || idle
             || press
             || buttons
+            || items
+            || transition
             || glass
             || step
             || tray
+            || lights_anim
             || self.reframe_share().is_some()
             || self.glide_running()
             || self.memo.borrow().following
             || (!reduce_motion
                 && (self.edit.typing()
+                    || self.at_feature_last_stop()
                     || self.hiding.is_some()
                     || self.close_share().is_some()
                     || self
@@ -1659,6 +2279,14 @@ impl PartsState {
 
     /// Follows the way `at`, from its first stop.
     fn begin(&mut self, at: WayAt) {
+        self.begin_at(at, 0);
+    }
+
+    /// Follows the way `at`, starting at `stop`. When switching between ways
+    /// inside an active walk, keeps the current tray open and preserves the
+    /// pointer's hover target instead of flashing it off.
+    fn begin_at(&mut self, at: WayAt, stop: usize) {
+        let was_following = self.follow.is_some();
         let camera_before = self
             .follow
             .map_or_else(|| self.camera_now(), |follow| follow.camera_before);
@@ -1667,12 +2295,15 @@ impl PartsState {
         // A block's code makes room for the walk's.
         self.block_code = None;
         self.tray_left = None;
-        if self.follow.is_none() {
+        self.pending_screen = None;
+        self.candidate_picker = None;
+        self.screen_warning = None;
+        if !was_following {
             self.start_reframe();
         }
         self.follow = Some(FollowState {
             way: at,
-            stop: 0,
+            stop,
             step_at: crate::clock::now(),
             came_from: None,
             camera_before,
@@ -1680,12 +2311,33 @@ impl PartsState {
             changed: None,
         });
         self.selected = None;
-        self.pointed = None;
+        if !was_following {
+            self.pointed = None;
+        }
+        self.walk_explain = WalkExplain::default();
     }
 
     // -----------------------------------------------------------------
     // The picture by feature
     // -----------------------------------------------------------------
+
+    /// How far a look/view transition has progressed (`0.0..1.0`, eased),
+    /// or `None` when settled or under Motion: Less.
+    pub fn transition_share(&self, reduce_motion: bool) -> Option<(Rc<PartsPicture>, bool, f32)> {
+        if reduce_motion {
+            return None;
+        }
+        let tr = self.view_transition.as_ref()?;
+        let elapsed = crate::clock::since(tr.began).as_secs_f32();
+        if elapsed >= VIEW_TRANSITION_SECS {
+            return None;
+        }
+        Some((
+            tr.old_picture.clone(),
+            tr.old_by_feature,
+            ease_out_cubic((elapsed / VIEW_TRANSITION_SECS).clamp(0.0, 1.0)),
+        ))
+    }
 
     /// Shows the picture by feature. `false` when no agent explained the
     /// project.
@@ -1698,18 +2350,239 @@ impl PartsState {
         if !explained {
             return false;
         }
+        let was_by_feature = self.by_feature == Some(true);
+        if !was_by_feature && self.has_begun() && !crate::platform::reduce_motion_enabled() {
+            if let Some((_, picture)) = self.picture.as_ref() {
+                self.view_transition = Some(ViewTransition {
+                    old_picture: picture.clone(),
+                    old_by_feature: false,
+                    began: crate::clock::now(),
+                });
+            }
+        } else if crate::platform::reduce_motion_enabled() {
+            self.view_transition = None;
+        }
         self.follow = None;
         self.tour = false;
         self.found = None;
         self.selected = None;
         self.pointed = None;
         self.by_feature = Some(true);
+        if !was_by_feature {
+            self.entered_by_feature = true;
+        }
         true
+    }
+
+    /// Consumes the "just entered the picture by feature" flag, so
+    /// auto-update under `SpendRule::GoAhead` checks once per entry.
+    pub fn take_entered_by_feature(&mut self) -> bool {
+        std::mem::take(&mut self.entered_by_feature)
+    }
+
+    /// Computes board B6's out-of-date summary from the loaded picture
+    /// (with estimate 0 until `set_out_of_date` supplies the store's
+    /// `update_estimate`).
+    fn picture_out_of_date(&self) -> Option<OutOfDate> {
+        let features = self.features()?;
+        let estimate = self.out_of_date.as_ref().map_or(0, |o| o.estimate);
+        OutOfDate::of(&features.said.explained, estimate)
+    }
+
+    /// Updates `out_of_date` from a freshly computed value (e.g. with
+    /// `update_estimate` from `start_scan` or `reload_map`). When
+    /// `files_changed` is `true`, any earlier `Esc` "Later" dismissal is
+    /// cleared so B6 shows again on the next file change.
+    pub fn set_out_of_date(&mut self, out: Option<OutOfDate>, files_changed: bool) {
+        self.apply_out_of_date(out, files_changed);
+    }
+
+    fn apply_out_of_date(&mut self, out: Option<OutOfDate>, files_changed: bool) {
+        let current_gone: BTreeSet<&str> = out
+            .as_ref()
+            .map(|o| o.gone.iter().map(String::as_str).collect())
+            .unwrap_or_default();
+        self.acknowledged_gone
+            .retain(|key| current_gone.contains(key.as_str()));
+        let out = out.and_then(|mut o| {
+            o.gone.retain(|key| !self.acknowledged_gone.contains(key));
+            if o.features.is_empty() && o.gone.is_empty() {
+                None
+            } else {
+                Some(o)
+            }
+        });
+        match &out {
+            None => self.dismissed_stale = None,
+            Some(_) if files_changed => self.dismissed_stale = None,
+            Some(o) => {
+                if let Some(dismissed) = &self.dismissed_stale {
+                    if !stale_markers(o).is_subset(dismissed) {
+                        self.dismissed_stale = None;
+                    }
+                }
+            }
+        }
+        self.out_of_date = out;
+        if self.active_out_of_date().is_some() && !self.edit.typing() && !self.edit.carrying() {
+            self.edit = Default::default();
+        }
+    }
+
+    /// Board B6's out-of-date info when B6 should currently show: only on
+    /// the picture by feature, never during a run, never on the exact
+    /// picture, never while walking/searching/typing/carrying, and never
+    /// when dismissed with `Esc` "Later" for this stale set.
+    pub fn active_out_of_date(&self) -> Option<&OutOfDate> {
+        if !self.shows_by_feature()
+            || self.explain.is_some()
+            || self.follow.is_some()
+            || self.found.is_some()
+            || self.edit.typing()
+            || self.edit.carrying()
+            || self.lights_on
+        {
+            return None;
+        }
+        let out = self.out_of_date.as_ref()?;
+        if let Some(dismissed) = &self.dismissed_stale {
+            if stale_markers(out).is_subset(dismissed) {
+                return None;
+            }
+        }
+        Some(out)
+    }
+
+    /// `Esc` "Later" on board B6: hides B6 until another file changes.
+    pub fn dismiss_out_of_date(&mut self) -> bool {
+        let Some(out) = self.active_out_of_date() else {
+            return false;
+        };
+        self.dismissed_stale = Some(stale_markers(out));
+        true
+    }
+
+    /// Records gone features handled without asking an agent, so B6 does
+    /// not reappear for them while they remain absent from the map.
+    pub fn acknowledge_gone(&mut self, gone: Vec<String>) {
+        self.acknowledged_gone.extend(gone);
+        let out = self.out_of_date.clone();
+        self.apply_out_of_date(out, false);
+    }
+
+    /// `true` when the loaded picture has only feature areas (no exact
+    /// picture to fall back to).
+    fn by_feature_only(&self) -> bool {
+        self.picture
+            .as_ref()
+            .is_some_and(|(_, picture)| !picture.has_exact() && picture.features.is_some())
     }
 
     /// `true` while the picture by feature shows.
     pub fn shows_by_feature(&self) -> bool {
         self.by_feature == Some(true)
+    }
+
+    /// Updates the cached "lights on" view for the open project.
+    pub fn set_lights(&mut self, cache: Option<LightsCache>) {
+        self.lights = cache.map(Rc::new);
+        if self.lights.is_none() {
+            self.lights_on = false;
+            self.lights_since = None;
+        }
+    }
+
+    /// `true` while board C2 ("lights on") is currently shown.
+    pub fn shows_lights(&self) -> bool {
+        self.lights_on
+            && self.shows_by_feature()
+            && self.follow.is_none()
+            && self.found.is_none()
+            && self.explain.is_none()
+            && self.lights.is_some()
+    }
+
+    /// `true` when at least one feature is lit.
+    #[cfg(test)]
+    pub fn has_lit(&self) -> bool {
+        self.lights
+            .as_ref()
+            .is_some_and(|cache| !cache.lights.lit_features.is_empty())
+    }
+
+    /// Turns board C2 ("lights on") on or off. `false` when nothing changed.
+    pub fn set_lights_on(&mut self, on: bool) -> bool {
+        if on {
+            if !self.shows_by_feature() || self.lights.is_none() || self.explain.is_some() {
+                return false;
+            }
+            self.edit = Default::default();
+            self.selected = None;
+            self.pointed = None;
+            self.found = None;
+            self.block_code = None;
+            self.pending_screen = None;
+            self.candidate_picker = None;
+            self.screen_warning = None;
+            self.lights_on = true;
+            self.lights_since = Some(crate::clock::now());
+            true
+        } else if self.lights_on {
+            self.lights_on = false;
+            self.lights_since = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// The key of the next feature to light up on board C2.
+    pub fn lights_next_key(&self) -> Option<String> {
+        self.lights
+            .as_ref()?
+            .lights
+            .next
+            .as_ref()
+            .map(|next| next.key.clone())
+    }
+
+    /// Plain text of the paragraph to say out loud, when at least one feature
+    /// is lit.
+    pub fn lights_said_text(&self) -> Option<String> {
+        let cache = self.lights.as_ref()?;
+        (!cache.view.said.is_empty()).then(|| cache.paragraph.text())
+    }
+
+    /// `true` while walking a feature and standing on its last stop.
+    pub fn at_feature_last_stop(&self) -> bool {
+        let Some(follow) = self.follow else {
+            return false;
+        };
+        let WayAt::Feature(_) = follow.way else {
+            return false;
+        };
+        self.way()
+            .is_some_and(|way| follow.stop + 1 >= way.stops.len())
+    }
+
+    /// The key of the feature currently being walked.
+    pub fn walked_feature_key(&self) -> Option<String> {
+        match &self.way()?.source {
+            WaySource::Feature(key) => Some(key.clone()),
+            _ => None,
+        }
+    }
+
+    /// Appends one typed character to the end-of-walk explanation line.
+    pub fn walk_explain_push(&mut self, ch: char) {
+        self.walk_explain.typing.push(ch);
+        self.walk_explain.refused = None;
+    }
+
+    /// Deletes the last character of the end-of-walk explanation line.
+    pub fn walk_explain_backspace(&mut self) -> bool {
+        self.walk_explain.refused = None;
+        self.walk_explain.typing.pop().is_some()
     }
 
     /// `E`: the exact picture in place of the picture by feature, and
@@ -1729,8 +2602,55 @@ impl PartsState {
         self.follow = None;
         self.selected = None;
         self.pointed = None;
+        self.walk_explain = WalkExplain::default();
+        self.pending_screen = None;
+        self.candidate_picker = None;
+        self.screen_warning = None;
+        if by_feature {
+            self.lights_on = false;
+            self.lights_since = None;
+        }
+        if !crate::platform::reduce_motion_enabled() {
+            if let Some((_, picture)) = self.picture.as_ref() {
+                self.view_transition = Some(ViewTransition {
+                    old_picture: picture.clone(),
+                    old_by_feature: by_feature,
+                    began: crate::clock::now(),
+                });
+            }
+        } else {
+            self.view_transition = None;
+        }
         self.by_feature = Some(!by_feature);
+        if !by_feature {
+            self.entered_by_feature = true;
+        }
         true
+    }
+
+    /// `true` when feature `feature` (index in `Explained::features`) has a walk.
+    pub fn feature_has_walk(&self, feature: usize) -> bool {
+        self.picture
+            .as_ref()
+            .and_then(|(_, picture)| picture.features.as_ref())
+            .and_then(|features| features.walks.get(feature))
+            .is_some_and(|walk| !walk.stops.is_empty())
+    }
+
+    /// `true` when ground `g` on the picture by feature has a walk.
+    pub fn ground_has_walk(&self, g: usize) -> bool {
+        self.features()
+            .and_then(|f| f.scene.grounds.get(g)?.feature)
+            .is_some_and(|feature| self.feature_has_walk(feature))
+    }
+
+    /// The ground index `g` displaying feature `feature`, when shown.
+    pub fn feature_ground(&self, feature: usize) -> Option<usize> {
+        self.features()?
+            .scene
+            .grounds
+            .iter()
+            .position(|ground| ground.feature == Some(feature))
     }
 
     /// Walks feature `feature` (its place in `Explained::features`), from
@@ -1740,13 +2660,7 @@ impl PartsState {
         if !self.shows_by_feature() {
             return false;
         }
-        let walks = self
-            .picture
-            .as_ref()
-            .and_then(|(_, picture)| picture.features.as_ref())
-            .and_then(|features| features.walks.get(feature))
-            .is_some_and(|walk| !walk.stops.is_empty());
-        if !walks {
+        if !self.feature_has_walk(feature) {
             return false;
         }
         self.tour = false;
@@ -1769,33 +2683,78 @@ impl PartsState {
             return Some(match key {
                 "right" if !at_last => FeatureKey::Press(ActionKey::Next),
                 "enter" if !at_last => FeatureKey::Press(ActionKey::Next),
-                "enter" | "g" => FeatureKey::Press(ActionKey::GotIt),
+                "enter" => FeatureKey::Press(ActionKey::KeepSaid),
+                "g" => FeatureKey::Press(ActionKey::GotIt),
                 "left" => FeatureKey::Press(ActionKey::Back),
                 "r" => return None,
                 _ => FeatureKey::Nothing,
             });
         }
         match self.by_feature {
-            Some(true) if self.follow.is_none() && self.found.is_none() => Some(match key {
-                "enter" => FeatureKey::Press(ActionKey::Walk),
-                "e" if self
-                    .picture
-                    .as_ref()
-                    .is_some_and(|(_, picture)| picture.has_exact()) =>
-                {
-                    FeatureKey::Press(ActionKey::Exact)
+            Some(true) if self.follow.is_none() && self.found.is_none() => {
+                if self.lights_on {
+                    return Some(match key {
+                        "enter" if self.lights_next_key().is_some() => {
+                            FeatureKey::Press(ActionKey::LightUp)
+                        }
+                        "c" if self.lights_said_text().is_some() => {
+                            FeatureKey::Press(ActionKey::CopySaid)
+                        }
+                        "l" => FeatureKey::Press(ActionKey::HideLights),
+                        "r" | "q" | "b" => return None,
+                        _ => FeatureKey::Nothing,
+                    });
                 }
-                "u" if self.hid.is_some() => FeatureKey::Press(ActionKey::ShowAgain),
-                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" => {
-                    let number = key.parse::<usize>().unwrap_or(1);
-                    match self.features().and_then(|f| f.feature_at(number)) {
-                        Some(feature) => FeatureKey::Walk(feature),
-                        None => FeatureKey::Nothing,
+                if self.active_out_of_date().is_some() {
+                    return Some(match key {
+                        "enter" => FeatureKey::Press(ActionKey::Update),
+                        "escape" => FeatureKey::Press(ActionKey::Later),
+                        "l" if self.lights.is_some() => FeatureKey::Press(ActionKey::Lights),
+                        "e" if self
+                            .picture
+                            .as_ref()
+                            .is_some_and(|(_, picture)| picture.has_exact()) =>
+                        {
+                            FeatureKey::Press(ActionKey::Exact)
+                        }
+                        "r" | "q" | "b" => return None,
+                        _ => FeatureKey::Nothing,
+                    });
+                }
+                Some(match key {
+                    "enter" => FeatureKey::Press(ActionKey::Walk),
+                    "c" if self.edit.selected.is_none() && self.can_continue() => {
+                        FeatureKey::Press(ActionKey::Continue)
                     }
-                }
-                "r" | "q" | "b" => return None,
-                _ => FeatureKey::Nothing,
-            }),
+                    "s" => FeatureKey::Press(ActionKey::AddScreen),
+                    "l" if self.lights.is_some() => FeatureKey::Press(ActionKey::Lights),
+                    "delete" | "backspace" if self.selected_screen_id().is_some() => {
+                        FeatureKey::Press(ActionKey::RemoveScreen)
+                    }
+                    "e" if self
+                        .picture
+                        .as_ref()
+                        .is_some_and(|(_, picture)| picture.has_exact()) =>
+                    {
+                        FeatureKey::Press(ActionKey::Exact)
+                    }
+                    "u" if self.hid.is_some() => FeatureKey::Press(ActionKey::ShowAgain),
+                    "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" => {
+                        let number = key.parse::<usize>().unwrap_or(1);
+                        match self.features().and_then(|f| f.feature_at(number)) {
+                            Some(feature) => FeatureKey::Walk(feature),
+                            None => FeatureKey::Nothing,
+                        }
+                    }
+                    "left" | "right" | "up" | "down"
+                        if self.edit.selected.is_none() && !self.active_screen_ids().is_empty() =>
+                    {
+                        return None;
+                    }
+                    "r" | "q" | "b" => return None,
+                    _ => FeatureKey::Nothing,
+                })
+            }
             Some(false) if key == "e" && self.follow.is_none() && self.found.is_none() => {
                 Some(FeatureKey::Press(ActionKey::ByFeature))
             }
@@ -1804,6 +2763,29 @@ impl PartsState {
             }
             _ => None,
         }
+    }
+
+    /// The keys of the shown features still missing a way after an earlier
+    /// explain run stopped early (`PartsPicture::stopped_missing`, #427).
+    pub fn stopped_missing_ways(&self) -> &[String] {
+        self.picture
+            .as_ref()
+            .filter(|(_, picture)| !picture.foreign)
+            .map_or(&[], |(_, picture)| picture.stopped_missing.as_slice())
+    }
+
+    /// `true` when the feature picture can offer `Continue` to finish
+    /// missing ways after a stopped run: there are missing ways, an agent
+    /// is chosen, the map is ours, and nothing else is taking over.
+    pub fn can_continue(&self) -> bool {
+        self.can_offer
+            && self.shows_by_feature()
+            && self.explain.is_none()
+            && self.follow.is_none()
+            && self.found.is_none()
+            && !self.lights_on
+            && self.active_out_of_date().is_none()
+            && !self.stopped_missing_ways().is_empty()
     }
 
     /// The exact picture of a project no agent explained yet, with nothing
@@ -1839,7 +2821,11 @@ impl PartsState {
     /// A click on the picture by feature: a feature's name, or a block on
     /// its ground, selects that feature. `false` when it was not for it.
     pub fn click_feature(&mut self, target: Option<Target>) -> bool {
-        if !self.shows_by_feature() || self.follow.is_some() {
+        if !self.shows_by_feature()
+            || self.follow.is_some()
+            || self.active_out_of_date().is_some()
+            || self.lights_on
+        {
             return false;
         }
         // While a block is carried, a click selects nothing; its buttons
@@ -1884,6 +2870,7 @@ impl PartsState {
         follow.stop = next as usize;
         follow.step_at = crate::clock::now();
         follow.changed = None;
+        self.walk_explain.refused = None;
         true
     }
 
@@ -1912,12 +2899,55 @@ impl PartsState {
         (bridge + 1..picture.ways.len()).find(|&b| picture.ways[b].is_some())
     }
 
+    /// The bridge of the request or command before the followed one, while
+    /// walking through a tour or a command-line tool's commands.
+    pub fn prev_request(&self) -> Option<usize> {
+        let (_, picture) = self.picture.as_ref()?;
+        let follow = self
+            .follow
+            .filter(|_| self.tour || picture.commands.is_some())?;
+        let WayAt::Request(bridge) = follow.way else {
+            return None;
+        };
+        (0..bridge).rev().find(|&b| picture.ways[b].is_some())
+    }
+
     /// On to the next request, from its first stop. `false` when there is
     /// none.
     pub fn go_to_next_request(&mut self) -> bool {
         match self.next_request() {
             Some(bridge) => self.start_following(bridge),
             None => false,
+        }
+    }
+
+    /// Back to the previous request or command, landing on its last stop.
+    /// `false` when there is none.
+    pub fn go_to_prev_request(&mut self) -> bool {
+        let Some(bridge) = self.prev_request() else {
+            return false;
+        };
+        let last = self
+            .picture
+            .as_ref()
+            .and_then(|(_, p)| p.ways.get(bridge)?.as_ref())
+            .map_or(0, |way| way.stops.len().saturating_sub(1));
+        self.begin_at(WayAt::Request(bridge), last);
+        true
+    }
+
+    /// Steps one stop forward (`1`) or back (`-1`), seamlessly crossing into
+    /// the next or previous command/request when walking a sequence.
+    pub fn step_walk(&mut self, by: isize) -> bool {
+        if self.step(by) {
+            return true;
+        }
+        if by > 0 {
+            self.go_to_next_request()
+        } else if by < 0 {
+            self.go_to_prev_request()
+        } else {
+            false
         }
     }
 
@@ -2040,6 +3070,7 @@ impl PartsState {
         let Some(follow) = self.follow.take() else {
             return false;
         };
+        self.walk_explain = WalkExplain::default();
         self.tray_left = Some((follow.way, follow.stop, crate::clock::now()));
         if matches!(follow.way, WayAt::Feature(_)) {
             // How far the view had come, so that it glides back from there.
@@ -2212,14 +3243,20 @@ impl PartsState {
     }
 
     /// Way 1 offers the agent, or starts it (`run.step`), on the exact
-    /// picture.
+    /// picture; an update or continue run keeps the picture by feature on
+    /// screen.
     pub fn begin_explain(&mut self, run: ExplainRun) {
+        let keep_features = run.is_update() || run.is_continue();
         self.follow = None;
         self.tour = false;
         self.found = None;
         self.selected = None;
         self.pointed = None;
-        self.by_feature = None;
+        self.edit = Default::default();
+        self.lights_on = false;
+        self.lights_since = None;
+        self.walk_explain = WalkExplain::default();
+        self.by_feature = keep_features.then_some(true);
         self.explain = Some(run);
     }
 
@@ -2246,12 +3283,33 @@ impl PartsState {
         let polled = run.poll();
         let root = run.root.clone();
         let db = run.db.clone();
+        let is_update = run.is_update();
+        let is_continue = run.is_continue();
+        let overhead = agent_overhead(Some(&run.agent));
+        if !polled.gone.is_empty() {
+            self.acknowledged_gone.extend(polled.gone.iter().cloned());
+        }
         if polled.stored || polled.ended == Some(Ended::Features) {
             let db = db.unwrap_or_else(|| Store::default_path(&root));
             if let Ok(store) = Store::open(&db) {
                 if let Some(picture) = PartsPicture::from_store(index, &store, project, &root) {
+                    let out = picture.features.as_ref().and_then(|features| {
+                        out_of_date_from_store(
+                            index,
+                            &store,
+                            &root,
+                            &features.said.explained,
+                            overhead,
+                        )
+                    });
+                    let had = self.picture.is_some();
                     let has = picture.features.is_some();
                     self.picture = Some((root.clone(), Rc::new(picture)));
+                    self.apply_out_of_date(out, false);
+                    if !had {
+                        self.shown_since.set(None);
+                        self.building.remove(&root);
+                    }
                     // A walk keeps going; its way is read again.
                     if self.follow.is_none() && has {
                         self.by_feature = Some(true);
@@ -2263,12 +3321,20 @@ impl PartsState {
             Some(Ended::Features) => {
                 self.explain = None;
                 if self.follow.is_none() {
+                    let was_by_feature = self.shows_by_feature();
                     self.show_by_feature();
+                    if was_by_feature || is_update || is_continue {
+                        self.entered_by_feature = false;
+                    }
                 }
             }
             Some(Ended::Stopped) => {
                 self.explain = None;
-                self.by_feature = None;
+                self.by_feature = if is_update || is_continue || self.by_feature_only() {
+                    Some(true)
+                } else {
+                    None
+                };
             }
             Some(Ended::Failed) | None => {}
         }
@@ -2304,7 +3370,11 @@ impl PartsState {
         let (hover_feature, hover_morph) = self.morph_now(on);
         ModeNow {
             offer_back: self.offers_again(),
-            run: self.explain.as_ref().map(ExplainRun::now),
+            run: self
+                .explain
+                .as_ref()
+                .map(ExplainRun::now)
+                .or_else(|| self.active_out_of_date().cloned().map(RunNow::out_of_date)),
             selected: self.selected,
             by_feature: self.by_feature,
             follow: self.follow.map(|follow| {
@@ -2318,6 +3388,15 @@ impl PartsState {
             walk_changed: self.follow.and_then(|follow| follow.changed),
             reframe: self.reframe_share(),
             next_request: self.next_request().is_some(),
+            prev_request: self.prev_request().is_some(),
+            in_sequence: self.follow.is_some_and(|follow| {
+                matches!(follow.way, WayAt::Request(_))
+                    && (self.tour
+                        || self
+                            .picture
+                            .as_ref()
+                            .is_some_and(|(_, p)| p.commands.is_some()))
+            }),
             found: self.found.clone(),
             walk_view: match (self.follow, self.walk_left) {
                 (Some(follow), _) if matches!(follow.way, WayAt::Feature(_)) => Some((
@@ -2352,6 +3431,24 @@ impl PartsState {
             buttons: self
                 .buttons
                 .beats(self.now_ms(), crate::platform::reduce_motion_enabled()),
+            items: self
+                .items
+                .beats(self.now_ms(), crate::platform::reduce_motion_enabled()),
+            transition: self.transition_share(crate::platform::reduce_motion_enabled()),
+            walkless_grounds: self
+                .features()
+                .map(|f| {
+                    f.scene
+                        .grounds
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(g, ground)| {
+                            let feature = ground.feature?;
+                            (!self.feature_has_walk(feature)).then_some(g)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
             hover_feature,
             hover_morph,
             pointed_inert: self
@@ -2359,6 +3456,20 @@ impl PartsState {
                 .is_some_and(|target| inert_kind(target) && !self.click_answers(target)),
             glass,
             fresh_asked: self.fresh_asked,
+            lights_on: self.lights_on,
+            lights_since: self
+                .lights_since
+                .filter(|_| self.shows_lights())
+                .map(|since| crate::clock::since(since).as_secs_f32()),
+            lights: self.lights.clone(),
+            walk_explain: self
+                .at_feature_last_stop()
+                .then(|| self.walk_explain.clone()),
+            pending_screen: self.pending_screen.clone(),
+            candidate_picker: self.candidate_picker.clone(),
+            screen_warning: self.screen_warning.clone(),
+            stopped_missing: self.stopped_missing_ways().len(),
+            can_continue: self.can_continue(),
             tray: (
                 self.follow
                     .map(|follow| crate::clock::since(follow.began).as_secs_f32()),
@@ -2413,12 +3524,12 @@ impl PartsState {
                 t
             } else {
                 point(
-                    st.at.x + (t.x - st.at.x) * k(LIGHT_TRAIL),
-                    st.at.y + (t.y - st.at.y) * k(LIGHT_TRAIL),
+                    st.at.x + (t.x - st.at.x) * k(LIGHT_TRAIL_SECS),
+                    st.at.y + (t.y - st.at.y) * k(LIGHT_TRAIL_SECS),
                 )
             };
         }
-        st.presence += (want - st.presence) * k(LIGHT_TRAIL);
+        st.presence += (want - st.presence) * k(LIGHT_TRAIL_SECS);
         let aim = match target {
             Some(t) if !reduce => point(
                 -((t.x - room.0 / 2.0) / (room.0 / 2.0)).clamp(-1.0, 1.0),
@@ -2427,8 +3538,8 @@ impl PartsState {
             _ => point(0.0, 0.0),
         };
         st.parallax = point(
-            st.parallax.x + (aim.x - st.parallax.x) * k(PARALLAX_TRAIL),
-            st.parallax.y + (aim.y - st.parallax.y) * k(PARALLAX_TRAIL),
+            st.parallax.x + (aim.x - st.parallax.x) * k(PARALLAX_TRAIL_SECS),
+            st.parallax.y + (aim.y - st.parallax.y) * k(PARALLAX_TRAIL_SECS),
         );
         let moving = !reduce
             && ((st.presence - want).abs() > 0.01
@@ -2493,15 +3604,13 @@ impl PartsState {
         let now = self.now_ms();
         let mut st = self.morph_state.borrow_mut();
         let value = |st: &MorphState| -> f32 {
-            let x = ((now - st.since) as f32 / MORPH_MS).max(0.0);
+            let x = ((now - st.since) as f32 / SINK_OUT_MS).max(0.0);
             if st.entering {
                 if x >= 1.0 {
                     1.0
                 } else {
-                    // A spring: it goes a little past 1 once, then settles.
-                    st.from
-                        + (1.0 - st.from)
-                            * (1.0 - (-4.5 * x).exp() * (7.0 * x).cos() * (1.0 - x * x * x))
+                    // Shared spring settle: goes a little past 1 once, then settles.
+                    st.from + (1.0 - st.from) * (1.0 - spring_settle(x))
                 }
             } else {
                 st.from * (1.0 - ease_out_cubic(x))
@@ -2531,8 +3640,8 @@ impl PartsState {
         } else {
             0.0
         };
-        let settled_in = st.entering && (now - st.since) as f32 >= MORPH_MS;
-        let settled_out = !st.entering && (now - st.since) as f32 >= MORPH_MS;
+        let settled_in = st.entering && (now - st.since) as f32 >= SINK_OUT_MS;
+        let settled_out = !st.entering && (now - st.since) as f32 >= SINK_OUT_MS;
         if settled_out {
             st.feature = None;
         }
@@ -2582,6 +3691,23 @@ impl PartsState {
         self.buttons.cannot_do(key, now);
     }
 
+    /// A canvas item (such as a walkless feature name or dead bridge) could
+    /// not answer its click: it shakes and dims with the shared cannot curve.
+    pub fn item_cannot(&mut self, target: Target) {
+        let now = self.now_ms();
+        self.items.cannot_do(target, now);
+    }
+
+    /// The current hover/press/cannot beat for a canvas item, for tests.
+    #[cfg(test)]
+    pub fn item_beat(&self, target: Target) -> ItemBeat {
+        self.items.beat(
+            target,
+            self.now_ms(),
+            crate::platform::reduce_motion_enabled(),
+        )
+    }
+
     /// `true` while the pointer is on something a click does something
     /// to: a button, or a block, bridge or feature's name that answers a
     /// click. It shows a pointing hand.
@@ -2596,10 +3722,23 @@ impl PartsState {
     /// found one is chosen); a bridge follows its request. A word only
     /// lights the thing it names.
     pub fn click_answers(&self, target: Target) -> bool {
+        if self.candidate_picker.is_some() {
+            return matches!(target, Target::Key(_) | Target::ScreenCandidate(_));
+        }
+        if let Some(pending) = &self.pending_screen {
+            return match target {
+                Target::Key(_) => true,
+                Target::Block(block) => pending.candidates.iter().any(|c| c.block == block),
+                _ => false,
+            };
+        }
         let by_feature = self.shows_by_feature() && self.follow.is_none();
+        if self.shows_lights() {
+            return matches!(target, Target::Key(_) | Target::Feature(_));
+        }
         match target {
-            Target::Key(_) => true,
-            Target::Word(_) => false,
+            Target::Key(_) | Target::Screen(_) => true,
+            Target::Word(_) | Target::ScreenCandidate(_) => false,
             Target::Feature(_) => by_feature,
             Target::Bridge(bridge) => self
                 .picture
@@ -2803,6 +3942,35 @@ impl PartsState {
         let cannot = self.memo.borrow().cannot.clone();
         self.buttons
             .mouse_down(over, now, |key| !cannot.contains(&key));
+        // Non-button clickable items (blocks, bridges, feature names,
+        // screenshots) also press down using the same shared tracker.
+        let item_over = self
+            .pressed_on
+            .filter(|t| !matches!(t, Target::Key(_)) && self.click_answers(*t));
+        self.items.mouse_down(item_over, now, |_| true);
+    }
+
+    /// Re-checks what lies under the stationary pointer against the latest
+    /// frame's hit boxes, so cursor and hover state stay accurate after clicks
+    /// or layout transitions without waiting for a mouse move.
+    pub fn sync_pointer_hover(&mut self) {
+        if self.tray_grab.is_some() || self.drag.is_some_and(|(_, _, moved)| moved) {
+            return;
+        }
+        let Some(position) = self.pointer else {
+            return;
+        };
+        let under = self.target_at(position);
+        if under != self.pointed {
+            self.pointed = under;
+            let over = match under {
+                Some(Target::Key(key)) => Some(key),
+                _ => None,
+            };
+            let now = self.now_ms();
+            let rm = crate::platform::reduce_motion_enabled();
+            self.buttons.pointer_moved(over, now, rm);
+        }
     }
 
     /// The mouse moved. With the button down it turns and tilts the
@@ -2843,10 +4011,20 @@ impl PartsState {
             };
             let now = self.now_ms();
             let rm = crate::platform::reduce_motion_enabled();
-            // Pointing at a button, or leaving it, starts its light.
+            // Pointing at a button or canvas item, or leaving it, starts its light.
             let lights = !self.buttons.pointer_moved(over, now, rm).is_empty();
+            let item_over = under.filter(|t| {
+                !matches!(t, Target::Key(_))
+                    && (self.click_answers(*t) || matches!(t, Target::Word(_)))
+            });
+            let item_lights = !self.items.pointer_moved(item_over, now, rm).is_empty();
             // The light and the parallax follow the pointer.
-            return changed || lights || self.buttons.moving(now) || !rm;
+            return changed
+                || lights
+                || item_lights
+                || self.buttons.moving_for(now, rm)
+                || self.items.moving_for(now, rm)
+                || !rm;
         }
         let Some((from, last, moved)) = self.drag else {
             return false;
@@ -2856,6 +4034,7 @@ impl PartsState {
             return false;
         }
         // The hand takes over from a move under way.
+        self.items.cancel_press(self.now_ms());
         self.camera = self.camera_now();
         self.glide = None;
         self.camera.turn += f32::from(position.x - last.x) * 0.4;
@@ -2881,7 +4060,10 @@ impl PartsState {
         let now = self.now_ms();
         let rm = crate::platform::reduce_motion_enabled();
         self.buttons.pointer_moved(None, now, rm);
-        self.pointed.take().is_some() || self.buttons.moving(now)
+        self.items.pointer_moved(None, now, rm);
+        self.pointed.take().is_some()
+            || self.buttons.moving_for(now, rm)
+            || self.items.moving_for(now, rm)
     }
 
     pub fn release(&mut self, position: Point<Pixels>) -> PartsClick {
@@ -2890,6 +4072,10 @@ impl PartsState {
         }
         let (over, now) = (self.button_at(position), self.now_ms());
         self.buttons.mouse_up(over, now);
+        let item_over = self
+            .target_at(position)
+            .filter(|t| !matches!(t, Target::Key(_)));
+        self.items.mouse_up(item_over, now);
         match self.drag.take() {
             Some((_, _, false)) => PartsClick::Target(self.pressed_on.take()),
             _ => {
@@ -2897,6 +4083,12 @@ impl PartsState {
                 PartsClick::Drag
             }
         }
+    }
+
+    /// Clears any in-flight keyboard press animation (for example when a
+    /// mouse click runs a new action).
+    pub fn clear_press(&mut self) {
+        self.press = None;
     }
 
     /// A key of the action row goes down now. `false` while the same key
@@ -3392,7 +4584,7 @@ mod tests {
             .start
             .as_ref()
             .expect("the web app starts somewhere");
-        assert_eq!(start.said(), "src/main.tsx:3");
+        assert_eq!(start.said(), "line 3 of src/main.tsx");
         let warning = picture.words.warning.as_ref().expect("DELETE has no route");
         assert_eq!(warning.request, "DELETE /scans/*");
     }
@@ -3574,16 +4766,20 @@ mod tests {
     }
 
     #[test]
-    fn on_a_tour_the_last_stop_says_next_request_and_the_last_one_done() {
+    fn on_a_tour_intermediate_last_stops_keep_back_and_next_and_the_final_one_says_done() {
         let (root, picture) = sample::picture("tour-keys");
         let mut state = PartsState::new();
         state.open(&root, Some(picture));
         assert!(state.start_tour());
         assert_eq!(
             keys_at_last_stop(&mut state, &root),
-            [ActionKey::Back, ActionKey::NextRequest]
+            [ActionKey::Back, ActionKey::Next]
         );
-        assert_eq!(ActionKey::NextRequest.words(), "Next request");
+        assert!(state.step_walk(1));
+        assert_eq!(state.follow.unwrap().stop, 0);
+        assert!(state.prev_request().is_some());
+        assert!(state.step_walk(-1));
+        assert!(state.step_walk(1));
         while state.go_to_next_request() {}
         assert_eq!(
             keys_at_last_stop(&mut state, &root),
@@ -3768,7 +4964,7 @@ mod feature_screens {
         );
         assert_eq!(
             texts(&frame.ops, |what| matches!(what, Thing::KeyWords(_))),
-            "How it works Exact picture"
+            "How it works Exact map Make it yours Add a screenshot"
         );
         assert!(frame
             .ops
@@ -3988,14 +5184,14 @@ mod feature_screens {
         assert_eq!(state.follow.unwrap().stop, 2);
         assert!(run(&mut state, "left"));
         assert_eq!(state.follow.unwrap().stop, 1);
-        // On the last stop there is no next; Enter is "got it" there.
+        // On the last stop there is no next; Enter keeps the person's own words.
         while state.follow.unwrap().stop < 5 {
             assert!(run(&mut state, "right"));
         }
         assert_eq!(state.feature_key("right"), Some(FeatureKey::Nothing));
         assert_eq!(
             state.feature_key("enter"),
-            Some(FeatureKey::Press(ActionKey::GotIt))
+            Some(FeatureKey::Press(ActionKey::KeepSaid))
         );
         assert!(run(&mut state, "g"));
         assert!(state.follow.is_none());

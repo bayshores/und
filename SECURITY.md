@@ -20,6 +20,5 @@ releases, the newest one gets security fixes.
 
 und reads the project you point it at and saves its data in a `.und` folder
 inside that project. The scan runs on your computer and sends nothing over
-the network. The map page (`und serve`) listens only on this computer
-(127.0.0.1), so other machines cannot open it. The optional AI descriptions are written only when you ask for
+the network. The optional AI descriptions are written only when you ask for
 them, through the coding agent you choose.

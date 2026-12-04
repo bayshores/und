@@ -310,7 +310,7 @@ pub fn render_diff_sheet(props: DiffSheetProps<'_>, actions: DiffSheetActions) -
                         .child(
                             main_pill(
                                 "diff-copy-claude-note-btn",
-                                format!("Copy a note for {}", props.agent),
+                                format!("Copy note for {}", props.agent),
                                 theme,
                             )
                             .on_click(
@@ -320,10 +320,11 @@ pub fn render_diff_sheet(props: DiffSheetProps<'_>, actions: DiffSheetActions) -
                             ),
                         )
                         .child(
-                            quiet_pill("diff-show-on-map-btn", "Show it on the map", theme)
-                                .on_click(move |_: &ClickEvent, window, cx| {
+                            quiet_pill("diff-show-on-map-btn", "Show on map", theme).on_click(
+                                move |_: &ClickEvent, window, cx| {
                                     on_map(map_path.clone(), window, cx);
-                                }),
+                                },
+                            ),
                         )
                         .child(
                             quiet_pill("diff-open-in-editor-btn", "Open in editor", theme)

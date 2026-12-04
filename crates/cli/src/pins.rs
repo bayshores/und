@@ -11,7 +11,7 @@ use und_core::store::Store;
 use und_core::trail::path_in_project;
 use und_core::view::GraphIndex;
 
-use crate::answers::rescan;
+use crate::answers::{note_cached_map, rescan};
 use crate::terminal::name;
 
 /// What a pin is, said wherever one is made. A pin is a hint: und must
@@ -22,7 +22,9 @@ A pin is a hint, not a lock: the agent can still read any file.";
 /// The paths of the files on the map of the project in `root`.
 fn files_on_the_map(root: &Path, db: Option<&Path>) -> Result<Vec<String>> {
     let report = rescan(root, db)?;
-    let index = GraphIndex::new(Store::open(&report.db_path)?.load_graph()?);
+    let store = Store::open(&report.db_path)?;
+    note_cached_map(&store);
+    let index = GraphIndex::new(store.load_graph()?);
     Ok(index
         .nodes()
         .iter()
@@ -76,6 +78,9 @@ fn on_the_map(pin: &str, files: &[String]) -> bool {
 
 /// Pins each of `given`. Nothing is pinned if one of them is not on the map.
 pub fn add(root: &Path, given: &[String], db: Option<&Path>) -> Result<String> {
+    if Pins::is_turned_off(root)? {
+        return Err(und_core::trust::PinsOffReadOnly.into());
+    }
     let files = files_on_the_map(root, db)?;
     let mut wanted = Vec::new();
     for path in given {
@@ -105,6 +110,9 @@ pub fn add(root: &Path, given: &[String], db: Option<&Path>) -> Result<String> {
 /// Takes the pins of `given` away. A pin of a file that is gone from
 /// the map can be removed too.
 pub fn remove(root: &Path, given: &[String]) -> Result<String> {
+    if Pins::is_turned_off(root)? {
+        return Err(und_core::trust::PinsOffReadOnly.into());
+    }
     let mut pins = Pins::load(root)?;
     let mut out = String::new();
     for path in given {
@@ -124,6 +132,9 @@ pub fn remove(root: &Path, given: &[String]) -> Result<String> {
 }
 
 pub fn list(root: &Path, db: Option<&Path>) -> Result<String> {
+    if Pins::is_turned_off(root)? {
+        return Ok(format!("{}\n", und_core::trust::PINS_OFF_READ_ONLY));
+    }
     let pins = Pins::load(root)?;
     let mut out = String::new();
     if pins.is_empty() {

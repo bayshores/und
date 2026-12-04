@@ -54,10 +54,32 @@ fn a_scan_of_a_file_says_to_give_the_folder() {
 #[test]
 fn rehearse_with_no_questions_asks_for_at_least_one() {
     let root = project("count");
-    let said = stderr_of(&root, &["rehearse", "--count", "0"]);
-    assert_eq!(
-        said,
-        "error: ask for at least 1 question, like `und rehearse --count 5`\n"
-    );
+    for command in ["quiz", "rehearse"] {
+        let said = stderr_of(&root, &[command, "--count", "0"]);
+        assert_eq!(
+            said,
+            "error: ask for at least 1 question, like `und quiz --count 5`\n"
+        );
+    }
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn cli_help_shows_friendly_names_and_hides_hook_plumbing() {
+    let output = crate::common::und_program().arg("--help").output().unwrap();
+    assert!(output.status.success());
+    let help = String::from_utf8_lossy(&output.stdout);
+    assert!(help.contains("\n  changes "), "{help}");
+    assert!(help.contains("\n  quiz "), "{help}");
+    assert!(!help.contains("\n  prompt-pack "), "{help}");
+
+    let trail_help = crate::common::und_program()
+        .args(["trail", "--help"])
+        .output()
+        .unwrap();
+    assert!(trail_help.status.success());
+    let trail_help = String::from_utf8_lossy(&trail_help.stdout);
+    assert!(trail_help.contains("\n  show "), "{trail_help}");
+    assert!(trail_help.contains("\n  clear "), "{trail_help}");
+    assert!(!trail_help.contains("\n  record "), "{trail_help}");
 }

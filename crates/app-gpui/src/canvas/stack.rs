@@ -19,7 +19,7 @@ use gpui::{
     canvas, div, fill, font, linear_color_stop, linear_gradient, point, px, rgb, rgba, size,
     AnyElement, App, Background, Bounds, Font, FontWeight, Hsla, InteractiveElement, IntoElement,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Path, Pixels, Point,
-    ScrollWheelEvent, SharedString, Styled, TextRun, Window,
+    ScrollWheelEvent, SharedString, StatefulInteractiveElement, Styled, TextRun, Window,
 };
 use und_core::layout_stack::{
     build_stack, build_stack_folder, stress_scene, StackBlock, StackProjection, StackScene,
@@ -27,6 +27,7 @@ use und_core::layout_stack::{
 };
 use und_core::view::GraphIndex;
 
+use crate::anim::button::{ItemBeat, ItemTracker, Ms};
 use crate::anim::{ease_out_cubic, lerp, CAMERA_GLIDE_MS};
 use crate::assets::{FONT_MONO_FAMILY, FONT_UI_FAMILY};
 use crate::canvas::territory::{
@@ -151,6 +152,9 @@ pub struct StackState {
     drag: Option<(Point<Pixels>, Point<Pixels>, bool)>,
     /// The id of the block under the mouse.
     pub hovered: Option<String>,
+    /// Shared hover/press beat tracker for blocks on the Stack, using the
+    /// same timings and curves (`anim::button`) as glass buttons.
+    block_tracker: ItemTracker<(usize, usize)>,
     /// The id of the block the keyboard is at, when the keys move a
     /// cursor and not the selection: in the outline list, and in a
     /// building of folders.
@@ -187,6 +191,7 @@ impl StackState {
             glide: None,
             drag: None,
             hovered: None,
+            block_tracker: ItemTracker::new(),
             cursor: None,
             frame: Rc::new(Cell::new(None)),
             painted_at: Rc::new(Cell::new(None)),
@@ -317,6 +322,7 @@ impl StackState {
         }
         self.scene = Some((root.to_path_buf(), scene.clone()));
         self.hovered = None;
+        self.block_tracker = ItemTracker::new();
         self.frame.set(None);
         self.camera = StackCamera::default();
         self.glide = None;
@@ -398,6 +404,20 @@ impl StackState {
             || (self.settings.spin && !reduce_motion)
             || self.glide_running()
             || self.look_pending
+            || self.block_tracker.moving_for(self.now_ms(), reduce_motion)
+    }
+
+    fn now_ms(&self) -> Ms {
+        crate::clock::since(self.started).as_secs_f64() * 1000.0
+    }
+
+    /// The hover/press beats of blocks currently animating on the Stack.
+    pub fn block_beats(&self, reduce_motion: bool) -> Vec<((usize, usize), ItemBeat)> {
+        self.block_tracker.beats(self.now_ms(), reduce_motion)
+    }
+
+    fn block_slot(&self, id: &str) -> Option<(usize, usize)> {
+        self.scene.as_ref()?.1.find(id)
     }
 
     /// Starts a camera move from where the camera is now to `target`.
@@ -488,6 +508,11 @@ impl StackState {
 
     pub fn press(&mut self, position: Point<Pixels>) {
         self.drag = Some((position, position, false));
+        let slot = self
+            .block_under(position)
+            .and_then(|id| self.block_slot(&id));
+        let now = self.now_ms();
+        self.block_tracker.mouse_down(slot, now, |_| true);
     }
 
     /// The mouse moved. With the button down it turns and tilts the
@@ -498,6 +523,10 @@ impl StackState {
             self.drag = None;
             let under = self.block_under(position);
             let changed = under != self.hovered;
+            let slot = under.as_deref().and_then(|id| self.block_slot(id));
+            let now = self.now_ms();
+            let rm = crate::platform::reduce_motion_enabled();
+            self.block_tracker.pointer_moved(slot, now, rm);
             self.hovered = under;
             return changed;
         }
@@ -509,6 +538,7 @@ impl StackState {
             return false;
         }
         // The hand takes over from a move under way.
+        self.block_tracker.cancel_press(self.now_ms());
         self.camera = self.resting_camera();
         self.glide = None;
         self.strayed = true;
@@ -521,6 +551,11 @@ impl StackState {
     }
 
     pub fn release(&mut self, position: Point<Pixels>) -> StackClick {
+        let slot = self
+            .block_under(position)
+            .and_then(|id| self.block_slot(&id));
+        let now = self.now_ms();
+        self.block_tracker.mouse_up(slot, now);
         match self.drag.take() {
             Some((_, _, false)) => match self.block_under(position) {
                 Some(id) => self.pick(id),
@@ -915,6 +950,10 @@ pub struct StackMarks {
     /// Story: the steps the program takes to the files of a stop. A beam
     /// is drawn from the first block of each pair to the second.
     pub way: Vec<(String, String)>,
+    /// Active hover/press beats for Stack blocks (`StackState::block_beats`).
+    pub block_beats: Vec<((usize, usize), ItemBeat)>,
+    /// Respect Motion: Less (instant color-only hover, zero block lift/sink).
+    pub reduce_motion: bool,
 }
 
 /// A sign on one block.
@@ -970,7 +1009,7 @@ impl FlagSign {
             Self::AgentSearched => Some("the agent searched here"),
             Self::AgentEdited => Some("the agent changed this"),
             Self::EditedNow => Some("someone is changing this now"),
-            Self::Pinned => Some("start here"),
+            Self::Pinned => Some("pinned for your agent"),
             Self::Known => Some("you know this"),
             Self::KnownChanged => Some("changed since you learned it"),
             _ => None,
@@ -1222,13 +1261,18 @@ pub fn render_stack_canvas(props: StackCanvasProps) -> AnyElement {
     let legend = legend_entries(&marks);
     let hints = stack_hints(&scene, click_hint);
 
+    let over_block = labels && marks.hovered.is_some();
+    let on_leave_move = Rc::clone(&on_move);
+
     div()
+        .id("stack-canvas")
         .relative()
         .flex_1()
         .min_w_0()
         .h_full()
         .overflow_hidden()
         .bg(rgb(theme.canvas_bg))
+        .when(over_block, |el| el.cursor_pointer())
         .on_mouse_down(
             MouseButton::Left,
             move |event: &MouseDownEvent, window, cx| {
@@ -1245,6 +1289,11 @@ pub fn render_stack_canvas(props: StackCanvasProps) -> AnyElement {
                 on_release(event.position, window, cx);
             },
         )
+        .on_hover(move |hovered: &bool, window, cx| {
+            if !hovered {
+                on_leave_move(point(px(-99_999.0), px(-99_999.0)), false, window, cx);
+            }
+        })
         .on_scroll_wheel(move |event: &ScrollWheelEvent, window, cx| {
             let delta = event.delta.pixel_delta(px(24.0));
             let zooms = event.modifiers.platform || event.modifiers.control;
@@ -1667,6 +1716,23 @@ fn paint_stack(
         for block_number in floor.paint_order(&projection) {
             let block = &floor.blocks[block_number];
             let mark = marks.of(&block.id);
+            let beat = marks
+                .block_beats
+                .iter()
+                .find(|(slot, _)| *slot == (number, block_number))
+                .map(|(_, beat)| *beat)
+                .unwrap_or_default();
+            // Subtle tactile lift on hover and press sink on mouse down;
+            // Motion: Less keeps color-only feedback with zero vertical motion.
+            let lift_px = if marks.reduce_motion {
+                0.0
+            } else {
+                2.0 * beat.lit - 3.0 * beat.sink
+            };
+            let bat = |wx: f32, wy: f32, wz: f32| {
+                let p = at(wx, wy, wz);
+                point(p.x, p.y - px(lift_px))
+            };
             // With a file selected, the blocks it has nothing to do with
             // step back, so that the selection is seen through them.
             let quiet = focused && mark == Mark::Plain;
@@ -1678,10 +1744,10 @@ fn paint_stack(
             fill_quad(
                 window,
                 [
-                    at(bx, y0, bz0),
-                    at(bx, y0, bz1),
-                    at(bx, y1, bz1),
-                    at(bx, y1, bz0),
+                    bat(bx, y0, bz0),
+                    bat(bx, y0, bz1),
+                    bat(bx, y1, bz1),
+                    bat(bx, y1, bz0),
                 ],
                 if quiet {
                     quiet_side_x_color
@@ -1692,10 +1758,10 @@ fn paint_stack(
             fill_quad(
                 window,
                 [
-                    at(bx0, y0, bz),
-                    at(bx1, y0, bz),
-                    at(bx1, y1, bz),
-                    at(bx0, y1, bz),
+                    bat(bx0, y0, bz),
+                    bat(bx1, y0, bz),
+                    bat(bx1, y1, bz),
+                    bat(bx0, y1, bz),
                 ],
                 if quiet {
                     quiet_side_z_color
@@ -1704,12 +1770,34 @@ fn paint_stack(
                 },
             );
             let roof = [
-                at(bx0, y1, bz0),
-                at(bx1, y1, bz0),
-                at(bx1, y1, bz1),
-                at(bx0, y1, bz1),
+                bat(bx0, y1, bz0),
+                bat(bx1, y1, bz0),
+                bat(bx1, y1, bz1),
+                bat(bx0, y1, bz1),
             ];
+            let hover_lit = if mark == Mark::Hovered {
+                beat.lit.max(if marks.block_beats.is_empty() {
+                    1.0
+                } else {
+                    0.0
+                })
+            } else {
+                beat.lit
+            };
             let (top_color, edge_color, edge_width) = match mark {
+                Mark::Plain if hover_lit > 0.01 => (
+                    mix(
+                        if quiet {
+                            mix(colors.tops[number], colors.ground, 0.62)
+                        } else {
+                            colors.tops[number]
+                        },
+                        colors.text,
+                        0.18 * hover_lit,
+                    ),
+                    rgb(mix(colors.tops[number], colors.text, 0.55 * hover_lit)),
+                    1.0 + 0.4 * hover_lit,
+                ),
                 Mark::Plain if quiet => (
                     mix(colors.tops[number], colors.ground, 0.62),
                     rgba(colors.quiet_edge),
@@ -1717,9 +1805,9 @@ fn paint_stack(
                 ),
                 Mark::Plain => (colors.tops[number], rgba(colors.edge), 1.0),
                 Mark::Hovered => (
-                    mix(colors.tops[number], colors.text, 0.18),
-                    rgb(colors.text),
-                    1.4,
+                    mix(colors.tops[number], colors.text, 0.18 * hover_lit),
+                    rgb(mix(colors.tops[number], colors.text, 0.6 + 0.4 * hover_lit)),
+                    1.0 + 0.4 * hover_lit,
                 ),
                 Mark::Selected => (colors.selected_top, rgb(colors.uses), 1.8),
                 Mark::Pointed => (
@@ -2473,7 +2561,7 @@ mod tests {
         // The signs of the tabs keep the name of the file on their tag.
         assert_eq!(FlagSign::Edited.words(), None);
         // A pin says what it is for, and no more than that.
-        assert_eq!(FlagSign::Pinned.words(), Some("start here"));
+        assert_eq!(FlagSign::Pinned.words(), Some("pinned for your agent"));
         // The two marks of the understood map are told apart by words.
         assert_eq!(FlagSign::Known.words(), Some("you know this"));
         assert_eq!(
@@ -3124,5 +3212,28 @@ mod tests {
         stack.zoom_by(0.15, false);
         assert!(!stack.keeps_moving(true));
         assert_eq!(stack.camera_now(true).zoom, 1.15);
+    }
+
+    #[test]
+    fn stack_block_hover_and_press_use_shared_beats_and_respect_less_motion() {
+        let mut stack = painted(stress_scene(240));
+        let place = roof_in_window(&stack, 0, 3);
+
+        crate::platform::set_less_motion(false);
+        assert!(stack.pointer_moved(place, false));
+        assert!(stack.keeps_moving(false));
+        stack.press(place);
+        assert!(!stack.block_beats(false).is_empty());
+
+        // Under Motion: Less, hover is instant color-only and sink is 0.
+        let beats_less = stack.block_beats(true);
+        assert_eq!(beats_less.len(), 1);
+        assert_eq!(beats_less[0].0, (0, 3));
+        assert_eq!(beats_less[0].1.lit, 1.0);
+        assert_eq!(beats_less[0].1.sink, 0.0);
+
+        // Moving pointer off canvas clears hover cleanly.
+        assert!(stack.pointer_moved(at(-99_999.0, -99_999.0), false));
+        assert_eq!(stack.hovered, None);
     }
 }
