@@ -47,7 +47,7 @@ pub(super) fn render_themes_section(
             div()
                 .flex()
                 .items_start()
-                .gap(px(8.0))
+                .gap(px(12.0))
                 .children(row)
                 .into_any_element(),
         );
@@ -77,7 +77,7 @@ pub(super) fn render_themes_section(
         )
         .child(
             div()
-                .px(px(14.0))
+                .px(px(16.0))
                 .pb(px(14.0))
                 .flex()
                 .flex_col()
@@ -190,7 +190,7 @@ fn render_swatch(
         }))
         .child(
             div()
-                .w(px(120.0))
+                .w(px(126.0))
                 .h(px(76.0))
                 .rounded(px(13.0))
                 .border_2()
@@ -206,7 +206,7 @@ fn render_swatch(
                 .justify_center()
                 .child(
                     div()
-                        .w(px(112.0))
+                        .w(px(118.0))
                         .h(px(68.0))
                         .rounded(px(10.0))
                         .bg(rgb(swatch.swatch_bg))
@@ -297,7 +297,7 @@ fn render_import_tile(
             this.pick(Pick::Import, window, cx);
         }))
         .child(
-            div().w(px(120.0)).h(px(76.0)).p(px(4.0)).child(
+            div().w(px(126.0)).h(px(76.0)).p(px(4.0)).child(
                 div()
                     .size_full()
                     .rounded(px(10.0))

@@ -10733,3 +10733,137 @@ fn jump_to_file_on_parts_project_focuses_block_and_opens_code_sheet(cx: &mut Tes
         );
     });
 }
+
+#[gpui::test]
+fn ux_overhaul_layout_geometry_invariants(cx: &mut TestAppContext) {
+    let _lock = crate::platform::motion_switch_lock();
+    let _config = TestConfigFolder::new();
+    let project = SampleProject::with_a_change("ux-layout-audit");
+    let (window, cx) = open_window(&project, false, cx);
+    cx.simulate_resize(gpui::size(px(1280.0), px(800.0)));
+    step(cx);
+
+    let claude = und_core::agents::Found {
+        agent: und_core::agents::known("claude").unwrap(),
+        path: PathBuf::from("/usr/local/bin/claude"),
+        version: Some("1.0.0".to_string()),
+    };
+    cx.update(|_, cx| {
+        cx.set_global(agent_view::FoundAgents(Some(vec![claude])));
+        cx.set_global(agent_view::AgentEnvironment {
+            antigravity_installed: true,
+            mcp_configured: und_core::agent_status::McpConfigured {
+                claude: true,
+                codex: false,
+                antigravity: true,
+            },
+            live_sessions: Vec::new(),
+            project_root: Some(project.root.clone()),
+        });
+    });
+    step(cx);
+
+    // 1. Topbar geometry: resting vs hovered Agent Logo pill at 1280x800.
+    let tabs_rest = cx.debug_bounds("toolbar-tabs-capsule").expect("tabs");
+    let pill_rest = cx.debug_bounds("toolbar-agent-pill").expect("agent pill");
+    let find_rest = cx.debug_bounds("toolbar-find-btn").expect("find");
+    let proj_rest = cx.debug_bounds("toolbar-projects-btn").expect("projects");
+    let set_rest = cx.debug_bounds("titlebar-settings-btn").expect("settings");
+
+    eprintln!(
+        "TOPBAR 1280 REST: tabs={tabs_rest:?} pill={pill_rest:?} find={find_rest:?} proj={proj_rest:?} settings={set_rest:?}"
+    );
+    assert!((f32::from(pill_rest.size.height) - 32.0).abs() <= 0.5);
+    assert!((f32::from(find_rest.size.height) - 32.0).abs() <= 0.5);
+    assert!((f32::from(proj_rest.size.height) - 32.0).abs() <= 0.5);
+    assert!((f32::from(set_rest.size.height) - 32.0).abs() <= 0.5);
+    assert!((f32::from(pill_rest.origin.y) - f32::from(set_rest.origin.y)).abs() <= 0.5);
+
+    // Hover agent pill (under reduce_motion so width snaps immediately to full hovered width).
+    cx.update(|_, cx| {
+        cx.update_global::<ThemeStore, _>(|store, _| store.set_less_motion(true));
+    });
+    window.update(cx, |w, cx| w.on_agent_pill_hover(true, cx));
+    step(cx);
+    let tabs_hov = cx.debug_bounds("toolbar-tabs-capsule").expect("tabs hov");
+    let pill_hov = cx.debug_bounds("toolbar-agent-pill").expect("pill hov");
+    let find_hov = cx.debug_bounds("toolbar-find-btn").expect("find hov");
+    let proj_hov = cx.debug_bounds("toolbar-projects-btn").expect("proj hov");
+    let set_hov = cx.debug_bounds("titlebar-settings-btn").expect("set hov");
+    eprintln!(
+        "TOPBAR 1280 HOV:  tabs={tabs_hov:?} pill={pill_hov:?} find={find_hov:?} proj={proj_hov:?} settings={set_hov:?}"
+    );
+    assert!(
+        f32::from(pill_hov.size.width) > f32::from(pill_rest.size.width) + 40.0,
+        "hovered pill should expand"
+    );
+    assert!(
+        (f32::from(find_hov.origin.x) - f32::from(find_rest.origin.x)).abs() <= 0.5,
+        "Find button must not shift on agent pill hover"
+    );
+    assert!(
+        (f32::from(proj_hov.origin.x) - f32::from(proj_rest.origin.x)).abs() <= 0.5,
+        "Projects button must not shift on agent pill hover"
+    );
+    assert!(
+        (f32::from(set_hov.origin.x) - f32::from(set_rest.origin.x)).abs() <= 0.5,
+        "Settings button must not shift on agent pill hover"
+    );
+    let tabs_right = f32::from(tabs_hov.origin.x) + f32::from(tabs_hov.size.width);
+    assert!(
+        f32::from(pill_hov.origin.x) >= tabs_right + 4.0,
+        "hovered agent pill must not touch center tabs capsule: pill.x={:?}, tabs.right={tabs_right}",
+        pill_hov.origin.x
+    );
+    assert!(
+        (f32::from(tabs_hov.origin.x) - f32::from(tabs_rest.origin.x)).abs() <= 0.5,
+        "Center tabs capsule must not shift on agent pill hover (rest={:?}, hov={:?})",
+        tabs_rest.origin.x,
+        tabs_hov.origin.x
+    );
+    window.update(cx, |w, cx| w.on_agent_pill_hover(false, cx));
+
+    // 2. Settings: ai & agents row heights and alignment inside 560px card.
+    window.update(cx, |w, cx| w.open_settings(SettingsSection::Agents, cx));
+    step(cx);
+    let card = cx.debug_bounds("themes-popover-card").expect("card");
+    let r_claude = cx
+        .debug_bounds("agent-brand-row-claude")
+        .expect("claude row");
+    let r_codex = cx.debug_bounds("agent-brand-row-codex").expect("codex row");
+    let r_agy = cx
+        .debug_bounds("agent-brand-row-antigravity")
+        .expect("agy row");
+    eprintln!("SETTINGS AGENTS: card={card:?} claude={r_claude:?} codex={r_codex:?} agy={r_agy:?}");
+    assert!((f32::from(r_claude.size.height) - f32::from(r_codex.size.height)).abs() <= 0.5);
+    assert!((f32::from(r_codex.size.height) - f32::from(r_agy.size.height)).abs() <= 0.5);
+    assert!((f32::from(r_claude.origin.x) - f32::from(r_codex.origin.x)).abs() <= 0.5);
+    assert!((f32::from(r_codex.origin.x) - f32::from(r_agy.origin.x)).abs() <= 0.5);
+
+    // 3. Settings: general rows (`sounds` vs `open code in`) — no wrapping or overflow past card!
+    window.update(cx, |w, cx| w.open_settings(SettingsSection::General, cx));
+    step(cx);
+    let card_g = cx
+        .debug_bounds("themes-popover-card")
+        .expect("card general");
+    let row_sounds = cx.debug_bounds("settings-row-sounds").expect("sounds row");
+    let row_editor = cx.debug_bounds("settings-row-editor").expect("editor row");
+    let last_editor = cx
+        .debug_bounds("editor-pref-Default app")
+        .expect("last editor pill");
+    eprintln!(
+        "SETTINGS GENERAL: card={card_g:?} sounds={row_sounds:?} editor={row_editor:?} last_editor={last_editor:?}"
+    );
+    let card_right = f32::from(card_g.origin.x) + f32::from(card_g.size.width);
+    let last_pill_right = f32::from(last_editor.origin.x) + f32::from(last_editor.size.width);
+    assert!(
+        last_pill_right <= card_right - 8.0,
+        "editor pills overflowed Settings card: pill right={last_pill_right}, card right={card_right}"
+    );
+    assert!(
+        (f32::from(row_sounds.size.height) - f32::from(row_editor.size.height)).abs() <= 1.0,
+        "sounds row ({:?}) and open code in row ({:?}) must have equal height (no label wrapping)",
+        row_sounds.size.height,
+        row_editor.size.height
+    );
+}

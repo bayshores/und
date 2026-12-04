@@ -4946,6 +4946,7 @@ impl Render for ShellWindow {
                 agent_settings_open,
                 search_open,
                 compact_width,
+                window_width,
                 agent_snapshot: &agent_snapshot,
                 agent_hovered: self.agent_pill_hovered,
                 agent_hover_gen: self.agent_pill_hover_gen,

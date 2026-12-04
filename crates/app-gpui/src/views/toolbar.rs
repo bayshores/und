@@ -55,6 +55,7 @@ pub struct ToolbarProps<'a> {
     pub agent_settings_open: bool,
     pub search_open: bool,
     pub compact_width: bool,
+    pub window_width: f32,
     pub agent_snapshot: &'a AgentSnapshot,
     pub agent_hovered: bool,
     pub agent_hover_gen: u64,
@@ -276,6 +277,7 @@ pub fn render_toolbar(
 
         div()
             .relative()
+            .debug_selector(|| "toolbar-tabs-capsule".to_string())
             .h(px(34.0))
             .px(px(TOOLBAR_CAPSULE_PAD_X))
             .rounded_full()
@@ -310,10 +312,11 @@ pub fn render_toolbar(
         let min_w = if props.compact_width {
             px(64.0)
         } else {
-            px(128.0)
+            px(96.0)
         };
         let mut btn = div()
             .id("toolbar-find-btn")
+            .debug_selector(|| "toolbar-find-btn".to_string())
             .h(px(32.0))
             .min_w(min_w)
             .px(px(13.0))
@@ -350,6 +353,7 @@ pub fn render_toolbar(
     let projects_btn = has_project.then(|| {
         div()
             .id("toolbar-projects-btn")
+            .debug_selector(|| "toolbar-projects-btn".to_string())
             .h(px(32.0))
             .px(px(12.0))
             .rounded_full()
@@ -558,9 +562,23 @@ fn render_agent_pill(
         cx,
     );
 
-    let label = snapshot.hover_label();
-    // Generous character-width estimate for 11.5px B612 lowercase status label + padding.
-    let target_label_w = (label.chars().count() as f32 * 6.9 + 12.0).ceil();
+    // Only expand inline when the right wing has comfortable breathing room
+    // between the centered tab capsule and the right control cluster:
+    // - >= 1440px (or no project open, so no center tabs): full "brand · status"
+    // - 1240..1440px: concise status word ("connected", "working", "ready", "not connected")
+    // - < 1240px: keep compact icon pill so hover never collides with the tabs capsule.
+    let has_project = props.project_name.is_some();
+    let (label, target_label_w) = if !has_project || props.window_width >= 1440.0 {
+        let full = snapshot.hover_label();
+        let w = (full.chars().count() as f32 * 6.9 + 12.0).ceil();
+        (full, w)
+    } else if props.window_width >= 1240.0 {
+        let short = snapshot.active_state.status_word().to_string();
+        let w = (short.chars().count() as f32 * 6.3 + 10.0).ceil();
+        (short, w)
+    } else {
+        (String::new(), 0.0)
+    };
 
     let label_el: AnyElement = if reduce_motion || props.agent_hover_gen == 0 {
         let width = if hovered { target_label_w } else { 0.0 };

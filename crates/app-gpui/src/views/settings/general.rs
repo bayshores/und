@@ -62,7 +62,9 @@ fn render_sound_switch(
         })
         .collect();
 
-    SettingsPopover::switch_row("sounds".to_string(), buttons, theme).into_any_element()
+    SettingsPopover::switch_row("sounds".to_string(), buttons, theme)
+        .debug_selector(|| "settings-row-sounds".to_string())
+        .into_any_element()
 }
 
 fn render_editor_row(
@@ -82,21 +84,21 @@ fn render_editor_row(
                 EditorPreference::VsCode => "VS Code",
                 EditorPreference::SystemDefault => "Default",
             };
-            SettingsPopover::pill(
-                &format!("editor-pref-{}", pref.label()),
-                short,
-                selected,
-                theme,
-            )
-            .px(px(8.0))
-            .shadow(popover.ring(&Pick::Editor(pref), theme))
-            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                this.pick(Pick::Editor(pref), window, cx);
-            }))
+            let pill_id = format!("editor-pref-{}", pref.label());
+            let selector_id = pill_id.clone();
+            SettingsPopover::pill(&pill_id, short, selected, theme)
+                .debug_selector(move || selector_id.clone())
+                .px(px(8.0))
+                .shadow(popover.ring(&Pick::Editor(pref), theme))
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    this.pick(Pick::Editor(pref), window, cx);
+                }))
         })
         .collect();
 
-    SettingsPopover::switch_row("open code in".to_string(), buttons, theme).into_any_element()
+    SettingsPopover::switch_row("open code in".to_string(), buttons, theme)
+        .debug_selector(|| "settings-row-editor".to_string())
+        .into_any_element()
 }
 
 /// "command line tool": preserves PR #601's `CliToolCenter` actions, status

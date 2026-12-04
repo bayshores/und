@@ -692,6 +692,7 @@ impl SettingsPopover {
                 div()
                     .min_w_0()
                     .flex_1()
+                    .whitespace_nowrap()
                     .font_family(FONT_UI_FAMILY)
                     .text_size(px(12.5))
                     .text_color(rgb(theme.text_secondary))
@@ -816,7 +817,8 @@ impl Render for SettingsPopover {
 
         div()
             .id("themes-popover-card")
-            .w(px(560.0))
+            .debug_selector(|| "themes-popover-card".to_string())
+            .w(px(588.0))
             .max_h(max_height)
             .overflow_hidden()
             .rounded(px(16.0))
@@ -850,6 +852,7 @@ impl Render for SettingsPopover {
             .child(
                 div()
                     .id("settings-content-scroll")
+                    .debug_selector(|| "settings-content-scroll".to_string())
                     .flex_1()
                     .min_w_0()
                     .max_h(max_height)

@@ -193,17 +193,6 @@ impl AgentSnapshot {
             )
         }
     }
-
-    /// Display name of the currently active agent for Settings summary.
-    pub fn active_display_name(&self) -> String {
-        if self.is_off {
-            "No agent".to_string()
-        } else if let Some(cmd) = &self.custom_command {
-            cmd.clone()
-        } else {
-            self.active_brand.display_name().to_string()
-        }
-    }
 }
 
 /// Inputs used by [`resolve_agent_snapshot`] to combine settings, local CLI
@@ -624,7 +613,7 @@ fn normalize_base_frame(base: &RgbaImage, brand: AgentBrand, mode: ThemeMode) ->
 
 /// Bakes all 36 RGBA8 frames (frame 0 = pristine, frames 1..=35 = diagonal
 /// `32°` metallic specular highlight strictly clipped to `alpha > 0`).
-fn bake_colored_shine_rgba_frames(brand: AgentBrand, mode: ThemeMode) -> Vec<RgbaImage> {
+pub(crate) fn bake_colored_shine_rgba_frames(brand: AgentBrand, mode: ThemeMode) -> Vec<RgbaImage> {
     let raw = decode_base_rgba(brand);
     let base = normalize_base_frame(&raw, brand, mode);
     let mut frames = Vec::with_capacity(SHINE_FRAME_COUNT);
@@ -717,7 +706,7 @@ fn bake_colored_shine_rgba_frames(brand: AgentBrand, mode: ThemeMode) -> Vec<Rgb
 }
 
 /// Bakes the 1-frame etched monochrome mask for `Disconnected` state.
-fn bake_disconnected_rgba_frame(brand: AgentBrand, muted_tint: u32) -> RgbaImage {
+pub(crate) fn bake_disconnected_rgba_frame(brand: AgentBrand, muted_tint: u32) -> RgbaImage {
     let raw = decode_base_rgba(brand);
     let tr = ((muted_tint >> 16) & 0xFF) as f32;
     let tg = ((muted_tint >> 8) & 0xFF) as f32;

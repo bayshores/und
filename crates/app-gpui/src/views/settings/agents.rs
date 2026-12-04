@@ -30,17 +30,6 @@ pub(super) fn render_agents_section(
     let refreshing = agent_view::agents_refreshing();
     let agent_is_off = matches!(settings.agent, AgentChoice::Off);
 
-    // Pinned top summary bar for the active/connected agent + Check again action.
-    let active_logo = render_agent_logo_static(
-        snapshot.active_brand,
-        snapshot.active_state,
-        theme,
-        20.0,
-        window,
-        cx,
-    );
-    let active_status_color = status_color(snapshot.active_state, theme);
-
     let check_again_btn = div()
         .id("settings-agents-refresh")
         .debug_selector(|| "settings-agents-refresh".to_string())
@@ -78,7 +67,9 @@ pub(super) fn render_agents_section(
             "Check again"
         });
 
-    let pinned_header = div()
+    // Clean section header matching `themes` and `general` (no repeated brand/status
+    // above the hairline brand list immediately below).
+    let section_header = div()
         .px(px(16.0))
         .pt(px(14.0))
         .pb(px(12.0))
@@ -88,47 +79,11 @@ pub(super) fn render_agents_section(
         .gap(px(10.0))
         .child(
             div()
-                .min_w_0()
-                .flex_1()
-                .flex()
-                .items_center()
-                .gap(px(10.0))
-                .child(
-                    div()
-                        .w(px(30.0))
-                        .h(px(30.0))
-                        .rounded(px(9.0))
-                        .bg(rgba(theme.control_bg))
-                        .border_1()
-                        .border_color(rgba(theme.border_subtle))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .flex_shrink_0()
-                        .child(active_logo),
-                )
-                .child(
-                    div()
-                        .min_w_0()
-                        .flex()
-                        .items_baseline()
-                        .gap(px(7.0))
-                        .child(
-                            div()
-                                .font_family(FONT_UI_FAMILY)
-                                .text_size(px(13.5))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(rgb(theme.text_primary))
-                                .child(snapshot.active_display_name()),
-                        )
-                        .child(
-                            div()
-                                .font_family(FONT_UI_FAMILY)
-                                .text_size(px(12.0))
-                                .text_color(rgb(active_status_color))
-                                .child(snapshot.active_state.status_word()),
-                        ),
-                ),
+                .font_family(FONT_UI_FAMILY)
+                .text_size(px(14.5))
+                .font_weight(FontWeight::BOLD)
+                .text_color(rgb(theme.text_primary))
+                .child("ai & agents"),
         )
         .child(check_again_btn);
 
@@ -199,7 +154,7 @@ pub(super) fn render_agents_section(
     div()
         .flex()
         .flex_col()
-        .child(pinned_header)
+        .child(section_header)
         .child(grouped_list)
         .when_some(popover.agent_note.as_ref(), |el, note| {
             el.child(
@@ -281,6 +236,7 @@ fn render_brand_row(
             "agent-brand-row-{}",
             brand.id()
         )))
+        .debug_selector(move || format!("agent-brand-row-{}", brand.id()))
         .h(px(44.0))
         .px(px(12.0))
         .when(with_top_hairline, |el| {
