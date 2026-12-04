@@ -9,7 +9,9 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 use und_core::agents::{AgentCommand, Found};
-use und_core::explain::{estimate, strip_controls, update_estimate, Explained, Job, JobEvent};
+use und_core::explain::{
+    estimate, recipe_task, strip_controls, update_estimate, Explained, Job, JobEvent, SaidRecipe,
+};
 use und_core::store::Store;
 use und_core::view::GraphIndex;
 
@@ -63,6 +65,27 @@ pub fn update_estimate_for(
         update_estimate(&index, &store, root, keys, overhead).ok()
     })();
     counted.map_or(0, |estimate| estimate.total as u64)
+}
+
+/// und's estimate of the tokens `agent` spends turning `sentence` into a
+/// recipe. 0 when the sentence is empty or the map cannot be read.
+pub fn recipe_estimate_for(
+    root: &Path,
+    db: Option<&Path>,
+    agent: Option<&AgentCommand>,
+    sentence: &str,
+) -> u64 {
+    if sentence.trim().is_empty() {
+        return 0;
+    }
+    let overhead = agent_overhead(agent);
+    let db = db.map_or_else(|| Store::default_path(root), Path::to_path_buf);
+    let counted = (|| {
+        let store = Store::open(&db).ok()?;
+        let task = recipe_task(&store, sentence).ok()?;
+        Some((task.input_tokens + task.answer_tokens + overhead) as u64)
+    })();
+    counted.unwrap_or(0)
 }
 
 /// Board B6's out-of-date summary from `explained`, with its token
@@ -164,18 +187,24 @@ pub struct Polled {
     pub stored: bool,
     /// Features whose code is gone, reported by `JobEvent::Gone`.
     pub gone: Vec<String>,
+    /// In a recipe run, what the person's words changed and und's own
+    /// sentence about it.
+    pub said: Option<SaidRecipe>,
     /// The run ended.
     pub ended: Option<Ended>,
 }
 
-/// What the agent is asked to do in this run (extensible for future
-/// `UpdateAll` and `Recipe` runs in #238).
+/// What the agent is asked to do in this run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RunKind {
     /// Explain the whole project (`Job::new`).
     Explain,
     /// Update only these out-of-date features (`Job::update`).
     Update { keys: Vec<String> },
+    /// Update every shown feature after a words change (`Job::update_all`).
+    UpdateAll { keys: Vec<String> },
+    /// Turn the person's own words into a recipe (`Job::recipe`).
+    Recipe { sentence: String },
 }
 
 /// How a run ended.
@@ -207,7 +236,7 @@ impl Drop for RunThread {
 /// The agent's name as the picture says it: a known agent's own name,
 /// and "your command" for another command, whose program (often `sh` or
 /// `python`) would say nothing to the person.
-fn shown_name(agent: &AgentCommand) -> String {
+pub(crate) fn shown_name(agent: &AgentCommand) -> String {
     match agent {
         AgentCommand::Other(_) => "your command".to_string(),
         AgentCommand::Known { .. } => strip_controls(&agent.name()),
@@ -282,9 +311,65 @@ impl ExplainRun {
         }
     }
 
-    /// `true` when this run is updating out-of-date features (`RunKind::Update`).
+    /// An update of every shown feature `keys` with `agent` (after a words change).
+    pub fn update_all(
+        root: &Path,
+        db: Option<&Path>,
+        agent: AgentCommand,
+        keys: Vec<String>,
+        estimate: usize,
+    ) -> Self {
+        Self {
+            kind: RunKind::UpdateAll { keys },
+            root: root.to_path_buf(),
+            db: db.map(Path::to_path_buf),
+            agent_name: shown_name(&agent),
+            agent,
+            estimate,
+            step: Step::Offer,
+            features: None,
+            reading: Vec::new(),
+            done: Vec::new(),
+            used: 0,
+            thread: None,
+        }
+    }
+
+    /// A recipe run for the person's `sentence` with `agent`.
+    pub fn recipe(
+        root: &Path,
+        db: Option<&Path>,
+        agent: AgentCommand,
+        sentence: String,
+        estimate: usize,
+    ) -> Self {
+        Self {
+            kind: RunKind::Recipe { sentence },
+            root: root.to_path_buf(),
+            db: db.map(Path::to_path_buf),
+            agent_name: shown_name(&agent),
+            agent,
+            estimate,
+            step: Step::Offer,
+            features: None,
+            reading: Vec::new(),
+            done: Vec::new(),
+            used: 0,
+            thread: None,
+        }
+    }
+
+    /// `true` when this run is updating features (`RunKind::Update` or `RunKind::UpdateAll`).
     pub fn is_update(&self) -> bool {
-        matches!(self.kind, RunKind::Update { .. })
+        matches!(
+            self.kind,
+            RunKind::Update { .. } | RunKind::UpdateAll { .. }
+        )
+    }
+
+    /// `true` when this run is turning the person's words into a recipe (`RunKind::Recipe`).
+    pub fn is_recipe(&self) -> bool {
+        matches!(self.kind, RunKind::Recipe { .. })
     }
 
     /// `true` when `agent` is the same command as this run's agent.
@@ -307,6 +392,23 @@ impl ExplainRun {
                             as usize;
                     *self = Self::update(&self.root, self.db.as_deref(), agent, keys, estimate);
                 }
+                RunKind::UpdateAll { keys } => {
+                    let keys = keys.clone();
+                    let estimate =
+                        update_estimate_for(&self.root, self.db.as_deref(), Some(&agent), &keys)
+                            as usize;
+                    *self = Self::update_all(&self.root, self.db.as_deref(), agent, keys, estimate);
+                }
+                RunKind::Recipe { sentence } => {
+                    let sentence = sentence.clone();
+                    let estimate = recipe_estimate_for(
+                        &self.root,
+                        self.db.as_deref(),
+                        Some(&agent),
+                        &sentence,
+                    ) as usize;
+                    *self = Self::recipe(&self.root, self.db.as_deref(), agent, sentence, estimate);
+                }
             }
         }
     }
@@ -319,8 +421,8 @@ impl ExplainRun {
         }
         self.step = Step::Running;
         self.features = match &self.kind {
-            RunKind::Explain => None,
-            RunKind::Update { keys } => Some(keys.clone()),
+            RunKind::Explain | RunKind::Recipe { .. } => None,
+            RunKind::Update { keys } | RunKind::UpdateAll { keys } => Some(keys.clone()),
         };
         self.reading.clear();
         self.done.clear();
@@ -339,6 +441,20 @@ impl ExplainRun {
                 self.db.as_deref(),
                 self.agent.clone(),
                 keys.clone(),
+                self.estimate,
+            ),
+            RunKind::UpdateAll { keys } => Job::update_all(
+                &self.root,
+                self.db.as_deref(),
+                self.agent.clone(),
+                keys.clone(),
+                self.estimate,
+            ),
+            RunKind::Recipe { sentence } => Job::recipe(
+                &self.root,
+                self.db.as_deref(),
+                self.agent.clone(),
+                sentence,
                 self.estimate,
             ),
         };
@@ -413,6 +529,10 @@ impl ExplainRun {
                 JobEvent::Tokens { used, .. } => self.used = used,
                 JobEvent::Done(report) => {
                     self.used = report.used;
+                    if let Some(said) = report.said {
+                        polled.said = Some(*said);
+                        polled.stored = true;
+                    }
                     if self.is_update()
                         && !report.stopped
                         && report.ways.is_empty()
@@ -426,7 +546,9 @@ impl ExplainRun {
                 }
                 JobEvent::Failed(why) => {
                     polled.ended = Some(
-                        if stopped && (self.features.is_none() || self.is_update()) {
+                        if stopped
+                            && (self.features.is_none() || self.is_update() || self.is_recipe())
+                        {
                             Ended::Stopped
                         } else {
                             self.step = Step::Failed(strip_controls(&why));
@@ -462,8 +584,8 @@ impl ExplainRun {
     /// The run as it is now, for the painter: it holds no borrow.
     pub fn now(&self) -> RunNow {
         let updating = match &self.kind {
-            RunKind::Explain => Vec::new(),
-            RunKind::Update { keys } => keys.clone(),
+            RunKind::Explain | RunKind::Recipe { .. } => Vec::new(),
+            RunKind::Update { keys } | RunKind::UpdateAll { keys } => keys.clone(),
         };
         RunNow {
             agent_name: self.agent_name.clone(),
@@ -591,6 +713,8 @@ pub(crate) mod fake {
         Answer,
         /// Prints the canned update answer `update-<key>.json`.
         Update,
+        /// Prints the canned recipe fixture file (e.g. `recipe-subway.json`).
+        Recipe(&'static str),
         /// Appends the matched feature key (or "task-a") to this file.
         Log(PathBuf),
         /// Waits 30 seconds.
@@ -648,6 +772,9 @@ pub(crate) mod fake {
                         Step::Update => {
                             lines.push(format!("type \"{}\"", text(&update_answer(key))))
                         }
+                        Step::Recipe(file) => {
+                            lines.push(format!("type \"{}\"", text(&answers().join(file))))
+                        }
                         Step::Log(file) => lines.push(format!(
                             "echo {}>> \"{}\"",
                             key.unwrap_or("task-a"),
@@ -694,6 +821,7 @@ pub(crate) mod fake {
                     lines.push(match step {
                         Step::Answer => format!("cat '{}'", text(&answer(key))),
                         Step::Update => format!("cat '{}'", text(&update_answer(key))),
+                        Step::Recipe(file) => format!("cat '{}'", text(&answers().join(file))),
                         Step::Log(file) => {
                             format!("echo '{}' >> '{}'", key.unwrap_or("task-a"), text(file))
                         }

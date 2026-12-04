@@ -290,6 +290,8 @@ pub enum ActionKey {
     Walk,
     /// On the picture by feature, E: the exact picture instead.
     Exact,
+    /// On the picture by feature, M: opens "make it yours" (board B5).
+    MakeYours,
     /// On the exact picture shown from the picture by feature, E: back.
     ByFeature,
     /// While a feature is walked, G: back to the picture by feature.
@@ -356,7 +358,7 @@ pub fn rising_count(scene: &PartsScene) -> usize {
 impl ActionKey {
     /// Every action, in the order they are declared.
     #[cfg(test)]
-    pub const ALL: [ActionKey; 40] = [
+    pub const ALL: [ActionKey; 41] = [
         ActionKey::Main,
         ActionKey::Open,
         ActionKey::FollowThis,
@@ -374,6 +376,7 @@ impl ActionKey {
         ActionKey::Later,
         ActionKey::Walk,
         ActionKey::Exact,
+        ActionKey::MakeYours,
         ActionKey::ByFeature,
         ActionKey::GotIt,
         ActionKey::Explain,
@@ -410,6 +413,7 @@ impl ActionKey {
             | ActionKey::Walk
             | ActionKey::WalkThis
             | ActionKey::Exact
+            | ActionKey::MakeYours
             | ActionKey::ByFeature
             | ActionKey::GotIt
             | ActionKey::Building
@@ -455,6 +459,7 @@ impl ActionKey {
             ActionKey::Hide => "H",
             ActionKey::ShowAgain => "U",
             ActionKey::Exact | ActionKey::ByFeature => "E",
+            ActionKey::MakeYours => "M",
             ActionKey::StartFresh | ActionKey::SureFresh => "F",
             ActionKey::KeepMap => "Esc",
             ActionKey::GotIt => "G",
@@ -487,6 +492,7 @@ impl ActionKey {
             ActionKey::Later => "Later",
             ActionKey::Walk => "How it works",
             ActionKey::Exact => "Exact picture",
+            ActionKey::MakeYours => "Make it yours",
             ActionKey::ByFeature => "What it does",
             ActionKey::GotIt => "Got it",
             ActionKey::WalkThis => "How it works",
@@ -3960,6 +3966,9 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
             // A project laid out as areas has no exact picture to show.
             if looks::shows_exact_key(scene, mode.can_follow) {
                 keys.push(ActionKey::Exact);
+            }
+            if mode.edit.is_none() && !foreign {
+                keys.push(ActionKey::MakeYours);
             }
         }
         (Some(following), _) if following.at_last() => {
