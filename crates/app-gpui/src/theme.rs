@@ -81,6 +81,16 @@ impl EditorPreference {
     }
 }
 
+/// Whether an agent has explained a recent project (complete or stopped early).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExplainProgress {
+    #[default]
+    None,
+    Saved,
+    Paused,
+}
+
 /// A recently opened project remembered on the Welcome screen.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecentProject {
@@ -93,6 +103,10 @@ pub struct RecentProject {
     /// Lists saved before this field existed have no time.
     #[serde(default)]
     pub opened_at: Option<u64>,
+    /// Whether this project has saved features (`Saved`), stopped early with
+    /// features left to read (`Paused`), or neither (`None`).
+    #[serde(default, deserialize_with = "lenient")]
+    pub explain_progress: ExplainProgress,
 }
 
 /// Complete visual token set for a single theme.
@@ -969,6 +983,27 @@ impl AppSettings {
         self.recent_projects.insert(0, entry);
         self.recent_projects.truncate(5);
     }
+
+    /// Updates `explain_progress` on the recent project matching `path`.
+    /// Returns `true` when an entry actually changed.
+    pub fn update_recent_explain_progress(
+        &mut self,
+        path: &Path,
+        progress: ExplainProgress,
+    ) -> bool {
+        let Some(item) = self
+            .recent_projects
+            .iter_mut()
+            .find(|item| item.path == path)
+        else {
+            return false;
+        };
+        if item.explain_progress == progress {
+            return false;
+        }
+        item.explain_progress = progress;
+        true
+    }
 }
 
 /// Global live theme and settings state shared across all GPUI windows.
@@ -1062,6 +1097,12 @@ impl ThemeStore {
     pub fn record_recent_project(&mut self, entry: RecentProject) {
         self.settings.record_recent_project(entry);
         let _ = self.settings.save();
+    }
+
+    pub fn update_recent_explain_progress(&mut self, path: &Path, progress: ExplainProgress) {
+        if self.settings.update_recent_explain_progress(path, progress) {
+            let _ = self.settings.save();
+        }
     }
 
     pub fn set_agent(&mut self, agent: AgentChoice) {
@@ -1625,16 +1666,74 @@ mod tests {
             file_count: 18,
             code_file_count: 14,
             opened_at: Some(1_764_500_000),
+            explain_progress: ExplainProgress::Saved,
         });
         settings.save_to(&path).expect("save settings");
 
         let loaded = AppSettings::load_from(&path).expect("load settings");
         assert_eq!(loaded, settings);
         assert_eq!(
+            loaded.recent_projects[0].explain_progress,
+            ExplainProgress::Saved
+        );
+        assert_eq!(
             loaded.resolve_theme(ThemeMode::Light).id,
             ThemeId::VelvetDusk
         );
 
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn recent_project_explain_progress_defaults_on_legacy_json_and_updates() {
+        let legacy = r#"{
+            "light_theme": "coastal_linen",
+            "dark_theme": "static_noir",
+            "recent_projects": [{
+                "path": "/tmp/legacy-repo",
+                "name": "legacy-repo",
+                "summary": "it has a web app",
+                "file_count": 5,
+                "code_file_count": 4
+            }, {
+                "path": "/tmp/future-repo",
+                "name": "future-repo",
+                "summary": "",
+                "file_count": 2,
+                "code_file_count": 2,
+                "explain_progress": "some_future_state"
+            }]
+        }"#;
+        let mut settings = AppSettings::from_json(legacy).expect("legacy JSON loads");
+        assert_eq!(
+            settings.recent_projects[0].explain_progress,
+            ExplainProgress::None
+        );
+        assert_eq!(
+            settings.recent_projects[1].explain_progress,
+            ExplainProgress::None
+        );
+
+        let repo = PathBuf::from("/tmp/legacy-repo");
+        assert!(settings.update_recent_explain_progress(&repo, ExplainProgress::Paused));
+        assert!(!settings.update_recent_explain_progress(&repo, ExplainProgress::Paused));
+        assert_eq!(
+            settings.recent_projects[0].explain_progress,
+            ExplainProgress::Paused
+        );
+        assert!(settings.update_recent_explain_progress(&repo, ExplainProgress::Saved));
+        assert_eq!(
+            settings.recent_projects[0].explain_progress,
+            ExplainProgress::Saved
+        );
+        assert!(!settings
+            .update_recent_explain_progress(Path::new("/tmp/not-in-list"), ExplainProgress::Saved));
+
+        let saved = settings.to_json().expect("serialize");
+        let reloaded = AppSettings::from_json(&saved).expect("round-trip");
+        assert_eq!(
+            reloaded.recent_projects[0].explain_progress,
+            ExplainProgress::Saved
+        );
     }
 }

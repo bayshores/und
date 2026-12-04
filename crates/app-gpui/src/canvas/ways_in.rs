@@ -40,6 +40,11 @@ pub const CHOICES: [&str; 3] = [
     "Show what changed",
     "Change something",
 ];
+/// The words of way 1 when the project already has saved features.
+pub const WAY_ONE_SAVED: &str = "Open saved map";
+/// The words of way 1 when an earlier explain run stopped early and an agent
+/// is available to finish it.
+pub const WAY_ONE_CONTINUE: &str = "Finish explaining";
 /// The words of the two buttons of the bottom row.
 pub const GO_WORDS: &str = "Go";
 pub const MAP_WORDS: &str = "Just the map";
@@ -198,13 +203,56 @@ pub struct Small<'a> {
     pub lit: &'a [Lit],
 }
 
+/// What way 1 shows: an unexplained project, or one with saved features
+/// (complete, stopped early, or out of date).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WayOne {
+    /// No saved features yet: button `"Explain this project"`, line
+    /// `"about **5** minutes"` when `minutes` is `Some`.
+    Unexplained { minutes: Option<u32> },
+    /// Saved features, complete: button `"Open saved map"`, line
+    /// `"**3** features already explained"` (or `"already explained"` if 0).
+    Saved { features: usize },
+    /// Saved features, stopped early with missing ways: button
+    /// `"Finish explaining"` when `can_continue` else `"Open saved map"`,
+    /// warning line `"**1** saved, **2** left to explain"` (or
+    /// `"feature map saved, **3** left"` when `done == 0`).
+    StoppedEarly {
+        done: usize,
+        missing: usize,
+        can_continue: bool,
+    },
+    /// Saved features, out of date (takes precedence over stopped early):
+    /// button `"Open saved map"`, warning line
+    /// `"**2** features may be out of date"`.
+    OutOfDate { count: usize },
+}
+
+impl WayOne {
+    /// The label on way 1's button.
+    pub fn button_words(self) -> &'static str {
+        match self {
+            WayOne::Unexplained { .. } => CHOICES[0],
+            WayOne::Saved { .. } | WayOne::OutOfDate { .. } => WAY_ONE_SAVED,
+            WayOne::StoppedEarly {
+                can_continue: true, ..
+            } => WAY_ONE_CONTINUE,
+            WayOne::StoppedEarly {
+                can_continue: false,
+                ..
+            } => WAY_ONE_SAVED,
+        }
+    }
+}
+
 /// Everything the screen depends on.
 pub struct WaysInput<'a> {
     /// `None`: the project has no picture of a web app and a server; the
     /// building is drawn in the three places instead.
     pub small: Option<Small<'a>>,
-    /// About how long way 1 takes. `None` leaves its line out.
-    pub minutes: Option<u32>,
+    /// What way 1 shows (unexplained estimate, or saved / stopped-early /
+    /// out-of-date progress).
+    pub way_one: WayOne,
     /// What way 2 opens, the Changes tab, will show. `None` while that is
     /// not read yet.
     pub changed: Option<WayTwo>,
@@ -305,6 +353,54 @@ fn minutes_pieces(minutes: u32, colors: &PartsColors) -> Vec<Piece> {
         Piece::plain(&minutes.to_string(), colors.text, LINE_SIZE).bold(),
         Piece::plain(unit, colors.text, LINE_SIZE),
     ]
+}
+
+/// The single line under way 1's button for its current state.
+fn way_one_pieces(way: WayOne, colors: &PartsColors) -> Option<Vec<Piece>> {
+    match way {
+        WayOne::Unexplained { minutes } => minutes.map(|m| minutes_pieces(m, colors)),
+        WayOne::Saved { features: 0 } => Some(vec![Piece::plain(
+            "already explained",
+            colors.text,
+            LINE_SIZE,
+        )]),
+        WayOne::Saved { features } => {
+            let unit = if features == 1 { "feature" } else { "features" };
+            Some(vec![
+                Piece::plain(&features.to_string(), colors.text, LINE_SIZE).bold(),
+                Piece::plain(&format!("{unit} already explained"), colors.text, LINE_SIZE),
+            ])
+        }
+        WayOne::StoppedEarly {
+            done: 0, missing, ..
+        } => Some(vec![
+            Piece::plain("feature map saved,", colors.warning, LINE_SIZE),
+            Piece::plain(&missing.to_string(), colors.warning, LINE_SIZE).bold(),
+            Piece::plain("left", colors.warning, LINE_SIZE),
+        ]),
+        WayOne::StoppedEarly { done, missing, .. } => Some(vec![
+            Piece::plain(&done.to_string(), colors.warning, LINE_SIZE).bold(),
+            Piece::plain("saved,", colors.warning, LINE_SIZE),
+            Piece::plain(&missing.to_string(), colors.warning, LINE_SIZE).bold(),
+            Piece::plain("left to explain", colors.warning, LINE_SIZE),
+        ]),
+        WayOne::OutOfDate { count: 0 } => Some(vec![Piece::plain(
+            "may be out of date",
+            colors.warning,
+            LINE_SIZE,
+        )]),
+        WayOne::OutOfDate { count } => {
+            let unit = if count == 1 { "feature" } else { "features" };
+            Some(vec![
+                Piece::plain(&count.to_string(), colors.warning, LINE_SIZE).bold(),
+                Piece::plain(
+                    &format!("{unit} may be out of date"),
+                    colors.warning,
+                    LINE_SIZE,
+                ),
+            ])
+        }
+    }
 }
 
 /// "**2** files changed since your last commit" in the warning color, or
@@ -985,12 +1081,17 @@ pub fn build_ways_in(input: &WaysInput, measure: &dyn Measure) -> WaysFrame {
     };
     for (column, &left) in layout.columns.iter().enumerate() {
         let key = WayKey::Choice(column);
+        let button_words = if column == 0 {
+            input.way_one.button_words()
+        } else {
+            CHOICES[column]
+        };
         let mut button = Vec::new();
         let width = key_button(
             &mut button,
             &ops,
             key,
-            CHOICES[column],
+            button_words,
             (left, layout.key_y),
             column == input.chosen,
             input,
@@ -1005,7 +1106,7 @@ pub fn build_ways_in(input: &WaysInput, measure: &dyn Measure) -> WaysFrame {
         tag(&ops, &mut parts, Part::Words(column));
         let alpha = words_in(column);
         let line = match column {
-            0 => input.minutes.map(|minutes| minutes_pieces(minutes, colors)),
+            0 => way_one_pieces(input.way_one, colors),
             1 => input
                 .changed
                 .as_ref()
@@ -1150,7 +1251,7 @@ mod tests {
                 changed: &setup.changed,
                 lit: &setup.lit,
             }),
-            minutes: Some(5),
+            way_one: WayOne::Unexplained { minutes: Some(5) },
             changed: Some(WayTwo::Changed {
                 files: 1,
                 since_last_commit: true,
@@ -1307,7 +1408,7 @@ mod tests {
             files: 0,
             since_last_commit: true,
         });
-        quiet.minutes = None;
+        quiet.way_one = WayOne::Unexplained { minutes: None };
         let frame = build_ways_in(&quiet, &measure());
         assert_eq!(
             said(&frame, Part::Line(1)),
@@ -1699,13 +1800,39 @@ mod tests {
         ];
         for (name, t, chosen, was, press) in moments {
             let mut now = input(&setup, t);
-            now.minutes = Some(minutes_for(stops));
+            now.way_one = WayOne::Unexplained {
+                minutes: Some(minutes_for(stops)),
+            };
             now.chosen = chosen;
             now.was = was;
             now.press = press;
             let frame = build_ways_in(&now, &measure);
             let svg = to_svg(&frame.ops, ROOM.0, ROOM.1, setup.colors.canvas, &fonts);
             std::fs::write(out.join(format!("{name}.svg")), svg).unwrap();
+        }
+        // Way 1 saved, stopped early, and out of date states at 1100x720 & 1424x838.
+        for (name, way_one) in [
+            ("way1-saved", WayOne::Saved { features: 3 }),
+            (
+                "way1-stopped-early",
+                WayOne::StoppedEarly {
+                    done: 1,
+                    missing: 2,
+                    can_continue: true,
+                },
+            ),
+            ("way1-out-of-date", WayOne::OutOfDate { count: 2 }),
+        ] {
+            for room in [(1100.0, 720.0), ROOM] {
+                let mut now = input(&setup, 6.0);
+                now.size = room;
+                now.reduce_motion = true;
+                now.way_one = way_one;
+                let frame = build_ways_in(&now, &measure);
+                let svg = to_svg(&frame.ops, room.0, room.1, setup.colors.canvas, &fonts);
+                let w = room.0 as u32;
+                std::fs::write(out.join(format!("{name}-{w}.svg")), svg).unwrap();
+            }
         }
         // Way 3 while words are typed: what matches is lit. Then words
         // that match nothing.
@@ -1718,7 +1845,9 @@ mod tests {
                 setup.lit.clear();
             }
             let mut now = input(&setup, 5.5);
-            now.minutes = Some(minutes_for(stops));
+            now.way_one = WayOne::Unexplained {
+                minutes: Some(minutes_for(stops)),
+            };
             now.chosen = 2;
             now.was = Some((0, 5.0));
             now.typed = typed;
@@ -1862,7 +1991,9 @@ mod tests {
                         changed: &changed,
                         lit: &lit,
                     }),
-                    minutes: Some(minutes_for(stops)),
+                    way_one: WayOne::Unexplained {
+                        minutes: Some(minutes_for(stops)),
+                    },
                     changed: Some(WayTwo::Changed {
                         files: changed.len(),
                         since_last_commit: true,
@@ -2034,5 +2165,142 @@ mod tests {
         };
         assert_eq!(text, NOTHING_FOUND);
         assert_eq!(*color, setup.colors.text);
+    }
+
+    #[test]
+    fn way_one_states_show_expected_buttons_lines_colors_and_fit_in_column() {
+        let setup = setup();
+        let measure = measure();
+
+        // 1. Saved (plural, singular, and 0 fallback): "Open saved map" + text color + bold count.
+        let mut now = input(&setup, 6.0);
+        now.reduce_motion = true;
+        now.way_one = WayOne::Saved { features: 3 };
+        let frame = build_ways_in(&now, &measure);
+        assert_eq!(said(&frame, Part::Words(0)), WAY_ONE_SAVED);
+        assert_eq!(said(&frame, Part::Line(0)), "3 features already explained");
+        let line = texts(&frame, Part::Line(0));
+        assert_eq!(line[0].0, "3");
+        assert_eq!(line[0].3, FontWeight::BOLD);
+        assert_eq!(line[1].3, FontWeight::NORMAL);
+        assert!(line.iter().all(|(.., color)| *color == setup.colors.text));
+
+        now.way_one = WayOne::Saved { features: 1 };
+        let frame = build_ways_in(&now, &measure);
+        assert_eq!(said(&frame, Part::Line(0)), "1 feature already explained");
+
+        now.way_one = WayOne::Saved { features: 0 };
+        let frame = build_ways_in(&now, &measure);
+        assert_eq!(said(&frame, Part::Line(0)), "already explained");
+
+        // 2. Stopped early (done > 0, done == 0, and can_continue: false fallback).
+        now.way_one = WayOne::StoppedEarly {
+            done: 1,
+            missing: 2,
+            can_continue: true,
+        };
+        let frame = build_ways_in(&now, &measure);
+        assert_eq!(said(&frame, Part::Words(0)), WAY_ONE_CONTINUE);
+        assert_eq!(said(&frame, Part::Line(0)), "1 saved, 2 left to explain");
+        let line = texts(&frame, Part::Line(0));
+        assert_eq!(line[0].0, "1");
+        assert_eq!(line[0].3, FontWeight::BOLD);
+        assert_eq!(line[1].0, "saved,");
+        assert_eq!(line[1].3, FontWeight::NORMAL);
+        assert_eq!(line[2].0, "2");
+        assert_eq!(line[2].3, FontWeight::BOLD);
+        assert_eq!(line[3].0, "left");
+        assert_eq!(line[3].3, FontWeight::NORMAL);
+        assert!(line
+            .iter()
+            .all(|(.., color)| *color == setup.colors.warning));
+
+        now.way_one = WayOne::StoppedEarly {
+            done: 0,
+            missing: 3,
+            can_continue: true,
+        };
+        let frame = build_ways_in(&now, &measure);
+        assert_eq!(said(&frame, Part::Words(0)), WAY_ONE_CONTINUE);
+        assert_eq!(said(&frame, Part::Line(0)), "feature map saved, 3 left");
+        let line = texts(&frame, Part::Line(0));
+        assert_eq!(line[3].0, "3");
+        assert_eq!(line[3].3, FontWeight::BOLD);
+        assert!(line
+            .iter()
+            .all(|(.., color)| *color == setup.colors.warning));
+
+        now.way_one = WayOne::StoppedEarly {
+            done: 1,
+            missing: 2,
+            can_continue: false,
+        };
+        let frame = build_ways_in(&now, &measure);
+        assert_eq!(
+            said(&frame, Part::Words(0)),
+            WAY_ONE_SAVED,
+            "without a chosen agent, button falls back to Open saved map"
+        );
+        assert_eq!(said(&frame, Part::Line(0)), "1 saved, 2 left to explain");
+
+        // 3. Out of date (plural & singular): "Open saved map" + warning color + bold count.
+        now.way_one = WayOne::OutOfDate { count: 2 };
+        let frame = build_ways_in(&now, &measure);
+        assert_eq!(said(&frame, Part::Words(0)), WAY_ONE_SAVED);
+        assert_eq!(said(&frame, Part::Line(0)), "2 features may be out of date");
+        let line = texts(&frame, Part::Line(0));
+        assert_eq!(line[0].0, "2");
+        assert_eq!(line[0].3, FontWeight::BOLD);
+        assert!(line
+            .iter()
+            .all(|(.., color)| *color == setup.colors.warning));
+
+        now.way_one = WayOne::OutOfDate { count: 1 };
+        let frame = build_ways_in(&now, &measure);
+        assert_eq!(said(&frame, Part::Line(0)), "1 feature may be out of date");
+
+        // 4. Every WayOne state fits on a single line inside column 0 and does not overlap column 1
+        // across 1100x720, 1280x800, and 1424x838.
+        let states = [
+            WayOne::Unexplained { minutes: Some(5) },
+            WayOne::Saved { features: 3 },
+            WayOne::StoppedEarly {
+                done: 1,
+                missing: 2,
+                can_continue: true,
+            },
+            WayOne::StoppedEarly {
+                done: 0,
+                missing: 3,
+                can_continue: true,
+            },
+            WayOne::OutOfDate { count: 2 },
+        ];
+        for room in [(1100.0, 720.0), (1280.0, 800.0), ROOM] {
+            let layout = Layout::of(room);
+            for way_one in states {
+                let mut now = input(&setup, 6.0);
+                now.size = room;
+                now.reduce_motion = true;
+                now.way_one = way_one;
+                let frame = build_ways_in(&now, &measure);
+                let runs = texts(&frame, Part::Line(0));
+                assert!(!runs.is_empty(), "{way_one:?} at {room:?}");
+                let y0 = runs[0].1.y;
+                for (text, at, size, weight, _) in &runs {
+                    assert_eq!(at.y, y0, "single line for {way_one:?} at {room:?}");
+                    let right = at.x + measure.width(text, *size, *weight, false);
+                    assert!(
+                        right <= layout.columns[0] + layout.column_width,
+                        "{way_one:?} line {text:?} reaches {right} > col 0 end {} at {room:?}",
+                        layout.columns[0] + layout.column_width
+                    );
+                    assert!(
+                        right < layout.columns[1],
+                        "{way_one:?} overflows into column 1 at {room:?}"
+                    );
+                }
+            }
+        }
     }
 }

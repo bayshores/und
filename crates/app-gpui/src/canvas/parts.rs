@@ -633,6 +633,9 @@ pub struct ModeNow {
     /// `Continue` can finish the missing ways (`stopped_missing > 0`, an
     /// agent is chosen, and the map is ours).
     pub can_continue: bool,
+    /// `true` right after a project explain/continue/update run finishes
+    /// cleanly (issue #598).
+    pub just_saved: bool,
 }
 
 /// How high a selected block stands, as a share of a lifted one's
@@ -893,6 +896,7 @@ impl ModeNow {
                 self.stopped_missing
             },
             can_continue: !picture.foreign && self.can_continue,
+            just_saved: !picture.foreign && self.just_saved,
         }
     }
 
@@ -1508,6 +1512,10 @@ pub struct PartsState {
     /// Plain sentence shown in warning color next to the row when a screenshot
     /// was refused (#275, #285).
     pub screen_warning: Option<String>,
+    /// `true` right after a project explain, continue, or update run finishes
+    /// cleanly with no missing ways; cleared on open, reload, walk, switch,
+    /// edit, or starting another run (issue #598).
+    pub just_saved: bool,
     /// Bumped each time `open` loads a project, so delayed timers from an
     /// earlier project or session cancel cleanly.
     generation: u64,
@@ -1583,6 +1591,7 @@ impl PartsState {
             pending_screen: None,
             candidate_picker: None,
             screen_warning: None,
+            just_saved: false,
             generation: 0,
         }
     }
@@ -1654,6 +1663,7 @@ impl PartsState {
         self.pending_screen = None;
         self.candidate_picker = None;
         self.screen_warning = None;
+        self.just_saved = false;
         self.dismissed_stale = None;
         self.acknowledged_gone.clear();
         self.entered_by_feature = self.by_feature == Some(true);
@@ -1669,6 +1679,7 @@ impl PartsState {
     /// The open project was read again: the new picture shows at once,
     /// seen from where the camera is.
     pub fn read_again(&mut self, root: &Path, picture: Option<PartsPicture>) {
+        self.just_saved = false;
         let had = self.picture.is_some();
         if !had {
             self.shown_since.set(None);
@@ -1953,6 +1964,9 @@ impl PartsState {
             _ => {}
         }
         edit_sound(&before, &self.edit, &answer, key);
+        if answer != Answer::Pass {
+            self.just_saved = false;
+        }
         answer
     }
 
@@ -2658,6 +2672,19 @@ impl PartsState {
         }
     }
 
+    /// Board B6's out-of-date info when not dismissed, regardless of whether
+    /// the picture by feature is currently on screen (e.g. while `ways_in`
+    /// is showing).
+    pub fn pending_out_of_date(&self) -> Option<&OutOfDate> {
+        let out = self.out_of_date.as_ref()?;
+        if let Some(dismissed) = &self.dismissed_stale {
+            if stale_markers(out).is_subset(dismissed) {
+                return None;
+            }
+        }
+        Some(out)
+    }
+
     /// Board B6's out-of-date info when B6 should currently show: only on
     /// the picture by feature, never during a run, never on the exact
     /// picture, never while walking/searching/typing/carrying, and never
@@ -2673,13 +2700,7 @@ impl PartsState {
         {
             return None;
         }
-        let out = self.out_of_date.as_ref()?;
-        if let Some(dismissed) = &self.dismissed_stale {
-            if stale_markers(out).is_subset(dismissed) {
-                return None;
-            }
-        }
-        Some(out)
+        self.pending_out_of_date()
     }
 
     /// `Esc` "Later" on board B6: hides B6 until another file changes.
@@ -2856,6 +2877,7 @@ impl PartsState {
         self.pending_screen = None;
         self.candidate_picker = None;
         self.screen_warning = None;
+        self.just_saved = false;
         if by_feature {
             self.lights_on = false;
             self.lights_since = None;
@@ -2914,6 +2936,7 @@ impl PartsState {
             return false;
         }
         self.tour = false;
+        self.just_saved = false;
         self.begin(WayAt::Feature(feature));
         true
     }
@@ -3089,8 +3112,13 @@ impl PartsState {
         let Some(features) = picture.features.as_ref() else {
             return false;
         };
-        self.edit
-            .select_ground(&features.scene, &features.said.explained, g)
+        let selected = self
+            .edit
+            .select_ground(&features.scene, &features.said.explained, g);
+        if selected {
+            self.just_saved = false;
+        }
+        selected
     }
 
     /// While a block is carried, moves it to hover over the feature of
@@ -3133,14 +3161,18 @@ impl PartsState {
         let Some(features) = picture.features.as_ref() else {
             return false;
         };
-        match target {
+        let selected = match target {
             Some(Target::Feature(g)) => {
                 self.edit
                     .select_ground(&features.scene, &features.said.explained, g)
             }
             Some(Target::Block(at)) => self.edit.select_block(&features.scene, &features.said, at),
             _ => false,
+        };
+        if selected {
+            self.just_saved = false;
         }
+        selected
     }
 
     /// The picture by feature of the open project, when it has one.
@@ -3865,6 +3897,7 @@ impl PartsState {
         self.lights_on = false;
         self.lights_since = None;
         self.walk_explain = WalkExplain::default();
+        self.just_saved = false;
         self.by_feature = keep_features.then_some(true);
         self.explain = Some(run);
     }
@@ -3930,6 +3963,7 @@ impl PartsState {
         let db = run.db.clone();
         let is_update = run.is_update();
         let is_continue = run.is_continue();
+        let saves_progress = run.saves_progress();
         let overhead = agent_overhead(Some(&run.agent));
         if !polled.gone.is_empty() {
             self.acknowledged_gone.extend(polled.gone.iter().cloned());
@@ -3965,6 +3999,9 @@ impl PartsState {
         match &polled.ended {
             Some(Ended::Features) => {
                 self.explain = None;
+                let foreign = self.picture.as_ref().is_some_and(|(_, p)| p.foreign);
+                self.just_saved =
+                    saves_progress && !foreign && self.stopped_missing_ways().is_empty();
                 if self.follow.is_none() {
                     let was_by_feature = self.shows_by_feature();
                     self.show_by_feature();
@@ -3975,13 +4012,17 @@ impl PartsState {
             }
             Some(Ended::Stopped) => {
                 self.explain = None;
+                self.just_saved = false;
                 self.by_feature = if is_update || is_continue || self.by_feature_only() {
                     Some(true)
                 } else {
                     None
                 };
             }
-            Some(Ended::Failed) | Some(Ended::Lesson(_)) | Some(Ended::Change(_)) | None => {}
+            Some(Ended::Failed) => {
+                self.just_saved = false;
+            }
+            Some(Ended::Lesson(_)) | Some(Ended::Change(_)) | None => {}
         }
         polled
     }
@@ -4159,6 +4200,7 @@ impl PartsState {
             screen_warning: self.screen_warning.clone(),
             stopped_missing: self.stopped_missing_ways().len(),
             can_continue: self.can_continue(),
+            just_saved: self.just_saved,
             tray: (
                 self.follow
                     .map(|follow| crate::clock::since(follow.began).as_secs_f32()),

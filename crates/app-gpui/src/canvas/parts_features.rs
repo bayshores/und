@@ -815,17 +815,42 @@ pub fn gone_pieces(mode: &ExplainedMode, colors: &PartsColors) -> Option<Vec<Pie
     )])
 }
 
+/// Quiet lowercase note under the headline while a project explain, continue,
+/// or update run is working.
+pub const RUNNING_SAVED_NOTE: &str = "progress saves as it goes, stopping keeps what's done";
+
+/// Quiet lowercase note under the headline of board B3 right after a project
+/// explain, continue, or update run finishes cleanly.
+pub const JUST_SAVED_NOTE: &str = "saved in this project";
+
+/// Under the headline while a project explain/continue/update run is working:
+/// quiet lowercase reassurance that progress is saved incrementally.
+pub fn running_saved_pieces(colors: &PartsColors) -> Vec<Piece> {
+    vec![Piece::plain(
+        RUNNING_SAVED_NOTE,
+        colors.text_quiet,
+        MARK_SIZE,
+    )]
+}
+
+/// Under the headline of board B3 right after an explain/continue/update run
+/// finishes cleanly: quiet lowercase confirmation that it is saved.
+pub fn just_saved_pieces(colors: &PartsColors) -> Vec<Piece> {
+    vec![Piece::plain(JUST_SAVED_NOTE, colors.text_quiet, MARK_SIZE)]
+}
+
 /// Under the headline of board B3 after an explain run stopped early:
-/// plain lowercase notice telling how many features still need to be read
-/// (issue #427).
-pub fn stopped_pieces(missing: usize, colors: &PartsColors) -> Option<Vec<Piece>> {
+/// plain lowercase notice telling how much was saved and how many features
+/// are left to read (issue #427, #598).
+pub fn stopped_pieces(done: usize, missing: usize, colors: &PartsColors) -> Option<Vec<Piece>> {
     if missing == 0 {
         return None;
     }
-    let text = if missing == 1 {
-        "stopped early — 1 feature still needs to be read".to_string()
+    let unit = if missing == 1 { "feature" } else { "features" };
+    let text = if done > 0 {
+        format!("stopped early, {done} saved, {missing} {unit} left to read")
     } else {
-        format!("stopped early — {missing} features still need to be read")
+        format!("stopped early, map saved, {missing} {unit} left to read")
     };
     Some(vec![Piece::plain(&text, colors.warning, MARK_SIZE)])
 }
@@ -3063,17 +3088,33 @@ mod tests {
         assert_eq!(waiting.feature_look(Some(PAST)), Some(Look::Dim));
         assert_eq!(waiting.feature_look(Some(KEEP)), Some(Look::Dim));
 
-        assert!(stopped_pieces(0, &colors).is_none());
-        let one = stopped_pieces(1, &colors).expect("1 missing");
+        assert!(stopped_pieces(1, 0, &colors).is_none());
+        assert!(stopped_pieces(0, 0, &colors).is_none());
+        let one = stopped_pieces(2, 1, &colors).expect("2 saved, 1 missing");
         assert_eq!(
             one[0].text(),
-            "stopped early — 1 feature still needs to be read"
+            "stopped early, 2 saved, 1 feature left to read"
         );
-        let two = stopped_pieces(2, &colors).expect("2 missing");
+        let two = stopped_pieces(1, 2, &colors).expect("1 saved, 2 missing");
         assert_eq!(
             two[0].text(),
-            "stopped early — 2 features still need to be read"
+            "stopped early, 1 saved, 2 features left to read"
         );
+        let map_only = stopped_pieces(0, 3, &colors).expect("map saved, 3 missing");
+        assert_eq!(
+            map_only[0].text(),
+            "stopped early, map saved, 3 features left to read"
+        );
+        let map_only_one = stopped_pieces(0, 1, &colors).expect("map saved, 1 missing");
+        assert_eq!(
+            map_only_one[0].text(),
+            "stopped early, map saved, 1 feature left to read"
+        );
+
+        let running = running_saved_pieces(&colors);
+        assert_eq!(running[0].text(), RUNNING_SAVED_NOTE);
+        let saved = just_saved_pieces(&colors);
+        assert_eq!(saved[0].text(), JUST_SAVED_NOTE);
     }
 
     #[test]

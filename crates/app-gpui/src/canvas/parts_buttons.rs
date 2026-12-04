@@ -683,13 +683,17 @@ mod tests {
         // The first screen's buttons, and the commands picture's paging.
         for words in crate::canvas::ways_in::CHOICES {
             assert!(starts_properly(words), "{words:?}");
+            assert!(words.split(' ').count() <= 4, "{words:?}");
         }
         for words in [
+            crate::canvas::ways_in::WAY_ONE_SAVED,
+            crate::canvas::ways_in::WAY_ONE_CONTINUE,
             crate::canvas::ways_in::GO_WORDS,
             crate::canvas::ways_in::MAP_WORDS,
             crate::views::welcome::FOLDER_GONE_BACK,
         ] {
             assert!(starts_properly(words), "{words:?}");
+            assert!(words.split(' ').count() <= 4, "{words:?}");
         }
         for (page, pages) in [(0, 2), (1, 2)] {
             let said = crate::canvas::parts_commands::CommandWords {

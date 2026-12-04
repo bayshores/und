@@ -14,8 +14,8 @@ use crate::canvas::parts_found::places_of;
 use crate::canvas::parts_frame::PartsColors;
 use crate::canvas::parts_paint::{paint_ops, WindowMeasure};
 use crate::canvas::ways_in::{
-    build_ways_in, lit_of, minutes_for, Changed, Layout, Lit, Small, WayHit, WayKey, WayTwo,
-    WaysInput,
+    build_ways_in, lit_of, minutes_for, Changed, Layout, Lit, Small, WayHit, WayKey, WayOne,
+    WayTwo, WaysInput,
 };
 use crate::views::changes::{classify_changes_state, ChangesViewKind};
 use und_core::find_words::{find, words_to_match, Found};
@@ -189,6 +189,69 @@ impl ShellWindow {
         Some((way, Vec::new()))
     }
 
+    /// What way 1 shows for the open project: an unexplained time estimate, or
+    /// saved / stopped-early / out-of-date status (issue #598).
+    pub(in crate::views) fn way_one_now(&self, cx: &App) -> WayOne {
+        let Some(proj) = self.project.as_ref() else {
+            return WayOne::Unexplained { minutes: None };
+        };
+        let root = &proj.root;
+        let picture = self.parts.picture(root).filter(|_| self.parts.shows(root));
+        let minutes = picture.as_ref().map(|picture| {
+            let stops: usize = if !picture.has_exact() {
+                picture
+                    .features
+                    .as_ref()
+                    .map_or(0, |f| f.walks.iter().map(|way| way.stops.len()).sum())
+            } else {
+                picture
+                    .ways
+                    .iter()
+                    .flatten()
+                    .map(|way| way.stops.len())
+                    .sum()
+            };
+            minutes_for(stops)
+        });
+        let can_continue = !proj.foreign
+            && crate::theme::chosen_agent(
+                &cx.global::<ThemeStore>().settings,
+                agent_view::found_agents(cx).unwrap_or(&[]),
+            )
+            .is_some();
+        match picture.as_ref() {
+            Some(picture) if picture.features.is_some() => {
+                let features = picture.features.as_ref().expect("checked");
+                let shown_features = features
+                    .said
+                    .explained
+                    .features
+                    .iter()
+                    .filter(|f| !f.hidden && !f.gone)
+                    .count();
+                if !picture.foreign {
+                    if let Some(out) = self.parts.pending_out_of_date() {
+                        let count = out.features.len() + out.gone.len();
+                        return WayOne::OutOfDate { count };
+                    }
+                    if !picture.stopped_missing.is_empty() {
+                        let missing = picture.stopped_missing.len();
+                        let done = shown_features.saturating_sub(missing);
+                        return WayOne::StoppedEarly {
+                            done,
+                            missing,
+                            can_continue,
+                        };
+                    }
+                }
+                WayOne::Saved {
+                    features: shown_features,
+                }
+            }
+            _ => WayOne::Unexplained { minutes },
+        }
+    }
+
     /// The screen, while it shows on the Map tab.
     pub(super) fn ways_in_element(
         &mut self,
@@ -234,22 +297,7 @@ impl ShellWindow {
             .parts
             .picture(&root)
             .filter(|_| self.parts.shows(&root));
-        let minutes = picture.as_ref().map(|picture| {
-            let stops: usize = if !picture.has_exact() {
-                picture
-                    .features
-                    .as_ref()
-                    .map_or(0, |f| f.walks.iter().map(|way| way.stops.len()).sum())
-            } else {
-                picture
-                    .ways
-                    .iter()
-                    .flatten()
-                    .map(|way| way.stops.len())
-                    .sum()
-            };
-            minutes_for(stops)
-        });
+        let way_one = self.way_one_now(cx);
         let outlined: Vec<Changed> = picture
             .as_ref()
             .map(|picture| changed_on_picture(picture, &index, &changed_files))
@@ -291,7 +339,7 @@ impl ShellWindow {
                 });
                 let input = WaysInput {
                     small,
-                    minutes,
+                    way_one,
                     changed,
                     colors: &colors,
                     mode,

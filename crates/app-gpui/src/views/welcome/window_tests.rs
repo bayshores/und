@@ -3829,6 +3829,7 @@ fn while_a_project_is_read_only_stop_can_be_pressed(cx: &mut TestAppContext) {
             file_count: 8,
             code_file_count: 8,
             opened_at: None,
+            explain_progress: ExplainProgress::None,
         }];
         cx.set_global(store);
         crate::register_menus(cx);
@@ -7552,7 +7553,7 @@ fn stopped_run_shows_notice_and_continue_resumes_only_missing_ways(cx: &mut Test
     );
     assert_eq!(
         mark_text(&window, cx),
-        "stopped early — 2 features still need to be read"
+        "stopped early, 1 saved, 2 features left to read"
     );
     assert!(has_continue_button(&window, cx));
 
@@ -7564,7 +7565,7 @@ fn stopped_run_shows_notice_and_continue_resumes_only_missing_ways(cx: &mut Test
     wait_for(&window, cx, "reload finishes", |w| !w.map_reloading);
     assert_eq!(
         mark_text(&window, cx),
-        "stopped early — 2 features still need to be read"
+        "stopped early, 1 saved, 2 features left to read"
     );
     assert!(has_continue_button(&window, cx));
 
@@ -7583,7 +7584,7 @@ fn stopped_run_shows_notice_and_continue_resumes_only_missing_ways(cx: &mut Test
     );
     assert_eq!(
         mark_text(&window2, cx2),
-        "stopped early — 2 features still need to be read"
+        "stopped early, 1 saved, 2 features left to read"
     );
     assert!(has_continue_button(&window2, cx2));
 
@@ -7640,7 +7641,7 @@ fn stopped_run_shows_notice_and_continue_resumes_only_missing_ways(cx: &mut Test
     );
     assert_eq!(
         mark_text(&window2, cx2),
-        "stopped early — 1 feature still needs to be read"
+        "stopped early, 2 saved, 1 feature left to read"
     );
     assert!(has_continue_button(&window2, cx2));
 
@@ -7659,8 +7660,8 @@ fn stopped_run_shows_notice_and_continue_resumes_only_missing_ways(cx: &mut Test
         },
     );
 
-    // Notice and Continue button disappear once all missing ways finish.
-    assert_eq!(mark_text(&window2, cx2), "");
+    // Stopped notice and Continue button disappear; quiet just-saved confirmation shows.
+    assert_eq!(mark_text(&window2, cx2), "saved in this project");
     assert!(!has_continue_button(&window2, cx2));
     assert!(window2.read_with(cx2, |w, _| {
         !w.parts
@@ -10185,4 +10186,241 @@ fn settings_keyboard_navigates_cli_tool_and_refreshes_on_open(cx: &mut TestAppCo
     assert!(std::fs::symlink_metadata(env.home.join(".local/bin/und")).is_err());
 
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Issue #598: Ways In Way 1 reflects saved / stopped-early / out-of-date
+/// states (opening B3/B6 cleanly without burning tokens on 1 click), and
+/// `RecentProject.explain_progress` stays in sync across stop-early,
+/// continue finish, and start-fresh.
+#[gpui::test]
+fn ways_in_and_recent_progress_track_saved_paused_out_of_date_and_fresh(cx: &mut TestAppContext) {
+    use crate::canvas::parts_explain::fake::{self, Step as Does, KEYS};
+    use crate::canvas::ways_in::WayOne;
+    use crate::theme::{AgentChoice, SpendRule};
+
+    let _config = TestConfigFolder::new();
+    let project = SampleProject::fixture_webapp("ways-in-saved-progress");
+    let agent_dir = project.root.with_extension("agent-598");
+    let _ = std::fs::remove_dir_all(&agent_dir);
+    std::fs::create_dir_all(&agent_dir).unwrap();
+    let gate1 = agent_dir.join("go-1");
+    let gate2 = agent_dir.join("go-2");
+    let fake_cmd = fake::agent(
+        &agent_dir,
+        &[Does::Answer],
+        &[
+            (KEYS[0], vec![Does::Answer]),
+            (KEYS[1], vec![Does::WaitFor(gate1.clone()), Does::Answer]),
+            (KEYS[2], vec![Does::WaitFor(gate2.clone()), Does::Answer]),
+        ],
+    );
+    let und_core::agents::AgentCommand::Other(words) = fake_cmd else {
+        panic!("expected custom command");
+    };
+
+    let (window, cx) = open_window(&project, true, cx);
+    cx.update(|_, cx| {
+        cx.set_global(agent_view::FoundAgents(Some(Vec::new())));
+        let store = cx.global_mut::<ThemeStore>();
+        store.set_agent(AgentChoice::Command(words.clone()));
+        store.set_spend(SpendRule::GoAhead);
+    });
+    step(cx);
+
+    let root = window.read_with(cx, |w, _| w.project.as_ref().unwrap().root.clone());
+    let recent_progress = |cx: &mut VisualTestContext| {
+        cx.update(|_, cx| {
+            cx.global::<ThemeStore>()
+                .settings
+                .recent_projects
+                .iter()
+                .find(|item| item.path == root)
+                .map(|item| item.explain_progress)
+        })
+    };
+
+    // 1. Unexplained project starts as WayOne::Unexplained and ExplainProgress::None.
+    assert!(matches!(
+        window.read_with(cx, |w, cx| w.way_one_now(cx)),
+        WayOne::Unexplained { .. }
+    ));
+    assert_eq!(recent_progress(cx), Some(ExplainProgress::None));
+
+    // Start explain and stop early after feature 0 is saved.
+    cx.simulate_keystrokes("1");
+    wait_long(&window, cx, "first feature stored", |w| {
+        w.parts.shows_by_feature()
+            && w.parts
+                .mode_now()
+                .run
+                .is_some_and(|run| run.done.contains(&KEYS[0].to_string()))
+    });
+    cx.simulate_keystrokes("escape");
+    wait_long(&window, cx, "stopped run lands on B3", |w| {
+        w.parts.explain.is_none() && w.parts.shows_by_feature()
+    });
+    assert_eq!(recent_progress(cx), Some(ExplainProgress::Paused));
+
+    // 2. Reopening shows WayOne::StoppedEarly with Finish explaining; pressing 1 opens B3
+    //    without starting an agent run (never burns tokens on 1 click).
+    window.update(cx, |w, cx| w.start_scan(project.path().to_path_buf(), cx));
+    wait_for(&window, cx, "reopened on ways_in", |w| w.ways_in.is_some());
+    step(cx);
+    assert_eq!(
+        window.read_with(cx, |w, cx| w.way_one_now(cx)),
+        WayOne::StoppedEarly {
+            done: 1,
+            missing: 2,
+            can_continue: true,
+        }
+    );
+    // Turning the agent off falls back to can_continue: false ("Open saved map").
+    cx.update(|_, cx| {
+        cx.global_mut::<ThemeStore>().set_agent(AgentChoice::Off);
+    });
+    step(cx);
+    assert_eq!(
+        window.read_with(cx, |w, cx| w.way_one_now(cx)),
+        WayOne::StoppedEarly {
+            done: 1,
+            missing: 2,
+            can_continue: false,
+        }
+    );
+    cx.update(|_, cx| {
+        cx.global_mut::<ThemeStore>()
+            .set_agent(AgentChoice::Command(words.clone()));
+    });
+    step(cx);
+    cx.simulate_keystrokes("1");
+    wait_for(&window, cx, "way 1 opens saved B3", |w| {
+        w.ways_in.is_none() && w.parts.shows_by_feature()
+    });
+    assert!(
+        window.read_with(cx, |w, _| w.parts.explain.is_none()),
+        "Finish explaining on ways_in opens B3 instead of burning tokens immediately"
+    );
+
+    // 3. Finishing the missing ways updates recent progress to Saved and shows "saved in this project".
+    std::fs::write(&gate1, "").unwrap();
+    std::fs::write(&gate2, "").unwrap();
+    window.update(cx, |w, cx| assert!(w.start_continue(cx)));
+    wait_long(&window, cx, "continue finishes cleanly", |w| {
+        w.parts.explain.is_none()
+            && w.parts.shows_by_feature()
+            && w.parts.stopped_missing_ways().is_empty()
+    });
+    assert_eq!(recent_progress(cx), Some(ExplainProgress::Saved));
+    assert!(window.read_with(cx, |w, _| w.parts.just_saved));
+
+    // Reopening shows WayOne::Saved and does not repeat "saved in this project".
+    window.update(cx, |w, cx| w.start_scan(project.path().to_path_buf(), cx));
+    wait_for(&window, cx, "reopened after complete explain", |w| {
+        w.ways_in.is_some()
+    });
+    step(cx);
+    assert_eq!(
+        window.read_with(cx, |w, cx| w.way_one_now(cx)),
+        WayOne::Saved { features: 3 }
+    );
+    assert!(!window.read_with(cx, |w, _| w.parts.just_saved));
+
+    // 4. Editing a source file makes features stale: ways_in shows WayOne::OutOfDate
+    //    and pressing 1 opens B6.
+    cx.update(|_, cx| {
+        cx.global_mut::<ThemeStore>()
+            .set_spend(SpendRule::AskEveryTime);
+    });
+    let api_file = project.root.join("src/api.ts");
+    let mut contents = std::fs::read_to_string(&api_file).unwrap();
+    contents.push_str("\nexport const touchedFor598 = true;\n");
+    std::fs::write(&api_file, contents).unwrap();
+    window.update(cx, |w, cx| w.start_scan(project.path().to_path_buf(), cx));
+    wait_for(&window, cx, "reopened with stale file", |w| {
+        w.ways_in.is_some() && w.parts.pending_out_of_date().is_some()
+    });
+    step(cx);
+    assert!(matches!(
+        window.read_with(cx, |w, cx| w.way_one_now(cx)),
+        WayOne::OutOfDate { count } if count >= 1
+    ));
+    cx.simulate_keystrokes("1");
+    wait_for(&window, cx, "way 1 opens B6 out-of-date", |w| {
+        w.ways_in.is_none() && w.parts.shows_by_feature() && w.parts.active_out_of_date().is_some()
+    });
+
+    // 5. Starting fresh clears ExplainProgress back to None.
+    window.update(cx, |w, cx| w.start_fresh_map(&root, cx));
+    wait_for(&window, cx, "start_fresh reload completes", |w| {
+        !w.map_reloading
+    });
+    assert_eq!(recent_progress(cx), Some(ExplainProgress::None));
+
+    let _ = std::fs::remove_dir_all(&agent_dir);
+}
+
+/// Issue #598: While an agent runs over the building view (no server yet),
+/// the building headline includes the quiet save-progress sub-line.
+#[gpui::test]
+fn building_explain_running_shows_save_progress_subline(cx: &mut TestAppContext) {
+    use crate::canvas::parts_explain::fake::{self, Step as Does};
+    use crate::theme::{AgentChoice, SpendRule};
+
+    let _config = TestConfigFolder::new();
+    let project = SampleProject::new("building-running-subline");
+    let agent_dir = project.root.with_extension("agent-building-598");
+    let _ = std::fs::remove_dir_all(&agent_dir);
+    std::fs::create_dir_all(&agent_dir).unwrap();
+    let gate = agent_dir.join("go-task-a");
+    let fake_cmd = fake::agent(
+        &agent_dir,
+        &[Does::WaitFor(gate.clone()), Does::Answer],
+        &[],
+    );
+    let und_core::agents::AgentCommand::Other(words) = fake_cmd else {
+        panic!("expected custom command");
+    };
+
+    let (window, cx) = open_window(&project, true, cx);
+    cx.update(|_, cx| {
+        cx.set_global(agent_view::FoundAgents(Some(Vec::new())));
+        let store = cx.global_mut::<ThemeStore>();
+        store.set_agent(AgentChoice::Command(words));
+        store.set_spend(SpendRule::AskEveryTime);
+    });
+    step(cx);
+
+    // Way 1 opens the B1 offer over the building: no running sub-line yet.
+    cx.simulate_keystrokes("1");
+    wait_for(&window, cx, "building offer shows", |w| {
+        w.ways_in.is_none() && w.parts.explain.is_some()
+    });
+    step(cx);
+    assert!(cx.debug_bounds("building-explain-headline").is_some());
+    assert!(
+        cx.debug_bounds("building-explain-subline").is_none(),
+        "offer state must not show the running save-progress sub-line"
+    );
+
+    // Confirming starts Step::Running: the quiet sub-line appears under the headline.
+    cx.simulate_keystrokes("enter");
+    wait_for(&window, cx, "building run is active", |w| {
+        w.parts
+            .explain
+            .as_ref()
+            .is_some_and(|run| run.step == crate::canvas::parts_explain::Step::Running)
+    });
+    step(cx);
+    assert!(cx.debug_bounds("building-explain-headline").is_some());
+    assert!(
+        cx.debug_bounds("building-explain-subline").is_some(),
+        "running state on building shows the save-progress sub-line"
+    );
+
+    // Stop cleanly before dropping.
+    cx.simulate_keystrokes("escape");
+    wait_long(&window, cx, "building run stops cleanly", |w| {
+        w.parts.explain.is_none()
+    });
+    let _ = std::fs::remove_dir_all(&agent_dir);
 }
