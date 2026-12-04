@@ -161,7 +161,8 @@ fn code_around(text: &str, line: u32) -> Vec<(u32, String)> {
 }
 
 /// Where node `node` of file `file` stands on the picture, and on which
-/// side.
+/// side (taken from its slab, since islands and the building hold web app
+/// and server code on one ground).
 fn stop_on(scene: &PartsScene, node: usize, file: usize) -> (StopOn, Option<GroundSide>) {
     let mut slab_found = None;
     for (g, ground) in scene.grounds.iter().enumerate() {
@@ -173,7 +174,7 @@ fn stop_on(scene: &PartsScene, node: usize, file: usize) -> (StopOn, Option<Grou
                         slab: s,
                         block: b,
                     };
-                    return (StopOn::Block(at), Some(ground.side));
+                    return (StopOn::Block(at), Some(slab.side));
                 }
             }
             if slab.file == file && slab_found.is_none() {
@@ -188,7 +189,7 @@ fn stop_on(scene: &PartsScene, node: usize, file: usize) -> (StopOn, Option<Grou
                     }),
                     None => StopOn::Slab(SlabRef { ground: g, slab: s }),
                 };
-                slab_found = Some((on, ground.side));
+                slab_found = Some((on, slab.side));
             }
         }
     }
