@@ -5386,11 +5386,12 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
     if let Some(said) = signed {
         // While a command is followed the picture is smaller: a dim sign
         // that would cover a sign kept before it, or a name, is left out.
-        // The followed command's sign is kept first.
+        // The followed command's sign is kept first; if it covers a name,
+        // it reaches to the other side of its post when that side is clear.
+        let mut places = crate::canvas::parts_commands::sign_places(scene, &view, said, measure);
         let mut kept: Vec<Bounds<f32>> = Vec::new();
         let mut left_out = vec![false; said.signs.len()];
         if following.is_some() || code_shows {
-            let places = crate::canvas::parts_commands::sign_places(scene, &view, said, measure);
             let names: Vec<Bounds<f32>> = ops
                 .iter()
                 .filter(|op| {
@@ -5405,18 +5406,27 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 .into_iter()
                 .chain((0..places.len()).filter(|&slab| Some(slab) != lit_slab));
             for slab in order {
-                let Some(Some(place)) = places.get(slab) else {
+                let Some(Some(place)) = places.get(slab).copied() else {
                     continue;
                 };
-                let b = place.bounds;
-                let covers = kept
-                    .iter()
-                    .chain(names.iter())
-                    .any(|other| overlaps(&b, other, 2.0));
-                if covers && Some(slab) != lit_slab {
+                let covers = |b: &Bounds<f32>| {
+                    kept.iter()
+                        .chain(names.iter())
+                        .any(|other| overlaps(b, other, 2.0))
+                };
+                if !covers(&place.bounds) {
+                    kept.push(place.bounds);
+                } else if Some(slab) != lit_slab {
                     left_out[slab] = true;
                 } else {
-                    kept.push(b);
+                    let other_side = place.mirrored();
+                    let place = if covers(&other_side.bounds) {
+                        place
+                    } else {
+                        other_side
+                    };
+                    places[slab] = Some(place);
+                    kept.push(place.bounds);
                 }
             }
         }
@@ -5435,9 +5445,8 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 _ => alpha,
             }
         };
-        let places = crate::canvas::parts_commands::sign_ops(
-            &mut ops, scene, &view, said, measure, colors, &shown,
-        );
+        let places =
+            crate::canvas::parts_commands::sign_ops(&mut ops, places, said, colors, &shown);
         sign_tops = places
             .iter()
             .enumerate()
@@ -5671,7 +5680,14 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 })
                 .filter(|&(foot, pole)| fits(&disc_at(foot, pole), &[&names, &discs]));
             // Else a longer pole: up to five flags fit above one another.
-            let poles = || (0..10).map(|k| (roof, FLAG_POLE + 12.0 * k as f32));
+            // Last a shorter one, for a place so near the top line that
+            // even the usual pole would rise into it.
+            let poles = || {
+                (0..10)
+                    .map(|k| FLAG_POLE + 12.0 * k as f32)
+                    .chain([FLAG_POLE / 2.0, 0.0])
+                    .map(|pole| (roof, pole))
+            };
             // Clear of names, signs and flags; else clear of the other
             // flags at least, so no number hides another.
             let (foot, pole) = beside

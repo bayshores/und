@@ -343,19 +343,16 @@ pub fn parts_words(index: &GraphIndex, scene: &PartsScene, project: &str) -> Par
 }
 
 /// The white signs of the commands, each on a post above the far end of
-/// its block. Returns where they stand, for the clicks.
-/// `shown` says how far the sign of each slab has come in (0 to 1): it
-/// comes in with its block.
+/// its block, at `places` (from `sign_places`). Returns where they stand,
+/// for the clicks. `shown` says how far the sign of each slab has come in
+/// (0 to 1): it comes in with its block.
 pub fn sign_ops(
     ops: &mut Vec<DrawOp>,
-    scene: &PartsScene,
-    view: &FrameView,
+    places: Vec<Option<SignPlace>>,
     words: &CommandWords,
-    measure: &dyn Measure,
     colors: &PartsColors,
     shown: &dyn Fn(usize) -> f32,
 ) -> Vec<Option<SignPlace>> {
-    let places = sign_places(scene, view, words, measure);
     let mut posts = ops.len();
     for (slab, text) in words.signs.iter().enumerate() {
         let alpha = shown(slab);
@@ -421,6 +418,15 @@ pub struct SignPlace {
     pub foot: Pt,
     /// Where the post meets the sign.
     pub top: Pt,
+}
+
+impl SignPlace {
+    /// The same sign reaching to the other side of its post.
+    pub fn mirrored(self) -> SignPlace {
+        let mut bounds = self.bounds;
+        bounds.origin.x = 2.0 * self.top.x - bounds.origin.x - bounds.size.width;
+        SignPlace { bounds, ..self }
+    }
 }
 
 /// Where the sign of each command stands, by slab of the tool's ground.
