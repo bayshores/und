@@ -223,8 +223,8 @@ jobs:
           LIST
           ls -l "$dir"
           "$dir/linuxdeploy-plugin-appimage.AppImage" --appimage-extract-and-run --plugin-version || true
-      - name: Build GPUI binary (Linux and Windows)
-        run: cargo build --release -p und-app-gpui
+      - name: Build GPUI and CLI binaries (Linux and Windows)
+        run: cargo build --release -p und-app-gpui -p und-cli
       # On main, a run only compiles the program and fills the build cache.
       # A tag makes the installers. A run started by hand makes the installers
       # too, unpublished: that is how to test the packaging before a tag.
@@ -272,6 +272,23 @@ jobs:
           program=$(dpkg -L "$package" | grep -E '/bin/und-gpui$')
           echo "Installed: $program"
           ! ldd "$program" | grep "not found"
+          cli=$(dpkg -L "$package" | grep -E '/bin/und$')
+          echo "Installed CLI: $cli"
+          "$cli" --version
+
+          appimage=$(realpath "gpui-installers/und-linux-x64.AppImage")
+          chmod +x "$appimage"
+          extract_dir=$(mktemp -d)
+          trap 'rm -rf "$extract_dir"' EXIT
+          (cd "$extract_dir" && "$appimage" --appimage-extract > /dev/null)
+          appimage_cli="$extract_dir/squashfs-root/usr/bin/und"
+          if [ ! -x "$appimage_cli" ]; then
+            echo "Expected bundled und inside AppImage at usr/bin/und" >&2
+            ls -laR "$extract_dir/squashfs-root/usr/bin"
+            exit 1
+          fi
+          echo "AppImage CLI: $appimage_cli"
+          "$appimage_cli" --version
       - name: Install the package once (Windows)
         if: runner.os == 'Windows' && (startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch')
         shell: pwsh
@@ -282,6 +299,11 @@ jobs:
           $program = Get-ChildItem -Path "$env:ProgramFiles", "$env:LOCALAPPDATA" -Recurse -Depth 2 -Filter und-gpui.exe -ErrorAction SilentlyContinue | Select-Object -First 1
           if (-not $program) { Write-Error "und-gpui.exe was not installed"; exit 1 }
           Write-Output "Installed: $($program.FullName)"
+          $cli = Join-Path $program.DirectoryName "und.exe"
+          if (-not (Test-Path $cli)) { Write-Error "und.exe was not installed beside und-gpui.exe"; exit 1 }
+          Write-Output "Installed CLI: $cli"
+          & $cli --version
+          if ($LASTEXITCODE -ne 0) { Write-Error "bundled und.exe --version failed"; exit 1 }
       # A run started by hand keeps the installers for 3 days, so that a
       # person can download one and open it.
       - uses: actions/upload-artifact@v4
@@ -324,15 +346,18 @@ jobs:
         with:
           key: gpui-release-macos-${{ matrix.target }}
           save-if: ${{ github.ref == 'refs/heads/main' || (github.event_name == 'workflow_dispatch' && !startsWith(github.ref, 'refs/tags/')) }}
-      - name: Build GPUI binary (${{ matrix.target }})
+      - name: Build GPUI and CLI binaries (${{ matrix.target }})
         run: |
-          cargo build --release -p und-app-gpui --target ${{ matrix.target }}
+          cargo build --release -p und-app-gpui -p und-cli --target ${{ matrix.target }}
           file "target/${{ matrix.target }}/release/und-gpui"
+          file "target/${{ matrix.target }}/release/und"
       - uses: actions/upload-artifact@v4
         if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
         with:
           name: gpui-mac-bin-${{ matrix.target }}
-          path: target/${{ matrix.target }}/release/und-gpui
+          path: |
+            target/${{ matrix.target }}/release/und-gpui
+            target/${{ matrix.target }}/release/und
           if-no-files-found: error
           retention-days: 1
 
@@ -365,27 +390,29 @@ jobs:
         with:
           name: gpui-mac-bin-x86_64-apple-darwin
           path: target/x86_64-apple-darwin/release
-      - name: Join universal GPUI binary (macOS)
+      - name: Join universal GPUI and CLI binaries (macOS)
         run: |
-          chmod +x \
-            target/aarch64-apple-darwin/release/und-gpui \
-            target/x86_64-apple-darwin/release/und-gpui
-          # The joined program goes to target/release: that is the folder
+          # The joined programs go to target/release: that is the folder
           # Packager.toml names, and the packaging tool takes the folder
           # from that file only, never from the command line.
           mkdir -p target/release
-          lipo -create \
-            target/aarch64-apple-darwin/release/und-gpui \
-            target/x86_64-apple-darwin/release/und-gpui \
-            -output target/release/und-gpui
-          chmod +x target/release/und-gpui
-          file target/release/und-gpui
-          info=$(lipo -info target/release/und-gpui)
-          echo "$info"
-          echo "$info" | grep -qw "arm64" && echo "$info" | grep -qw "x86_64" || {
-            echo "Expected universal binary with arm64 and x86_64" >&2
-            exit 1
-          }
+          for bin in und-gpui und; do
+            chmod +x \
+              "target/aarch64-apple-darwin/release/$bin" \
+              "target/x86_64-apple-darwin/release/$bin"
+            lipo -create \
+              "target/aarch64-apple-darwin/release/$bin" \
+              "target/x86_64-apple-darwin/release/$bin" \
+              -output "target/release/$bin"
+            chmod +x "target/release/$bin"
+            file "target/release/$bin"
+            info=$(lipo -info "target/release/$bin")
+            echo "$info"
+            echo "$info" | grep -qw "arm64" && echo "$info" | grep -qw "x86_64" || {
+              echo "Expected universal $bin binary with arm64 and x86_64" >&2
+              exit 1
+            }
+          done
       # The packaging tool signs the app only when the name of the
       # certificate stands in Packager.toml. It does not read it from an
       # environment variable (issue #117). The name is a secret, so it is
@@ -470,16 +497,20 @@ jobs:
             ls -la "$mount"
             exit 1
           fi
-          info=$(lipo -info "$app/Contents/MacOS/und-gpui")
-          echo "$info"
-          echo "$info" | grep -qw "arm64" && echo "$info" | grep -qw "x86_64" || {
-            echo "Expected universal app binary with arm64 and x86_64" >&2
-            exit 1
-          }
+          for bin in und-gpui und; do
+            info=$(lipo -info "$app/Contents/MacOS/$bin")
+            echo "$info"
+            echo "$info" | grep -qw "arm64" && echo "$info" | grep -qw "x86_64" || {
+              echo "Expected universal $bin binary with arm64 and x86_64" >&2
+              exit 1
+            }
+          done
+          "$app/Contents/MacOS/und" --version
           if [ "${SIGN_MAC_APP:-}" = "1" ]; then
             # The app carries its own ticket, not only the disk image.
             xcrun stapler validate "$app"
             codesign --verify --deep --strict --verbose=2 "$app"
+            codesign --verify --strict --verbose=2 "$app/Contents/MacOS/und"
             spctl --assess --type execute --verbose=2 "$app"
           fi
       # A run started by hand keeps the installer for 3 days, so that a
