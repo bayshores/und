@@ -26,6 +26,14 @@ pub const ICON_PYTHON: &str = "icons/python.svg";
 pub const ICON_GNUBASH: &str = "icons/gnubash.svg";
 pub const ICON_VITE: &str = "icons/vite.svg";
 
+pub const AGENT_LOGO_CLAUDE: &str = "agents/claude.png";
+pub const AGENT_LOGO_CODEX: &str = "agents/codex.png";
+pub const AGENT_LOGO_ANTIGRAVITY: &str = "agents/antigravity.png";
+
+pub const AGENT_LOGO_CLAUDE_BYTES: &[u8] = include_bytes!("../assets/agents/claude.png");
+pub const AGENT_LOGO_CODEX_BYTES: &[u8] = include_bytes!("../assets/agents/codex.png");
+pub const AGENT_LOGO_ANTIGRAVITY_BYTES: &[u8] = include_bytes!("../assets/agents/antigravity.png");
+
 pub const FONT_UI_FAMILY: &str = "B612";
 pub const FONT_MONO_FAMILY: &str = "JetBrains Mono";
 
@@ -49,6 +57,12 @@ const EMBEDDED_FILES: &[(&str, &[u8])] = &[
     (ICON_PYTHON, include_bytes!("../assets/icons/python.svg")),
     (ICON_GNUBASH, include_bytes!("../assets/icons/gnubash.svg")),
     (ICON_VITE, include_bytes!("../assets/icons/vite.svg")),
+];
+
+const EMBEDDED_IMAGES: &[(&str, &[u8])] = &[
+    (AGENT_LOGO_CLAUDE, AGENT_LOGO_CLAUDE_BYTES),
+    (AGENT_LOGO_CODEX, AGENT_LOGO_CODEX_BYTES),
+    (AGENT_LOGO_ANTIGRAVITY, AGENT_LOGO_ANTIGRAVITY_BYTES),
 ];
 
 const EMBEDDED_FONTS: &[(&str, &[u8])] = &[
@@ -78,6 +92,9 @@ impl AssetSource for UndAssets {
         if let Some((_, bytes)) = EMBEDDED_FILES.iter().find(|(p, _)| *p == path) {
             return Ok(Some(Cow::Borrowed(bytes)));
         }
+        if let Some((_, bytes)) = EMBEDDED_IMAGES.iter().find(|(p, _)| *p == path) {
+            return Ok(Some(Cow::Borrowed(bytes)));
+        }
         if let Some((_, bytes)) = EMBEDDED_FONTS.iter().find(|(p, _)| *p == path) {
             return Ok(Some(Cow::Borrowed(bytes)));
         }
@@ -91,7 +108,11 @@ impl AssetSource for UndAssets {
             format!("{path}/")
         };
         let mut results = Vec::new();
-        for (entry, _) in EMBEDDED_FILES.iter().chain(EMBEDDED_FONTS.iter()) {
+        for (entry, _) in EMBEDDED_FILES
+            .iter()
+            .chain(EMBEDDED_IMAGES.iter())
+            .chain(EMBEDDED_FONTS.iter())
+        {
             if entry.starts_with(&prefix) {
                 results.push(SharedString::from(*entry));
             }
@@ -151,6 +172,28 @@ mod tests {
                 text.trim_start().starts_with("<svg"),
                 "{path} did not start with <svg"
             );
+        }
+    }
+
+    #[test]
+    fn loads_all_embedded_agent_logos() {
+        let assets = UndAssets;
+        let logos = assets.list("agents").expect("list agents");
+        assert_eq!(logos.len(), 3);
+        for (path, _) in EMBEDDED_IMAGES {
+            let data = assets
+                .load(path)
+                .expect("agent logo load should succeed")
+                .unwrap_or_else(|| panic!("missing embedded agent logo: {path}"));
+            assert_eq!(
+                &data[0..8],
+                b"\x89PNG\r\n\x1a\n",
+                "{path} does not have a valid PNG signature"
+            );
+            let decoded = image::load_from_memory_with_format(&data, image::ImageFormat::Png)
+                .unwrap_or_else(|err| panic!("failed decoding {path}: {err}"));
+            assert_eq!(decoded.width(), 96, "{path} width");
+            assert_eq!(decoded.height(), 96, "{path} height");
         }
     }
 

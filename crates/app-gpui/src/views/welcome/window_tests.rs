@@ -4067,7 +4067,7 @@ fn settings_open(window: &Entity<ShellWindow>, cx: &mut VisualTestContext) -> bo
 fn the_settings_can_be_used_with_the_keyboard_alone(cx: &mut TestAppContext) {
     use crate::sound::Loudness;
     use crate::theme::ThemeId;
-    use crate::views::themes_popover::Pick;
+    use crate::views::themes_popover::{Pick, SettingsSection};
 
     let _lock = crate::platform::motion_switch_lock();
     let _config = TestConfigFolder::new();
@@ -4125,7 +4125,7 @@ fn the_settings_can_be_used_with_the_keyboard_alone(cx: &mut TestAppContext) {
     cx.simulate_mouse_move(over_panel(30.0), None, Modifiers::none());
     assert_eq!(panel_cursor(&window, cx), None);
 
-    // Motion: Less, then Full again, kept in the settings file.
+    // Motion: Less, then Full again, kept in the settings file (in Themes section).
     reach(Pick::Motion(true), &window, cx);
     cx.simulate_keystrokes("enter");
     step(cx);
@@ -4136,6 +4136,41 @@ fn the_settings_can_be_used_with_the_keyboard_alone(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("space");
     step(cx);
     assert!(!saved(cx).less_motion, "full motion is kept in the file");
+
+    // A theme, with Tab, and light or dark (still in Themes section).
+    press_until("shift-tab", Pick::Mode(Some(ThemeMode::Light)), &window, cx);
+    cx.simulate_keystrokes("enter");
+    step(cx);
+    assert_eq!(saved(cx).mode_override, Some(ThemeMode::Light));
+    let first_dark = ThemeId::builtin_dark()[0].clone();
+    press_until(
+        "tab",
+        Pick::Theme(first_dark.clone(), ThemeMode::Dark),
+        &window,
+        cx,
+    );
+    cx.simulate_keystrokes("enter");
+    step(cx);
+    assert_eq!(saved(cx).dark_theme, first_dark);
+
+    // Tab walks through every choice in Themes once, including Import, and wraps.
+    let start = panel_cursor(&window, cx);
+    let mut seen_themes = Vec::new();
+    for _ in 0..40 {
+        cx.simulate_keystrokes("tab");
+        let at = panel_cursor(&window, cx);
+        if at == start {
+            break;
+        }
+        seen_themes.push(at);
+    }
+    assert!(seen_themes.contains(&Some(Pick::Import)));
+    assert!(seen_themes.contains(&Some(Pick::Section(SettingsSection::General))));
+
+    // Switch to the General section with keyboard alone.
+    reach(Pick::Section(SettingsSection::General), &window, cx);
+    cx.simulate_keystrokes("enter");
+    step(cx);
 
     // Sounds: off, then loud.
     reach(Pick::Sound(None), &window, cx);
@@ -4186,38 +4221,23 @@ fn the_settings_can_be_used_with_the_keyboard_alone(cx: &mut TestAppContext) {
     step(cx);
     assert!(saved(cx).include_prereleases);
 
-    // A theme, with Tab, and light or dark.
-    press_until("shift-tab", Pick::Mode(Some(ThemeMode::Light)), &window, cx);
-    cx.simulate_keystrokes("enter");
-    step(cx);
-    assert_eq!(saved(cx).mode_override, Some(ThemeMode::Light));
-    let first_dark = ThemeId::builtin_dark()[0].clone();
-    press_until(
-        "tab",
-        Pick::Theme(first_dark.clone(), ThemeMode::Dark),
-        &window,
-        cx,
-    );
-    cx.simulate_keystrokes("enter");
-    step(cx);
-    assert_eq!(saved(cx).dark_theme, first_dark);
-
-    // Tab walks through every choice once, and comes round again.
-    let start = panel_cursor(&window, cx);
-    let mut seen = Vec::new();
-    for _ in 0..80 {
+    // Tab walks through General choices including editors.
+    let gen_start = panel_cursor(&window, cx);
+    let mut seen_general = Vec::new();
+    for _ in 0..40 {
         cx.simulate_keystrokes("tab");
         let at = panel_cursor(&window, cx);
-        if at == start {
+        if at == gen_start {
             break;
         }
-        seen.push(at);
+        seen_general.push(at);
     }
-    assert!(seen.len() > 20, "{} choices", seen.len());
-    assert!(seen.contains(&Some(Pick::Import)) && seen.contains(&Some(Pick::Agent)));
-    assert!(seen.contains(&Some(Pick::Editor(crate::theme::EditorPreference::ALL[0]))));
+    assert!(seen_general.contains(&Some(Pick::Editor(crate::theme::EditorPreference::ALL[0]))));
 
-    // The last choice opens the screen of the agent.
+    // Switch to the AI & Agents section and open the full agent screen.
+    reach(Pick::Section(SettingsSection::Agents), &window, cx);
+    cx.simulate_keystrokes("enter");
+    step(cx);
     reach(Pick::Agent, &window, cx);
     cx.simulate_keystrokes("enter");
     step(cx);
@@ -9847,7 +9867,7 @@ fn themes_popover_cli_tool_states_and_clicks(cx: &mut TestAppContext) {
     cx.run_until_parked();
 
     let (_popover, cx) = cx.add_window_view(|_window, _cx| ThemesPopover::new());
-    cx.simulate_resize(gpui::size(gpui::px(500.0), gpui::px(1400.0)));
+    cx.simulate_resize(gpui::size(gpui::px(600.0), gpui::px(600.0)));
     step(cx);
 
     let click_id = |id: &'static str, cx: &mut VisualTestContext| {
@@ -9859,6 +9879,9 @@ fn themes_popover_cli_tool_states_and_clicks(cx: &mut TestAppContext) {
         cx.run_until_parked();
         step(cx);
     };
+
+    // Switch to the General section where the command line tool row lives.
+    click_id("settings-nav-general", cx);
 
     // 1. NotInstalled -> renders status + Install button; clicking Install creates symlink.
     cx.update(|_, cx| {
@@ -9950,7 +9973,7 @@ fn themes_popover_cli_tool_protected_states_and_copy(cx: &mut TestAppContext) {
         self, test_support::FakeCliEnv, AppInstall, CliOwner, CliState, CliToolCenter,
         CARGO_UPGRADE_COMMAND, HOMEBREW_UPGRADE_COMMAND,
     };
-    use crate::views::themes_popover::ThemesPopover;
+    use crate::views::themes_popover::{SettingsSection, ThemesPopover};
     use semver::Version;
     use std::sync::Arc;
 
@@ -9997,8 +10020,9 @@ fn themes_popover_cli_tool_protected_states_and_copy(cx: &mut TestAppContext) {
         cli_tool::refresh(cx);
     });
     cx.run_until_parked();
-    let (_win1, wcx) = cx.add_window_view(|_, _| ThemesPopover::new());
-    wcx.simulate_resize(gpui::size(gpui::px(500.0), gpui::px(1400.0)));
+    let (_win1, wcx) =
+        cx.add_window_view(|_, _| ThemesPopover::in_section(SettingsSection::General));
+    wcx.simulate_resize(gpui::size(gpui::px(600.0), gpui::px(600.0)));
     step(wcx);
     wcx.update(|_, cx| {
         let cli = cx.global::<CliToolCenter>();
@@ -10041,8 +10065,9 @@ fn themes_popover_cli_tool_protected_states_and_copy(cx: &mut TestAppContext) {
         cli_tool::refresh(cx);
     });
     cx.run_until_parked();
-    let (_win2, wcx) = cx.add_window_view(|_, _| ThemesPopover::new());
-    wcx.simulate_resize(gpui::size(gpui::px(500.0), gpui::px(1400.0)));
+    let (_win2, wcx) =
+        cx.add_window_view(|_, _| ThemesPopover::in_section(SettingsSection::General));
+    wcx.simulate_resize(gpui::size(gpui::px(600.0), gpui::px(600.0)));
     step(wcx);
     assert!(wcx.debug_bounds("cli-tool-update").is_none());
     let copy_bounds = wcx.debug_bounds("cli-tool-copy").expect("Copy button");
@@ -10067,8 +10092,9 @@ fn themes_popover_cli_tool_protected_states_and_copy(cx: &mut TestAppContext) {
         cli_tool::refresh(cx);
     });
     cx.run_until_parked();
-    let (_win3, wcx) = cx.add_window_view(|_, _| ThemesPopover::new());
-    wcx.simulate_resize(gpui::size(gpui::px(500.0), gpui::px(1400.0)));
+    let (_win3, wcx) =
+        cx.add_window_view(|_, _| ThemesPopover::in_section(SettingsSection::General));
+    wcx.simulate_resize(gpui::size(gpui::px(600.0), gpui::px(600.0)));
     step(wcx);
     wcx.update(|_, cx| {
         assert_eq!(
@@ -10088,8 +10114,9 @@ fn themes_popover_cli_tool_protected_states_and_copy(cx: &mut TestAppContext) {
         cli_tool::refresh(cx);
     });
     cx.run_until_parked();
-    let (_win4, wcx) = cx.add_window_view(|_, _| ThemesPopover::new());
-    wcx.simulate_resize(gpui::size(gpui::px(500.0), gpui::px(1400.0)));
+    let (_win4, wcx) =
+        cx.add_window_view(|_, _| ThemesPopover::in_section(SettingsSection::General));
+    wcx.simulate_resize(gpui::size(gpui::px(600.0), gpui::px(600.0)));
     step(wcx);
     let install_bounds = wcx
         .debug_bounds("cli-tool-install")
@@ -10115,7 +10142,7 @@ fn settings_keyboard_navigates_cli_tool_and_refreshes_on_open(cx: &mut TestAppCo
     use crate::cli_tool::{
         test_support::FakeCliEnv, AppInstall, CliState, CliToolCenter, LOCAL_BIN_PATH_COMMAND,
     };
-    use crate::views::themes_popover::Pick;
+    use crate::views::themes_popover::{Pick, SettingsSection};
     use semver::Version;
     use std::sync::Arc;
 
@@ -10157,7 +10184,10 @@ fn settings_keyboard_navigates_cli_tool_and_refreshes_on_open(cx: &mut TestAppCo
         ));
     });
 
-    // Navigate with arrow keys to Install and press Enter.
+    // Switch to the General section, then navigate with arrow keys to Install and press Enter.
+    reach(Pick::Section(SettingsSection::General), &window, cx);
+    cx.simulate_keystrokes("enter");
+    step(cx);
     reach(Pick::CliInstall, &window, cx);
     cx.simulate_keystrokes("enter");
     step(cx);
@@ -10423,4 +10453,173 @@ fn building_explain_running_shows_save_progress_subline(cx: &mut TestAppContext)
         w.parts.explain.is_none()
     });
     let _ = std::fs::remove_dir_all(&agent_dir);
+}
+
+#[gpui::test]
+fn agent_logo_pill_opens_agents_section_and_glints_on_hover(cx: &mut TestAppContext) {
+    use crate::views::themes_popover::SettingsSection;
+
+    let _lock = crate::platform::motion_switch_lock();
+    let _config = TestConfigFolder::new();
+    let project = SampleProject::with_a_change("agent-pill-click");
+    let (window, cx) = open_window(&project, false, cx);
+
+    let claude = und_core::agents::Found {
+        agent: und_core::agents::known("claude").unwrap(),
+        path: PathBuf::from("/usr/local/bin/claude"),
+        version: Some("1.0.0".to_string()),
+    };
+    cx.update(|_, cx| {
+        cx.set_global(agent_view::FoundAgents(Some(vec![claude])));
+        cx.update_global::<ThemeStore, _>(|store, _| store.set_less_motion(false));
+    });
+    step(cx);
+
+    // Clicking the top-bar Agent Logo pill opens Settings directly to `ai & agents`.
+    let pill_bounds = cx
+        .debug_bounds("toolbar-agent-pill")
+        .expect("agent logo pill should be rendered in toolbar");
+    cx.simulate_click(pill_bounds.center(), Modifiers::none());
+    step(cx);
+    assert!(settings_open(&window, cx));
+    assert_eq!(
+        window.read_with(cx, |w, cx| w.themes_popover.read(cx).active_section()),
+        SettingsSection::Agents
+    );
+    assert!(cx.debug_bounds("settings-agents-refresh").is_some());
+
+    // Clicking the pill again closes Settings.
+    cx.simulate_click(pill_bounds.center(), Modifiers::none());
+    wait_for(&window, cx, "clicking pill again closes settings", |w| {
+        !w.themes_open
+    });
+
+    // Hovering a colored (Ready) logo triggers a one-shot metallic glint when motion is enabled.
+    let before_gen = window.read_with(cx, |w, _| w.agent_shine_gen);
+    window.update(cx, |w, cx| w.on_agent_pill_hover(true, cx));
+    step(cx);
+    let after_gen = window.read_with(cx, |w, _| w.agent_shine_gen);
+    assert!(
+        after_gen > before_gen,
+        "hovering colored agent pill should trigger metallic glint"
+    );
+    assert!(window.read_with(cx, |w, _| w.agent_pill_hovered));
+
+    // Under less_motion, hovering never bumps shine_gen.
+    window.update(cx, |w, cx| {
+        w.on_agent_pill_hover(false, cx);
+        w.agent_last_hover_glint = None;
+    });
+    cx.update(|_, cx| {
+        cx.update_global::<ThemeStore, _>(|store, _| store.set_less_motion(true));
+    });
+    step(cx);
+    let rm_before = window.read_with(cx, |w, _| w.agent_shine_gen);
+    window.update(cx, |w, cx| w.on_agent_pill_hover(true, cx));
+    step(cx);
+    assert_eq!(
+        window.read_with(cx, |w, _| w.agent_shine_gen),
+        rm_before,
+        "reduce_motion must never trigger shine animations"
+    );
+}
+
+#[gpui::test]
+fn jump_to_file_sets_clear_notice_when_missing_on_disk_or_map(cx: &mut TestAppContext) {
+    let _lock = crate::platform::motion_switch_lock();
+    let _config = TestConfigFolder::new();
+    let project = SampleProject::with_a_change("jump-missing-notice");
+    let (window, cx) = open_window(&project, false, cx);
+
+    // 1. Missing from the graph entirely -> switches to Map and sets notice instead of silence.
+    window.update_in(cx, |w, window, cx| {
+        w.select_tab(ActiveTab::Story, cx);
+        w.jump_to_file("does/not/exist.rs".to_string(), window, cx);
+    });
+    step(cx);
+    window.read_with(cx, |w, _| {
+        let proj = w.project.as_ref().unwrap();
+        assert_eq!(proj.active_tab, ActiveTab::Map);
+        let notice = proj.notice_message.as_deref().unwrap_or("");
+        assert!(
+            notice.contains("does/not/exist.rs"),
+            "expected notice naming missing file, got {notice:?}"
+        );
+    });
+
+    // 2. Present in graph but deleted from disk -> selects it and sets notice instead of silence.
+    let victim = window.read_with(cx, |w, _| {
+        w.project
+            .as_ref()
+            .unwrap()
+            .index
+            .nodes()
+            .iter()
+            .find(|n| n.kind == und_core::model::NodeKind::File)
+            .map(|n| n.id.clone())
+            .expect("at least one file node")
+    });
+    let _ = std::fs::remove_file(project.root.join(&victim));
+    window.update_in(cx, |w, window, cx| {
+        w.cached_proof = None;
+        w.jump_to_file(victim.clone(), window, cx);
+    });
+    step(cx);
+    window.read_with(cx, |w, _| {
+        let proj = w.project.as_ref().unwrap();
+        assert_eq!(proj.selected_file_id.as_deref(), Some(victim.as_str()));
+        let notice = proj.notice_message.as_deref().unwrap_or("");
+        assert!(
+            notice.contains(&victim),
+            "expected notice when file missing on disk, got {notice:?}"
+        );
+    });
+}
+
+#[gpui::test]
+fn quiz_marks_highlights_correct_answer_block_not_wrong_guess(cx: &mut TestAppContext) {
+    let _lock = crate::platform::motion_switch_lock();
+    let _config = TestConfigFolder::new();
+    let project = SampleProject::with_a_change("quiz-correct-highlight");
+    let (window, cx) = open_window(&project, false, cx);
+
+    window.update(cx, |w, cx| {
+        w.select_tab(ActiveTab::Quiz, cx);
+    });
+    step(cx);
+
+    let (wrong_idx, correct_file) = window.read_with(cx, |w, _| {
+        let proj = w.project.as_ref().unwrap();
+        let q = proj.quiz.current_question().expect("quiz question");
+        let wrong = (0..q.choices.len())
+            .find(|&i| i != q.answer)
+            .expect("wrong choice");
+        let right_choice = &q.choices[q.answer];
+        let right_file = right_choice
+            .file
+            .clone()
+            .or_else(|| crate::state::resolve_node_file_id(&proj.index, &right_choice.id))
+            .expect("right file");
+        (wrong, right_file)
+    });
+
+    // Pick wrong choice, then show answer -> StackMarks.selected must be the RIGHT block!
+    window.update(cx, |w, cx| {
+        let proj = w.project.as_mut().unwrap();
+        assert!(proj.quiz.pick_choice(&proj.index, wrong_idx));
+        assert!(proj.quiz.show_answer(&proj.index));
+        cx.notify();
+    });
+    step(cx);
+
+    window.read_with(cx, |w, _| {
+        let proj = w.project.as_ref().unwrap();
+        let scene = und_core::layout_stack::build_stack(&proj.index, None, 40);
+        let marks = quiz_marks(&proj.quiz, &proj.index, &scene);
+        let expected_right_block = block_of(&scene, &proj.index, &correct_file);
+        assert_eq!(
+            marks.selected, expected_right_block,
+            "answered quiz must highlight the correct answer block, not the wrong guess"
+        );
+    });
 }
