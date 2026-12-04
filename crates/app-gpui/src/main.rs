@@ -13,6 +13,10 @@ mod catchup;
 mod cli_tool;
 mod clock;
 mod config;
+#[cfg(test)]
+mod perf_counters;
+#[cfg(test)]
+mod perf_guards;
 mod platform;
 mod quit;
 mod sound;

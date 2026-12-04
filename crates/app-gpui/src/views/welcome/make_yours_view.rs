@@ -73,6 +73,10 @@ pub(in crate::views) struct MakeYoursScreen {
     /// Base token count of `recipe_task` for this project (without the
     /// person's typed sentence or the agent's overhead).
     base_recipe_tokens: u64,
+    /// One-shot timer waking the blinking caret on the typed line.
+    caret_wake: Option<(Instant, gpui::Task<()>)>,
+    /// Last observed window activation state.
+    was_window_active: Cell<bool>,
 }
 
 impl MakeYoursScreen {
@@ -87,6 +91,28 @@ impl MakeYoursScreen {
 
     fn now_ms(&self) -> Ms {
         crate::clock::since(self.clock).as_secs_f64() * 1000.0
+    }
+
+    fn sync_window_active(&mut self, active: bool) {
+        let was = self.was_window_active.replace(active);
+        if active && !was {
+            crate::platform::refresh_system_reduce_motion();
+        } else if !active && was {
+            let now = self.now_ms();
+            self.tracker.cancel_press(now);
+            self.caret_wake = None;
+        }
+    }
+
+    fn has_caret_wake_near(&self, target: Instant) -> bool {
+        self.caret_wake.as_ref().is_some_and(|(at, _)| {
+            let diff = if *at >= target {
+                at.saturating_duration_since(target)
+            } else {
+                target.saturating_duration_since(*at)
+            };
+            diff < Duration::from_millis(20)
+        })
     }
 }
 
@@ -177,6 +203,8 @@ impl ShellWindow {
             clock: crate::clock::now(),
             memo: Rc::new(RefCell::new(MakeYoursMemo::default())),
             base_recipe_tokens,
+            caret_wake: None,
+            was_window_active: Cell::new(false),
         });
         cx.notify();
     }
@@ -371,8 +399,10 @@ impl ShellWindow {
             .as_ref()
             .filter(|run| run.step == Step::Running && !run.is_recipe())
             .map(|run| run.agent_name.clone());
+        let window_active = window.is_window_active();
         if let Some(my) = self.make_yours.as_mut() {
             my.screen.already_running = running_other;
+            my.sync_window_active(window_active);
         }
         let my = self.make_yours.as_ref()?;
         let reduce_motion = platform::reduce_motion_enabled();
@@ -387,21 +417,52 @@ impl ShellWindow {
             .filter(|(_, since)| *since < 1.0);
         let buttons = my.tracker.beats(my.now_ms(), reduce_motion);
         let over_target = my.hovered.is_some() || my.tracker.over().is_some();
-        let buttons_move = my.tracker.moving(my.now_ms());
+        let buttons_move = my.tracker.moving_for(my.now_ms(), reduce_motion);
         let hovered = my.hovered;
         let memo = my.memo.clone();
         let screen_snapshot = my.screen.clone();
+        let typing = my.screen.typing();
         // Rebuild scenes snapshot via Rc/clone? `Scenes` holds `FeaturePicture`
         // (which is not Clone); read directly via entity inside canvas? No,
         // canvas paint closure takes `'static`, so read `make_yours` through a
         // weak entity handle on paint or store `Rc<Scenes>`!
         // Let's keep `scenes: Rc<Scenes>`? Even better, read via `cx` entity!
         let entity = cx.entity().downgrade();
-        if buttons_move || !reduce_motion || was.is_some() || press.is_some() {
-            let handle = cx.entity().downgrade();
-            window.on_next_frame(move |_, cx| {
-                let _ = handle.update(cx, |_, cx| cx.notify());
-            });
+        let entrance_moving = !reduce_motion && t < 3.2;
+        let was_moving =
+            !reduce_motion && was.is_some_and(|(_, since)| since < crate::anim::CHOOSE_LEN + 0.05);
+        let press_moving = !reduce_motion && press.is_some_and(|(_, since)| since < 0.40);
+        let needs_frame =
+            window_active && (buttons_move || entrance_moving || was_moving || press_moving);
+        if needs_frame {
+            if let Some(my) = self.make_yours.as_mut() {
+                my.caret_wake = None;
+            }
+            crate::anim::request_next_frame(window, cx, "make_yours");
+        } else if window_active && !reduce_motion && typing {
+            let delay = crate::anim::motion::next_caret_flip_delay(t);
+            let target = crate::clock::now() + delay;
+            if self
+                .make_yours
+                .as_ref()
+                .is_some_and(|my| !my.has_caret_wake_near(target))
+            {
+                let handle = cx.entity().downgrade();
+                let task = cx.spawn(async move |_, cx| {
+                    cx.background_executor().timer(delay).await;
+                    let _ = handle.update(cx, |this, cx| {
+                        if let Some(my) = this.make_yours.as_mut() {
+                            my.caret_wake = None;
+                        }
+                        cx.notify();
+                    });
+                });
+                if let Some(my) = self.make_yours.as_mut() {
+                    my.caret_wake = Some((target, task));
+                }
+            }
+        } else if let Some(my) = self.make_yours.as_mut() {
+            my.caret_wake = None;
         }
         let colors = PartsColors::of(theme);
         let paint_memo = memo.clone();
@@ -484,7 +545,7 @@ impl ShellWindow {
                                 .tracker
                                 .pointer_moved(target.and_then(MakeYoursTarget::button), now, rm)
                                 .is_empty()
-                                || my.tracker.moving(now);
+                                || my.tracker.moving_for(now, rm);
                             if moved || prev != target {
                                 cx.notify();
                             }
@@ -498,7 +559,7 @@ impl ShellWindow {
                                 my.hovered = None;
                                 let now = my.now_ms();
                                 let rm = platform::reduce_motion_enabled();
-                                my.tracker.pointer_moved(None, now, rm);
+                                my.tracker.pointer_left(now, rm);
                                 cx.notify();
                             }
                         });

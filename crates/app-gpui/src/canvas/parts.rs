@@ -45,6 +45,9 @@ use crate::canvas::stack::StackCamera;
 
 /// The mouse may move this far between press and release and still click.
 const CLICK_SLACK: f32 = 3.0;
+/// Minimum pointer travel (Manhattan px) before triggering a glass-parallax
+/// redraw over empty canvas while buttons or a code tray are visible.
+const GLASS_POINTER_THRESHOLD_PX: f32 = 3.0;
 
 /// The picture of one project: its layout, its words, and the way of
 /// each bridge's request.
@@ -1397,6 +1400,15 @@ pub struct PartsState {
     morph_state: RefCell<MorphState>,
     /// `true` while either still moves, after the last frame.
     glass_moves: Cell<bool>,
+    /// Last pointer position that triggered a glass-parallax redraw, used to
+    /// skip sub-threshold 1px micro-movements over empty canvas.
+    last_glass_pointer: Option<Point<Pixels>>,
+    /// One-shot background timer waking the picture at the end of a bridge-light
+    /// pause or on the next blinking caret edge.
+    wake_task: Option<(Instant, gpui::Task<()>)>,
+    /// Last observed `window.is_window_active()` value so reactivation refreshes
+    /// cached OS settings and deactivation cancels stale presses/timers.
+    was_window_active: Cell<bool>,
     /// Since when the pointer has been outside the corridor of the
     /// hovered feature (`hover_active`).
     hover_out: Cell<Option<Ms>>,
@@ -1550,6 +1562,9 @@ impl PartsState {
             glass_state: RefCell::new(GlassSmooth::default()),
             morph_state: RefCell::new(MorphState::default()),
             glass_moves: Cell::new(false),
+            last_glass_pointer: None,
+            wake_task: None,
+            was_window_active: Cell::new(false),
             hover_out: Cell::new(None),
             memo: Rc::new(RefCell::new(PartsMemo::default())),
             painted_at: Rc::new(Cell::new(None)),
@@ -1631,6 +1646,8 @@ impl PartsState {
         self.hover_out.set(None);
         *self.morph_state.borrow_mut() = MorphState::default();
         self.glass_moves.set(false);
+        self.last_glass_pointer = None;
+        self.wake_task = None;
         self.press = None;
         self.buttons = ButtonTracker::new();
         self.items = ItemTracker::new();
@@ -2411,17 +2428,117 @@ impl PartsState {
             .filter(|(_, since)| *since < 1.0)
     }
 
-    /// `true` while the picture must be drawn again right away.
-    pub fn keeps_moving(&self, reduce_motion: bool, window_active: bool) -> bool {
+    /// Number of bridges currently eligible for idle bridge-light animations
+    /// (zero while following a way, showing found places, or on a scene with
+    /// no bridges).
+    fn idle_bridge_count(&self) -> usize {
+        if self.follow.is_some() || self.found.is_some() {
+            return 0;
+        }
+        let Some((_, picture)) = self.picture.as_ref() else {
+            return 0;
+        };
+        if self.shows_by_feature() {
+            picture
+                .features
+                .as_ref()
+                .map_or(0, |f| f.scene.bridges.len())
+        } else {
+            picture.scene.bridges.len()
+        }
+    }
+
+    /// `true` when glass buttons or a code tray are currently visible on the
+    /// canvas and react to pointer light/parallax.
+    fn has_visible_glass(&self) -> bool {
+        let memo = self.memo.borrow();
+        memo.tray.is_some()
+            || memo.hits.iter().any(|h| matches!(h.target, Target::Key(_)))
+            || self.follow.is_some()
+            || self.block_code.is_some()
+            || self.hover_feature.is_some()
+    }
+
+    /// Tracks window active/inactive transitions so reactivation refreshes
+    /// cached macOS Reduce Motion and deactivation cancels stale presses/timers.
+    pub fn sync_window_active(&mut self, active: bool) {
+        let was = self.was_window_active.replace(active);
+        if active && !was {
+            crate::platform::refresh_system_reduce_motion();
+        } else if !active && was {
+            let now = self.now_ms();
+            self.buttons.cancel_press(now);
+            self.items.cancel_press(now);
+            self.clear_wake();
+        }
+    }
+
+    /// `true` if a one-shot wake timer is already armed close to `target`.
+    pub fn has_wake_near(&self, target: Instant) -> bool {
+        self.wake_task.as_ref().is_some_and(|(at, _)| {
+            let diff = if *at >= target {
+                at.saturating_duration_since(target)
+            } else {
+                target.saturating_duration_since(*at)
+            };
+            diff < Duration::from_millis(20)
+        })
+    }
+
+    /// Arms (or replaces) the one-shot wake timer for quiet pauses and carets.
+    pub fn set_wake(&mut self, target: Instant, task: gpui::Task<()>) {
+        self.wake_task = Some((target, task));
+    }
+
+    /// Cancels any pending one-shot wake timer.
+    pub fn clear_wake(&mut self) {
+        self.wake_task = None;
+    }
+
+    /// Time until the next discrete wake event (a bridge light starting after
+    /// its 1.0s quiet pause, or a blinking caret flipping) when `keeps_moving`
+    /// is `false`. Returns `None` when inactive, under `reduce_motion`, or when
+    /// nothing on the picture needs a future wakeup.
+    pub fn next_wake_delay(&self, reduce_motion: bool, window_active: bool) -> Option<Duration> {
+        if !window_active || reduce_motion {
+            return None;
+        }
         let t = self
             .shown_since
             .get()
             .map_or(0.0, |since| crate::clock::since(since).as_secs_f32());
-        let build = crate::anim::motion::build_still_moving(t, reduce_motion);
-        let idle = window_active && frame_moves(t, reduce_motion, None);
-        let press = self
-            .press_now()
-            .is_some_and(|(_, since)| !reduce_motion && since < 0.3);
+        let mut best: Option<Duration> = None;
+        let mut consider = |d: Duration| {
+            if d > Duration::ZERO {
+                best = Some(match best {
+                    Some(cur) => cur.min(d),
+                    None => d,
+                });
+            }
+        };
+        if let Some(delay) =
+            crate::anim::motion::next_bridge_light_delay(t, self.idle_bridge_count(), false)
+        {
+            consider(delay);
+        }
+        if self.edit.typing() || self.at_feature_last_stop() {
+            consider(crate::anim::motion::next_caret_flip_delay(t));
+        }
+        best
+    }
+
+    /// `true` while the picture must be drawn again right away.
+    pub fn keeps_moving(&self, reduce_motion: bool, window_active: bool) -> bool {
+        if !window_active {
+            return false;
+        }
+        let t = self
+            .shown_since
+            .get()
+            .map_or(0.0, |since| crate::clock::since(since).as_secs_f32());
+        let build_or_press = frame_moves(t, reduce_motion, self.press_now());
+        let idle =
+            crate::anim::motion::bridge_lights_moving(t, self.idle_bridge_count(), reduce_motion);
         let buttons = self.buttons.moving_for(self.now_ms(), reduce_motion);
         let items = self.items.moving_for(self.now_ms(), reduce_motion);
         let transition = self.transition_share(reduce_motion).is_some();
@@ -2451,9 +2568,8 @@ impl PartsState {
                     + 0.8;
                 crate::clock::since(since).as_secs_f32() < end
             });
-        build
+        build_or_press
             || idle
-            || press
             || buttons
             || items
             || transition
@@ -2465,9 +2581,7 @@ impl PartsState {
             || self.glide_running()
             || self.memo.borrow().following
             || (!reduce_motion
-                && (self.edit.typing()
-                    || self.at_feature_last_stop()
-                    || self.hiding.is_some()
+                && (self.hiding.is_some()
                     || self.close_share().is_some()
                     || self
                         .lifted
@@ -4273,6 +4387,7 @@ impl PartsState {
             st.parallax.y + (aim.y - st.parallax.y) * k(PARALLAX_TRAIL_SECS),
         );
         let moving = !reduce
+            && self.has_visible_glass()
             && ((st.presence - want).abs() > 0.01
                 || (st.parallax.x - aim.x).abs() > 0.002
                 || (st.parallax.y - aim.y).abs() > 0.002
@@ -4784,13 +4899,29 @@ impl PartsState {
                     && (self.click_answers(*t) || matches!(t, Target::Word(_)))
             });
             let item_lights = !self.items.pointer_moved(item_over, now, rm).is_empty();
-            // The light and the parallax follow the pointer.
+            // Only redraw for glass light/parallax when glass buttons or tray
+            // are visible and the pointer has moved past a tiny threshold.
+            let glass_moved = if !rm && self.has_visible_glass() {
+                let moved_far = self.last_glass_pointer.is_none_or(|last| {
+                    f32::from(position.x - last.x).abs() + f32::from(position.y - last.y).abs()
+                        >= GLASS_POINTER_THRESHOLD_PX
+                });
+                if moved_far {
+                    self.last_glass_pointer = Some(position);
+                }
+                moved_far
+            } else {
+                false
+            };
+            if changed || lights || item_lights {
+                self.last_glass_pointer = Some(position);
+            }
             return changed
                 || lights
                 || item_lights
                 || self.buttons.moving_for(now, rm)
                 || self.items.moving_for(now, rm)
-                || !rm;
+                || glass_moved;
         }
         let Some((from, last, moved)) = self.drag else {
             return false;
@@ -4823,10 +4954,11 @@ impl PartsState {
     /// The pointer left the picture.
     pub fn pointer_left(&mut self) -> bool {
         self.pointer = None;
+        self.last_glass_pointer = None;
         let now = self.now_ms();
         let rm = crate::platform::reduce_motion_enabled();
-        self.buttons.pointer_moved(None, now, rm);
-        self.items.pointer_moved(None, now, rm);
+        self.buttons.pointer_left(now, rm);
+        self.items.pointer_left(now, rm);
         self.pointed.take().is_some()
             || self.buttons.moving_for(now, rm)
             || self.items.moving_for(now, rm)

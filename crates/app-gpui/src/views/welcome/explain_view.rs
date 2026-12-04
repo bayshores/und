@@ -19,6 +19,27 @@ use crate::theme::SpendRule;
 /// How often the view reads the job's news.
 const POLL_EVERY: Duration = Duration::from_millis(100);
 
+/// Snapshot of every observable field on `ExplainRun` so poll loops can skip
+/// empty 10 Hz `cx.notify()` redraws when no job events arrived.
+#[derive(PartialEq, Eq)]
+struct ExplainRunSnapshot {
+    step: Step,
+    features: Option<Vec<String>>,
+    reading: Vec<String>,
+    done: Vec<String>,
+    used: usize,
+}
+
+fn explain_run_snapshot(run: &ExplainRun) -> ExplainRunSnapshot {
+    ExplainRunSnapshot {
+        step: run.step.clone(),
+        features: run.features.clone(),
+        reading: run.reading.clone(),
+        done: run.done.clone(),
+        used: run.used,
+    }
+}
+
 impl ShellWindow {
     /// Way 1 on a project with no stored features: the offer, or the run
     /// at once, as the person's settings say. `false` when there is no
@@ -416,7 +437,14 @@ impl ShellWindow {
             .explain
             .as_ref()
             .is_some_and(ExplainRun::is_recipe);
+        let before = self.parts.explain.as_ref().map(explain_run_snapshot);
         let polled = self.parts.poll_explain(&index, &name);
+        let after = self.parts.explain.as_ref().map(explain_run_snapshot);
+        let changed = polled.stored
+            || polled.ended.is_some()
+            || !polled.gone.is_empty()
+            || polled.said.is_some()
+            || before != after;
         if polled.stored || polled.ended.is_some() {
             self.sync_recent_explain_progress(cx);
         }
@@ -431,9 +459,10 @@ impl ShellWindow {
                 });
             }
         }
-        self.sync_make_yours_run(&polled, was_recipe, recipe_error, cx);
-        // The token count moves between the events that store too.
-        cx.notify();
+        if changed {
+            self.sync_make_yours_run(&polled, was_recipe, recipe_error, cx);
+            cx.notify();
+        }
         match &polled.ended {
             Some(Ended::Features) | Some(Ended::Lesson(_)) | Some(Ended::Change(_)) => {
                 sound::play(Moment::AgentDone)
@@ -468,8 +497,17 @@ impl ShellWindow {
         else {
             return false;
         };
+        let before = self.parts.lesson_run.as_ref().map(explain_run_snapshot);
         let polled = self.parts.poll_lesson(&index);
-        cx.notify();
+        let after = self.parts.lesson_run.as_ref().map(explain_run_snapshot);
+        let changed = polled.stored
+            || polled.ended.is_some()
+            || !polled.gone.is_empty()
+            || polled.said.is_some()
+            || before != after;
+        if changed {
+            cx.notify();
+        }
         match &polled.ended {
             Some(Ended::Lesson(_)) => sound::play(Moment::AgentDone),
             Some(Ended::Failed) => sound::play(Moment::Error),
@@ -497,10 +535,19 @@ impl ShellWindow {
         else {
             return false;
         };
+        let before = self.change_run.as_ref().map(explain_run_snapshot);
         let Some(polled) = self.change_run.as_mut().map(ExplainRun::poll) else {
             return false;
         };
-        cx.notify();
+        let after = self.change_run.as_ref().map(explain_run_snapshot);
+        let changed = polled.stored
+            || polled.ended.is_some()
+            || !polled.gone.is_empty()
+            || polled.said.is_some()
+            || before != after;
+        if changed {
+            cx.notify();
+        }
         match polled.ended {
             Some(Ended::Change(explanation)) => {
                 sound::play(Moment::AgentDone);
