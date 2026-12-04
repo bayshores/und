@@ -1,10 +1,10 @@
 [workspace]
 resolver = "2"
-members = ["crates/core", "crates/server", "crates/cli", "crates/app-gpui"]
+members = ["crates/core", "crates/cli", "crates/app-gpui"]
 # The desktop app needs the system's window libraries and takes minutes to
 # compile, so plain `cargo build` and `cargo test` leave it out. Build it
 # with `cargo run -p und-app-gpui` (see "Desktop app" in the README).
-default-members = ["crates/core", "crates/server", "crates/cli"]
+default-members = ["crates/core", "crates/cli"]
 # The sample projects in fixtures/ are test data, not part of this workspace.
 exclude = ["fixtures"]
 
@@ -19,7 +19,6 @@ homepage = "https://github.com/bayshores/und"
 # match `workspace.package.version`: change both together.
 [workspace.dependencies]
 und-core = { path = "crates/core", version = "0.2.1" }
-und-server = { path = "crates/server", version = "0.2.1" }
 
 [profile.release]
 lto = "thin"
