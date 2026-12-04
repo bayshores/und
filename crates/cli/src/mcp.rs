@@ -18,7 +18,9 @@ use serde_json::{json, Value};
 use und_core::agent_status::SessionLease;
 use und_core::explain::{features_task, hand_in, hand_in_text, way_task, Asker, Refused};
 use und_core::requests::requests_in_store;
-use und_core::screens::{self, NotAdded, Shelf, Source, UNUSABLE_FILE};
+use und_core::screens::{
+    self, AddVisualOptions, ArtifactKind, NotAdded, Shelf, Source, UNUSABLE_FILE,
+};
 use und_core::store::Store;
 use und_core::trail::{NewEvent, TrailKind};
 use und_core::view::GraphIndex;
@@ -38,8 +40,11 @@ or what a change affects. At the start of a task, when you know no names yet, \
 call `pack` with the task in plain words. Links marked `likely` were matched by name only. \
 When the person asks you to explain the project, call `explain_task`, answer the task it \
 returns, and hand your answer to `explain_answer`. \
-When the person asks you to add a screenshot they or you saved, call `add_screenshot` \
-with the image path and the function it shows.";
+For a website or app with a user interface, if you have a browser or preview tool and \
+the app is running locally (or the person agrees), proactively capture screenshots of the \
+main screens and pin each one with `add_visual` (or `add_screenshot`) along with a short \
+`caption` and the target component, route, file, or function. \
+und never takes screenshots itself, and every visual stays strictly on the person's computer.";
 
 /// The instructions before the explain tools, which they only extend.
 #[cfg(test)]
@@ -290,8 +295,8 @@ impl Server {
         if tool == "explain_task" || tool == "explain_answer" {
             return self.explain(tool, args);
         }
-        if tool == "add_screenshot" {
-            return self.add_screenshot(args);
+        if tool == "add_screenshot" || tool == "add_visual" {
+            return self.add_visual(tool, args);
         }
         if tool == "changes" {
             self.check_root()?;
@@ -383,7 +388,9 @@ impl Server {
     /// be an image is the one sentence `UNUSABLE_FILE`: the tool cannot be
     /// used to learn what is on the disk. The agent's own name is kept
     /// only as a label, cleaned and short.
-    fn add_screenshot(&self, args: &Value) -> Result<String> {
+    /// Adds a visual artifact (UI screenshot, plot, or diagram) for any node on
+    /// the map. `add_screenshot` is kept as a backward-compatible alias.
+    fn add_visual(&self, tool: &str, args: &Value) -> Result<String> {
         let arg = |key: &str| {
             args.get(key)
                 .and_then(Value::as_str)
@@ -391,11 +398,25 @@ impl Server {
                 .filter(|text| !text.is_empty())
         };
         let Some(path) = arg("path") else {
-            bail!("`add_screenshot` needs a `path`. It is the image file you saved.")
+            bail!("`{tool}` needs a `path`. It is the image file you saved.")
         };
-        let Some(function) = arg("function") else {
-            bail!("`add_screenshot` needs a `function`. It is the name or id of the function the screenshot shows.")
+        let target_arg = arg("target").or_else(|| arg("function"));
+        let Some(target_raw) = target_arg else {
+            if tool == "add_screenshot" {
+                bail!("`add_screenshot` needs a `function`. It is the name or id of the function the screenshot shows.")
+            } else {
+                bail!("`add_visual` needs a `target` (or `function`). It is the node id or name (function, class, file, or notebook section) the visual belongs to.")
+            }
         };
+        let kind = match arg("kind") {
+            Some(raw) => ArtifactKind::from_name(raw).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "`kind` must be `ui_screen`, `plot`, `table`, or `diagram` (got `{raw}`)."
+                )
+            })?,
+            None => ArtifactKind::UiScreen,
+        };
+        let caption = arg("caption");
         // Judged by its text before any file call: on Windows, opening a
         // network path sends the person's login to that computer.
         if !und_core::path_text::is_plain(path) || !path_has_plain_prefix(Path::new(path)) {
@@ -408,7 +429,7 @@ impl Server {
         if !store.is_mine() {
             return Err(store.refusal());
         }
-        let function = crate::screens::function_id(&store, function)?;
+        let target = crate::screens::target_id(&store, target_raw)?;
         let shelf = match &self.shelf {
             Some(shelf) => shelf.clone(),
             None => Shelf::person()?,
@@ -417,21 +438,38 @@ impl Server {
             bail!(UNUSABLE_FILE)
         };
         let client = self.client.borrow().clone();
-        let screen = screens::add(
+        let screen = screens::add_visual(
             &store,
             &shelf,
             &image,
-            &function,
-            Source::Agent,
-            Some(&client),
+            &target,
+            AddVisualOptions {
+                kind,
+                source: Some(Source::Agent),
+                label: Some(&client),
+                caption,
+                cell_ref: None,
+                fallback_file: None,
+            },
         )
         .map_err(|error| match error.downcast_ref::<NotAdded>() {
             Some(refused) if refused.about_the_file => anyhow::anyhow!(UNUSABLE_FILE),
             _ => error,
         })?;
+        let place_word = if tool == "add_screenshot" {
+            "function"
+        } else {
+            "node"
+        };
         Ok(format!(
-            "und added the screenshot as number {} for {}. The person sees it next to that function on the map.",
-            screen.id, screen.function
+            "und added the {} as number {} for {}. The person sees it next to that {place_word} on the map.",
+            if kind == ArtifactKind::UiScreen {
+                "screenshot"
+            } else {
+                kind.as_str()
+            },
+            screen.id,
+            screen.function
         ))
     }
 }
@@ -609,8 +647,41 @@ fn tools() -> Value {
             },
         },
         {
+            "name": "add_visual",
+            "description": "Adds a visual artifact (UI screenshot, plot, or diagram) to the map and anchors it to any node (function, class, file, route, or notebook section). For websites and apps with a UI, proactively capture screenshots of key screens with your browser tool during Explain and pin them here with a short caption. und never takes screenshots itself; it stores a re-encoded copy (metadata stripped) strictly on the person's computer. PNG, JPEG or WebP, at most 20 MB.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "The image file you saved: a full path in the project or temp folder, or a path relative to the project."
+                    },
+                    "target": {
+                        "type": "string",
+                        "description": "The node the visual shows: a function or class name (`createScan`), a full id (`src/api.ts#createScan`), a file path (`src/App.tsx`), or a notebook section id."
+                    },
+                    "kind": {
+                        "type": "string",
+                        "enum": ["ui_screen", "plot", "table", "diagram"],
+                        "description": "Kind of visual artifact (defaults to `ui_screen`)."
+                    },
+                    "caption": {
+                        "type": "string",
+                        "description": "Short plain-English caption describing what the person sees in this visual (optional)."
+                    }
+                },
+                "required": ["path", "target"]
+            },
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": false,
+                "openWorldHint": false
+            },
+        },
+        {
             "name": "add_screenshot",
-            "description": "Adds a screenshot of the person's app to the map and links it to the function that draws it. Use it when the person asks you to, with an image you saved yourself (for example with a browser tool). und never takes screenshots. It keeps a re-encoded copy (with hidden metadata stripped) on the person's computer, and the image never leaves it. PNG, JPEG or WebP, at most 20 MB.",
+            "description": "Alias for `add_visual` (kind `ui_screen`). Adds a screenshot of the person's app to the map and links it to the node (function, class, file, or notebook section) behind it. und never takes screenshots itself; the re-encoded image never leaves the person's computer. PNG, JPEG or WebP, at most 20 MB.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -620,7 +691,11 @@ fn tools() -> Value {
                     },
                     "function": {
                         "type": "string",
-                        "description": "The function or class the screenshot shows: a name (`createScan`) or a full id (`src/api.ts#createScan`), as find_definition gives it."
+                        "description": "The function, class, file, or notebook section the screenshot shows: a name (`createScan`) or a full id (`src/api.ts#createScan`), as find_definition gives it."
+                    },
+                    "caption": {
+                        "type": "string",
+                        "description": "Short plain-English caption describing this screen (optional)."
                     }
                 },
                 "required": ["path", "function"]
@@ -721,7 +796,7 @@ mod tests {
             .iter()
             .filter(|tool| {
                 let name = tool["name"].as_str().unwrap();
-                !name.starts_with("explain_") && name != "add_screenshot"
+                !name.starts_with("explain_") && name != "add_screenshot" && name != "add_visual"
             })
             .cloned()
             .collect();
@@ -770,6 +845,7 @@ mod tests {
                 "changes",
                 "explain_task",
                 "explain_answer",
+                "add_visual",
                 "add_screenshot"
             ]
         );
@@ -1442,6 +1518,40 @@ mod tests {
         assert_eq!(listed[0].source, Source::Agent);
         assert_eq!(listed[0].label.as_deref(), Some("claude-code"));
         assert!(listed[0].image.starts_with(&settings));
+        std::fs::remove_dir_all(&settings).ok();
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn add_visual_supports_file_targets_kinds_and_captions() {
+        let (server, root) = webapp("visual", "claude-code");
+        let settings = root.join("../und-mcp-visual-settings");
+        std::fs::remove_dir_all(&settings).ok();
+        let server = server.with_shelf(Shelf::at(&settings));
+        std::fs::write(root.join("screen.png"), png([20, 140, 220, 255])).unwrap();
+
+        let (said, failed) = call(
+            &server,
+            "add_visual",
+            json!({
+                "path": "screen.png",
+                "target": "src/api.ts",
+                "kind": "diagram",
+                "caption": "Client to API request map"
+            }),
+        );
+        assert!(!failed, "{said}");
+        assert!(said.contains("diagram") && said.contains("src/api.ts"));
+        let store = Store::open(&Store::default_path(&root)).unwrap();
+        let listed = screens::list(&store, &Shelf::at(&settings)).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].kind, ArtifactKind::Diagram);
+        assert_eq!(listed[0].function, "src/api.ts");
+        assert_eq!(
+            listed[0].caption.as_deref(),
+            Some("Client to API request map")
+        );
+        assert_eq!(listed[0].label.as_deref(), Some("claude-code"));
         std::fs::remove_dir_all(&settings).ok();
         std::fs::remove_dir_all(&root).ok();
     }

@@ -66,6 +66,26 @@ pub struct FileFacts {
     /// `commands::by_file` makes them. See `extract/commands/go.rs`.
     #[serde(default)]
     pub cobra: Option<CobraFacts>,
+    /// Dataset file paths read or written by this file (for example
+    /// `pd.read_csv("data/clean.csv")` or `df.to_csv(...)`).
+    #[serde(default)]
+    pub data_files: Vec<DataFileRef>,
+    /// Extra local Python module search directories added dynamically at
+    /// runtime via `sys.path.insert(...)` / `sys.path.append(...)`.
+    #[serde(default)]
+    pub python_sys_paths: Vec<String>,
+}
+
+/// One dataset read or write detected in source code (for example `read_csv`,
+/// `to_csv`, `read_parquet`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DataFileRef {
+    /// Raw path literal from the code, normalized to `/` separators.
+    pub path: String,
+    pub access: DataAccess,
+    pub line: u32,
+    /// Index of the definition (or notebook section) containing this access.
+    pub in_def: Option<usize>,
 }
 
 /// The `cobra.Command{..}` values of one Go file and how they are put
@@ -217,7 +237,7 @@ pub struct DataUse {
 }
 
 /// How a function uses a piece of data.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum DataAccess {
     /// Names it without changing it, as far as the code shows.
@@ -254,6 +274,8 @@ pub enum DefKind {
     Interface,
     Type,
     Enum,
+    #[serde(rename = "notebook_section")]
+    NotebookSection,
 }
 
 impl DefKind {
@@ -265,6 +287,7 @@ impl DefKind {
             DefKind::Interface => "interface",
             DefKind::Type => "type",
             DefKind::Enum => "enum",
+            DefKind::NotebookSection => "notebook_section",
         }
     }
 
@@ -299,6 +322,10 @@ pub struct Def {
     /// it (Go and Rust). It tells us what `store` is in `store := Open()`.
     #[serde(default)]
     pub returns: Option<String>,
+    /// Pipeline stage label for `DefKind::NotebookSection` (e.g. `"data"`,
+    /// `"clean"`, `"explore"`, `"analyze"`, `"model"`, `"results"`).
+    #[serde(default)]
+    pub stage: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -401,12 +428,13 @@ pub struct Ref {
 pub enum NodeKind {
     /// A folder.
     Module,
-    /// A source code file.
+    /// A source code file (or structured dataset when `subkind == Some("dataset")`).
     File,
     /// A Markdown or text document.
     Document,
     /// A configuration file (JSON, YAML, TOML, ...).
     Config,
+    /// A function, method, or notebook section (`subkind == Some("notebook_section:...")`).
     Function,
     Class,
     /// Data a module or class keeps in memory. See `DataDef`.
@@ -460,6 +488,32 @@ pub struct Node {
     /// knowing is never the same as having changed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body_hash: Option<String>,
+}
+
+impl Node {
+    /// True when this node represents a structured dataset file (`.csv`,
+    /// `.tsv`, `.parquet`, `.feather`).
+    pub fn is_dataset(&self) -> bool {
+        self.kind == NodeKind::File && self.subkind.as_deref() == Some("dataset")
+    }
+
+    /// True when this node represents a Markdown-headed section inside a
+    /// Jupyter notebook.
+    pub fn is_notebook_section(&self) -> bool {
+        self.kind == NodeKind::Function
+            && self
+                .subkind
+                .as_deref()
+                .is_some_and(|s| s == "notebook_section" || s.starts_with("notebook_section:"))
+    }
+
+    /// Pipeline stage label (`"data"`, `"clean"`, `"explore"`, `"analyze"`,
+    /// `"model"`, `"results"`) for a `NotebookSection` node, if present.
+    pub fn notebook_stage(&self) -> Option<&str> {
+        self.subkind
+            .as_deref()
+            .and_then(|s| s.strip_prefix("notebook_section:"))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]

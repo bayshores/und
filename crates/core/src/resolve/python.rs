@@ -12,7 +12,7 @@ use std::path::Path;
 use super::tsjs::{dir_of, ImportTarget};
 
 /// Folder names that projects commonly use as the place Python looks in.
-const SOURCE_ROOTS: &[&str] = &["src", "lib", "python", "app"];
+const SOURCE_ROOTS: &[&str] = &["src", "lib", "python", "app", "modules"];
 
 pub struct PythonResolver {
     /// Every `.py` file of the project.
@@ -54,6 +54,17 @@ impl PythonResolver {
 
     /// `source` is the module as written: `a.b`, `.sibling`, `..` and so on.
     pub fn resolve(&self, source: &str, importer: &str) -> ImportTarget {
+        self.resolve_with_roots(source, importer, &[])
+    }
+
+    /// Like `resolve`, also checking any local directories dynamically added to
+    /// `sys.path` in the importing file (for example `sys.path.insert(0, "helpers")`).
+    pub fn resolve_with_roots(
+        &self,
+        source: &str,
+        importer: &str,
+        extra_roots: &[String],
+    ) -> ImportTarget {
         let dots = source.chars().take_while(|c| *c == '.').count();
         let parts: Vec<&str> = source[dots..]
             .split('.')
@@ -85,11 +96,17 @@ impl PythonResolver {
         }
 
         // Try the importing file's folder, then each folder above it. At
-        // every level also look inside `src` and its cousins.
+        // every level also look inside `src`, its cousins, and any `sys.path`
+        // directories declared by the importing file.
         let mut folder = dir_of(importer);
         loop {
             if let Some(path) = self.module_file(folder, &parts) {
                 return ImportTarget::File(path);
+            }
+            for root in extra_roots {
+                if let Some(path) = self.module_file(&join(folder, root), &parts) {
+                    return ImportTarget::File(path);
+                }
             }
             for root in SOURCE_ROOTS {
                 if let Some(path) = self.module_file(&join(folder, root), &parts) {

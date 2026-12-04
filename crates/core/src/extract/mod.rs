@@ -10,6 +10,7 @@ mod commands;
 mod data;
 mod go;
 mod http;
+pub mod notebook;
 mod python;
 mod rust;
 mod typescript;
@@ -27,7 +28,7 @@ use crate::model::{
 
 /// Raise this number whenever extraction changes what it produces. Cached
 /// facts made by an older version are thrown away and rebuilt.
-pub const EXTRACTOR_VERSION: u32 = 17;
+pub const EXTRACTOR_VERSION: u32 = 18;
 
 /// Exact line count for a source file.
 pub(crate) fn count_lines(source: &str) -> u32 {
@@ -284,6 +285,7 @@ pub fn extract(grammar: Grammar, source: &str) -> Result<FileFacts> {
                             .or_else(|| doc_comment(node, bytes, spec.hooks)),
                         owner: (spec.hooks.receiver_type)(node, bytes),
                         returns: (spec.hooks.returns)(node, bytes),
+                        stage: None,
                     },
                     start_byte: node.start_byte(),
                     end_byte: node.end_byte(),
@@ -345,6 +347,7 @@ pub fn extract(grammar: Grammar, source: &str) -> Result<FileFacts> {
         DefKind::Class | DefKind::Interface | DefKind::Enum => 1,
         DefKind::Function => 2,
         DefKind::Type => 3,
+        DefKind::NotebookSection => 4,
     };
     raw_defs.sort_by(|a, b| {
         a.start_byte

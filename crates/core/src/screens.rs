@@ -32,6 +32,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, Context, Result};
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits};
+use serde::{Deserialize, Serialize};
 
 use crate::explain::strip_controls;
 use crate::manifest::is_readme;
@@ -82,8 +83,102 @@ const README_LIMIT: u64 = 1 << 20;
 /// Upper bound on bytes scanned inside a single Markdown link or HTML tag.
 const MAX_LINK_SCAN: usize = 4096;
 
-/// Where a screenshot came from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Maximum rows kept in a stored `TableSnapshot` preview (scrollable in lightbox).
+pub const MAX_TABLE_ROWS: usize = 40;
+/// Maximum columns kept in a stored `TableSnapshot` preview.
+pub const MAX_TABLE_COLS: usize = 16;
+/// Maximum characters per cell stored in a `TableSnapshot`.
+pub const MAX_TABLE_CELL_CHARS: usize = 120;
+/// Maximum characters of a visual caption (`Screen::caption`).
+pub const CAPTION_LIMIT: usize = 140;
+
+/// What kind of visual artifact a row represents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArtifactKind {
+    #[default]
+    UiScreen,
+    Plot,
+    Table,
+    Diagram,
+}
+
+impl ArtifactKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ArtifactKind::UiScreen => "ui_screen",
+            ArtifactKind::Plot => "plot",
+            ArtifactKind::Table => "table",
+            ArtifactKind::Diagram => "diagram",
+        }
+    }
+
+    pub fn from_name(text: &str) -> Option<ArtifactKind> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "ui_screen" | "screen" | "screenshot" => Some(ArtifactKind::UiScreen),
+            "plot" | "chart" | "figure" => Some(ArtifactKind::Plot),
+            "table" | "dataframe" => Some(ArtifactKind::Table),
+            "diagram" => Some(ArtifactKind::Diagram),
+            _ => None,
+        }
+    }
+}
+
+/// A compact, bounded snapshot of a tabular output (such as a pandas DataFrame
+/// rendered as HTML or plain text in a Jupyter notebook), stored as JSON so
+/// the UI can render crisp native table cards and scrollable lightbox views.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TableSnapshot {
+    #[serde(default)]
+    pub caption: Option<String>,
+    pub headers: Vec<String>,
+    pub rows: Vec<Vec<String>>,
+    pub total_rows: usize,
+    pub total_cols: usize,
+}
+
+impl TableSnapshot {
+    /// Truncates columns, rows, and individual cell strings to safe storage bounds.
+    pub fn bounded(mut self) -> Self {
+        let trunc = |s: String| -> String {
+            let clean = strip_controls(&s).replace(['\n', '\r', '\t'], " ");
+            let trimmed = clean.trim();
+            if trimmed.chars().count() > MAX_TABLE_CELL_CHARS {
+                let mut out: String = trimmed.chars().take(MAX_TABLE_CELL_CHARS - 1).collect();
+                out.push('…');
+                out
+            } else {
+                trimmed.to_string()
+            }
+        };
+        self.caption = self.caption.as_deref().and_then(caption);
+        self.headers = self
+            .headers
+            .into_iter()
+            .take(MAX_TABLE_COLS)
+            .map(trunc)
+            .collect();
+        self.rows = self
+            .rows
+            .into_iter()
+            .take(MAX_TABLE_ROWS)
+            .map(|row| row.into_iter().take(MAX_TABLE_COLS).map(trunc).collect())
+            .collect();
+        self
+    }
+
+    pub fn to_json(&self) -> Result<String> {
+        Ok(serde_json::to_string(self)?)
+    }
+
+    pub fn from_json(text: &str) -> Option<Self> {
+        serde_json::from_str(text).ok()
+    }
+}
+
+/// Where a visual artifact came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Source {
     /// The person picked, pasted or dropped it.
     Person,
@@ -91,6 +186,10 @@ pub enum Source {
     Agent,
     /// An image file in the project that the person confirmed.
     Project,
+    /// Automatically extracted from a Jupyter notebook cell output during scan.
+    NotebookOutput,
+    /// Automatically discovered from a project image file.
+    ProjectAuto,
 }
 
 impl Source {
@@ -99,26 +198,36 @@ impl Source {
             Source::Person => "person",
             Source::Agent => "agent",
             Source::Project => "project",
+            Source::NotebookOutput => "notebook_output",
+            Source::ProjectAuto => "project_auto",
         }
     }
 
     /// The stored name back; `None` for any other text.
     pub fn from_name(text: &str) -> Option<Source> {
-        [Source::Person, Source::Agent, Source::Project]
-            .into_iter()
-            .find(|source| source.as_str() == text)
+        [
+            Source::Person,
+            Source::Agent,
+            Source::Project,
+            Source::NotebookOutput,
+            Source::ProjectAuto,
+        ]
+        .into_iter()
+        .find(|source| source.as_str() == text)
     }
 }
 
-/// One screenshot on the map.
+/// One visual artifact (UI screenshot, notebook plot, data table, or diagram)
+/// anchored to a node on the map.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Screen {
     pub id: i64,
     /// The blake3 hash of the stored PNG, as hex: its name on disk.
+    /// Empty for native table artifacts (`kind == ArtifactKind::Table`).
     pub image_hash: String,
-    /// The id of the function or class it points at.
+    /// The id of the target node it points at (function, class, file, notebook section, ...).
     pub function: String,
-    /// That function's file, and the file's hash when it was added.
+    /// That target's file, and the file's hash when it was added.
     pub file: String,
     pub file_hash: String,
     pub source: Source,
@@ -128,15 +237,70 @@ pub struct Screen {
     /// Milliseconds since 1970.
     pub added_at: i64,
     /// The stored PNG in the person's settings folder (`list`, `add`).
+    /// Empty path for native table artifacts (`kind == ArtifactKind::Table`).
     pub image: PathBuf,
+    /// What kind of visual artifact this is (default `ArtifactKind::UiScreen`).
+    pub kind: ArtifactKind,
+    /// Short human-readable title/caption (separate from `label` / agent name).
+    pub caption: Option<String>,
+    /// Optional notebook cell output reference, e.g. `"cell:12:0"`.
+    pub cell_ref: Option<String>,
+    /// Optional fallback file path if `function` is not directly visible in a scene.
+    pub fallback_file: Option<String>,
+    /// Optional serialized `TableSnapshot` JSON when `kind == ArtifactKind::Table`.
+    pub table_json: Option<String>,
 }
 
 impl Screen {
-    /// The function's file has another hash than when the screenshot was
+    /// The target's file has another hash than when the artifact was
     /// added, or is gone. `hashes` is `Store::file_hashes`.
     pub fn is_out_of_date(&self, hashes: &HashMap<String, String>) -> bool {
+        if self.file_hash.is_empty() {
+            return false;
+        }
         hashes.get(&self.file) != Some(&self.file_hash)
     }
+
+    /// Parses the stored `TableSnapshot` when this artifact is a table.
+    pub fn table(&self) -> Option<TableSnapshot> {
+        self.table_json
+            .as_deref()
+            .and_then(TableSnapshot::from_json)
+    }
+
+    /// Best short human caption for this artifact, if present.
+    pub fn display_caption(&self) -> Option<&str> {
+        self.caption.as_deref().filter(|s| !s.is_empty())
+    }
+}
+
+/// Optional metadata when storing a visual artifact via `add_visual`,
+/// `add_visual_bytes`, or `add_table_visual`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AddVisualOptions<'a> {
+    pub kind: ArtifactKind,
+    pub source: Option<Source>,
+    pub label: Option<&'a str>,
+    pub caption: Option<&'a str>,
+    pub cell_ref: Option<&'a str>,
+    pub fallback_file: Option<&'a str>,
+}
+
+/// Input item for `sync_notebook_visuals`, produced during notebook extraction.
+#[derive(Debug, Clone)]
+pub enum NotebookVisualPayload {
+    Image(Vec<u8>),
+    Table(TableSnapshot),
+}
+
+/// One notebook cell output ready to sync into the local visual store.
+#[derive(Debug, Clone)]
+pub struct NotebookVisualInput {
+    pub target_node: String,
+    pub kind: ArtifactKind,
+    pub caption: Option<String>,
+    pub cell_ref: String,
+    pub payload: NotebookVisualPayload,
 }
 
 /// Why a screenshot was not added, in one sentence for the person. Nothing
@@ -172,6 +336,23 @@ pub fn label(given: &str) -> Option<String> {
     let clean: String = clean.trim().chars().take(LABEL_LIMIT).collect();
     let clean = clean.trim_end().to_string();
     (!clean.is_empty()).then_some(clean)
+}
+
+/// `given` as a short human-readable visual caption: no escape codes or line
+/// breaks, at most `CAPTION_LIMIT` characters.
+pub fn caption(given: &str) -> Option<String> {
+    let clean = strip_controls(given).replace(['\n', '\r', '\t'], " ");
+    let collapsed = clean.split_whitespace().collect::<Vec<_>>().join(" ");
+    let trimmed: String = collapsed.chars().take(CAPTION_LIMIT).collect();
+    let trimmed = trimmed.trim_end().to_string();
+    (!trimmed.is_empty()).then_some(trimmed)
+}
+
+/// Cleans an optional cell reference such as `"cell:12:0"`.
+pub fn clean_cell_ref(given: &str) -> Option<String> {
+    let clean = strip_controls(given).replace(['\n', '\r', '\t'], " ");
+    let trimmed: String = clean.trim().chars().take(48).collect();
+    (!trimmed.is_empty()).then_some(trimmed)
 }
 
 impl std::error::Error for NotAdded {}
@@ -264,8 +445,9 @@ fn own_map(store: &Store) -> Result<String> {
         .ok_or_else(|| anyhow!("the map has no id und wrote"))
 }
 
-/// Adds the image file `image` as a screenshot of `function` (a function
-/// or class id on the map). The file is read without following a link.
+/// Adds the image file `image` as a screenshot of `function` (any node id
+/// on the map: function, class, file, notebook section, etc.). The file is
+/// read without following a link.
 pub fn add(
     store: &Store,
     shelf: &Shelf,
@@ -274,11 +456,34 @@ pub fn add(
     source: Source,
     label: Option<&str>,
 ) -> Result<Screen> {
+    add_visual(
+        store,
+        shelf,
+        image,
+        function,
+        AddVisualOptions {
+            kind: ArtifactKind::UiScreen,
+            source: Some(source),
+            label,
+            ..Default::default()
+        },
+    )
+}
+
+/// Adds an image file as a typed visual artifact anchored to `target` (any
+/// node on the map).
+pub fn add_visual(
+    store: &Store,
+    shelf: &Shelf,
+    image: &Path,
+    target: &str,
+    opts: AddVisualOptions<'_>,
+) -> Result<Screen> {
     let name = image
         .file_name()
         .map(|name| name.to_string_lossy().to_string())
         .unwrap_or_else(|| image.display().to_string());
-    let (map, file, file_hash) = check_target(store, function)?;
+    let (map, file, file_hash) = check_target(store, target)?;
     let bytes = match read_plain(image, FILE_LIMIT) {
         Ok(Some(bytes)) => bytes,
         Ok(None) => {
@@ -305,7 +510,7 @@ pub fn add(
         }
     };
     store_image(
-        store, shelf, &bytes, &name, &map, function, &file, &file_hash, source, label,
+        store, shelf, &bytes, &name, &map, target, &file, &file_hash, opts,
     )
 }
 
@@ -318,7 +523,29 @@ pub fn add_bytes(
     source: Source,
     label: Option<&str>,
 ) -> Result<Screen> {
-    let (map, file, file_hash) = check_target(store, function)?;
+    add_visual_bytes(
+        store,
+        shelf,
+        bytes,
+        function,
+        AddVisualOptions {
+            kind: ArtifactKind::UiScreen,
+            source: Some(source),
+            label,
+            ..Default::default()
+        },
+    )
+}
+
+/// `add_visual` for an image given as raw bytes (PNG, JPEG, or WebP).
+pub fn add_visual_bytes(
+    store: &Store,
+    shelf: &Shelf,
+    bytes: &[u8],
+    target: &str,
+    opts: AddVisualOptions<'_>,
+) -> Result<Screen> {
+    let (map, file, file_hash) = check_target(store, target)?;
     if bytes.len() as u64 > FILE_LIMIT {
         return Err(too_large("the image"));
     }
@@ -328,12 +555,147 @@ pub fn add_bytes(
         bytes,
         "the image",
         &map,
-        function,
+        target,
         &file,
         &file_hash,
-        source,
-        label,
+        opts,
     )
+}
+
+/// Stores a native tabular visual artifact (`ArtifactKind::Table`) anchored to
+/// `target` without needing an image file on the shelf.
+pub fn add_table_visual(
+    store: &Store,
+    target: &str,
+    table: &TableSnapshot,
+    opts: AddVisualOptions<'_>,
+) -> Result<Screen> {
+    let (_map, file, file_hash) = check_target(store, target)?;
+    let bounded = table.clone().bounded();
+    let table_json = bounded.to_json()?;
+    let caption = opts
+        .caption
+        .and_then(self::caption)
+        .or_else(|| bounded.caption.clone());
+    let fallback_file = opts
+        .fallback_file
+        .map(str::to_string)
+        .or_else(|| Some(file.clone()));
+    let mut screen = Screen {
+        id: 0,
+        image_hash: String::new(),
+        function: target.to_string(),
+        file,
+        file_hash,
+        source: opts.source.unwrap_or(Source::NotebookOutput),
+        label: opts.label.and_then(self::label),
+        added_at: now_ms(),
+        image: PathBuf::new(),
+        kind: ArtifactKind::Table,
+        caption,
+        cell_ref: opts.cell_ref.and_then(clean_cell_ref),
+        fallback_file,
+        table_json: Some(table_json),
+    };
+    screen.id = store.add_screen(&screen)?;
+    Ok(screen)
+}
+
+/// Synchronizes automatically extracted notebook outputs (`Source::NotebookOutput`)
+/// for `file`. Existing user/agent visuals are preserved untouched; previous
+/// auto-extracted outputs for `file` are replaced when `file_hash` changes.
+/// Invalid or oversized individual images are skipped cleanly so a scan never
+/// fails because of one bad cell output.
+pub fn sync_notebook_visuals(
+    store: &Store,
+    shelf: Option<&Shelf>,
+    file: &str,
+    file_hash: &str,
+    artifacts: &[NotebookVisualInput],
+) -> Result<usize> {
+    if !store.is_mine() {
+        return Ok(0);
+    }
+    if store.notebook_visuals_match_hash(file, file_hash)? {
+        return Ok(0);
+    }
+    let map = own_map(store)?;
+    store.remove_notebook_visuals_for_file(file)?;
+    let mut stored = 0usize;
+    for item in artifacts {
+        let target = if store.node_file(&item.target_node)?.is_some() {
+            item.target_node.as_str()
+        } else {
+            file
+        };
+        let opts = AddVisualOptions {
+            kind: item.kind,
+            source: Some(Source::NotebookOutput),
+            label: None,
+            caption: item.caption.as_deref(),
+            cell_ref: Some(item.cell_ref.as_str()),
+            fallback_file: Some(file),
+        };
+        match &item.payload {
+            NotebookVisualPayload::Image(bytes) => {
+                let Some(shelf) = shelf else { continue };
+                if bytes.len() as u64 > FILE_LIMIT {
+                    continue;
+                }
+                if store_image(
+                    store,
+                    shelf,
+                    bytes,
+                    "notebook output",
+                    &map,
+                    target,
+                    file,
+                    file_hash,
+                    opts,
+                )
+                .is_ok()
+                {
+                    stored += 1;
+                }
+            }
+            NotebookVisualPayload::Table(table) => {
+                let bounded = table.clone().bounded();
+                let Ok(table_json) = bounded.to_json() else {
+                    continue;
+                };
+                let caption = opts
+                    .caption
+                    .and_then(self::caption)
+                    .or_else(|| bounded.caption.clone());
+                let screen = Screen {
+                    id: 0,
+                    image_hash: String::new(),
+                    function: target.to_string(),
+                    file: file.to_string(),
+                    file_hash: file_hash.to_string(),
+                    source: Source::NotebookOutput,
+                    label: None,
+                    added_at: now_ms(),
+                    image: PathBuf::new(),
+                    kind: ArtifactKind::Table,
+                    caption,
+                    cell_ref: clean_cell_ref(&item.cell_ref),
+                    fallback_file: Some(file.to_string()),
+                    table_json: Some(table_json),
+                };
+                if store.add_screen(&screen).is_ok() {
+                    stored += 1;
+                }
+            }
+        }
+    }
+    Ok(stored)
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |time| time.as_millis() as i64)
 }
 
 fn too_large(name: &str) -> anyhow::Error {
@@ -343,12 +705,13 @@ fn too_large(name: &str) -> anyhow::Error {
     ))
 }
 
-/// The map's id, and the file of `function` with its hash now.
-fn check_target(store: &Store, function: &str) -> Result<(String, String, String)> {
+/// The map's id, and the file of `target` with its hash now. Accepts any node
+/// kind on the map (function, class, file, notebook section, dataset, etc.).
+fn check_target(store: &Store, target: &str) -> Result<(String, String, String)> {
     let map = own_map(store)?;
-    let Some((file, hash)) = store.function_file(function)? else {
+    let Some((file, hash)) = store.node_file(target)? else {
         return Err(refuse(format!(
-            "{function} is not a function on the map, so und did not add the screenshot. scan the project again or pick another function"
+            "{target} is not a function on the map, so und did not add the screenshot. scan the project again or pick another function"
         )));
     };
     Ok((map, file, hash))
@@ -364,8 +727,7 @@ fn store_image(
     function: &str,
     file: &str,
     file_hash: &str,
-    source: Source,
-    label: Option<&str>,
+    opts: AddVisualOptions<'_>,
 ) -> Result<Screen> {
     let png = clean_png(bytes, name)?;
     let image_hash = blake3::hash(&png).to_hex().to_string();
@@ -383,12 +745,18 @@ fn store_image(
         function: function.to_string(),
         file: file.to_string(),
         file_hash: file_hash.to_string(),
-        source,
-        label: label.and_then(self::label),
-        added_at: std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |time| time.as_millis() as i64),
+        source: opts.source.unwrap_or(Source::Person),
+        label: opts.label.and_then(self::label),
+        added_at: now_ms(),
         image: path,
+        kind: opts.kind,
+        caption: opts.caption.and_then(self::caption),
+        cell_ref: opts.cell_ref.and_then(clean_cell_ref),
+        fallback_file: opts
+            .fallback_file
+            .map(str::to_string)
+            .or_else(|| Some(file.to_string())),
+        table_json: None,
     };
     screen.id = store.add_screen(&screen)?;
     screen_sweep::note_seen(shelf, map, store.path(), screen.added_at);
@@ -543,9 +911,10 @@ fn too_many_pixels(name: &str, size: Option<(u32, u32)>) -> anyhow::Error {
     ))
 }
 
-/// The screenshots of the map in `store`, oldest first, each with its
-/// image in `shelf`. None for a map someone else made, and a row whose
-/// image is missing is left out.
+/// The visual artifacts of the map in `store`, oldest first, each with its
+/// image in `shelf` (or its `table_json` when `kind == ArtifactKind::Table`).
+/// None for a map someone else made, and an image row whose PNG is missing is
+/// left out.
 pub fn list(store: &Store, shelf: &Shelf) -> Result<Vec<Screen>> {
     if !store.is_mine() {
         return Ok(Vec::new());
@@ -559,6 +928,12 @@ pub fn list(store: &Store, shelf: &Shelf) -> Result<Vec<Screen>> {
     }
     let mut screens = Vec::new();
     for mut screen in rows {
+        if screen.kind == ArtifactKind::Table && screen.image_hash.is_empty() {
+            if screen.table_json.is_some() {
+                screens.push(screen);
+            }
+            continue;
+        }
         let Some(path) = shelf.image_path(&map, &screen.image_hash)? else {
             continue;
         };
@@ -579,10 +954,15 @@ pub fn remove(store: &Store, shelf: &Shelf, id: i64) -> Result<bool> {
     let Some(gone) = rows.iter().find(|screen| screen.id == id) else {
         return Ok(false);
     };
-    let shared = rows
-        .iter()
-        .any(|screen| screen.id != id && screen.image_hash == gone.image_hash);
-    let image = shelf.image_path(&map, &gone.image_hash)?;
+    let shared = !gone.image_hash.is_empty()
+        && rows
+            .iter()
+            .any(|screen| screen.id != id && screen.image_hash == gone.image_hash);
+    let image = if gone.image_hash.is_empty() {
+        None
+    } else {
+        shelf.image_path(&map, &gone.image_hash)?
+    };
     let removed = store.remove_screen(id)?;
     if let (false, Some(image)) = (shared, image) {
         // A link is deleted itself, never what it points at.
@@ -592,21 +972,22 @@ pub fn remove(store: &Store, shelf: &Shelf, id: i64) -> Result<bool> {
 }
 
 /// PNG, JPEG and WebP files already in the project at `root` that look
-/// like screenshots: at most `CANDIDATE_LIMIT`, allowed by the scan's
-/// ignore rules, ordinary files (never links) of at most `FILE_LIMIT`
-/// bytes, whose path relative to `root` holds "screenshot" or "screen"
-/// (ignoring case) or which a top-level README shows.
+/// like visual artifacts (screenshots, plots, figures, diagrams): at most
+/// `CANDIDATE_LIMIT`, allowed by the scan's ignore rules, ordinary files
+/// (never links) of at most `FILE_LIMIT` bytes, either referenced in any
+/// non-symlink README (top-level or nested), named with `"screen"`, or
+/// stored under `plots/`, `figures/`, `screenshots/`, `docs/`, or `assets/`
+/// (skipping tiny icon/logo/favicon noise in `assets/`).
 ///
 /// Candidate image files are never opened or decoded here — only their
 /// paths and file metadata are checked. Validation and decoding happen
 /// only later if the person confirms a candidate and passes it to `add`.
 ///
-/// Results are deduplicated and ordered deterministically: images shown
-/// in a top-level README come first (sorted by relative path), followed
-/// by path-matched images (sorted by relative path). Each returned path
-/// is rooted at `root`.
+/// Results are deduplicated and ordered deterministically: README-linked
+/// images first, then explicitly named screen/plot/figure images, then
+/// `docs/`/`assets/` visuals, sorted by relative path within each tier.
 pub fn candidates(root: &Path, _index: &GraphIndex) -> Vec<PathBuf> {
-    let mut readme_files: Vec<PathBuf> = Vec::new();
+    let mut readme_files: Vec<(String, PathBuf)> = Vec::new();
     let mut images: Vec<(String, PathBuf)> = Vec::new();
 
     for entry in project_walker(root) {
@@ -629,8 +1010,9 @@ pub fn candidates(root: &Path, _index: &GraphIndex) -> Vec<PathBuf> {
             continue;
         }
 
-        if !rel_posix.contains('/') && is_readme(&rel_posix) {
-            readme_files.push(path.to_path_buf());
+        let file_name = rel_posix.rsplit('/').next().unwrap_or(&rel_posix);
+        if is_readme(file_name) {
+            readme_files.push((rel_posix, path.to_path_buf()));
             continue;
         }
 
@@ -648,12 +1030,13 @@ pub fn candidates(root: &Path, _index: &GraphIndex) -> Vec<PathBuf> {
     }
 
     let mut readme_targets: HashSet<String> = HashSet::new();
-    readme_files.sort();
-    for readme in readme_files {
+    readme_files.sort_by(|a, b| a.0.cmp(&b.0));
+    for (rel_readme, readme) in readme_files {
+        let readme_dir = rel_readme.rsplit_once('/').map_or("", |(dir, _)| dir);
         if let Ok(Some(bytes)) = read_plain(&readme, README_LIMIT) {
             if let Ok(text) = String::from_utf8(bytes) {
                 for target in extract_readme_image_targets(&text) {
-                    if let Some(normalized) = normalize_readme_target(&target) {
+                    if let Some(normalized) = normalize_readme_target_in(readme_dir, &target) {
                         readme_targets.insert(normalized);
                     }
                 }
@@ -661,12 +1044,19 @@ pub fn candidates(root: &Path, _index: &GraphIndex) -> Vec<PathBuf> {
         }
     }
 
-    let mut matched: Vec<(bool, String, PathBuf)> = images
+    let mut matched: Vec<(u8, String, PathBuf)> = images
         .into_iter()
         .filter_map(|(rel_posix, path)| {
-            let in_readme = readme_targets.contains(&rel_posix);
-            let name_match = rel_posix.to_ascii_lowercase().contains("screen");
-            (in_readme || name_match).then_some((!in_readme, rel_posix, path))
+            let tier = if readme_targets.contains(&rel_posix) {
+                Some(0)
+            } else if is_direct_visual_path(&rel_posix) {
+                Some(1)
+            } else if is_visual_folder_path(&rel_posix) {
+                Some(2)
+            } else {
+                None
+            };
+            tier.map(|rank| (rank, rel_posix, path))
         })
         .collect();
 
@@ -674,6 +1064,52 @@ pub fn candidates(root: &Path, _index: &GraphIndex) -> Vec<PathBuf> {
     matched.dedup_by(|a, b| a.1 == b.1);
     matched.truncate(CANDIDATE_LIMIT);
     matched.into_iter().map(|(_, _, path)| path).collect()
+}
+
+fn is_direct_visual_path(rel_posix: &str) -> bool {
+    let lower = rel_posix.to_ascii_lowercase();
+    if lower.contains("screen") {
+        return true;
+    }
+    lower
+        .split('/')
+        .rev()
+        .skip(1)
+        .any(|seg| matches!(seg, "plots" | "figures" | "screenshots" | "charts"))
+}
+
+fn is_visual_folder_path(rel_posix: &str) -> bool {
+    let lower = rel_posix.to_ascii_lowercase();
+    let file_name = lower.rsplit('/').next().unwrap_or(&lower);
+    if ["icon", "favicon", "logo", "sprite", "badge", "emoji"]
+        .iter()
+        .any(|noise| file_name.contains(noise))
+    {
+        return false;
+    }
+    lower
+        .split('/')
+        .rev()
+        .skip(1)
+        .any(|seg| matches!(seg, "docs" | "assets"))
+}
+
+/// Resolves a README image target relative to `readme_dir` (empty for root README).
+fn normalize_readme_target_in(readme_dir: &str, raw: &str) -> Option<String> {
+    if readme_dir.is_empty() {
+        return normalize_readme_target(raw);
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('/')
+        || trimmed.starts_with("//")
+        || trimmed.contains("://")
+        || trimmed.to_ascii_lowercase().starts_with("data:")
+        || trimmed.to_ascii_lowercase().starts_with("mailto:")
+    {
+        return None;
+    }
+    normalize_readme_target(&format!("{readme_dir}/{trimmed}"))
 }
 
 fn is_candidate_image_ext(path: &Path) -> bool {
