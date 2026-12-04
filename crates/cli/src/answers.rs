@@ -441,7 +441,9 @@ pub fn pack_of(root: &Path, task: &str, db: Option<&Path>) -> Result<Pack> {
     let changed = changed_paths(root);
     // A pins file that cannot be read must not stop the answer.
     let options = PackOptions {
-        pinned: Pins::load(root).map(|pins| pins.list()).unwrap_or_default(),
+        pinned: Pins::load_for(root, db)
+            .map(|pins| pins.list())
+            .unwrap_or_default(),
         ..PackOptions::default()
     };
     Ok(index.pack(task, &changed, &options))
@@ -520,7 +522,9 @@ pub fn pack_list_text(pack: &Pack, heading: &str, max_tokens: usize) -> String {
     say!(out, "{heading}");
     let missing = missing_words(&pack.unmatched);
     // Room for the closing lines.
-    let limit = (max_tokens * CHARS_PER_TOKEN).saturating_sub(300);
+    let limit = max_tokens
+        .saturating_mul(CHARS_PER_TOKEN)
+        .saturating_sub(300);
     let mut shown = 0;
     for (number, file) in pack.files.iter().enumerate() {
         let mut entry = String::new();
@@ -863,5 +867,23 @@ mod tests {
         assert!(
             edges_text(&[], &node, true, "callers").starts_with("src/math.ts#add (0 callers):\n")
         );
+    }
+
+    #[test]
+    fn pack_text_handles_a_huge_token_limit_without_overflow() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/typescript");
+        let db = std::env::temp_dir().join(format!(
+            "und-answers-pack-overflow-{}.db",
+            std::process::id()
+        ));
+        let pack = pack_of(&root, "the store keeps a circle", Some(&db)).unwrap();
+        let _ = std::fs::remove_file(&db);
+        assert!(pack.files.len() >= 2);
+        for limit in [usize::MAX, 5_000_000_000_000_000_000_u64 as usize] {
+            let text = pack_text(&pack, limit);
+            assert!(text.contains("\n1. src/store.ts"), "{text}");
+            assert!(text.contains("\n2. "), "{text}");
+            assert!(!text.contains("left out to keep this short"), "{text}");
+        }
     }
 }

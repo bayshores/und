@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use und_core::agents::AgentCommand;
+use und_core::enrich::lesson_of;
 use und_core::explain::{
     apply_features, apply_way, continue_estimate, estimate, missing_ways, stopped_missing_ways,
     Job, JobEvent, RunLock, Ways, ALREADY_RUNNING, CHANGED_FILES, MAP_LOOKS_DIFFERENT,
@@ -1468,4 +1469,193 @@ fn continue_ways_respects_locks_hidden_features_and_completed_runs() {
     ] {
         assert_eq!(RunOutcome::from_name(outcome.as_str()), Some(outcome));
     }
+}
+
+// ---------------------------------------------------------------------------
+// The file lesson job
+// ---------------------------------------------------------------------------
+
+/// A fake agent that runs `before`, writes "asked" into `log` and prints
+/// `body` written to a temp file inside `folder`.
+fn lesson_agent(folder: &Path, log: &Path, body: &str, before: Vec<Step>) -> AgentCommand {
+    let answer_file = folder.join("lesson-answer.json");
+    fs::write(&answer_file, body).unwrap();
+    let mut steps = before;
+    steps.push(Step::Append(log.to_path_buf(), "asked"));
+    steps.push(Step::Print(answer_file));
+    fake_agent(folder, &steps, &[])
+}
+
+#[test]
+fn a_lesson_job_stores_the_lesson_and_returns_it_in_report() {
+    let folder = work_folder("lesson-good");
+    let project = folder.join("project");
+    let log = folder.join("log.txt");
+    let path = "src/api.ts";
+    let answer = serde_json::json!({
+        "lessons": [{
+            "path": path,
+            "segments": [
+                {"from": 1, "to": 3, "text": "Brings in the request helper and the scan type."},
+                {"from": 5, "to": 8, "text": "Asks the server to create a new scan and returns its id."}
+            ]
+        }]
+    })
+    .to_string();
+    let agent = lesson_agent(&folder, &log, &answer, vec![]);
+    let mut events = Vec::new();
+    let report = Job::lesson(&project, None, agent, path, 900)
+        .run(&AtomicBool::new(false), |e| events.push(e))
+        .unwrap();
+
+    assert_eq!(logged(&log), ["asked"], "one call");
+    assert_eq!(report.calls, 1);
+    assert_eq!(report.error, None);
+    let lesson = report.lesson.as_ref().unwrap();
+    assert_eq!(lesson.path, path);
+    assert_eq!(lesson.parts.len(), 2);
+    assert_eq!(lesson.parts[0].from, 1);
+    assert_eq!(lesson.parts[0].to, 3);
+    assert_eq!(lesson.text, fs::read_to_string(project.join(path)).unwrap());
+
+    assert!(matches!(
+        events[0],
+        JobEvent::Tokens {
+            used: _,
+            estimate: 900
+        }
+    ));
+    assert!(matches!(events.last(), Some(JobEvent::Done(r)) if *r == report));
+    assert_eq!(events.len(), 2, "{events:?}");
+
+    let store = Store::open(&Store::default_path(&project)).unwrap();
+    assert_eq!(
+        lesson_of(&store, &project, path).unwrap().as_ref(),
+        Some(lesson)
+    );
+    let (finished, outcome, _, _) = run_row(&project, report.run);
+    assert!(finished);
+    assert_eq!(outcome, "stored");
+}
+
+#[test]
+fn a_lesson_job_handles_refused_answers_and_changed_files() {
+    // Refused answer (overlapping lines): nothing stored, run marked refused.
+    let folder = work_folder("lesson-refused");
+    let project = folder.join("project");
+    let log = folder.join("log.txt");
+    let path = "src/api.ts";
+    let bad = serde_json::json!({
+        "lessons": [{
+            "path": path,
+            "segments": [
+                {"from": 1, "to": 5, "text": "First."},
+                {"from": 5, "to": 8, "text": "Overlaps line 5."}
+            ]
+        }]
+    })
+    .to_string();
+    let agent = lesson_agent(&folder, &log, &bad, vec![]);
+    let mut events = Vec::new();
+    let report = Job::lesson(&project, None, agent, path, 0)
+        .run(&AtomicBool::new(false), |e| events.push(e))
+        .unwrap();
+
+    assert!(report.lesson.is_none());
+    let error = report.error.as_deref().unwrap();
+    assert!(error.contains("refused"), "{error}");
+    assert!(matches!(events.last(), Some(JobEvent::Failed(e)) if e == error));
+    let store = Store::open(&Store::default_path(&project)).unwrap();
+    assert_eq!(lesson_of(&store, &project, path).unwrap(), None);
+    assert_eq!(run_row(&project, report.run).1, "refused");
+
+    // Agent edits a file during the lesson call: nothing stored, run marked refused.
+    let folder = work_folder("lesson-changes");
+    let project = folder.join("project");
+    let log = folder.join("log.txt");
+    let good = serde_json::json!({
+        "lessons": [{
+            "path": path,
+            "segments": [{"from": 1, "to": 3, "text": "Imports."}]
+        }]
+    })
+    .to_string();
+    let change = Step::Append(project.join(path), "changed");
+    let agent = lesson_agent(&folder, &log, &good, vec![change]);
+    let mut events = Vec::new();
+    let report = Job::lesson(&project, None, agent, path, 0)
+        .run(&AtomicBool::new(false), |e| events.push(e))
+        .unwrap();
+
+    assert!(report.files_changed && report.lesson.is_none());
+    assert!(report.error.as_deref().unwrap().starts_with(CHANGED_FILES));
+    assert!(
+        matches!(events.last(), Some(JobEvent::Failed(why)) if why.starts_with(CHANGED_FILES)),
+        "{events:?}"
+    );
+    let store = Store::open(&Store::default_path(&project)).unwrap();
+    assert_eq!(lesson_of(&store, &project, path).unwrap(), None);
+    assert_eq!(run_row(&project, report.run).1, "refused");
+}
+
+#[test]
+fn a_lesson_job_skips_agent_when_invalid_and_is_not_blocked_by_map_looks_different() {
+    // Unknown file: no run, no agent.
+    let folder = work_folder("lesson-missing");
+    let project = folder.join("project");
+    let log = folder.join("log.txt");
+    let agent = lesson_agent(&folder, &log, "{}", vec![]);
+    let report = Job::lesson(&project, None, agent, "src/nope.ts", 0)
+        .run(&AtomicBool::new(false), |_| {})
+        .unwrap();
+    assert!(report.error.is_some() && report.run == 0 && report.lesson.is_none());
+    assert!(!log.exists(), "no agent was asked");
+
+    // Foreign map: no run, no agent.
+    let (folder, project) = explained("lesson-foreign");
+    let log = folder.join("log.txt");
+    let agent = lesson_agent(&folder, &log, "{}", vec![]);
+    rusqlite::Connection::open(Store::default_path(&project))
+        .unwrap()
+        .execute(
+            "UPDATE meta SET value = ?1 WHERE key = 'map_seal'",
+            [&"ab".repeat(32)],
+        )
+        .unwrap();
+    let runs_before = runs(&project);
+    let report = Job::lesson(&project, None, agent, "src/api.ts", 0)
+        .run(&AtomicBool::new(false), |_| {})
+        .unwrap();
+    assert!(report.error.as_deref().unwrap().starts_with(NOT_YOURS));
+    assert!(!log.exists(), "no agent was asked");
+    assert_eq!(runs(&project), runs_before, "no run was started");
+
+    // `map_looks_different` is true (all stored features' files are gone), yet a
+    // remaining source file can still get a lesson.
+    let (folder, project) = explained("lesson-different-map");
+    fs::remove_dir_all(project.join("src")).unwrap();
+    fs::remove_dir_all(project.join("backend")).unwrap();
+    fs::create_dir_all(project.join("other")).unwrap();
+    let fresh = "other/solo.ts";
+    fs::write(
+        project.join(fresh),
+        "export function alone(): number {\n  return 42;\n}\n",
+    )
+    .unwrap();
+    let log = folder.join("log.txt");
+    let answer = serde_json::json!({
+        "lessons": [{
+            "path": fresh,
+            "segments": [{"from": 1, "to": 3, "text": "Returns the answer 42."}]
+        }]
+    })
+    .to_string();
+    let agent = lesson_agent(&folder, &log, &answer, vec![]);
+    let report = Job::lesson(&project, None, agent, fresh, 400)
+        .run(&AtomicBool::new(false), |_| {})
+        .unwrap();
+    assert_eq!(report.error, None);
+    let lesson = report.lesson.unwrap();
+    assert_eq!(lesson.path, fresh);
+    assert_eq!(lesson.parts[0].text, "Returns the answer 42.");
 }
