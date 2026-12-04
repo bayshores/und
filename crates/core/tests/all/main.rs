@@ -29,6 +29,7 @@ mod fixtures;
 mod home;
 mod impact;
 mod lights;
+mod notebooks;
 mod own_file;
 mod read_only_cache;
 mod rehearse;

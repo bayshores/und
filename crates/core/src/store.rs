@@ -229,6 +229,9 @@ pub struct Store {
     /// longer than `BUSY_TIMEOUT`, or it cannot be written), it is read
     /// without it.
     screens_label: bool,
+    /// The `screens` table has the unified visual artifact columns (`kind`,
+    /// `caption`, `cell_ref`, `fallback_file`, `table_json`).
+    screens_v2: bool,
     /// The file is in WAL mode. Only then may a commit skip waiting for
     /// the disk (`DiskWait`).
     wal: bool,
@@ -607,7 +610,12 @@ impl Store {
                  file_hash TEXT NOT NULL,
                  source TEXT NOT NULL,
                  label TEXT,
-                 added_at INTEGER NOT NULL
+                 added_at INTEGER NOT NULL,
+                 kind TEXT NOT NULL DEFAULT 'ui_screen',
+                 caption TEXT,
+                 cell_ref TEXT,
+                 fallback_file TEXT,
+                 table_json TEXT
              );
              CREATE TABLE IF NOT EXISTS feature_edits (
                  key TEXT NOT NULL,
@@ -632,6 +640,7 @@ impl Store {
             files_mine: false,
             files_seal: None,
             screens_label: true,
+            screens_v2: true,
             wal,
             in_cache: crate::und_folder::is_cache_map_path(db_path),
         };
@@ -691,8 +700,9 @@ impl Store {
             }
         }
 
-        // Upgrade a `screens` table from before `screens.label`.
+        // Upgrade a `screens` table from older schemas (`label`, unified visual columns).
         store.screens_label = store.give_screens_a_label()?;
+        store.screens_v2 = store.upgrade_screens_visual_columns()?;
 
         // Facts made by an older extractor are no longer trusted. Check and
         // update inside an immediate transaction so two concurrent opens
@@ -1698,12 +1708,16 @@ impl Store {
     }
 
     /// Source file path -> the hash of its content at the last scan.
-    /// The file of the function or class `id` on the map, and the hash
-    /// that file has now. `None` when the map has no such function.
-    pub(crate) fn function_file(&self, id: &str) -> Result<Option<(String, String)>> {
+    /// The file of any node `id` on the map (function, class, file, notebook
+    /// section, dataset, document, config, data), and the hash that file has
+    /// now (empty string for non-code files without a `files` hash).
+    /// `None` when the map has no such node.
+    pub(crate) fn node_file(&self, id: &str) -> Result<Option<(String, String)>> {
         let mut statement = self.conn.prepare(
-            "SELECT n.path, f.hash FROM nodes n JOIN files f ON f.path = n.path
-             WHERE n.id = ?1 AND n.kind IN ('function', 'class')",
+            "SELECT COALESCE(n.path, n.id), COALESCE(f.hash, '')
+             FROM nodes n
+             LEFT JOIN files f ON f.path = COALESCE(n.path, n.id)
+             WHERE n.id = ?1 AND n.kind != 'module'",
         )?;
         let mut rows = statement.query(params![id])?;
         Ok(match rows.next()? {
@@ -1730,60 +1744,161 @@ impl Store {
                 .is_ok())
     }
 
-    /// Stores a screenshot's row (`screens::add`); its number.
+    /// Adds the unified visual-artifact columns (`kind`, `caption`, `cell_ref`,
+    /// `fallback_file`, `table_json`) to an older `screens` table. Returns
+    /// `false` if any column is missing and cannot be added (e.g. read-only DB).
+    fn upgrade_screens_visual_columns(&self) -> Result<bool> {
+        let cols: Vec<String> = {
+            let mut stmt = self.conn.prepare("PRAGMA table_info(screens)")?;
+            let found = stmt
+                .query_map([], |row| row.get(1))?
+                .collect::<rusqlite::Result<_>>()?;
+            found
+        };
+        let specs = [
+            (
+                "kind",
+                "ALTER TABLE screens ADD COLUMN kind TEXT NOT NULL DEFAULT 'ui_screen'",
+            ),
+            ("caption", "ALTER TABLE screens ADD COLUMN caption TEXT"),
+            ("cell_ref", "ALTER TABLE screens ADD COLUMN cell_ref TEXT"),
+            (
+                "fallback_file",
+                "ALTER TABLE screens ADD COLUMN fallback_file TEXT",
+            ),
+            (
+                "table_json",
+                "ALTER TABLE screens ADD COLUMN table_json TEXT",
+            ),
+        ];
+        for (name, sql) in specs {
+            if !cols.iter().any(|c| c == name) && self.conn.execute(sql, []).is_err() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Stores a visual artifact's row (`screens::add` / `add_visual` / `add_table_visual`).
     pub(crate) fn add_screen(&self, screen: &crate::screens::Screen) -> Result<i64> {
         self.own()?;
-        self.conn.execute(
-            "INSERT INTO screens (image_hash, function, file, file_hash, source, label, added_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![
-                screen.image_hash,
-                screen.function,
-                screen.file,
-                screen.file_hash,
-                screen.source.as_str(),
-                screen.label,
-                screen.added_at
-            ],
-        )?;
+        if self.screens_v2 {
+            self.conn.execute(
+                "INSERT INTO screens (
+                     image_hash, function, file, file_hash, source, label, added_at,
+                     kind, caption, cell_ref, fallback_file, table_json
+                 )
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                params![
+                    screen.image_hash,
+                    screen.function,
+                    screen.file,
+                    screen.file_hash,
+                    screen.source.as_str(),
+                    screen.label,
+                    screen.added_at,
+                    screen.kind.as_str(),
+                    screen.caption,
+                    screen.cell_ref,
+                    screen.fallback_file,
+                    screen.table_json,
+                ],
+            )?;
+        } else {
+            self.conn.execute(
+                "INSERT INTO screens (image_hash, function, file, file_hash, source, label, added_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    screen.image_hash,
+                    screen.function,
+                    screen.file,
+                    screen.file_hash,
+                    screen.source.as_str(),
+                    screen.label,
+                    screen.added_at
+                ],
+            )?;
+        }
         let id = self.conn.last_insert_rowid();
         self.mark_changed()?;
         Ok(id)
     }
 
-    /// Every screenshot row, oldest first; none in a map someone else
+    /// True when `file` already has at least one `notebook_output` visual row
+    /// stored with `file_hash`, so rescanning an unchanged notebook is a no-op.
+    pub(crate) fn notebook_visuals_match_hash(&self, file: &str, file_hash: &str) -> Result<bool> {
+        if !self.mine {
+            return Ok(false);
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT file_hash FROM screens WHERE file = ?1 AND source = 'notebook_output'",
+        )?;
+        let mut rows = stmt.query(params![file])?;
+        let mut saw_any = false;
+        while let Some(row) = rows.next()? {
+            saw_any = true;
+            let stored: String = row.get(0)?;
+            if stored != file_hash {
+                return Ok(false);
+            }
+        }
+        Ok(saw_any)
+    }
+
+    /// Removes all automatically extracted `notebook_output` rows for `file`
+    /// without touching user- or agent-added visuals.
+    pub(crate) fn remove_notebook_visuals_for_file(&self, file: &str) -> Result<usize> {
+        self.own()?;
+        let removed = self.conn.execute(
+            "DELETE FROM screens WHERE file = ?1 AND source = 'notebook_output'",
+            params![file],
+        )?;
+        if removed > 0 {
+            self.mark_changed()?;
+        }
+        Ok(removed)
+    }
+
+    /// Every visual artifact row, oldest first; none in a map someone else
     /// made. Rows with a source und does not know are left out.
     pub(crate) fn screen_rows(&self) -> Result<Vec<crate::screens::Screen>> {
         if !self.mine {
             return Ok(Vec::new());
         }
-        let mut statement = self.conn.prepare(if self.screens_label {
-            "SELECT id, image_hash, function, file, file_hash, source, label, added_at
-                 FROM screens ORDER BY id"
+        let sql = if self.screens_label && self.screens_v2 {
+            "SELECT id, image_hash, function, file, file_hash, source, label, added_at,
+                    kind, caption, cell_ref, fallback_file, table_json
+             FROM screens ORDER BY id"
+        } else if self.screens_label {
+            "SELECT id, image_hash, function, file, file_hash, source, label, added_at,
+                    'ui_screen', NULL, NULL, NULL, NULL
+             FROM screens ORDER BY id"
         } else {
-            "SELECT id, image_hash, function, file, file_hash, source, NULL, added_at
-                 FROM screens ORDER BY id"
-        })?;
-        let rows = statement.query_map([], |row| {
-            Ok((
-                (
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                ),
-                row.get::<_, String>(4)?,
-                row.get::<_, String>(5)?,
-                row.get::<_, Option<String>>(6)?,
-                row.get::<_, i64>(7)?,
-            ))
-        })?;
+            "SELECT id, image_hash, function, file, file_hash, source, NULL, added_at,
+                    'ui_screen', NULL, NULL, NULL, NULL
+             FROM screens ORDER BY id"
+        };
+        let mut statement = self.conn.prepare(sql)?;
+        let mut rows = statement.query([])?;
         let mut screens = Vec::new();
-        for row in rows {
-            let ((id, image_hash, function, file), file_hash, source, label, added_at) = row?;
+        while let Some(row) = rows.next()? {
+            let id: i64 = row.get(0)?;
+            let image_hash: String = row.get(1)?;
+            let function: String = row.get(2)?;
+            let file: String = row.get(3)?;
+            let file_hash: String = row.get(4)?;
+            let source: String = row.get(5)?;
+            let label: Option<String> = row.get(6)?;
+            let added_at: i64 = row.get(7)?;
+            let kind_str: String = row.get(8)?;
+            let caption: Option<String> = row.get(9)?;
+            let cell_ref: Option<String> = row.get(10)?;
+            let fallback_file: Option<String> = row.get(11)?;
+            let table_json: Option<String> = row.get(12)?;
             let Some(source) = crate::screens::Source::from_name(&source) else {
                 continue;
             };
+            let kind = crate::screens::ArtifactKind::from_name(&kind_str).unwrap_or_default();
             screens.push(crate::screens::Screen {
                 id,
                 image_hash,
@@ -1794,6 +1909,11 @@ impl Store {
                 label: label.as_deref().and_then(crate::screens::label),
                 added_at,
                 image: PathBuf::new(),
+                kind,
+                caption: caption.as_deref().and_then(crate::screens::caption),
+                cell_ref: cell_ref.as_deref().and_then(crate::screens::clean_cell_ref),
+                fallback_file,
+                table_json,
             });
         }
         Ok(screens)
@@ -2972,6 +3092,7 @@ mod tests {
             files_mine: true,
             files_seal: None,
             screens_label: true,
+            screens_v2: false,
             wal: false,
             in_cache: false,
         };
@@ -2981,8 +3102,43 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].label, None);
         assert_eq!(rows[0].function, "src/a.ts#f");
+        assert_eq!(rows[0].kind, crate::screens::ArtifactKind::UiScreen);
         drop(store);
         let _ = std::fs::remove_file(&db);
+    }
+
+    /// A writable v1 `screens` table (with `label`, before unified visual
+    /// artifact columns) upgrades seamlessly on open and preserves existing rows.
+    #[test]
+    fn v1_screens_table_upgrades_to_unified_visual_columns_cleanly() {
+        let db = fresh_db("upgrade-screens-v2");
+        let key = PersonKey::random();
+        // First create a genuine owned/sealed database, then replace `screens`
+        // with the older v1 8-column schema and one legacy row.
+        drop(Store::open_as(&db, &key).unwrap());
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "DROP TABLE screens;
+             CREATE TABLE screens (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT, image_hash TEXT NOT NULL,
+                 function TEXT NOT NULL, file TEXT NOT NULL, file_hash TEXT NOT NULL,
+                 source TEXT NOT NULL, label TEXT, added_at INTEGER NOT NULL);
+             INSERT INTO screens (image_hash, function, file, file_hash, source, label, added_at)
+             VALUES ('ab', 'src/a.ts#f', 'src/a.ts', 'cd', 'person', NULL, 42);",
+        )
+        .unwrap();
+        drop(conn);
+
+        let store = Store::open_as(&db, &key).unwrap();
+        assert!(store.is_mine());
+        assert!(store.screens_v2);
+        let rows = store.screen_rows().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].kind, crate::screens::ArtifactKind::UiScreen);
+        assert_eq!(rows[0].caption, None);
+        assert_eq!(rows[0].function, "src/a.ts#f");
+        drop(store);
+        remove_db(&db);
     }
 
     /// A rename that fails part way moves nothing: the map, its `-wal`
@@ -3185,6 +3341,11 @@ mod tests {
             label: None,
             added_at: 1,
             image: PathBuf::new(),
+            kind: crate::screens::ArtifactKind::UiScreen,
+            caption: None,
+            cell_ref: None,
+            fallback_file: None,
+            table_json: None,
         };
         store.add_screen(&screen).unwrap();
         assert_eq!(disk_wait(&store.conn).unwrap(), DiskWait::Full);

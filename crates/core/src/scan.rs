@@ -9,11 +9,12 @@ use anyhow::{Context, Result};
 use rayon::prelude::*;
 
 use crate::body_hash::body_hashes;
-use crate::extract::{extract, EXTRACTOR_VERSION};
-use crate::lang::FileClass;
+use crate::extract::{extract, notebook::extract_notebook, EXTRACTOR_VERSION};
+use crate::lang::{FileClass, Lang};
 use crate::manifest::{read_manifests, read_readmes};
 use crate::model::FileFacts;
 use crate::resolve::{build_graph, Linked, ProjectFile, ResolveStats, UnlinkedRef};
+use crate::screens::{self, NotebookVisualInput, Shelf};
 use crate::store::{
     CachedCodeToSave, CachedFile, CachedFileStat, CachedOtherFile, CodeStatToSave, MapLocation,
     OtherFileToSave, ScanCacheSave, Store,
@@ -131,6 +132,9 @@ struct Processed {
     facts: FileFacts,
     /// The hash of the own lines of each of `facts.defs` (`body_hash`).
     body_hashes: Vec<Option<String>>,
+    /// Automatically extracted notebook outputs (plots and DataFrame tables)
+    /// when this file is a parsed `.ipynb` notebook.
+    notebook_visuals: Vec<NotebookVisualInput>,
     reparsed: bool,
     read_from_disk: bool,
 }
@@ -159,12 +163,25 @@ struct CachedScanSummary {
 }
 
 pub fn scan(options: &ScanOptions) -> Result<ScanReport> {
-    scan_inner(options, &|_| {}, &AtomicBool::new(false), false)
+    scan_inner(options, &|_| {}, &AtomicBool::new(false), false, None)
+}
+
+/// Like `scan`, using an explicit local `Shelf` for automatically extracted
+/// notebook visual artifacts (useful in tests to stay isolated from the
+/// user's real settings folder).
+pub fn scan_with_shelf(options: &ScanOptions, shelf: &Shelf) -> Result<ScanReport> {
+    scan_inner(
+        options,
+        &|_| {},
+        &AtomicBool::new(false),
+        false,
+        Some(shelf),
+    )
 }
 
 /// Like `scan`, but also computes `ScanReport::unlinked` when nothing changed.
 pub fn scan_with_unlinked(options: &ScanOptions) -> Result<ScanReport> {
-    scan_inner(options, &|_| {}, &AtomicBool::new(false), true)
+    scan_inner(options, &|_| {}, &AtomicBool::new(false), true, None)
 }
 
 /// `scan`, calling `progress` as it goes: about a hundred times while it
@@ -197,7 +214,7 @@ pub fn scan_until_stopped(
     progress: &(dyn Fn(ScanProgress) + Sync),
     stop: &AtomicBool,
 ) -> Result<ScanReport> {
-    scan_inner(options, progress, stop, false)
+    scan_inner(options, progress, stop, false, None)
 }
 
 fn has_untracked_go_mod(root: &Path, found: &[FoundFile]) -> bool {
@@ -363,6 +380,7 @@ fn scan_inner(
     progress: &(dyn Fn(ScanProgress) + Sync),
     stop: &AtomicBool,
     need_unlinked: bool,
+    shelf_override: Option<&Shelf>,
 ) -> Result<ScanReport> {
     let stopped = || stop.load(Ordering::Relaxed);
     let started = Instant::now();
@@ -478,10 +496,11 @@ fn scan_inner(
                 loc: None,
                 read_from_disk: false,
             },
-            FileClass::Code(_, grammar) => {
+            FileClass::Code(lang, grammar) => {
                 let outcome = process_code_file(
                     &root,
                     file,
+                    lang,
                     grammar,
                     cached.get(&file.path),
                     prev_scan_started_ns,
@@ -491,6 +510,25 @@ fn scan_inner(
                     progress(ScanProgress::Reading { done: now, total });
                 }
                 FileOutcome::Code(outcome)
+            }
+            FileClass::Dataset => {
+                if let (Some(prev), Some(mtime_ns)) = (cached_other.get(&file.path), file.mtime_ns)
+                {
+                    if prev.size == file.size
+                        && prev.mtime_ns == Some(mtime_ns)
+                        && stat_safe(mtime_ns, prev_scan_started_ns)
+                    {
+                        return FileOutcome::Other {
+                            loc: prev.loc,
+                            read_from_disk: false,
+                        };
+                    }
+                }
+                let loc = dataset_line_estimate(&root.join(&file.path), &file.path);
+                FileOutcome::Other {
+                    loc,
+                    read_from_disk: true,
+                }
             }
             _ => {
                 if let (Some(prev), Some(mtime_ns)) = (cached_other.get(&file.path), file.mtime_ns)
@@ -528,6 +566,7 @@ fn scan_inner(
     let mut hashes: Vec<Option<(String, bool, bool)>> = Vec::with_capacity(found.len());
     // The hash of the own lines of each definition, per file.
     let mut body_of: Vec<Vec<Option<String>>> = Vec::with_capacity(found.len());
+    let mut notebook_visual_sync: Vec<(String, String, Vec<NotebookVisualInput>)> = Vec::new();
     let mut other_changed: Vec<OtherFileToSave<'_>> = Vec::new();
     for (file, outcome) in found.iter().zip(processed) {
         let mut facts = None;
@@ -572,6 +611,13 @@ fn scan_inner(
                         imports: done.facts.imports.len(),
                         reparsed: done.reparsed,
                     });
+                    if lang == Lang::Notebook && done.reparsed {
+                        notebook_visual_sync.push((
+                            file.path.clone(),
+                            done.hash.clone(),
+                            done.notebook_visuals,
+                        ));
+                    }
                 }
                 loc = done.facts.loc;
                 hash = Some((done.hash, done.reparsed, done.read_from_disk));
@@ -808,6 +854,27 @@ fn scan_inner(
     )?;
     store.settle_home(&root, &before)?;
 
+    // Sync automatically extracted Jupyter notebook plots & DataFrame tables
+    // into the local visual store (preserving any user/agent-added visuals).
+    if store.is_mine() && (!notebook_visual_sync.is_empty() || !removed.is_empty()) {
+        for gone in &removed {
+            if gone.to_ascii_lowercase().ends_with(".ipynb") {
+                let _ = store.remove_notebook_visuals_for_file(gone);
+            }
+        }
+        if !notebook_visual_sync.is_empty() {
+            let owned_shelf = if shelf_override.is_none() {
+                Shelf::person().ok()
+            } else {
+                None
+            };
+            let shelf = shelf_override.or(owned_shelf.as_ref());
+            for (path, file_hash, visuals) in &notebook_visual_sync {
+                let _ = screens::sync_notebook_visuals(&store, shelf, path, file_hash, visuals);
+            }
+        }
+    }
+
     let reparsed = summaries.iter().filter(|s| s.reparsed).count();
     Ok(ScanReport {
         files_total: project_files.len(),
@@ -829,9 +896,43 @@ fn scan_inner(
     })
 }
 
+/// Reads at most 64 KB of a text dataset (`.csv`/`.tsv`) to estimate its row
+/// count without loading multi-megabyte data files into memory. Returns `None`
+/// for binary columnar formats (`.parquet`/`.feather`).
+fn dataset_line_estimate(path: &Path, rel_path: &str) -> Option<u32> {
+    use std::io::Read;
+    let lower = rel_path.to_ascii_lowercase();
+    if lower.ends_with(".parquet") || lower.ends_with(".feather") {
+        return None;
+    }
+    let meta = std::fs::metadata(path).ok()?;
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut buf = vec![0u8; (meta.len().min(65_536)) as usize];
+    let n = file.read(&mut buf).ok()?;
+    if n == 0 {
+        return Some(0);
+    }
+    let sample = &buf[..n];
+    let newlines = sample.iter().filter(|&&b| b == b'\n').count() as u64;
+    if meta.len() <= n as u64 {
+        let lines = if sample.ends_with(b"\n") {
+            newlines
+        } else {
+            newlines + 1
+        };
+        Some(lines.min(u32::MAX as u64) as u32)
+    } else if newlines > 0 {
+        let est = (newlines.saturating_mul(meta.len()) / n as u64).max(newlines);
+        Some(est.min(u32::MAX as u64) as u32)
+    } else {
+        Some(1)
+    }
+}
+
 fn process_code_file(
     root: &Path,
     file: &FoundFile,
+    lang: Lang,
     grammar: crate::lang::Grammar,
     cached: Option<&CachedFile>,
     prev_scan_started_ns: Option<i64>,
@@ -847,6 +948,7 @@ fn process_code_file(
                         hash: cached.hash.clone(),
                         facts,
                         body_hashes: body_hashes.clone(),
+                        notebook_visuals: Vec::new(),
                         reparsed: false,
                         read_from_disk: false,
                     }));
@@ -872,6 +974,7 @@ fn process_code_file(
                     hash,
                     facts,
                     body_hashes,
+                    notebook_visuals: Vec::new(),
                     reparsed: false,
                     read_from_disk: true,
                 }));
@@ -879,15 +982,26 @@ fn process_code_file(
         }
     }
 
-    let facts = match extract(grammar, source) {
-        Ok(facts) => facts,
-        Err(e) => return CodeOutcome::Failed(format!("could not parse: {e}")),
+    let (facts, notebook_visuals) = if lang == Lang::Notebook {
+        match extract_notebook(source) {
+            Ok(extracted) => {
+                let visuals = extracted.visual_inputs(&file.path);
+                (extracted.facts, visuals)
+            }
+            Err(e) => return CodeOutcome::Failed(format!("could not parse notebook: {e}")),
+        }
+    } else {
+        match extract(grammar, source) {
+            Ok(facts) => (facts, Vec::new()),
+            Err(e) => return CodeOutcome::Failed(format!("could not parse: {e}")),
+        }
     };
     let body_hashes = body_hashes(source, &facts.defs);
     CodeOutcome::Parsed(Box::new(Processed {
         hash,
         facts,
         body_hashes,
+        notebook_visuals,
         reparsed: true,
         read_from_disk: true,
     }))

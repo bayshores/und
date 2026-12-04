@@ -11,7 +11,11 @@ pub enum Lang {
     Python,
     Rust,
     Go,
+    Notebook,
 }
+
+/// Alias for `Lang` used by newer callers.
+pub type Language = Lang;
 
 impl Lang {
     pub fn as_str(self) -> &'static str {
@@ -21,6 +25,7 @@ impl Lang {
             Lang::Python => "python",
             Lang::Rust => "rust",
             Lang::Go => "go",
+            Lang::Notebook => "notebook",
         }
     }
 }
@@ -45,6 +50,8 @@ pub enum FileClass {
     /// Source code in a language we do not read the structure of yet. The
     /// file still appears in the graph. The text is the language name.
     OtherCode(&'static str),
+    /// Structured data file (`.csv`, `.tsv`, `.parquet`, `.feather`).
+    Dataset,
     Document,
     Config,
 }
@@ -94,6 +101,7 @@ pub fn classify(path: &str) -> Option<FileClass> {
         "js" | "jsx" | "mjs" | "cjs" => FileClass::Code(Lang::JavaScript, Grammar::Tsx),
 
         "py" => FileClass::Code(Lang::Python, Grammar::Python),
+        "ipynb" => FileClass::Code(Lang::Notebook, Grammar::Python),
         "rs" => FileClass::Code(Lang::Rust, Grammar::Rust),
         "go" => FileClass::Code(Lang::Go, Grammar::Go),
         "java" => FileClass::OtherCode("java"),
@@ -113,6 +121,8 @@ pub fn classify(path: &str) -> Option<FileClass> {
         "svelte" => FileClass::OtherCode("svelte"),
         "css" | "scss" | "less" => FileClass::OtherCode("css"),
         "html" | "htm" => FileClass::OtherCode("html"),
+
+        "csv" | "tsv" | "parquet" | "feather" => FileClass::Dataset,
 
         "md" | "mdx" | "rst" | "txt" => FileClass::Document,
 

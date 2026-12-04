@@ -324,10 +324,9 @@ impl GraphIndex {
             .into_iter()
             .partition(|node| node.kind == NodeKind::Data);
         let data_ids: HashSet<&str> = data.iter().map(|node| node.id.as_str()).collect();
-        let (data_edges, edges): (Vec<Edge>, Vec<Edge>) = edges.into_iter().partition(|edge| {
-            matches!(edge.kind, EdgeKind::Reads | EdgeKind::Writes)
-                || data_ids.contains(edge.dst.as_str())
-        });
+        let (data_edges, edges): (Vec<Edge>, Vec<Edge>) = edges
+            .into_iter()
+            .partition(|edge| data_ids.contains(edge.dst.as_str()));
         let data_edges: Vec<Edge> = data_edges
             .into_iter()
             .filter(|edge| edge.kind != EdgeKind::Contains)

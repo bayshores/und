@@ -301,6 +301,7 @@ fn kind_words(kind: PartKind) -> Option<(&'static str, &'static str)> {
         PartKind::Server => ("server", "servers"),
         PartKind::CommandLine => ("command-line tool", "command-line tools"),
         PartKind::MachineLearning => ("machine-learning code", "machine-learning code"),
+        PartKind::Notebook => ("notebook", "notebooks"),
         PartKind::Library => ("library", "libraries"),
         _ => return None,
     })

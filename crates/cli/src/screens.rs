@@ -84,6 +84,8 @@ fn who(screen: &Screen) -> String {
         (Source::Agent, Some(label)) => format!("the agent `{}`", shown(label)),
         (Source::Agent, None) => "an agent".to_string(),
         (Source::Project, _) => "a file of the project".to_string(),
+        (Source::NotebookOutput, _) => "a notebook output".to_string(),
+        (Source::ProjectAuto, _) => "the project".to_string(),
     }
 }
 
@@ -103,16 +105,31 @@ fn list_text(listed: &[Screen], store: &Store, now: i64) -> Result<String> {
         } else {
             ""
         };
+        let kind_tag = if screen.kind == und_core::screens::ArtifactKind::UiScreen {
+            String::new()
+        } else {
+            format!("[{}]  ", screen.kind.as_str())
+        };
+        let cap = screen
+            .display_caption()
+            .map(|c| format!("  \"{}\"", shown(c)))
+            .unwrap_or_default();
         writeln!(
             out,
-            "{}  {}  added by {} {}{changed}",
+            "{}  {}{}{}  added by {} {}{changed}",
             screen.id,
+            kind_tag,
             shown(&screen.function),
+            cap,
             who(screen),
             ago(screen.added_at, now)
         )?;
     }
-    if let Some(folder) = listed[0].image.parent() {
+    if let Some(folder) = listed
+        .iter()
+        .find(|s| !s.image.as_os_str().is_empty())
+        .and_then(|s| s.image.parent())
+    {
         writeln!(
             out,
             "\nThe images are in {}. They never leave your computer.",
@@ -122,49 +139,77 @@ fn list_text(listed: &[Screen], store: &Store, now: i64) -> Result<String> {
     Ok(out)
 }
 
-/// The id of the function or class `given` names: a full id, a name,
-/// or the place `und query def` prints (`src/api.ts:5-9`). A name that
-/// fits none, or more than one, is refused with the nearest real names.
+/// Resolves any attachable node target (`Function`, `Class`, `NotebookSection`,
+/// `File`, `Dataset`, `Document`, `Config`, `Data`) by full id, name, or
+/// `path:start-end`.
+pub fn target_id(store: &Store, given: &str) -> Result<String> {
+    function_id(store, given)
+}
+
+/// The id of the node `given` names: a full id, a name, or the place
+/// `und query def` prints (`src/api.ts:5-9`). Accepts functions, classes,
+/// notebook sections, files, and datasets. A name that fits none, or more
+/// than one, is refused with the nearest real names.
 pub fn function_id(store: &Store, given: &str) -> Result<String> {
     let given = given.trim();
     if given.chars().count() > FUNCTION_LIMIT {
         bail!(
-            "that name is longer than {FUNCTION_LIMIT} characters, so it cannot be a function on the map, and und did not add the screenshot. Give the name as `und query def` prints it."
+            "that name is longer than {FUNCTION_LIMIT} characters, so it cannot be a node on the map, and und did not add the screenshot. Give the name as `und query def` prints it."
         )
     }
     let graph = store.load_graph()?;
-    let functions: Vec<_> = graph
+    let targets: Vec<_> = graph
         .nodes
         .iter()
-        .filter(|node| matches!(node.kind, NodeKind::Function | NodeKind::Class))
+        .filter(|node| node.kind != NodeKind::Module)
         .collect();
-    if let Some(node) = functions.iter().find(|node| node.id == given) {
+    if let Some(node) = targets.iter().find(|node| node.id == given) {
         return Ok(node.id.clone());
     }
     let place = given.rsplit_once(':').and_then(|(path, lines)| {
         let (start, end) = lines.split_once('-')?;
         Some((path, start.parse::<u32>().ok()?, end.parse::<u32>().ok()?))
     });
-    let fitting: Vec<_> = functions
+    let primary: Vec<_> = targets
         .iter()
-        .filter(|node| {
-            node.name == given
-                || node.id.ends_with(&format!("#{given}"))
-                || node.id.ends_with(&format!(".{given}"))
-                || place.is_some_and(|(path, start, end)| {
-                    node.path.as_deref() == Some(path)
-                        && node.start_line == Some(start)
-                        && node.end_line == Some(end)
-                })
-        })
+        .copied()
+        .filter(|node| matches!(node.kind, NodeKind::Function | NodeKind::Class))
         .collect();
+    let matches_node = |node: &&und_core::model::Node| {
+        node.name == given
+            || node.id.ends_with(&format!("#{given}"))
+            || node.id.ends_with(&format!(".{given}"))
+            || place.is_some_and(|(path, start, end)| {
+                node.path.as_deref() == Some(path)
+                    && node.start_line == Some(start)
+                    && node.end_line == Some(end)
+            })
+    };
+    let fitting: Vec<_> = primary.iter().copied().filter(matches_node).collect();
+    let fitting = if fitting.is_empty() {
+        targets
+            .iter()
+            .copied()
+            .filter(|node| {
+                node.name == given
+                    || node.path.as_deref() == Some(given)
+                    || node.id.ends_with(&format!("/{given}"))
+            })
+            .collect()
+    } else {
+        fitting
+    };
     match fitting.as_slice() {
         [one] => Ok(one.id.clone()),
         [] => {
+            let pool = if primary.is_empty() {
+                &targets
+            } else {
+                &primary
+            };
             let near: Vec<String> = nearest(
                 given,
-                functions
-                    .iter()
+                pool.iter()
                     .map(|node| (node.name.as_str(), node.id.as_str())),
                 3,
             )
@@ -187,7 +232,7 @@ pub fn function_id(store: &Store, given: &str) -> Result<String> {
                 .map(|node| format!("`{}`", shown(&node.id)))
                 .collect();
             bail!(
-                "{} functions on the map are called `{}`. Add the screenshot again with the full name of one: {}.",
+                "{} items on the map are called `{}`. Add the visual again with the full name of one: {}.",
                 many.len(),
                 shown(given),
                 or_list(&ids)
@@ -326,6 +371,11 @@ mod tests {
             label: label.map(str::to_string),
             added_at: 0,
             image: std::path::PathBuf::new(),
+            kind: und_core::screens::ArtifactKind::UiScreen,
+            caption: None,
+            cell_ref: None,
+            fallback_file: None,
+            table_json: None,
         };
         assert_eq!(who(&screen(Source::Person, None)), "you");
         assert_eq!(who(&screen(Source::Agent, Some("you"))), "the agent `you`");

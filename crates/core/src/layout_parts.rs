@@ -698,6 +698,539 @@ struct GeneralGroup {
     files: Vec<usize>,
 }
 
+/// Builds a pipeline-oriented 3D `PartsScene` for Jupyter Notebook / data
+/// science projects:
+/// - Ground 0 (`GroundSide::Sends`, `PartKind::Notebook`): `.ipynb` notebooks,
+///   each laid out with its `NotebookSection` blocks in analytical pipeline
+///   order (`Data` -> `Clean` -> `Explore` -> `Analyze` -> `Model` -> `Results`).
+/// - Answering grounds (`GroundSide::Answers`): structured `Datasets` (`.csv`,
+///   `.tsv`, `.parquet`, `.feather`) and linked helper code modules (`.py`,
+///   etc.) anchored across the gap with bridges for real `Calls`/`Imports`/
+///   `Reads`/`Writes` edges.
+///
+/// Returns `None` when `index` has no `.ipynb` notebook files.
+pub fn layout_notebook(index: &GraphIndex) -> Option<PartsScene> {
+    let nodes = index.nodes();
+    let mut notebooks: Vec<usize> = nodes
+        .iter()
+        .enumerate()
+        .filter(|&(idx, node)| {
+            node.kind == NodeKind::File
+                && index.file_of(idx) == Some(idx)
+                && node.subkind.as_deref() == Some("notebook")
+                && !index.is_test(idx)
+        })
+        .map(|(idx, _)| idx)
+        .collect();
+    if notebooks.is_empty() {
+        return None;
+    }
+
+    let datasets: Vec<usize> = nodes
+        .iter()
+        .enumerate()
+        .filter(|&(idx, node)| node.is_dataset() && index.file_of(idx) == Some(idx))
+        .map(|(idx, _)| idx)
+        .collect();
+
+    let helper_files: Vec<usize> = nodes
+        .iter()
+        .enumerate()
+        .filter(|&(idx, node)| {
+            node.kind == NodeKind::File
+                && index.file_of(idx) == Some(idx)
+                && node.subkind.as_deref() != Some("notebook")
+                && !node.is_dataset()
+                && !index.is_test(idx)
+        })
+        .map(|(idx, _)| idx)
+        .collect();
+
+    let nb_set: BTreeSet<usize> = notebooks.iter().copied().collect();
+    let ds_set: BTreeSet<usize> = datasets.iter().copied().collect();
+    let helper_set: BTreeSet<usize> = helper_files.iter().copied().collect();
+
+    // Count cross-links between notebooks, datasets, and helper modules.
+    let mut nb_to_target: BTreeMap<(usize, usize), (usize, usize, usize)> = BTreeMap::new();
+    let mut file_degree: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut sym_in: BTreeMap<usize, usize> = BTreeMap::new();
+
+    for (edge, &(src, dst)) in index.edges().iter().zip(index.edge_ends()) {
+        if matches!(edge.kind, EdgeKind::Contains | EdgeKind::TestedBy) {
+            continue;
+        }
+        let (Some(from_file), Some(to_file)) = (index.file_of(src), index.file_of(dst)) else {
+            continue;
+        };
+        if from_file == to_file {
+            continue;
+        }
+        if nb_set.contains(&from_file)
+            && (ds_set.contains(&to_file) || helper_set.contains(&to_file))
+        {
+            *file_degree.entry(from_file).or_default() += 1;
+            *file_degree.entry(to_file).or_default() += 1;
+            if dst != to_file {
+                *sym_in.entry(dst).or_default() += 1;
+            }
+            let entry = nb_to_target
+                .entry((from_file, to_file))
+                .or_insert((0, src, dst));
+            entry.0 += 1;
+            // Prefer section/symbol endpoints over bare file nodes when available.
+            if entry.1 == from_file && src != from_file {
+                entry.1 = src;
+            }
+            if entry.2 == to_file && dst != to_file {
+                entry.2 = dst;
+            }
+        }
+    }
+
+    // Order notebooks: those with sections & cross-links first (so the main
+    // analysis/final notebook leads), then by section count and filename.
+    notebooks.sort_by_key(|&f| {
+        let sections = index
+            .symbols_of_file(f)
+            .iter()
+            .filter(|&&s| nodes[s].is_notebook_section())
+            .count();
+        let deg = file_degree.get(&f).copied().unwrap_or(0);
+        (
+            sections == 0,
+            Reverse(deg),
+            Reverse(sections),
+            nodes[f].id.as_str(),
+        )
+    });
+
+    let nb_part = index
+        .parts()
+        .iter()
+        .position(|p| p.kind == PartKind::Notebook)
+        .unwrap_or(0);
+    let mut groups: Vec<GeneralGroup> = vec![GeneralGroup {
+        part: nb_part,
+        kind: PartKind::Notebook,
+        name: "Notebooks".to_string(),
+        files: notebooks.clone(),
+    }];
+
+    if !helper_files.is_empty() {
+        let helper_part = index.part_number_of(helper_files[0]).unwrap_or(0);
+        let helper_kind = index
+            .parts()
+            .get(helper_part)
+            .map_or(PartKind::Code, |p| p.kind);
+        let helper_name = index
+            .parts()
+            .get(helper_part)
+            .map(|p| p.name.trim_end_matches('/').to_string())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| "Modules".to_string());
+        groups.push(GeneralGroup {
+            part: helper_part,
+            kind: helper_kind,
+            name: helper_name,
+            files: helper_files.clone(),
+        });
+    }
+
+    if !datasets.is_empty() {
+        let ds_part = index.part_number_of(datasets[0]).unwrap_or(0);
+        groups.push(GeneralGroup {
+            part: ds_part,
+            kind: PartKind::Docs,
+            name: "Datasets".to_string(),
+            files: datasets.clone(),
+        });
+    }
+
+    let mut file_group: BTreeMap<usize, usize> = BTreeMap::new();
+    for (g, group) in groups.iter().enumerate() {
+        for &f in &group.files {
+            file_group.insert(f, g);
+        }
+    }
+
+    // Build Draft per group.
+    let mut drafts: Vec<Draft> = Vec::with_capacity(groups.len());
+    for (g, group) in groups.iter().enumerate() {
+        let mut draft = Draft::default();
+        let mut ranked = group.files.clone();
+        if g > 0 {
+            ranked.sort_by_key(|&f| {
+                let deg = file_degree.get(&f).copied().unwrap_or(0);
+                let loc = lines_of(index, f);
+                (Reverse(deg), Reverse(loc), nodes[f].id.as_str())
+            });
+        }
+        let mut kept_blocks_total = 0usize;
+        for (rank_pos, &file) in ranked.iter().enumerate() {
+            if rank_pos >= GENERAL_MAX_SLABS_PER_GROUND
+                || kept_blocks_total >= MAX_BLOCKS_PER_GROUND
+            {
+                break;
+            }
+            let deg = file_degree.get(&file).copied().unwrap_or(0);
+            let role = if g == 0 {
+                if deg > 0 {
+                    BlockRole::Sends
+                } else {
+                    BlockRole::Used
+                }
+            } else if deg > 0 {
+                BlockRole::Handles
+            } else {
+                BlockRole::Used
+            };
+            if g == 0 && rank_pos == 0 {
+                draft.starts.insert(file);
+            }
+
+            let chosen_nodes: Vec<usize> = if g == 0 {
+                // Keep NotebookSections in exact analytical pipeline/source order!
+                let mut secs: Vec<usize> = index
+                    .symbols_of_file(file)
+                    .iter()
+                    .copied()
+                    .filter(|&s| nodes[s].is_notebook_section())
+                    .collect();
+                secs.sort_by_key(|&s| source_order(index, s));
+                if secs.is_empty() {
+                    vec![file]
+                } else {
+                    let budget =
+                        (MAX_BLOCKS_PER_GROUND - kept_blocks_total).min(MAX_BLOCKS_PER_SLAB);
+                    let kept_count = secs.len().min(budget).max(1);
+                    let left_out = secs.len().saturating_sub(kept_count);
+                    if left_out > 0 {
+                        draft.left_out.insert(file, left_out);
+                    }
+                    secs.into_iter().take(kept_count).collect()
+                }
+            } else if nodes[file].is_dataset() {
+                vec![file]
+            } else {
+                let mut syms: Vec<usize> = index
+                    .symbols_of_file(file)
+                    .iter()
+                    .copied()
+                    .filter(|&s| {
+                        matches!(nodes[s].kind, NodeKind::Function | NodeKind::Class)
+                            && !index.is_test(s)
+                    })
+                    .collect();
+                if syms.is_empty() {
+                    vec![file]
+                } else {
+                    syms.sort_by_key(|&s| {
+                        let called = sym_in.get(&s).copied().unwrap_or(0);
+                        let loc = lines_of(index, s);
+                        (
+                            Reverse(called),
+                            !nodes[s].exported,
+                            Reverse(loc),
+                            source_order(index, s),
+                        )
+                    });
+                    let budget = (MAX_BLOCKS_PER_GROUND - kept_blocks_total)
+                        .min(GENERAL_MAX_BLOCKS_PER_SLAB);
+                    let kept_count = syms.len().min(budget).max(1);
+                    let left_out = syms.len().saturating_sub(kept_count);
+                    if left_out > 0 {
+                        draft.left_out.insert(file, left_out);
+                    }
+                    syms.into_iter().take(kept_count).collect()
+                }
+            };
+
+            let row = if deg > 0 { 0 } else { 1 };
+            draft.rows.insert(file, row);
+            for &node in &chosen_nodes {
+                let mut cand = candidate(index, node, file, role);
+                cand.linked = deg;
+                cand.total = deg;
+                draft.candidates.insert(node, cand);
+                draft.kept.entry(file).or_default().push(node);
+                kept_blocks_total += 1;
+            }
+        }
+        drafts.push(draft);
+    }
+
+    // Collect bridges from notebooks (group 0) to datasets and helper modules.
+    struct NbBridge {
+        from_file: usize,
+        from_node: usize,
+        to_file: usize,
+        to_group: usize,
+        to_node: usize,
+        weight: usize,
+    }
+    let mut bridge_cands: Vec<NbBridge> = Vec::new();
+    for (&(from_file, to_file), &(weight, raw_src, raw_dst)) in &nb_to_target {
+        let Some(&to_group) = file_group.get(&to_file) else {
+            continue;
+        };
+        if to_group == 0 {
+            continue;
+        }
+        let Some(send_blocks) = drafts[0].kept.get(&from_file) else {
+            continue;
+        };
+        let Some(ans_blocks) = drafts[to_group].kept.get(&to_file) else {
+            continue;
+        };
+        let from_node = if send_blocks.contains(&raw_src) {
+            raw_src
+        } else {
+            *send_blocks.first()?
+        };
+        let to_node = if ans_blocks.contains(&raw_dst) {
+            raw_dst
+        } else {
+            *ans_blocks.first()?
+        };
+        bridge_cands.push(NbBridge {
+            from_file,
+            from_node,
+            to_file,
+            to_group,
+            to_node,
+            weight,
+        });
+    }
+    bridge_cands.sort_by_key(|c| {
+        (
+            Reverse(c.weight),
+            nodes[c.from_file].id.as_str(),
+            nodes[c.to_file].id.as_str(),
+        )
+    });
+
+    let mut chosen_bridges: Vec<NbBridge> = Vec::new();
+    let mut per_target: BTreeMap<usize, usize> = BTreeMap::new();
+    for cand in bridge_cands {
+        if chosen_bridges.len() >= GENERAL_MAX_BRIDGES {
+            break;
+        }
+        let count = per_target.entry(cand.to_node).or_default();
+        if *count < MAX_BRIDGES_PER_BLOCK {
+            *count += 1;
+            chosen_bridges.push(cand);
+        }
+    }
+
+    let mut first_rank: BTreeMap<usize, usize> = BTreeMap::new();
+    for (rank, cand) in chosen_bridges.iter().enumerate().rev() {
+        first_rank.insert(cand.to_node, rank);
+        first_rank.insert(cand.to_file, rank);
+        first_rank.insert(cand.from_node, rank);
+        first_rank.insert(cand.from_file, rank);
+    }
+
+    if groups.len() == 1 {
+        let rows = pack_rows(rows_of(index, &drafts[0], &first_rank), 0.0);
+        let width = content_width(&rows) + 2.0 * GROUND_MARGIN;
+        let depth = ground_depth(rows.len());
+        let ground = place_general_ground(
+            index,
+            &groups[0],
+            GroundSide::Sends,
+            &drafts[0],
+            rows,
+            (0.0, width),
+            (0.0, depth),
+            |row| GROUND_MARGIN + row as f32 * (SLAB_DEPTH + ROW_GAP),
+        );
+        return Some(PartsScene {
+            grounds: vec![ground],
+            bridges: Vec::new(),
+            left_out_bridges: 0,
+            other_requests: 0,
+            left_out_features: 0,
+        });
+    }
+
+    let answer_order: Vec<usize> = (1..groups.len()).collect();
+    let answer_rows: Vec<Vec<Vec<SlabDraft>>> = answer_order
+        .iter()
+        .map(|&g| pack_rows(rows_of(index, &drafts[g], &first_rank), 0.0))
+        .collect();
+    let gap_edge = answer_rows
+        .iter()
+        .map(|rows| ground_depth(rows.len()))
+        .fold(0.0, f32::max);
+
+    let mut grounds: Vec<PartsGround> = Vec::with_capacity(groups.len());
+    let mut x = 0.0_f32;
+    for (&g, rows) in answer_order.iter().zip(answer_rows) {
+        let width = content_width(&rows) + 2.0 * GROUND_MARGIN;
+        let depth = ground_depth(rows.len());
+        let ground = place_general_ground(
+            index,
+            &groups[g],
+            GroundSide::Answers,
+            &drafts[g],
+            rows,
+            (x, width),
+            (gap_edge - depth, depth),
+            |row| gap_edge - GROUND_MARGIN - (row + 1) as f32 * SLAB_DEPTH - row as f32 * ROW_GAP,
+        );
+        x += width + GROUND_GAP_X;
+        grounds.push(ground);
+    }
+    let answer_span_right = (x - GROUND_GAP_X).max(0.0);
+
+    let mut to_blocks: BTreeMap<BlockRef, Vec<usize>> = BTreeMap::new();
+    for (idx, cand) in chosen_bridges.iter().enumerate() {
+        let final_g = cand.to_group;
+        let ans_ground = &grounds[final_g - 1];
+        let found = ans_ground.slabs.iter().enumerate().find_map(|(s, slab)| {
+            if slab.file != cand.to_file {
+                return None;
+            }
+            let b = slab
+                .blocks
+                .iter()
+                .position(|block| block.node == cand.to_node)
+                .unwrap_or(0);
+            (!slab.blocks.is_empty()).then_some(BlockRef {
+                ground: final_g,
+                slab: s,
+                block: b,
+            })
+        });
+        if let Some(block_ref) = found {
+            to_blocks.entry(block_ref).or_default().push(idx);
+        }
+    }
+
+    let mut lanes: Vec<(usize, BlockRef, f32)> = Vec::new();
+    for (block, indices) in to_blocks {
+        let area = grounds[block.ground - 1].slabs[block.slab].blocks[block.block].area;
+        let count = indices.len() as f32;
+        let filled = count * BRIDGE_WIDTH + (count - 1.0) * LANE_GAP;
+        let mut lane_x = area.x + (area.width - filled) / 2.0;
+        for idx in indices {
+            lanes.push((idx, block, lane_x));
+            lane_x += BRIDGE_WIDTH + LANE_GAP;
+        }
+    }
+    lanes.sort_by(|a, b| a.2.total_cmp(&b.2));
+
+    let (lane_low, lane_high) = if lanes.is_empty() {
+        (0.0_f32, answer_span_right)
+    } else {
+        (
+            lanes.iter().map(|l| l.2).fold(f32::INFINITY, f32::min),
+            lanes
+                .iter()
+                .map(|l| l.2 + BRIDGE_WIDTH)
+                .fold(f32::NEG_INFINITY, f32::max),
+        )
+    };
+    let min_bridge_width = if lanes.is_empty() {
+        0.0
+    } else {
+        lane_high - lane_low
+    };
+    let send_rows = pack_rows(rows_of(index, &drafts[0], &first_rank), min_bridge_width);
+    let send_width = content_width(&send_rows).max(min_bridge_width) + 2.0 * GROUND_MARGIN;
+    let middle = (lane_low + lane_high) / 2.0;
+    let near = gap_edge + GAP;
+    let send_depth = ground_depth(send_rows.len());
+    let send_ground = place_general_ground(
+        index,
+        &groups[0],
+        GroundSide::Sends,
+        &drafts[0],
+        send_rows,
+        (middle - send_width / 2.0, send_width),
+        (near, send_depth),
+        |row| near + GROUND_MARGIN + row as f32 * (SLAB_DEPTH + ROW_GAP),
+    );
+    grounds.insert(0, send_ground);
+
+    let mut bridges = Vec::with_capacity(lanes.len());
+    for (idx, to_block, lane_x) in lanes {
+        let cand = &chosen_bridges[idx];
+        let Some(from_slab) = grounds[0]
+            .slabs
+            .iter()
+            .position(|slab| slab.file == cand.from_file)
+        else {
+            continue;
+        };
+        let from_block = grounds[0].slabs[from_slab]
+            .blocks
+            .iter()
+            .position(|block| block.node == cand.from_node)
+            .map(|block| BlockRef {
+                ground: 0,
+                slab: from_slab,
+                block,
+            });
+        let end = grounds[to_block.ground].slabs[to_block.slab].blocks[to_block.block].area;
+        let start_z = end.z + end.depth;
+        let target_name = if cand.to_node != cand.to_file {
+            nodes[cand.to_node].name.clone()
+        } else {
+            let p = nodes[cand.to_file]
+                .path
+                .as_deref()
+                .unwrap_or(&nodes[cand.to_file].id);
+            p.rsplit('/').next().unwrap_or(p).to_string()
+        };
+        bridges.push(PartsBridge {
+            method: None,
+            path: target_name,
+            from: CodePlace {
+                part: groups[0].part,
+                file: cand.from_file,
+                function: (cand.from_node != cand.from_file).then_some(cand.from_node),
+                line: nodes[cand.from_node].start_line.unwrap_or(1),
+            },
+            to: CodePlace {
+                part: groups[cand.to_group].part,
+                file: cand.to_file,
+                function: (cand.to_node != cand.to_file).then_some(cand.to_node),
+                line: nodes[cand.to_node].start_line.unwrap_or(1),
+            },
+            from_slab: SlabRef {
+                ground: 0,
+                slab: from_slab,
+            },
+            from_block,
+            to_block,
+            area: Box3 {
+                x: lane_x,
+                y: SLAB_HEIGHT,
+                z: start_z,
+                width: BRIDGE_WIDTH,
+                height: BRIDGE_HEIGHT,
+                depth: near + GROUND_MARGIN - start_z,
+            },
+        });
+    }
+
+    let mut scene = PartsScene {
+        grounds,
+        bridges,
+        left_out_bridges: 0,
+        other_requests: 0,
+        left_out_features: 0,
+    };
+    let left = scene
+        .grounds
+        .iter()
+        .map(|ground| ground.area.x)
+        .fold(f32::INFINITY, f32::min);
+    scene.shift_x(-left);
+    Some(scene)
+}
+
 /// Builds a bespoke 3D `PartsScene` for any scanned codebase with at least
 /// one file — used whenever the web-app/server (`build_parts`), CLI command
 /// (`layout_commands`), or agent-explained feature layouts do not apply.
@@ -708,6 +1241,9 @@ struct GeneralGroup {
 /// Deterministic for a given `GraphIndex`. Returns `None` only when `index`
 /// contains no files.
 pub fn layout_general(index: &GraphIndex) -> Option<PartsScene> {
+    if let Some(notebook_scene) = layout_notebook(index) {
+        return Some(notebook_scene);
+    }
     let nodes = index.nodes();
     let mut files: Vec<usize> = nodes
         .iter()

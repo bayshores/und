@@ -139,6 +139,7 @@ mod tests {
             doc: None,
             owner: None,
             returns: None,
+            stage: None,
         }
     }
 
