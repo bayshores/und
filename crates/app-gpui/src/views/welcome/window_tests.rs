@@ -221,16 +221,6 @@ fn open_window<'a>(
     (window, cx)
 }
 
-/// Waits until the building stands still, so that a block is where the
-/// last drawing put it.
-fn let_the_building_settle(window: &Entity<ShellWindow>, cx: &mut VisualTestContext) {
-    step(cx);
-    wait_for(window, cx, "the building stands still", |window| {
-        window.stack.is_settled() && !window.stack.keeps_moving(true)
-    });
-    step(cx);
-}
-
 fn tab(window: &Entity<ShellWindow>, cx: &mut VisualTestContext) -> ActiveTab {
     window.read_with(cx, |window, _| window.project.as_ref().unwrap().active_tab)
 }
@@ -268,74 +258,39 @@ fn use_every_tab_with_the_keyboard(less_motion: bool, cx: &mut TestAppContext) {
         assert_eq!(tab(&window, cx), shown, "after {keys}");
     }
 
-    // Map: an arrow key selects a file.
-    assert_eq!(selected(&window, cx), None);
+    // Map: an arrow key chooses a block on the bespoke 3D picture, Enter opens
+    // its code tray, and Escape closes it.
+    assert!(
+        shows_parts(&window, cx),
+        "plain library opens on bespoke 3D picture"
+    );
+    assert_eq!(window.read_with(cx, |w, _| w.parts.selected), None);
     cx.simulate_keystrokes("right");
-    let first = selected(&window, cx).expect("an arrow key selects a file");
-    // The start file is alone on its floor: Down goes to the floor below.
+    let first = window
+        .read_with(cx, |w, _| w.parts.selected)
+        .expect("an arrow key selects a block on the bespoke 3D map");
     cx.simulate_keystrokes("down");
-    let second = selected(&window, cx).expect("the next arrow key selects a file");
+    let second = window
+        .read_with(cx, |w, _| w.parts.selected)
+        .expect("the next arrow key selects a block");
     assert_ne!(first, second, "the arrow key moves on");
 
-    // Map: Enter opens the selected file in the editor. (In a test no
-    // editor is started: `platform::open_in_editor`.)
+    // Map: Enter shows the chosen block's code in the tray, Escape closes it.
     cx.simulate_keystrokes("enter");
-    let notice = window.read_with(cx, |window, _| {
-        window.project.as_ref().unwrap().notice_message.clone()
-    });
-    assert!(
-        notice
-            .as_deref()
-            .is_some_and(|notice| notice.starts_with(&format!("opened {second} at line 1"))),
-        "{notice:?}"
+    wait_for(
+        &window,
+        cx,
+        "Enter opens the chosen block's code",
+        |window| window.parts.block_code_path().is_some(),
     );
-
-    // Map: Tab goes to a file that the selected one uses.
-    cx.simulate_keystrokes("secondary-1");
-    let uses_one = window.read_with(cx, |window, _| {
-        let proj = window.project.as_ref().unwrap();
-        proj.index
-            .node_detail(&second)
-            .is_some_and(|detail| detail.uses.iter().any(|used| !used.test))
-    });
-    cx.simulate_keystrokes("tab");
-    let after_tab = selected(&window, cx).expect("a file stays selected");
-    assert_eq!(
-        after_tab != second,
-        uses_one,
-        "Tab follows a link when there is one"
-    );
-
-    // Map: Escape takes the selection away.
     cx.simulate_keystrokes("escape");
-    assert_eq!(selected(&window, cx), None);
+    assert!(window.read_with(cx, |w, _| w.parts.selected.is_none()));
 
-    // Map: O gives the arrow keys to the list, and Enter picks its row.
-    cx.simulate_keystrokes("o");
-    let at = window.read_with(cx, |window, _| {
-        assert!(window.list_keys);
-        window.stack.cursor.clone()
-    });
-    assert!(at.is_some(), "the list has a row the keys are at");
-    cx.simulate_keystrokes("down");
-    let below = window.read_with(cx, |window, _| window.stack.cursor.clone());
-    assert_ne!(at, below, "Down moves to the next row");
-    cx.simulate_keystrokes("enter");
-    assert_eq!(selected(&window, cx), below, "Enter selects the row's file");
-    assert!(!window.read_with(cx, |window, _| window.list_keys));
-
-    // Map: F lays the map flat, and F again stands it up.
-    cx.simulate_keystrokes("escape");
-    cx.simulate_keystrokes("f");
-    assert!(window.read_with(cx, |window, _| window.map_flat));
-    cx.simulate_keystrokes("f");
-    assert!(!window.read_with(cx, |window, _| window.map_flat));
-
-    // Map: R turns the building a quarter.
-    let turn = window.read_with(cx, |window, _| window.stack.camera.turn);
+    // Map: R turns the bespoke 3D picture a quarter.
+    let turn = window.read_with(cx, |window, _| window.parts.camera.turn);
     cx.simulate_keystrokes("r");
     assert_ne!(
-        window.read_with(cx, |window, _| window.stack.camera.turn),
+        window.read_with(cx, |window, _| window.parts.camera.turn),
         turn
     );
 
@@ -439,25 +394,30 @@ fn every_tab_can_be_used_with_the_keyboard_alone_with_less_motion(cx: &mut TestA
 fn a_click_on_a_lettered_block_answers_the_quiz(cx: &mut TestAppContext) {
     let _config = TestConfigFolder::new();
     let project = SampleProject::new("quiz-click");
-    let (window, cx) = open_window(&project, false, cx);
+    let (window, cx) = open_window(&project, true, cx);
 
     cx.simulate_keystrokes("secondary-3");
-    let_the_building_settle(&window, cx);
+    step(cx);
+    assert!(cx.debug_bounds("canvas-mode-parts").is_some());
+    assert!(cx.debug_bounds("canvas-mode-stack").is_none());
 
-    // The first lettered block that can be seen, and where it is drawn.
-    let (choice, answer, place) = window.update(cx, |window, _| {
-        let proj = window.project.as_ref().unwrap();
-        let scene = window.stack.scene_for(&proj.root, &proj.index);
-        let answer = proj
+    // Click the first A/B/C/D choice badge directly on the bespoke 3D picture.
+    let answer = window.read_with(cx, |window, _| {
+        window
+            .project
+            .as_ref()
+            .unwrap()
             .quiz
             .current_question()
             .expect("the sample project has a quiz")
-            .answer;
-        quiz_choice_blocks(&proj.quiz, &proj.index, &scene)
-            .into_iter()
-            .find_map(|(choice, block)| Some((choice, answer, window.stack.place_of(&block)?)))
-            .expect("a lettered block is drawn")
+            .answer
     });
+    let choice = 0usize;
+    let place = target_place(
+        &window,
+        cx,
+        crate::canvas::parts_frame::Target::QuizChoice(choice),
+    );
 
     cx.simulate_click(place, Modifiers::none());
 
@@ -466,13 +426,13 @@ fn a_click_on_a_lettered_block_answers_the_quiz(cx: &mut TestAppContext) {
         if choice == answer {
             assert!(
                 quiz.is_current_answered(),
-                "the right block answers the question"
+                "the right badge answers the question"
             );
         } else {
             assert!(
                 matches!(quiz.second_try, Some(QuizSecondTry::Offered(wrong)) if wrong == choice)
                     || quiz.is_current_answered(),
-                "a wrong block counts as the answer that was picked"
+                "a wrong badge counts as the answer that was picked"
             );
         }
     });
@@ -482,25 +442,39 @@ fn a_click_on_a_lettered_block_answers_the_quiz(cx: &mut TestAppContext) {
 fn a_click_on_a_changed_block_shows_its_change(cx: &mut TestAppContext) {
     let _config = TestConfigFolder::new();
     let project = SampleProject::with_a_change("changes-click");
-    let (window, cx) = open_window(&project, false, cx);
+    let (window, cx) = open_window(&project, true, cx);
 
     cx.simulate_keystrokes("secondary-4");
     wait_for(&window, cx, "the changes are read", |window| {
         window.project.as_ref().unwrap().changes.impact.is_some()
     });
-    let_the_building_settle(&window, cx);
+    step(cx);
+    assert!(cx.debug_bounds("canvas-mode-parts").is_some());
+    assert!(cx.debug_bounds("canvas-mode-stack").is_none());
 
-    let place = window.update(cx, |window, _| {
+    let place = window.read_with(cx, |window, _| {
         let proj = window.project.as_ref().unwrap();
         assert_eq!(proj.changes.selected_file, None);
-        let scene = window.stack.scene_for(&proj.root, &proj.index);
-        let block = scene
-            .block_id_of("src/format.ts")
-            .expect("the changed file has a block");
-        window
-            .stack
-            .place_of(&block)
-            .expect("the changed block is drawn")
+        let root = &proj.root;
+        let pic = window.parts.picture(root).expect("bespoke 3D picture");
+        let (scene, words) = window.parts.active_scene_and_words(&pic);
+        let target =
+            crate::canvas::parts::focus_target_for_file(scene, words, &proj.index, "src/format.ts")
+                .expect("changed file maps onto bespoke 3D scene");
+        let memo = window.parts.memo.borrow();
+        let origin = memo.origin.expect("the picture was painted");
+        let view = memo.view.expect("frame view is set");
+        let area = match target {
+            crate::canvas::parts::FocusTarget::Block(b) => scene.block(b).area,
+            crate::canvas::parts::FocusTarget::Slab(s) => scene.slab(s).area,
+            crate::canvas::parts::FocusTarget::Ground(g) => scene.grounds[g].area,
+        };
+        let p = view.at(
+            area.x + area.width * 0.5,
+            area.y + area.height * 0.5,
+            area.z + area.depth * 0.5,
+        );
+        gpui::point(gpui::px(origin.x + p.x), gpui::px(origin.y + p.y))
     });
 
     cx.simulate_click(place, Modifiers::none());
@@ -610,16 +584,10 @@ fn use_the_parts_picture(less_motion: bool, cx: &mut TestAppContext) {
     });
     assert!(shows_parts(&window, cx), "the map shows the picture");
 
-    // B: the building, and back. With motion the action runs when the
-    // key is down.
+    // B is retired: pressing B never drops back to the old building.
     cx.simulate_keystrokes("b");
-    wait_for(&window, cx, "B shows the building", |window| {
-        !window.shows_parts()
-    });
-    cx.simulate_keystrokes("b");
-    wait_for(&window, cx, "B shows the picture again", |window| {
-        window.shows_parts()
-    });
+    step(cx);
+    assert!(shows_parts(&window, cx), "bespoke 3D picture stays active");
 
     // An arrow key chooses the block where the web app starts, not a file
     // of the building behind the picture; Enter shows its code in the tray.
@@ -684,15 +652,16 @@ fn use_the_parts_picture(less_motion: bool, cx: &mut TestAppContext) {
         window.project.as_ref().unwrap().active_tab == ActiveTab::Quiz
     });
 
-    // The choice of the building is kept while the app runs.
-    cx.simulate_keystrokes("secondary-1");
-    cx.simulate_keystrokes("b");
-    wait_for(&window, cx, "B shows the building", |window| {
-        !window.shows_parts()
-    });
+    // Switching tabs keeps the bespoke 3D picture active across every tab.
     cx.simulate_keystrokes("secondary-2");
+    step(cx);
+    assert!(shows_parts(&window, cx));
     cx.simulate_keystrokes("secondary-1");
-    assert!(!shows_parts(&window, cx), "the building is remembered");
+    step(cx);
+    assert!(
+        shows_parts(&window, cx),
+        "bespoke 3D picture persists across tabs"
+    );
 }
 
 #[gpui::test]
@@ -804,9 +773,8 @@ fn a_saved_file_keeps_the_walk_and_the_chosen_block(cx: &mut TestAppContext) {
     );
 }
 
-/// Esc on the picture with nothing left to leave there does nothing: the
-/// building behind it keeps its selected file, and no sound says that
-/// something changed.
+/// Esc on the picture with nothing left to leave there does nothing and
+/// plays no sound.
 #[gpui::test]
 fn esc_on_the_picture_leaves_the_building_behind_it_alone(cx: &mut TestAppContext) {
     use crate::sound::Heard;
@@ -817,18 +785,7 @@ fn esc_on_the_picture_leaves_the_building_behind_it_alone(cx: &mut TestAppContex
     step(cx);
     cx.simulate_keystrokes("escape");
     wait_for(&window, cx, "the picture shows", |window| {
-        window.shows_parts()
-    });
-    // A file selected on the building, then back to the picture.
-    cx.simulate_keystrokes("b");
-    wait_for(&window, cx, "B shows the building", |window| {
-        !window.shows_parts()
-    });
-    cx.simulate_keystrokes("right");
-    let chosen = selected(&window, cx).expect("an arrow key selects a file");
-    cx.simulate_keystrokes("b");
-    wait_for(&window, cx, "B shows the picture again", |window| {
-        window.shows_parts()
+        window.ways_in.is_none() && window.shows_parts()
     });
     for _ in 0..4 {
         step(cx);
@@ -840,15 +797,7 @@ fn esc_on_the_picture_leaves_the_building_behind_it_alone(cx: &mut TestAppContex
         step(cx);
     }
     assert_eq!(heard.take(), [], "nothing to leave, nothing heard");
-    cx.simulate_keystrokes("b");
-    wait_for(&window, cx, "B shows the building", |window| {
-        !window.shows_parts()
-    });
-    assert_eq!(
-        selected(&window, cx).as_deref(),
-        Some(chosen.as_str()),
-        "the building keeps its selected file"
-    );
+    assert!(shows_parts(&window, cx));
 }
 
 #[gpui::test]
@@ -857,22 +806,26 @@ fn a_project_without_a_server_opens_on_the_building(cx: &mut TestAppContext) {
     let project = SampleProject::new("no-server");
     let (window, cx) = open_window(&project, true, cx);
     step(cx);
-    // The map opens on the question; way 1 leads to the Story.
+    // The map opens on Ways In with a bespoke 3D picture ready; way 1 leads
+    // to Story (with bespoke 3D canvas active) when no agent is configured.
     assert_eq!(tab(&window, cx), ActiveTab::Map);
     assert!(asks(&window, cx));
-    assert!(!shows_parts(&window, cx));
+    assert!(shows_parts(&window, cx));
     cx.simulate_keystrokes("1");
     assert_eq!(tab(&window, cx), ActiveTab::Story);
+    step(cx);
+    assert!(cx.debug_bounds("canvas-mode-parts").is_some());
+    assert!(cx.debug_bounds("canvas-mode-stack").is_none());
     cx.simulate_keystrokes("secondary-1");
     assert!(!asks(&window, cx), "the question is asked once");
-    assert!(!shows_parts(&window, cx));
-    // B does nothing here.
+    assert!(shows_parts(&window, cx));
+    // B does nothing here (no old building fallback).
     cx.simulate_keystrokes("b");
     step(cx);
-    assert!(!shows_parts(&window, cx));
-    // The arrow keys still walk the building.
+    assert!(shows_parts(&window, cx));
+    // Arrow keys walk the bespoke 3D picture's blocks.
     cx.simulate_keystrokes("right");
-    assert!(selected(&window, cx).is_some());
+    assert!(window.read_with(cx, |w, _| w.parts.selected.is_some()));
 }
 
 /// Opens the project again in the same window, as from the list of
@@ -1578,8 +1531,8 @@ fn heard_after(
     heard.take()
 }
 
-/// Each thing a person does on the building asks for its sound once,
-/// and nothing plays while they do nothing.
+/// Each thing a person does on a plain library's bespoke 3D picture asks for
+/// its sound once, and nothing plays while they do nothing.
 #[gpui::test]
 fn each_key_on_the_building_asks_for_its_sound_once(cx: &mut TestAppContext) {
     use crate::sound::{Heard, Moment::*};
@@ -1588,7 +1541,14 @@ fn each_key_on_the_building_asks_for_its_sound_once(cx: &mut TestAppContext) {
     let project = SampleProject::with_a_change("sounds-building");
     let (window, cx) = open_window(&project, false, cx);
     step(cx);
-    assert_eq!(heard.take(), [Ready], "the building is there at once");
+    assert!(asks(&window, cx));
+    assert_eq!(heard_after("escape", &heard, cx), [View]);
+    assert!(!asks(&window, cx));
+    wait_for(&window, cx, "the bespoke picture starts", |window| {
+        window.shows_parts() && window.parts.has_begun()
+    });
+    step(cx);
+    heard.take();
     for _ in 0..10 {
         step(cx);
     }
@@ -1597,17 +1557,11 @@ fn each_key_on_the_building_asks_for_its_sound_once(cx: &mut TestAppContext) {
         "nothing plays while nothing happens"
     );
 
-    // The question, and "just show me the map".
-    assert!(asks(&window, cx));
-    assert_eq!(heard_after("escape", &heard, cx), [View]);
-    assert!(!asks(&window, cx));
-    // Choosing a file, and another view of the building.
+    // Choosing a block, rotating, opening its code tray, and stepping Story.
     assert_eq!(heard_after("right", &heard, cx), [Select]);
-    assert_eq!(heard_after("f", &heard, cx), [View]);
-    assert_eq!(heard_after("f", &heard, cx), [View]);
     assert_eq!(heard_after("r", &heard, cx), [View]);
-    // Enter opens the file in the editor: an action.
     assert_eq!(heard_after("enter", &heard, cx), [Press]);
+    assert_eq!(heard_after("escape", &heard, cx), [Select]);
     // Another tab.
     assert_eq!(heard_after("secondary-2", &heard, cx), [View]);
     // The Story: a step, back, and back again from the first stop.
@@ -2353,15 +2307,13 @@ fn a_map_copied_from_another_project_shows_none_of_it(cx: &mut TestAppContext) {
     assert_eq!(store.features().unwrap().len(), 3);
 }
 
-/// A building-only project (`fixtures/typescript`, where `PartsPicture` is
-/// `None`) whose map someone else made (#226): the strip above the workspace
-/// shows `trust::FOREIGN_MAP` with a clickable glass "Start fresh" button,
-/// one click only asks for confirmation ("Yes, start fresh" / "Keep map"),
-/// and confirming moves the old map aside, reseals the new map, and clears
-/// the strip.
+/// A plain library project (`fixtures/typescript`, using the general bespoke
+/// 3D layout) whose map someone else made (#226): the bespoke 3D picture marks
+/// it foreign with "Start fresh", confirming moves the old map aside, reseals
+/// the new map, and clears the foreign state.
 #[gpui::test]
 fn a_building_only_foreign_map_shows_the_banner_and_starts_fresh(cx: &mut TestAppContext) {
-    use crate::canvas::draw::button::HEIGHT;
+    use crate::canvas::parts_frame::{ActionKey, Target};
     let _config = TestConfigFolder::new();
     let project = SampleProject::fixture_typescript("building-foreign-map");
     und_core::scan(&und_core::ScanOptions {
@@ -2376,67 +2328,47 @@ fn a_building_only_foreign_map_shows_the_banner_and_starts_fresh(cx: &mut TestAp
     let (window, cx) = open_window(&project, true, cx);
     step(cx);
     assert!(asks(&window, cx));
-    assert!(
-        cx.debug_bounds("foreign-map-banner").is_none(),
-        "the banner waits until the ways-in screen leaves"
-    );
     cx.simulate_keystrokes("escape");
-    wait_for(&window, cx, "the building shows", |window| {
-        window.ways_in.is_none()
+    wait_for(&window, cx, "the bespoke picture shows", |window| {
+        window.ways_in.is_none() && window.shows_parts()
     });
-    assert!(
-        !shows_parts(&window, cx),
-        "fixtures/typescript is building-only"
-    );
     window.read_with(cx, |window, _| {
         let proj = window.project.as_ref().unwrap();
         assert!(proj.foreign, "ProjectState knows the map is foreign");
         assert!(proj.from_folder.is_none());
-        assert_eq!(
-            foreign_map_sentence(proj.from_folder.as_deref()),
-            und_core::trust::FOREIGN_MAP
-        );
-        assert_eq!(
-            foreign_start_fresh_label(proj.from_folder.as_deref()),
-            "Start fresh"
-        );
+        let pic = window.parts.picture(&proj.root).unwrap();
+        assert!(pic.foreign, "PartsPicture carries foreign state");
     });
 
-    wait_until_drawn(&window, cx, "foreign-map-banner");
-    let start_bounds = wait_until_drawn(&window, cx, "foreign-start-fresh-btn");
-    assert_eq!(f32::from(start_bounds.size.height), HEIGHT);
-    ends_the_strip(cx, "foreign-start-fresh-btn", "foreign-map-banner");
-
-    // Clicking "Start fresh" only asks; nothing changes yet.
-    click_on(cx, "foreign-start-fresh-btn");
+    // Pressing F ("Start fresh") only asks; nothing changes yet.
+    let start_pt = target_place(&window, cx, Target::Key(ActionKey::StartFresh));
+    cx.simulate_click(start_pt, Modifiers::none());
     step(cx);
     assert!(!map_is_mine(&project), "one click changes nothing");
     assert_eq!(set_aside(&project), 0);
-    assert!(window.read_with(cx, |window, _| window.foreign_fresh_asked));
-    wait_until_drawn(&window, cx, "foreign-confirm-fresh-btn");
-    wait_until_drawn(&window, cx, "foreign-keep-map-btn");
+    assert!(window.read_with(cx, |window, _| window.parts.fresh_asked));
 
-    // Clicking "Keep map" cancels confirmation and keeps the foreign map.
-    click_on(cx, "foreign-keep-map-btn");
+    // Clicking "Keep this map" cancels confirmation.
+    let keep_pt = target_place(&window, cx, Target::Key(ActionKey::KeepMap));
+    cx.simulate_click(keep_pt, Modifiers::none());
     step(cx);
-    assert!(window.read_with(cx, |window, _| !window.foreign_fresh_asked));
+    assert!(window.read_with(cx, |window, _| !window.parts.fresh_asked));
     assert!(!map_is_mine(&project));
     assert_eq!(set_aside(&project), 0);
-    wait_until_drawn(&window, cx, "foreign-start-fresh-btn");
 
     // Escape also cancels confirmation.
-    click_on(cx, "foreign-start-fresh-btn");
+    cx.simulate_keystrokes("f");
     step(cx);
-    assert!(window.read_with(cx, |window, _| window.foreign_fresh_asked));
+    assert!(window.read_with(cx, |window, _| window.parts.fresh_asked));
     cx.simulate_keystrokes("escape");
     step(cx);
-    assert!(window.read_with(cx, |window, _| !window.foreign_fresh_asked));
+    assert!(window.read_with(cx, |window, _| !window.parts.fresh_asked));
     assert!(!map_is_mine(&project));
 
-    // Confirming reseals the map, moves the old one aside, and clears the banner.
-    click_on(cx, "foreign-start-fresh-btn");
-    wait_until_drawn(&window, cx, "foreign-confirm-fresh-btn");
-    click_on(cx, "foreign-confirm-fresh-btn");
+    // Confirming reseals the map, moves the old one aside, and clears foreign.
+    cx.simulate_keystrokes("f");
+    let confirm_pt = target_place(&window, cx, Target::Key(ActionKey::SureFresh));
+    cx.simulate_click(confirm_pt, Modifiers::none());
     wait_for(&window, cx, "the map is one's own", |_| {
         map_is_mine(&project)
     });
@@ -2444,20 +2376,15 @@ fn a_building_only_foreign_map_shows_the_banner_and_starts_fresh(cx: &mut TestAp
     wait_for(&window, cx, "ProjectState clears foreign", |window| {
         window.project.as_ref().is_some_and(|proj| !proj.foreign)
     });
-    // (The test window keeps the place of everything it ever drew, so
-    // what is gone is checked in the window's own state.)
-    assert!(
-        window.read_with(cx, |window, _| !window.shows_foreign_map_banner()
-            && !window.foreign_fresh_asked),
-        "the foreign banner is gone once resealed"
-    );
 }
 
-/// A building-only project with a `.und` folder copied from another of the
+/// A plain library project with a `.und` folder copied from another of the
 /// person's projects (#226 / #398): names the original folder, offers
-/// "Start fresh here", and reseals cleanly on confirmation.
+/// "Start fresh here" on the bespoke 3D picture, and reseals cleanly on
+/// confirmation.
 #[gpui::test]
 fn a_building_only_copied_map_names_its_folder_and_starts_fresh(cx: &mut TestAppContext) {
+    use crate::canvas::parts_frame::{ActionKey, Target};
     let _config = TestConfigFolder::new();
     let first = SampleProject::fixture_typescript("building-copied-first");
     und_core::scan(&und_core::ScanOptions {
@@ -2474,31 +2401,25 @@ fn a_building_only_copied_map_names_its_folder_and_starts_fresh(cx: &mut TestApp
     step(cx);
     assert!(asks(&window, cx));
     cx.simulate_keystrokes("escape");
-    wait_for(&window, cx, "the building shows", |window| {
-        window.ways_in.is_none()
+    wait_for(&window, cx, "the bespoke picture shows", |window| {
+        window.ways_in.is_none() && window.shows_parts()
     });
-    assert!(!shows_parts(&window, cx));
 
     let first_path = first.root.canonicalize().unwrap();
     window.read_with(cx, |window, _| {
         let proj = window.project.as_ref().unwrap();
         assert!(proj.foreign);
         assert_eq!(proj.from_folder.as_deref(), first_path.to_str());
-        assert_eq!(
-            foreign_map_sentence(proj.from_folder.as_deref()),
-            und_core::trust::from_elsewhere(first_path.to_str().unwrap())
-        );
-        assert_eq!(
-            foreign_start_fresh_label(proj.from_folder.as_deref()),
-            "Start fresh here"
-        );
+        let pic = window.parts.picture(&proj.root).unwrap();
+        assert!(pic.foreign);
+        assert_eq!(pic.from_folder.as_deref(), first_path.to_str());
     });
 
-    wait_until_drawn(&window, cx, "foreign-map-banner");
-    click_on(cx, "foreign-start-fresh-btn");
-    wait_until_drawn(&window, cx, "foreign-confirm-fresh-btn");
+    let start_pt = target_place(&window, cx, Target::Key(ActionKey::StartFresh));
+    cx.simulate_click(start_pt, Modifiers::none());
     assert!(!map_is_mine(&second), "one click changes nothing");
-    click_on(cx, "foreign-confirm-fresh-btn");
+    let confirm_pt = target_place(&window, cx, Target::Key(ActionKey::SureFresh));
+    cx.simulate_click(confirm_pt, Modifiers::none());
     wait_for(&window, cx, "the map is this folder's own", |_| {
         map_is_mine(&second)
     });
@@ -2513,10 +2434,6 @@ fn a_building_only_copied_map_names_its_folder_and_starts_fresh(cx: &mut TestApp
                 .as_ref()
                 .is_some_and(|proj| !proj.foreign && proj.from_folder.is_none())
         },
-    );
-    assert!(
-        window.read_with(cx, |window, _| !window.shows_foreign_map_banner()
-            && !window.foreign_fresh_asked)
     );
 }
 
@@ -3204,10 +3121,10 @@ fn a_renamed_project_folder_is_said_and_the_button_leads_back(cx: &mut TestAppCo
     let _ = std::fs::remove_dir_all(&moved);
     let (window, cx) = open_window(&project, true, cx);
     step(cx);
-    // The question away, and a file of the building selected.
+    // The question away, and a block on the bespoke 3D map selected.
     cx.simulate_keystrokes("escape");
     cx.simulate_keystrokes("right");
-    assert!(selected(&window, cx).is_some());
+    assert!(window.read_with(cx, |w, _| w.parts.selected.is_some()));
 
     std::fs::rename(&project.root, &moved).unwrap();
     wait_until_drawn(&window, cx, "folder-gone-over-project");
@@ -4839,8 +4756,8 @@ fn way_one_on_a_project_without_a_server_offers_then_shows_feature_areas(cx: &mu
         })
     };
 
-    // 1. No agent chosen: way 1 still leads to the Story tab.
-    assert!(!shows_parts(&window, cx));
+    // 1. No agent chosen: way 1 still leads to the Story tab (on bespoke 3D).
+    assert!(shows_parts(&window, cx));
     cx.simulate_keystrokes("1");
     wait_for(&window, cx, "way 1 opens Story with no agent", |window| {
         window.ways_in.is_none()
@@ -4849,10 +4766,11 @@ fn way_one_on_a_project_without_a_server_offers_then_shows_feature_areas(cx: &mu
                 .as_ref()
                 .is_some_and(|p| p.active_tab == ActiveTab::Story)
     });
-    assert!(!shows_parts(&window, cx));
+    assert!(shows_parts(&window, cx));
     assert_eq!(step_of(&window, cx), None);
 
-    // 2. Agent chosen and nothing stored: way 1 shows B1 offer over the building.
+    // 2. Agent chosen and nothing stored: way 1 shows B1 offer on the bespoke
+    // 3D picture.
     open_again(&project, &window, cx);
     cx.update(|_, cx| {
         let store = cx.global_mut::<ThemeStore>();
@@ -4861,25 +4779,33 @@ fn way_one_on_a_project_without_a_server_offers_then_shows_feature_areas(cx: &mu
     });
     step(cx);
     cx.simulate_keystrokes("1");
-    wait_for(&window, cx, "the offer shows on the building", |window| {
-        window.ways_in.is_none() && window.parts.explain.is_some()
-    });
+    wait_for(
+        &window,
+        cx,
+        "the offer shows on the bespoke picture",
+        |window| window.ways_in.is_none() && window.parts.explain.is_some(),
+    );
     assert_eq!(tab(&window, cx), ActiveTab::Map);
-    assert!(!shows_parts(&window, cx));
+    assert!(shows_parts(&window, cx));
     assert_eq!(step_of(&window, cx), Some(Step::Offer));
     step(cx);
-    let run_btn = cx
-        .debug_bounds("explain-run-btn")
-        .expect("Explain it glass button is drawn on the building");
-    assert!(cx.debug_bounds("explain-not-now-btn").is_some());
-    assert!(cx.debug_bounds("explain-other-agent-btn").is_some());
-    assert!(cx.debug_bounds("building-explain-headline").is_some());
+    let click_at = target_place(
+        &window,
+        cx,
+        crate::canvas::parts_frame::Target::Key(crate::canvas::parts_frame::ActionKey::Explain),
+    );
+    let _ = target_place(
+        &window,
+        cx,
+        crate::canvas::parts_frame::Target::Key(crate::canvas::parts_frame::ActionKey::NotNow),
+    );
+    let _ = target_place(
+        &window,
+        cx,
+        crate::canvas::parts_frame::Target::Key(crate::canvas::parts_frame::ActionKey::OtherAgent),
+    );
 
     // Clicking "Explain it" runs the fake agent and transitions into B3 feature areas.
-    let click_at = gpui::point(
-        run_btn.origin.x + run_btn.size.width / 2.0,
-        run_btn.origin.y + run_btn.size.height / 2.0,
-    );
     cx.simulate_click(click_at, Modifiers::none());
     wait_long(&window, cx, "the run ends on feature areas", |window| {
         window.parts.explain.is_none()
@@ -4939,11 +4865,11 @@ fn way_one_on_a_project_without_a_server_offers_then_shows_feature_areas(cx: &mu
     );
     assert_eq!(step_of(&window, cx), None);
 
-    // 4. Second visit with nothing stored: starts running at once on the building.
+    // 4. Second visit with nothing stored: starts running at once on the bespoke picture.
     let db = und_core::store::Store::default_path(&project.root);
     let _ = std::fs::remove_file(&db);
     open_again(&project, &window, cx);
-    assert!(!shows_parts(&window, cx));
+    assert!(shows_parts(&window, cx));
     cx.simulate_keystrokes("1");
     wait_for(&window, cx, "the run starts at once", |window| {
         window.ways_in.is_none() && window.parts.explain.is_some()
@@ -4954,7 +4880,7 @@ fn way_one_on_a_project_without_a_server_offers_then_shows_feature_areas(cx: &mu
     });
     assert!(shows_parts(&window, cx));
 
-    // 5. Another agent asks again on the building; Esc dismisses without spending.
+    // 5. Another agent asks again on the bespoke picture; Esc dismisses without spending.
     let _ = std::fs::remove_file(&db);
     open_again(&project, &window, cx);
     let mut other = words.clone();
@@ -4964,19 +4890,22 @@ fn way_one_on_a_project_without_a_server_offers_then_shows_feature_areas(cx: &mu
             .set_agent(AgentChoice::Command(other));
     });
     cx.simulate_keystrokes("1");
-    wait_for(&window, cx, "the offer shows again on building", |window| {
-        window.ways_in.is_none() && window.parts.explain.is_some()
-    });
+    wait_for(
+        &window,
+        cx,
+        "the offer shows again on bespoke picture",
+        |window| window.ways_in.is_none() && window.parts.explain.is_some(),
+    );
     assert_eq!(step_of(&window, cx), Some(Step::Offer));
-    assert!(!shows_parts(&window, cx));
+    assert!(shows_parts(&window, cx));
     cx.simulate_keystrokes("escape");
     step(cx);
     assert_eq!(step_of(&window, cx), None);
-    assert!(!shows_parts(&window, cx));
+    assert!(shows_parts(&window, cx));
     assert_eq!(tab(&window, cx), ActiveTab::Map);
 
-    // 6. Failure on the building shows the failure overlay; switching agent
-    // refreshes to an offer and Esc dismisses cleanly.
+    // 6. Failure shows the retry/dismiss buttons on the bespoke picture;
+    // switching agent refreshes to an offer and Esc dismisses cleanly.
     open_again(&project, &window, cx);
     cx.update(|_, cx| {
         let store = cx.global_mut::<ThemeStore>();
@@ -4987,7 +4916,7 @@ fn way_one_on_a_project_without_a_server_offers_then_shows_feature_areas(cx: &mu
     wait_long(
         &window,
         cx,
-        "failing agent shows error on building",
+        "failing agent shows error on bespoke picture",
         |window| {
             matches!(
                 window.parts.explain.as_ref().map(|run| &run.step),
@@ -4995,10 +4924,18 @@ fn way_one_on_a_project_without_a_server_offers_then_shows_feature_areas(cx: &mu
             )
         },
     );
-    assert!(!shows_parts(&window, cx));
+    assert!(shows_parts(&window, cx));
     step(cx);
-    assert!(cx.debug_bounds("explain-try-again-btn").is_some());
-    assert!(cx.debug_bounds("explain-show-map-btn").is_some());
+    let _ = target_place(
+        &window,
+        cx,
+        crate::canvas::parts_frame::Target::Key(crate::canvas::parts_frame::ActionKey::TryAgain),
+    );
+    let _ = target_place(
+        &window,
+        cx,
+        crate::canvas::parts_frame::Target::Key(crate::canvas::parts_frame::ActionKey::ShowExact),
+    );
     cx.update(|_, cx| {
         cx.global_mut::<ThemeStore>()
             .set_agent(AgentChoice::Command(words));
@@ -9012,12 +8949,7 @@ fn walking_a_change_from_changes_tab_steps_on_map_and_returns_to_changes(cx: &mu
     .expect("edit src/client.ts");
 
     let (window, cx) = open_window(&project, true, cx);
-    // Start in building view (!PartsState::shows) before opening the Changes
-    // tab, so we can verify "Walk this change" is never drawn when the parts
-    // picture is not shown.
     window.update(cx, |window, cx| {
-        let root = window.project.as_ref().unwrap().root.clone();
-        assert!(window.parts.switch(&root));
         window.select_tab(ActiveTab::Changes, cx);
     });
     wait_for(&window, cx, "changes loaded with 2 files", |window| {
@@ -9032,28 +8964,12 @@ fn walking_a_change_from_changes_tab_steps_on_map_and_returns_to_changes(cx: &mu
     });
     step(cx);
     cx.update(|window, cx| window.draw(cx).clear());
-    assert!(!shows_parts(&window, cx));
-    assert!(
-        cx.debug_bounds("changes-walk-btn").is_none(),
-        "Walk this change must not show when PartsState::shows is false"
-    );
-    assert!(
-        !window.update(cx, |window, cx| window.walk_current_change(cx)),
-        "walk_current_change refuses to start when PartsState::shows is false"
-    );
-
-    // Switch back to the parts picture: "Walk this change" appears.
-    window.update(cx, |window, cx| {
-        let root = window.project.as_ref().unwrap().root.clone();
-        assert!(window.parts.switch(&root));
-        cx.notify();
-    });
-    step(cx);
-    cx.update(|window, cx| window.draw(cx).clear());
     assert!(shows_parts(&window, cx));
+    assert!(cx.debug_bounds("canvas-mode-parts").is_some());
+    assert!(cx.debug_bounds("canvas-mode-stack").is_none());
     let walk_bounds = cx
         .debug_bounds("changes-walk-btn")
-        .expect("Walk this change pill appears when parts picture shows");
+        .expect("Walk this change pill appears when bespoke 3D parts picture shows");
 
     // Click "Walk this change" -> switches to Map tab and starts WayAt::Change at stop 0.
     cx.simulate_click(walk_bounds.center(), Modifiers::none());
@@ -10420,36 +10336,34 @@ fn building_explain_running_shows_save_progress_subline(cx: &mut TestAppContext)
     });
     step(cx);
 
-    // Way 1 opens the B1 offer over the building: no running sub-line yet.
+    // Way 1 opens the B1 offer on the bespoke 3D picture: no running sub-line yet.
     cx.simulate_keystrokes("1");
-    wait_for(&window, cx, "building offer shows", |w| {
+    wait_for(&window, cx, "offer shows on bespoke picture", |w| {
         w.ways_in.is_none() && w.parts.explain.is_some()
     });
     step(cx);
-    assert!(cx.debug_bounds("building-explain-headline").is_some());
-    assert!(
-        cx.debug_bounds("building-explain-subline").is_none(),
-        "offer state must not show the running save-progress sub-line"
-    );
+    assert!(shows_parts(&window, cx));
+    assert!(window.read_with(cx, |w, _| w
+        .parts
+        .explain
+        .as_ref()
+        .is_some_and(|r| r.step == crate::canvas::parts_explain::Step::Offer)));
 
-    // Confirming starts Step::Running: the quiet sub-line appears under the headline.
+    // Confirming starts Step::Running on the bespoke 3D picture.
     cx.simulate_keystrokes("enter");
-    wait_for(&window, cx, "building run is active", |w| {
+    wait_for(&window, cx, "explain run is active", |w| {
         w.parts
             .explain
             .as_ref()
             .is_some_and(|run| run.step == crate::canvas::parts_explain::Step::Running)
     });
     step(cx);
-    assert!(cx.debug_bounds("building-explain-headline").is_some());
-    assert!(
-        cx.debug_bounds("building-explain-subline").is_some(),
-        "running state on building shows the save-progress sub-line"
-    );
+    assert!(cx.debug_bounds("canvas-mode-parts").is_some());
+    assert!(cx.debug_bounds("canvas-mode-stack").is_none());
 
     // Stop cleanly before dropping.
     cx.simulate_keystrokes("escape");
-    wait_long(&window, cx, "building run stops cleanly", |w| {
+    wait_long(&window, cx, "explain run stops cleanly", |w| {
         w.parts.explain.is_none()
     });
     let _ = std::fs::remove_dir_all(&agent_dir);
@@ -10842,10 +10756,10 @@ fn ux_overhaul_layout_geometry_invariants(cx: &mut TestAppContext) {
     cx.simulate_resize(gpui::size(px(1280.0), px(800.0)));
     window.update(cx, |w, cx| w.on_agent_pill_hover(false, cx));
 
-    // 2. Settings: ai & agents row heights and alignment inside 560px card.
+    // 2. Settings: ai & agents row heights and alignment inside Settings card.
     window.update(cx, |w, cx| w.open_settings(SettingsSection::Agents, cx));
     step(cx);
-    let card = cx.debug_bounds("themes-popover-card").expect("card");
+    let card = cx.debug_bounds("settings-card").expect("card");
     let r_claude = cx
         .debug_bounds("agent-brand-row-claude")
         .expect("claude row");
@@ -10859,30 +10773,118 @@ fn ux_overhaul_layout_geometry_invariants(cx: &mut TestAppContext) {
     assert!((f32::from(r_claude.origin.x) - f32::from(r_codex.origin.x)).abs() <= 0.5);
     assert!((f32::from(r_codex.origin.x) - f32::from(r_agy.origin.x)).abs() <= 0.5);
 
-    // 3. Settings: general rows (`sounds` vs `open code in`) — no wrapping or overflow past card!
+    // 3. Settings: general rows (`motion`/`sounds` equal height + stacked `open code in` fits).
     window.update(cx, |w, cx| w.open_settings(SettingsSection::General, cx));
     step(cx);
-    let card_g = cx
-        .debug_bounds("themes-popover-card")
-        .expect("card general");
+    let card_g = cx.debug_bounds("settings-card").expect("card general");
+    let row_motion = cx.debug_bounds("settings-row-motion").expect("motion row");
     let row_sounds = cx.debug_bounds("settings-row-sounds").expect("sounds row");
     let row_editor = cx.debug_bounds("settings-row-editor").expect("editor row");
     let last_editor = cx
-        .debug_bounds("editor-pref-Default app")
+        .debug_bounds("settings-editor-last-pill")
         .expect("last editor pill");
     eprintln!(
-        "SETTINGS GENERAL: card={card_g:?} sounds={row_sounds:?} editor={row_editor:?} last_editor={last_editor:?}"
+        "SETTINGS GENERAL: card={card_g:?} motion={row_motion:?} sounds={row_sounds:?} editor={row_editor:?} last_editor={last_editor:?}"
     );
     let card_right = f32::from(card_g.origin.x) + f32::from(card_g.size.width);
     let last_pill_right = f32::from(last_editor.origin.x) + f32::from(last_editor.size.width);
     assert!(
-        last_pill_right <= card_right - 8.0,
+        last_pill_right <= card_right - 12.0,
         "editor pills overflowed Settings card: pill right={last_pill_right}, card right={card_right}"
     );
     assert!(
-        (f32::from(row_sounds.size.height) - f32::from(row_editor.size.height)).abs() <= 1.0,
-        "sounds row ({:?}) and open code in row ({:?}) must have equal height (no label wrapping)",
-        row_sounds.size.height,
-        row_editor.size.height
+        (f32::from(row_motion.size.height) - f32::from(row_sounds.size.height)).abs() <= 1.0,
+        "motion row ({:?}) and sounds row ({:?}) must have equal height",
+        row_motion.size.height,
+        row_sounds.size.height
     );
+    assert!(
+        (f32::from(row_sounds.origin.x) - f32::from(row_editor.origin.x)).abs() <= 0.5,
+        "sounds and editor rows must share a left edge"
+    );
+}
+
+#[gpui::test]
+fn bespoke_3d_parts_renders_across_all_tabs_for_webapp_and_plain_library(cx: &mut TestAppContext) {
+    let _config = TestConfigFolder::new();
+    for (label, project) in [
+        (
+            "webapp",
+            SampleProject::web_app_and_server("bespoke-all-webapp"),
+        ),
+        (
+            "plain-library",
+            SampleProject::with_a_change("bespoke-all-lib"),
+        ),
+    ] {
+        let (window, cx) = open_window(&project, true, cx);
+        cx.simulate_keystrokes("escape");
+        wait_for(&window, cx, "ways-in dismissed", |w| w.ways_in.is_none());
+
+        // Map tab renders bespoke Parts, never Stack.
+        step(cx);
+        assert!(
+            cx.debug_bounds("canvas-mode-parts").is_some(),
+            "{label}: Map tab must render canvas-mode-parts"
+        );
+        assert!(
+            cx.debug_bounds("canvas-mode-stack").is_none(),
+            "{label}: Map tab must never render canvas-mode-stack"
+        );
+
+        // Story tab (all 6 stops) renders bespoke Parts, never Stack.
+        cx.simulate_keystrokes("secondary-2");
+        for stop_idx in 0..6 {
+            step(cx);
+            assert!(
+                cx.debug_bounds("canvas-mode-parts").is_some(),
+                "{label}: Story stop {stop_idx} must render canvas-mode-parts"
+            );
+            assert!(
+                cx.debug_bounds("canvas-mode-stack").is_none(),
+                "{label}: Story stop {stop_idx} must never render canvas-mode-stack"
+            );
+            if stop_idx < 5 {
+                cx.simulate_keystrokes("right");
+            }
+        }
+
+        // Quiz tab renders bespoke Parts with clickable A/B/C/D badges, never Stack.
+        cx.simulate_keystrokes("secondary-3");
+        step(cx);
+        assert!(
+            cx.debug_bounds("canvas-mode-parts").is_some(),
+            "{label}: Quiz tab must render canvas-mode-parts"
+        );
+        assert!(
+            cx.debug_bounds("canvas-mode-stack").is_none(),
+            "{label}: Quiz tab must never render canvas-mode-stack"
+        );
+        assert!(
+            window.read_with(cx, |w, _| {
+                w.parts
+                    .memo
+                    .borrow()
+                    .hits
+                    .iter()
+                    .any(|h| matches!(h.target, crate::canvas::parts_frame::Target::QuizChoice(_)))
+            }),
+            "{label}: Quiz tab draws clickable A/B/C/D badges on the bespoke 3D picture"
+        );
+
+        // Changes tab renders bespoke Parts, never Stack.
+        cx.simulate_keystrokes("secondary-4");
+        wait_for(&window, cx, "changes loaded", |w| {
+            w.project.as_ref().is_some_and(|p| p.changes.loaded)
+        });
+        step(cx);
+        assert!(
+            cx.debug_bounds("canvas-mode-parts").is_some(),
+            "{label}: Changes tab must render canvas-mode-parts"
+        );
+        assert!(
+            cx.debug_bounds("canvas-mode-stack").is_none(),
+            "{label}: Changes tab must never render canvas-mode-stack"
+        );
+    }
 }

@@ -6,13 +6,13 @@
 //! it out; any other project keeps the building (`stack.rs`).
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::{point, Bounds, Pixels, Point, Subscription};
-use und_core::layout_parts::{build_parts, BlockRef, PartsScene, SlabRef};
+use und_core::layout_parts::{build_parts, layout_general, BlockRef, PartsScene, SlabRef};
 use und_core::requests::{requests_in_store, Requests};
 use und_core::store::Store;
 use und_core::view::GraphIndex;
@@ -68,6 +68,10 @@ pub struct PartsPicture {
     /// A command-line tool's picture: every page of its commands. The
     /// scene, words and ways above are those of the page shown.
     pub commands: Option<CommandsPicture>,
+    /// True when this picture was built by the general bespoke layout
+    /// (`layout_general`) for a codebase without web+server requests or CLI
+    /// commands.
+    pub general: bool,
     /// Someone else made the project's map (`Store::is_mine` is false):
     /// the picture says so and offers to start fresh.
     pub foreign: bool,
@@ -271,6 +275,7 @@ impl PartsPicture {
             requests: requests.clone(),
             features: None,
             commands: None,
+            general: false,
             foreign: false,
             from_folder: None,
             screens: Vec::new(),
@@ -296,6 +301,7 @@ impl PartsPicture {
             requests: requests.clone(),
             features: None,
             commands: Some(commands),
+            general: false,
             foreign: false,
             from_folder: None,
             screens: Vec::new(),
@@ -317,6 +323,7 @@ impl PartsPicture {
             requests: self.requests.clone(),
             features: self.features.clone(),
             commands: Some(commands),
+            general: self.general,
             foreign: self.foreign,
             from_folder: self.from_folder.clone(),
             screens: self.screens.clone(),
@@ -359,6 +366,33 @@ impl PartsPicture {
         Self::from_store_with_shelf(index, store, project, root, shelf.as_ref())
     }
 
+    /// The general bespoke 3D picture for any codebase with at least one file
+    /// when web+server requests, CLI commands, and stored features do not
+    /// apply.
+    pub fn of_general(
+        index: &GraphIndex,
+        requests: &Requests,
+        project: &str,
+        _root: Option<&Path>,
+    ) -> Option<Self> {
+        let scene = layout_general(index)?;
+        let words = PartsWords::of(index, &scene, project);
+        Some(Self {
+            scene,
+            words,
+            ways: Vec::new(),
+            requests: requests.clone(),
+            features: None,
+            commands: None,
+            general: true,
+            foreign: false,
+            from_folder: None,
+            screens: Vec::new(),
+            has_app: has_app(index),
+            stopped_missing: Vec::new(),
+        })
+    }
+
     /// `from_store` reading screenshots from `shelf` when provided (skipping
     /// cleanly on foreign maps per `trust::NotYours`).
     pub fn from_store_with_shelf(
@@ -368,7 +402,7 @@ impl PartsPicture {
         root: &Path,
         shelf: Option<&und_core::screens::Shelf>,
     ) -> Option<Self> {
-        let requests = requests_in_store(index, store).ok()?;
+        let requests = requests_in_store(index, store).unwrap_or_default();
         let screens = shelf
             .map(|shelf| crate::canvas::screens::load_screens(index, store, shelf))
             .unwrap_or_default();
@@ -390,8 +424,22 @@ impl PartsPicture {
             };
             return Some(picture);
         }
-        let mut picture = Self::by_feature_from_store(index, store, project, root)?;
+        if let Some(mut picture) = Self::by_feature_from_store(index, store, project, root) {
+            picture.screens = screens;
+            return Some(picture);
+        }
+        // Any remaining codebase (libraries, single-folder apps, workspaces
+        // without HTTP links) gets the general bespoke 3D picture instead of
+        // falling back to the old building.
+        let mut picture = Self::of_general(index, &requests, project, Some(root))?;
+        picture.foreign = !store.is_mine();
+        picture.from_folder = store.made_for_folder().map(str::to_string);
         picture.screens = screens;
+        picture.stopped_missing = if store.is_mine() {
+            und_core::explain::stopped_missing_ways(store).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         Some(picture)
     }
 
@@ -423,6 +471,7 @@ impl PartsPicture {
             requests,
             features: Some(features),
             commands: None,
+            general: false,
             foreign: !store.is_mine(),
             from_folder: store.made_for_folder().map(str::to_string),
             screens,
@@ -517,6 +566,173 @@ impl LightsCache {
             view,
         })
     }
+}
+
+/// A place on the bespoke 3D `PartsScene` targeted by Story, Quiz, Changes,
+/// or Catch-Up focus modes: exact block first, else file slab, else parent
+/// ground.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FocusTarget {
+    Block(BlockRef),
+    Slab(SlabRef),
+    Ground(usize),
+}
+
+/// Story tab highlight state mapped onto the bespoke 3D picture.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct StoryFocus {
+    pub step: usize,
+    pub blocks: Vec<BlockRef>,
+    pub slabs: Vec<SlabRef>,
+    pub grounds: Vec<usize>,
+    pub bridges: Vec<usize>,
+    /// Gently frame toward the highlighted targets when true (Stops 3–5).
+    pub frame_targets: bool,
+    /// Highlight every ground rim cleanly (Stop 2: "what it's made of").
+    pub highlight_all_grounds: bool,
+}
+
+/// Visual accent for a file marked on the Changes tab.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChangeAccent {
+    Edited,
+    Added,
+    Affected,
+}
+
+/// One changed, added, or affected file anchored onto the bespoke 3D scene.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChangeMark {
+    pub path: String,
+    pub accent: ChangeAccent,
+    pub selected: bool,
+    pub target: FocusTarget,
+}
+
+/// Changes tab highlight state mapped onto the bespoke 3D picture.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct ChangesFocus {
+    pub marks: Vec<ChangeMark>,
+}
+
+/// Visual state of an A/B/C/D Quiz choice badge on the bespoke 3D picture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChoiceVisual {
+    Neutral,
+    Correct,
+    Wrong,
+}
+
+/// One A/B/C/D Quiz choice anchored onto the bespoke 3D picture.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuizChoiceMark {
+    pub index: usize,
+    pub letter: char,
+    pub target: FocusTarget,
+    pub visual: ChoiceVisual,
+}
+
+/// Quiz tab (and Catch-Up question) highlight state on the bespoke 3D picture.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct QuizFocus {
+    pub subject: Option<FocusTarget>,
+    pub choices: Vec<QuizChoiceMark>,
+    pub answered: bool,
+}
+
+/// Catch-Up flow highlight state on the bespoke 3D picture.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CatchUpFocus {
+    Stop {
+        target: Option<FocusTarget>,
+    },
+    Question(QuizFocus),
+    End {
+        known_blocks: Vec<BlockRef>,
+        known_slabs: Vec<SlabRef>,
+        known_grounds: Vec<usize>,
+    },
+}
+
+/// Non-Map workspace tab focus state rendered on the bespoke 3D `Parts`
+/// canvas. When `Some`, Map-only chrome (headline, floating action buttons,
+/// notes, code tray) is suppressed so the tab's side sheet owns controls.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TabFocus {
+    Story(StoryFocus),
+    Changes(ChangesFocus),
+    Quiz(QuizFocus),
+    CatchUp(CatchUpFocus),
+}
+
+/// Maps a file path or node id onto the bespoke 3D scene: exact block/slab
+/// first (using `parts_found::place_on` / `words.file_ids`), falling back to
+/// its parent ground when the file is not a curated slab.
+pub fn focus_target_for_file(
+    scene: &PartsScene,
+    words: &PartsWords,
+    index: &GraphIndex,
+    file_or_node_id: &str,
+) -> Option<FocusTarget> {
+    if scene.grounds.is_empty() {
+        return None;
+    }
+    if let Some(node) = index.node_index(file_or_node_id) {
+        match crate::canvas::parts_found::place_on(scene, index, node) {
+            StopOn::Block(b) => return Some(FocusTarget::Block(b)),
+            StopOn::Slab(s) => {
+                if !scene.slab(s).blocks.is_empty() {
+                    return Some(FocusTarget::Block(BlockRef {
+                        ground: s.ground,
+                        slab: s.slab,
+                        block: 0,
+                    }));
+                }
+                return Some(FocusTarget::Slab(s));
+            }
+            StopOn::Nowhere => {}
+        }
+    }
+    // Match against slab file ids directly (handles path strings cleanly).
+    for (g, ids) in words.file_ids.iter().enumerate() {
+        if let Some(s) = ids.iter().position(|id| id == file_or_node_id) {
+            if let Some(slab) = scene.grounds.get(g).and_then(|gr| gr.slabs.get(s)) {
+                if !slab.blocks.is_empty() {
+                    return Some(FocusTarget::Block(BlockRef {
+                        ground: g,
+                        slab: s,
+                        block: 0,
+                    }));
+                }
+                return Some(FocusTarget::Slab(SlabRef { ground: g, slab: s }));
+            }
+        }
+    }
+    // Fall back to the parent ground matching the file's directory/part.
+    let path_str = index
+        .node_index(file_or_node_id)
+        .and_then(|n| index.file_of(n))
+        .and_then(|f| index.nodes()[f].path.as_deref())
+        .unwrap_or(file_or_node_id);
+    // Prefer a ground whose name appears as a path segment (for general
+    // directory-grouped layouts where all grounds share `part == 0`).
+    let segs: Vec<&str> = path_str.split('/').filter(|s| !s.is_empty()).collect();
+    if let Some(g) = scene.grounds.iter().position(|ground| {
+        let lower = ground.name.to_lowercase();
+        segs.iter().any(|seg| seg.eq_ignore_ascii_case(&lower))
+    }) {
+        return Some(FocusTarget::Ground(g));
+    }
+    if let Some(part) = index
+        .node_index(file_or_node_id)
+        .and_then(|n| index.file_of(n))
+        .and_then(|f| index.part_number_of(f))
+    {
+        if let Some(g) = scene.grounds.iter().position(|ground| ground.part == part) {
+            return Some(FocusTarget::Ground(g));
+        }
+    }
+    Some(FocusTarget::Ground(0))
 }
 
 /// The person's own words typed at the last stop of a feature's walk
@@ -642,6 +858,8 @@ pub struct ModeNow {
     /// `true` right after a project explain/continue/update run finishes
     /// cleanly (issue #598).
     pub just_saved: bool,
+    /// Non-Map workspace tab focus state (Story, Quiz, Changes, Catch-Up).
+    pub tab_focus: Option<Rc<TabFocus>>,
 }
 
 /// How high a selected block stands, as a share of a lifted one's
@@ -908,6 +1126,8 @@ impl ModeNow {
             },
             can_continue: !picture.foreign && self.can_continue,
             just_saved: !picture.foreign && self.just_saved,
+            general: picture.general,
+            tab_focus: self.tab_focus.as_deref(),
         }
     }
 
@@ -1362,9 +1582,11 @@ fn stale_markers(out: &OutOfDate) -> BTreeSet<String> {
 /// The state of the picture between frames.
 pub struct PartsState {
     picture: Option<(PathBuf, Rc<PartsPicture>)>,
-    /// Projects where the person chose the building with `B`, while the
-    /// app runs.
-    building: HashSet<PathBuf>,
+    /// Non-Map tab focus overlay (Story, Quiz, Changes, Catch-Up).
+    pub tab_focus: Option<Rc<TabFocus>>,
+    /// Key identifying the last tab/step focus so camera glides once per step
+    /// change without fighting user pan/orbit/zoom.
+    focus_key: Option<u64>,
     /// When the picture first appeared for the open project.
     shown_since: Cell<Option<Instant>>,
     /// The picture in the look it had before the open project's picture
@@ -1551,7 +1773,8 @@ impl PartsState {
     pub fn new() -> Self {
         Self {
             picture: None,
-            building: HashSet::new(),
+            tab_focus: None,
+            focus_key: None,
             shown_since: Cell::new(None),
             old_look: None,
             view_transition: None,
@@ -1689,6 +1912,8 @@ impl PartsState {
         self.candidate_picker = None;
         self.screen_warning = None;
         self.just_saved = false;
+        self.tab_focus = None;
+        self.focus_key = None;
         self.dismissed_stale = None;
         self.acknowledged_gone.clear();
         self.entered_by_feature = self.by_feature == Some(true);
@@ -2164,9 +2389,94 @@ impl PartsState {
             .map(|(_, picture)| picture.clone())
     }
 
-    /// `true` when the map of `root` shows this picture, not the building.
+    /// `true` when the project has a bespoke 3D picture ready to draw.
     pub fn shows(&self, root: &Path) -> bool {
-        self.picture(root).is_some() && !self.building.contains(root)
+        self.picture(root).is_some()
+    }
+
+    /// Updates the active non-Map tab focus state (`None` on the Map tab).
+    /// When `key` changes (e.g. stepping Story stops or advancing Quiz
+    /// questions), gently glides the camera back to default framing once
+    /// without overriding manual user orbiting/panning on subsequent frames.
+    pub fn set_tab_focus(&mut self, key: Option<u64>, focus: Option<TabFocus>, glides: bool) {
+        if self.focus_key != key {
+            self.focus_key = key;
+            if key.is_some() {
+                self.move_camera(FIRST_CAMERA, glides);
+            }
+        }
+        self.tab_focus = focus.map(Rc::new);
+    }
+
+    /// Returns the active scene and words currently rendered by `Parts`.
+    pub fn active_scene_and_words<'a>(
+        &self,
+        picture: &'a PartsPicture,
+    ) -> (&'a PartsScene, &'a PartsWords) {
+        match picture.features.as_ref() {
+            Some(features) if self.by_feature == Some(true) => (&features.scene, &features.words),
+            _ => (&picture.scene, &picture.words),
+        }
+    }
+
+    /// Resolves which changed file sits under `position` on the Changes tab,
+    /// checking exact block, slab, or parent ground hits.
+    pub fn changed_file_at(&self, position: Point<Pixels>) -> Option<String> {
+        let TabFocus::Changes(changes) = self.tab_focus.as_deref()? else {
+            return None;
+        };
+        let memo = self.memo.borrow();
+        let origin = memo.origin?;
+        let at = point(
+            f32::from(position.x) - origin.x,
+            f32::from(position.y) - origin.y,
+        );
+        let (_, picture) = self.picture.as_ref()?;
+        let (scene, _) = self.active_scene_and_words(picture);
+        let item = memo.view?.item_at(scene, at)?;
+        match item {
+            und_core::layout_parts::PartsItem::Block(block) => {
+                let slab = SlabRef {
+                    ground: block.ground,
+                    slab: block.slab,
+                };
+                changes
+                    .marks
+                    .iter()
+                    .find(|m| {
+                        m.target == FocusTarget::Block(block)
+                            || m.target == FocusTarget::Slab(slab)
+                            || matches!(m.target, FocusTarget::Block(b) if b.ground == block.ground && b.slab == block.slab)
+                    })
+                    .or_else(|| {
+                        changes
+                            .marks
+                            .iter()
+                            .find(|m| m.target == FocusTarget::Ground(block.ground))
+                    })
+                    .map(|m| m.path.clone())
+            }
+            und_core::layout_parts::PartsItem::Slab(slab) => changes
+                .marks
+                .iter()
+                .find(|m| {
+                    m.target == FocusTarget::Slab(slab)
+                        || matches!(m.target, FocusTarget::Block(b) if b.ground == slab.ground && b.slab == slab.slab)
+                })
+                .or_else(|| {
+                    changes
+                        .marks
+                        .iter()
+                        .find(|m| m.target == FocusTarget::Ground(slab.ground))
+                })
+                .map(|m| m.path.clone()),
+            und_core::layout_parts::PartsItem::Ground(g) => changes
+                .marks
+                .iter()
+                .find(|m| m.target == FocusTarget::Ground(g))
+                .map(|m| m.path.clone()),
+            _ => None,
+        }
     }
 
     /// `→` on a command-line tool's picture: the next page of its
@@ -2195,37 +2505,11 @@ impl PartsState {
         true
     }
 
-    /// `B`: from the picture to the building and back. `false` when the
-    /// project has no picture.
-    pub fn switch(&mut self, root: &Path) -> bool {
-        if self.picture(root).is_none() {
-            return false;
-        }
-        // Another picture: the tray of a walk that ended is gone at once.
-        self.tray_left = None;
-        if !self.building.remove(root) {
-            self.building.insert(root.to_path_buf());
-        }
-        self.drag = None;
-        self.pointed = None;
-        self.press = None;
-        self.follow = None;
-        self.lesson = None;
-        self.change = None;
-        self.file_lesson = None;
-        self.lesson_lookup_seq = self.lesson_lookup_seq.wrapping_add(1);
-        self.dismiss_idle_lesson_run();
-        self.tour = false;
-        self.found = None;
-        self.selected = None;
-        self.reframe = None;
-        self.lights_on = false;
-        self.lights_since = None;
-        self.walk_explain = WalkExplain::default();
-        self.pending_screen = None;
-        self.candidate_picker = None;
-        self.screen_warning = None;
-        true
+    /// Retired: the workspace tabs always render the bespoke 3D picture rather
+    /// than switching to the old building. Kept as a no-op returning `false`
+    /// for callers that still probe whether a switch occurred.
+    pub fn switch(&mut self, _root: &Path) -> bool {
+        false
     }
 
     /// Replaces the loaded screenshots on the open project's picture in place
@@ -4160,7 +4444,6 @@ impl PartsState {
                     self.apply_out_of_date(out, false);
                     if !had {
                         self.shown_since.set(None);
-                        self.building.remove(&root);
                     }
                     // A walk keeps going; its way is read again.
                     if self.follow.is_none() && has {
@@ -4266,54 +4549,75 @@ impl PartsState {
         // The feature the pointer is on, or travelling to the buttons of.
         let on = self.hover_active();
         let (hover_feature, hover_morph) = self.morph_now(on);
+        let has_tab_focus = self.tab_focus.is_some();
         ModeNow {
-            offer_back: self.offers_again(),
-            run: self
-                .explain
-                .as_ref()
-                .or(self.lesson_run.as_ref())
-                .map(ExplainRun::now)
-                .or_else(|| self.active_out_of_date().cloned().map(RunNow::out_of_date)),
-            selected: self.selected,
+            offer_back: !has_tab_focus && self.offers_again(),
+            run: (!has_tab_focus)
+                .then(|| {
+                    self.explain
+                        .as_ref()
+                        .or(self.lesson_run.as_ref())
+                        .map(ExplainRun::now)
+                        .or_else(|| self.active_out_of_date().cloned().map(RunNow::out_of_date))
+                })
+                .flatten(),
+            selected: (!has_tab_focus).then_some(self.selected).flatten(),
             by_feature: self.by_feature,
-            follow: self.follow.map(|follow| {
-                (
-                    follow.way,
-                    follow.stop,
-                    crate::clock::since(follow.step_at).as_secs_f32(),
-                    follow.came_from,
-                )
-            }),
-            follow_scroll: self.follow.map_or(0, |follow| follow.scroll),
-            lesson_way: self.lesson.as_ref().map(|walk| walk.way.clone()),
-            change_way: self.change.clone(),
-            file_key: self.file_key(),
-            walk_changed: self.follow.and_then(|follow| follow.changed),
-            reframe: self.reframe_share(),
-            next_request: self.next_request().is_some(),
-            prev_request: self.prev_request().is_some(),
-            in_sequence: self.follow.is_some_and(|follow| {
-                matches!(follow.way, WayAt::Request(_))
-                    && (self.tour
-                        || self
-                            .picture
-                            .as_ref()
-                            .is_some_and(|(_, p)| p.commands.is_some()))
-            }),
-            found: self.found.clone(),
-            walk_view: match (self.follow, self.walk_left) {
-                (Some(follow), _) if matches!(follow.way, WayAt::Feature(_)) => Some((
-                    follow.way,
-                    follow.stop,
-                    ease_out_cubic(self.walk_share(follow.began)),
-                )),
-                (None, Some((at, stop, left))) => {
-                    let share = 1.0 - self.walk_share(left);
-                    (share > 0.0).then(|| (at, stop, ease_out_cubic(share)))
-                }
-                _ => None,
+            follow: (!has_tab_focus)
+                .then(|| {
+                    self.follow.map(|follow| {
+                        (
+                            follow.way,
+                            follow.stop,
+                            crate::clock::since(follow.step_at).as_secs_f32(),
+                            follow.came_from,
+                        )
+                    })
+                })
+                .flatten(),
+            follow_scroll: if has_tab_focus {
+                0
+            } else {
+                self.follow.map_or(0, |follow| follow.scroll)
             },
-            edit: Some(self.edit.clone()).filter(|edit| edit.selected.is_some()),
+            lesson_way: (!has_tab_focus)
+                .then(|| self.lesson.as_ref().map(|walk| walk.way.clone()))
+                .flatten(),
+            change_way: (!has_tab_focus).then(|| self.change.clone()).flatten(),
+            file_key: (!has_tab_focus).then(|| self.file_key()).flatten(),
+            walk_changed: (!has_tab_focus)
+                .then(|| self.follow.and_then(|follow| follow.changed))
+                .flatten(),
+            reframe: self.reframe_share(),
+            next_request: !has_tab_focus && self.next_request().is_some(),
+            prev_request: !has_tab_focus && self.prev_request().is_some(),
+            in_sequence: !has_tab_focus
+                && self.follow.is_some_and(|follow| {
+                    matches!(follow.way, WayAt::Request(_))
+                        && (self.tour
+                            || self
+                                .picture
+                                .as_ref()
+                                .is_some_and(|(_, p)| p.commands.is_some()))
+                }),
+            found: (!has_tab_focus).then(|| self.found.clone()).flatten(),
+            walk_view: (!has_tab_focus)
+                .then(|| match (self.follow, self.walk_left) {
+                    (Some(follow), _) if matches!(follow.way, WayAt::Feature(_)) => Some((
+                        follow.way,
+                        follow.stop,
+                        ease_out_cubic(self.walk_share(follow.began)),
+                    )),
+                    (None, Some((at, stop, left))) => {
+                        let share = 1.0 - self.walk_share(left);
+                        (share > 0.0).then(|| (at, stop, ease_out_cubic(share)))
+                    }
+                    _ => None,
+                })
+                .flatten(),
+            edit: (!has_tab_focus)
+                .then(|| Some(self.edit.clone()).filter(|edit| edit.selected.is_some()))
+                .flatten(),
             hiding: self.hide_share(),
             hid: self
                 .hid
@@ -4372,28 +4676,36 @@ impl PartsState {
             candidate_picker: self.candidate_picker.clone(),
             screen_warning: self.screen_warning.clone(),
             stopped_missing: self.stopped_missing_ways().len(),
-            can_continue: self.can_continue(),
-            just_saved: self.just_saved,
-            tray: (
-                self.follow
-                    .map(|follow| crate::clock::since(follow.began).as_secs_f32()),
-                self.tray_left
-                    .filter(|_| self.follow.is_none())
-                    .map(|(at, stop, when)| (at, stop, crate::clock::since(when).as_secs_f32()))
-                    .filter(|(_, _, since)| *since < 1.0),
-            ),
-            block_code: self
-                .block_code
-                .as_ref()
-                .map(|(code, scroll, when, closing)| {
-                    (
-                        code.clone(),
-                        *scroll,
-                        crate::clock::since(*when).as_secs_f32(),
-                        *closing,
-                    )
-                })
-                .filter(|(_, _, since, closing)| !closing || *since < 1.0),
+            can_continue: !has_tab_focus && self.can_continue(),
+            just_saved: !has_tab_focus && self.just_saved,
+            tab_focus: self.tab_focus.clone(),
+            tray: if has_tab_focus {
+                (None, None)
+            } else {
+                (
+                    self.follow
+                        .map(|follow| crate::clock::since(follow.began).as_secs_f32()),
+                    self.tray_left
+                        .filter(|_| self.follow.is_none())
+                        .map(|(at, stop, when)| (at, stop, crate::clock::since(when).as_secs_f32()))
+                        .filter(|(_, _, since)| *since < 1.0),
+                )
+            },
+            block_code: if has_tab_focus {
+                None
+            } else {
+                self.block_code
+                    .as_ref()
+                    .map(|(code, scroll, when, closing)| {
+                        (
+                            code.clone(),
+                            *scroll,
+                            crate::clock::since(*when).as_secs_f32(),
+                            *closing,
+                        )
+                    })
+                    .filter(|(_, _, since, closing)| !closing || *since < 1.0)
+            },
         }
     }
 
@@ -4669,6 +4981,35 @@ impl PartsState {
     /// found one is chosen); a bridge follows its request. A word only
     /// lights the thing it names.
     pub fn click_answers(&self, target: Target) -> bool {
+        if let Some(focus) = self.tab_focus.as_deref() {
+            return match (focus, target) {
+                (
+                    TabFocus::Quiz(quiz) | TabFocus::CatchUp(CatchUpFocus::Question(quiz)),
+                    Target::QuizChoice(_),
+                ) => !quiz.answered,
+                (
+                    TabFocus::Quiz(quiz) | TabFocus::CatchUp(CatchUpFocus::Question(quiz)),
+                    Target::Block(block),
+                ) => {
+                    !quiz.answered
+                        && quiz.choices.iter().any(|c| match c.target {
+                            FocusTarget::Block(b) => b == block,
+                            FocusTarget::Slab(s) => {
+                                s.ground == block.ground && s.slab == block.slab
+                            }
+                            FocusTarget::Ground(_) => false,
+                        })
+                }
+                (TabFocus::Changes(changes), Target::Block(block)) => {
+                    changes.marks.iter().any(|m| match m.target {
+                        FocusTarget::Block(b) => b.ground == block.ground && b.slab == block.slab,
+                        FocusTarget::Slab(s) => s.ground == block.ground && s.slab == block.slab,
+                        FocusTarget::Ground(g) => g == block.ground,
+                    })
+                }
+                _ => false,
+            };
+        }
         if self.explain.is_some() {
             return matches!(target, Target::Key(_));
         }
@@ -4696,7 +5037,7 @@ impl PartsState {
             };
         }
         match target {
-            Target::Key(_) | Target::Screen(_) => true,
+            Target::Key(_) | Target::Screen(_) | Target::QuizChoice(_) => true,
             Target::Word(_) | Target::ScreenCandidate(_) => false,
             Target::Feature(_) => by_feature,
             Target::Bridge(bridge) => self
