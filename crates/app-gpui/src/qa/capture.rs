@@ -12,7 +12,9 @@
 //! - Synthetic key/scroll events are delivered directly to the offscreen
 //!   `NSView` in-process and are NEVER posted to the macOS HID/window server.
 
-use std::path::{Path, PathBuf};
+#[cfg(any(test, target_os = "macos"))]
+use std::path::Path;
+use std::path::PathBuf;
 
 /// Runs the offscreen QA screenshot capture into `out_dir`.
 ///
@@ -33,6 +35,7 @@ pub fn run_cli(out_dir: PathBuf, _spike_only: bool) {
 
 /// Checks that a PNG exists, decodes cleanly, has non-zero dimensions,
 /// and is not a blank uniform frame (non-zero luminance variance).
+#[cfg(any(test, target_os = "macos"))]
 pub fn verify_non_blank_png(path: &Path) -> Result<(u32, u32, f64), String> {
     let img = image::open(path)
         .map_err(|err| format!("failed to decode {}: {err}", path.display()))?

@@ -1091,6 +1091,7 @@ impl ShellWindow {
 
     /// Starts the async git-diff scan once the project finishes scanning, and
     /// returns `true` once `proj.changes.loaded` has settled.
+    #[cfg(target_os = "macos")]
     pub(crate) fn ensure_project_changes_loaded(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(proj) = self.project.as_ref() else {
             return false;
