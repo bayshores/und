@@ -148,6 +148,12 @@ impl ShellWindow {
         let PartsClick::Target(target) = self.parts.release(position) else {
             return;
         };
+        if self.parts.explain.is_some() {
+            if let Some(Target::Key(key)) = target {
+                self.click_action(key, cx);
+            }
+            return;
+        }
         if self.parts.candidate_picker.is_some() {
             match target {
                 Some(Target::Key(key)) => self.press_action(key, cx),
@@ -893,11 +899,25 @@ impl ShellWindow {
                     }
                 } else {
                     // It sinks first; once it is down the others close up.
+                    let Some(origin_root) = self.project.as_ref().map(|proj| proj.root.clone())
+                    else {
+                        return;
+                    };
+                    let generation = self.parts.generation();
                     sound::play(Moment::Press);
                     self.parts.begin_hiding(&key);
                     cx.spawn(async move |this, cx| {
                         cx.background_executor().timer(HIDE_LEN).await;
                         let _ = this.update(cx, |view, cx| {
+                            let same_project = view
+                                .project
+                                .as_ref()
+                                .is_some_and(|proj| proj.root == origin_root)
+                                && view.parts.generation() == generation
+                                && view.parts.is_hiding();
+                            if !same_project {
+                                return;
+                            }
                             match view.write_feature(|store| store.hide_feature(&key, true)) {
                                 Ok(()) => {
                                     view.parts.hid = Some((key, name));
@@ -1202,9 +1222,17 @@ impl ShellWindow {
             sound::already_heard(|| self.run_action(key, hover_feature, cx));
             return;
         }
+        let origin_root = self.project.as_ref().map(|proj| proj.root.clone());
+        let generation = self.parts.generation();
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(PRESS_DOWN).await;
             let _ = this.update(cx, |view, cx| {
+                let same_project = origin_root.as_ref().is_some_and(|root| {
+                    view.project.as_ref().is_some_and(|proj| &proj.root == root)
+                }) && view.parts.generation() == generation;
+                if !same_project {
+                    return;
+                }
                 sound::already_heard(|| view.run_action(key, hover_feature, cx));
             });
         })
@@ -1792,5 +1820,273 @@ mod tests {
             "clicking empty canvas should cancel rename typing"
         );
         assert_eq!(after.selected, selected_key);
+    }
+}
+
+#[cfg(test)]
+mod isolation_tests {
+    use std::path::{Path, PathBuf};
+    use std::time::Duration;
+
+    use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext};
+
+    use super::*;
+    use crate::config::TestConfigFolder;
+    use crate::theme::{AgentChoice, AppSettings, SpendRule};
+
+    struct ExplainedFixture {
+        root: PathBuf,
+    }
+
+    impl ExplainedFixture {
+        fn explained(name: &str) -> Self {
+            let root = std::env::temp_dir().join(format!(
+                "und-parts-state-test-{name}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&root);
+            let repository = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+            crate::canvas::parts::sample::copy_folder(&repository.join("fixtures/webapp"), &root);
+            let report = und_core::scan(&und_core::ScanOptions {
+                root: root.clone(),
+                db_path: None,
+                force: true,
+            })
+            .expect("the fixture scans");
+            let mut store = und_core::store::Store::open(&report.db_path).unwrap();
+            let answer =
+                std::fs::read_to_string(repository.join("crates/core/tests/explain/good.json"))
+                    .unwrap();
+            und_core::explain::apply_features(&mut store, &answer, "Claude Code")
+                .expect("the answer is stored");
+            Self { root }
+        }
+
+        fn unexplained(name: &str) -> Self {
+            let root = std::env::temp_dir().join(format!(
+                "und-parts-state-test-{name}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&root);
+            crate::canvas::parts::sample::write(&root);
+            Self { root }
+        }
+
+        fn path(&self) -> &Path {
+            &self.root
+        }
+    }
+
+    impl Drop for ExplainedFixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn step(cx: &mut VisualTestContext) {
+        cx.update(|window, _| window.refresh());
+        cx.executor().advance_clock(Duration::from_millis(40));
+        crate::clock::advance(Duration::from_millis(40));
+        cx.run_until_parked();
+    }
+
+    fn wait_for(
+        window: &Entity<ShellWindow>,
+        cx: &mut VisualTestContext,
+        what: &str,
+        done: impl Fn(&ShellWindow) -> bool,
+    ) {
+        for _ in 0..400 {
+            if window.read_with(cx, |window, _| done(window)) {
+                return;
+            }
+            step(cx);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("never happened: {what}");
+    }
+
+    fn open_window<'a>(
+        project: &ExplainedFixture,
+        less_motion: bool,
+        cx: &'a mut TestAppContext,
+    ) -> (Entity<ShellWindow>, &'a mut VisualTestContext) {
+        cx.update(|cx| {
+            let _ = crate::assets::load_bundled_fonts(cx);
+            let settings = AppSettings {
+                less_motion,
+                ..AppSettings::default()
+            };
+            cx.set_global(ThemeStore::new(settings, ThemeMode::Dark, false));
+            crate::register_menus(cx);
+        });
+        let path = project.path().to_path_buf();
+        let (window, cx) = cx.add_window_view(|window, cx| {
+            ShellWindow::new(Some(path), false, LaunchOverrides::default(), window, cx)
+        });
+        wait_for(&window, cx, "the project opens", |window| {
+            window.project.is_some()
+        });
+        (window, cx)
+    }
+
+    fn find_target_point(
+        window: &Entity<ShellWindow>,
+        cx: &mut VisualTestContext,
+        what: &str,
+        matches_target: impl Fn(Target) -> bool,
+    ) -> Point<Pixels> {
+        window.read_with(cx, |window, _| {
+            let memo = window.parts.memo.borrow();
+            let origin = memo.origin.expect("the picture was painted");
+            let room = memo.room.expect("the picture has a size");
+            drop(memo);
+            for y in (20..room.1 as i32 - 20).step_by(6) {
+                for x in (20..room.0 as i32 - 20).step_by(6) {
+                    let pt =
+                        gpui::point(gpui::px(origin.x + x as f32), gpui::px(origin.y + y as f32));
+                    if window.parts.target_at(pt).is_some_and(&matches_target) {
+                        return pt;
+                    }
+                }
+            }
+            panic!("target not found: {what}");
+        })
+    }
+
+    #[gpui::test]
+    fn switching_projects_before_hide_timer_cancels_hide_without_mutating_new_project(
+        cx: &mut TestAppContext,
+    ) {
+        let _config = TestConfigFolder::new();
+        let project_a = ExplainedFixture::explained("hide-timer-a");
+        let project_b = ExplainedFixture::explained("hide-timer-b");
+        let (window, cx) = open_window(&project_a, false, cx);
+
+        // If the host has OS-level Reduce Motion enabled, Hide runs synchronously
+        // without spawning the 450 ms timer; guard only if normal motion is active.
+        if crate::platform::reduce_motion_enabled() {
+            return;
+        }
+
+        step(cx);
+        cx.simulate_keystrokes("1");
+        wait_for(&window, cx, "project A shows by_feature", |w| {
+            w.parts.shows_by_feature()
+        });
+
+        // Select the first feature and press H to start the 450 ms hide timer.
+        cx.simulate_keystrokes("tab h");
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+
+        // Immediately switch to project B BEFORE HIDE_LEN (450 ms) elapses on
+        // the fake executor clock.
+        let path_b = project_b.path().to_path_buf();
+        let canon_b = path_b.canonicalize().unwrap();
+        window.update(cx, |view, cx| view.start_scan(path_b, cx));
+        for _ in 0..400 {
+            if window.read_with(cx, |w, _| {
+                w.project.as_ref().is_some_and(|p| p.root == canon_b)
+            }) {
+                break;
+            }
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            window.read_with(cx, |w, _| {
+                w.project.as_ref().is_some_and(|p| p.root == canon_b)
+            }),
+            "project B opened before HIDE_LEN elapsed"
+        );
+
+        // Now advance past HIDE_LEN so the old timer fires.
+        cx.executor()
+            .advance_clock(HIDE_LEN + Duration::from_millis(200));
+        crate::clock::advance(HIDE_LEN + Duration::from_millis(200));
+        cx.run_until_parked();
+        cx.update(|window, _| window.refresh());
+
+        let store_b =
+            und_core::store::Store::open(&und_core::store::Store::default_path(project_b.path()))
+                .unwrap();
+        let explained_b = store_b.explained().unwrap().unwrap();
+        assert!(
+            explained_b.hidden.is_empty(),
+            "Project B must not have any feature hidden by Project A's pending hide timer, got {:?}",
+            explained_b.hidden
+        );
+        assert_eq!(
+            window.read_with(cx, |w, _| w.parts.hid.clone()),
+            None,
+            "Project B must not receive Project A's hid state"
+        );
+    }
+
+    #[gpui::test]
+    fn clicking_blocks_or_bridges_while_explain_is_active_is_ignored(cx: &mut TestAppContext) {
+        let _config = TestConfigFolder::new();
+        let project = ExplainedFixture::unexplained("explain-blocks-clicks");
+        let (window, cx) = open_window(&project, true, cx);
+        cx.update(|_, cx| {
+            cx.set_global(agent_view::FoundAgents(Some(Vec::new())));
+            let store = cx.global_mut::<ThemeStore>();
+            store.set_agent(AgentChoice::Command(vec!["/bin/echo".to_string()]));
+            store.set_spend(SpendRule::AskEveryTime);
+        });
+        step(cx);
+        cx.simulate_keystrokes("1");
+        wait_for(&window, cx, "Explain offer shows", |w| {
+            w.parts.explain.is_some()
+                && w.parts.memo.borrow().view.is_some()
+                && w.parts.memo.borrow().origin.is_some()
+        });
+
+        let (block_answers, bridge_answers, key_answers) = window.read_with(cx, |w, _| {
+            let block = BlockRef {
+                ground: 0,
+                slab: 0,
+                block: 0,
+            };
+            (
+                w.parts.click_answers(Target::Block(block)),
+                w.parts.click_answers(Target::Bridge(0)),
+                w.parts.click_answers(Target::Key(ActionKey::Explain)),
+            )
+        });
+        assert!(
+            !block_answers,
+            "blocks should not answer clicks while explain is active"
+        );
+        assert!(
+            !bridge_answers,
+            "bridges should not answer clicks while explain is active"
+        );
+        assert!(
+            key_answers,
+            "explain bar buttons should still answer clicks"
+        );
+
+        let blk_pt = find_target_point(&window, cx, "any block", |t| matches!(t, Target::Block(_)));
+        cx.simulate_click(blk_pt, Modifiers::none());
+        step(cx);
+        assert_eq!(
+            window.read_with(cx, |w, _| w.parts.block_code_at()),
+            None,
+            "clicking a block while explain is active must not open block_code"
+        );
+
+        let bridge_pt = find_target_point(&window, cx, "any bridge", |t| {
+            matches!(t, Target::Bridge(_))
+        });
+        cx.simulate_click(bridge_pt, Modifiers::none());
+        step(cx);
+        assert!(
+            window.read_with(cx, |w, _| w.parts.follow.is_none()),
+            "clicking a bridge while explain is active must not start following"
+        );
+        assert!(window.read_with(cx, |w, _| w.parts.explain.is_some()));
     }
 }
