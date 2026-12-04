@@ -15,12 +15,13 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::io::Cursor;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gpui::{point, size, Bounds, FontWeight, RenderImage};
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits};
-use und_core::layout_parts::{BlockRef, PartsScene};
+use und_core::layout_parts::{BlockRef, GroundSide, PartsScene};
+use und_core::model::NodeKind;
 use und_core::screens::{Screen, Shelf, DECODE_LIMIT, FILE_LIMIT, PIXEL_LIMIT, SIDE_LIMIT};
 use und_core::store::Store;
 use und_core::view::GraphIndex;
@@ -28,6 +29,8 @@ use und_core::view::GraphIndex;
 use crate::anim::motion::span;
 use crate::canvas::draw::note::{DOT_RADIUS, TEXT_GAP};
 use crate::canvas::draw::shape::Pt;
+use crate::canvas::parts::PartsPicture;
+use crate::canvas::parts_follow::StopOn;
 use crate::canvas::parts_frame::{
     bounds_of, box_outline, lay_out, length_inside, mix, note_dot, op_bounds, overlaps,
     rect_meets_outline, text_ops, DrawOp, FrameView, Hit, Measure, PartsColors, Piece, Target,
@@ -37,10 +40,171 @@ use crate::canvas::parts_looks as looks;
 
 /// Board B7 headline when screenshots stand in the picture.
 pub const HEADLINE: &str = "this is what you see in the app, and the code behind each screen";
+/// Board B7 headline while pointing at the code behind a new screenshot (#285).
+pub const PENDING_HEADLINE: &str = "point at the code behind this screen";
+/// Plain lowercase helper line beside the suggested block while adding a screenshot.
+pub const PENDING_HINT: &str = "pick another block if it comes from somewhere else";
 /// Gold note on an out-of-date screenshot (code changed after it was added).
 pub const OUT_OF_DATE_NOTE: &str = "this screenshot is older than the code, it may be out of date";
 /// Local-only privacy line at the bottom right of the picture.
 pub const LOCAL_NOTE: &str = "screenshots stay on your computer";
+
+/// The screenshot shelf for the running app.
+///
+/// In tests this always resolves to the per-thread `TestConfigFolder` (never
+/// the real computer's settings folder). In the app it uses `Shelf::person()`,
+/// falling back to `config::folder()`.
+pub fn app_shelf() -> Option<Shelf> {
+    #[cfg(test)]
+    {
+        crate::config::folder().map(|dir| Shelf::at(&dir))
+    }
+    #[cfg(not(test))]
+    {
+        Shelf::person()
+            .ok()
+            .or_else(|| crate::config::folder().map(|dir| Shelf::at(&dir)))
+    }
+}
+
+/// Where a pending screenshot came from before the person keeps or cancels it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PendingSource {
+    File(PathBuf),
+    Bytes(Vec<u8>),
+}
+
+/// One function or class block on the active scene that a screenshot can point at.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingCandidate {
+    pub block: BlockRef,
+    pub function_id: String,
+    pub function_name: String,
+    pub place: String,
+}
+
+/// State held while the person is pointing at the code behind a new screenshot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingScreen {
+    pub source: PendingSource,
+    pub candidates: Vec<PendingCandidate>,
+    pub chosen: usize,
+}
+
+impl PendingScreen {
+    pub fn current(&self) -> Option<&PendingCandidate> {
+        self.candidates.get(self.chosen)
+    }
+
+    pub fn as_view(&self) -> Option<PendingScreenView<'_>> {
+        let cand = self.current()?;
+        Some(PendingScreenView {
+            block: cand.block,
+            function_name: &cand.function_name,
+            place: &cand.place,
+        })
+    }
+}
+
+/// Frame-level view of the currently suggested block while adding a screenshot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PendingScreenView<'a> {
+    pub block: BlockRef,
+    pub function_name: &'a str,
+    pub place: &'a str,
+}
+
+/// Collects every attachable function/class block on the active scene and
+/// chooses the suggested initial index:
+/// - on the picture by feature: the first web-app stop of the lead feature;
+/// - on the exact picture: the first starting block (`words.start`).
+pub fn pending_candidates(
+    index: &GraphIndex,
+    picture: &PartsPicture,
+    by_feature: bool,
+) -> Option<(Vec<PendingCandidate>, usize)> {
+    let features = picture.features.as_ref().filter(|_| by_feature);
+    let scene = features.map_or(&picture.scene, |f| &f.scene);
+    let nodes = index.nodes();
+
+    let mut sends: Vec<PendingCandidate> = Vec::new();
+    let mut answers: Vec<PendingCandidate> = Vec::new();
+    for (g, ground) in scene.grounds.iter().enumerate() {
+        for (s, slab) in ground.slabs.iter().enumerate() {
+            for (b, block) in slab.blocks.iter().enumerate() {
+                let Some(node) = nodes.get(block.node) else {
+                    continue;
+                };
+                if !matches!(node.kind, NodeKind::Function | NodeKind::Class) {
+                    continue;
+                }
+                let at = BlockRef {
+                    ground: g,
+                    slab: s,
+                    block: b,
+                };
+                let path = node.path.clone().unwrap_or_else(|| node.id.clone());
+                let place = match node.start_line {
+                    Some(line) => format!("{path}:{line}"),
+                    None => path,
+                };
+                let cand = PendingCandidate {
+                    block: at,
+                    function_id: node.id.clone(),
+                    function_name: node.name.clone(),
+                    place,
+                };
+                if looks::block_side(scene, at) == GroundSide::Sends {
+                    sends.push(cand);
+                } else {
+                    answers.push(cand);
+                }
+            }
+        }
+    }
+
+    let mut candidates = sends;
+    candidates.extend(answers);
+    if candidates.is_empty() {
+        return None;
+    }
+
+    let suggested_block = if let Some(features) = features {
+        let lead = features.lead().unwrap_or(0);
+        let walk = features.walks.get(lead);
+        walk.and_then(|w| {
+            w.stops.iter().find_map(|stop| match stop.on {
+                StopOn::Block(at)
+                    if looks::block_side(&features.scene, at) == GroundSide::Sends
+                        && candidates.iter().any(|c| c.block == at) =>
+                {
+                    Some(at)
+                }
+                _ => None,
+            })
+        })
+        .or_else(|| {
+            walk.and_then(|w| {
+                w.stops.iter().find_map(|stop| match stop.on {
+                    StopOn::Block(at) if candidates.iter().any(|c| c.block == at) => Some(at),
+                    _ => None,
+                })
+            })
+        })
+    } else {
+        picture
+            .words
+            .start
+            .as_ref()
+            .map(|spot| spot.block)
+            .filter(|at| candidates.iter().any(|c| c.block == *at))
+    };
+
+    let chosen = suggested_block
+        .and_then(|at| candidates.iter().position(|c| c.block == at))
+        .unwrap_or(0);
+    Some((candidates, chosen))
+}
 
 /// When screenshots begin rising onto their posts, in seconds.
 pub const SCREEN_RISE_START: f32 = 1.6;
@@ -387,6 +551,7 @@ pub(crate) struct ScreenEmit<'a> {
     pub reduce_motion: bool,
     pub pointer: Option<Pt>,
     pub pointed: Option<Target>,
+    pub selected: Option<i64>,
     pub active: &'a [(&'a LoadedScreen, BlockRef)],
 }
 
@@ -417,6 +582,7 @@ pub(crate) fn emit_screens(
         reduce_motion: rm,
         pointer,
         pointed,
+        selected,
         active,
     } = *input;
 
@@ -749,7 +915,9 @@ pub(crate) fn emit_screens(
         if pointed.is_none() && hovered_screen.is_none() && pointer_inside {
             hovered_screen = Some(Target::Screen(item.screen.id));
         }
-        let is_pointed = pointed == Some(Target::Screen(item.screen.id))
+        let is_selected = selected == Some(item.screen.id);
+        let is_pointed = is_selected
+            || pointed == Some(Target::Screen(item.screen.id))
             || hovered_screen == Some(Target::Screen(item.screen.id));
 
         // Foot at resting base (frame_cx, frame_bottom + POST_HEIGHT).
@@ -784,7 +952,7 @@ pub(crate) fn emit_screens(
             ops.push(DrawOp::Line {
                 from,
                 to,
-                width: 1.5,
+                width: if is_selected { 2.2 } else { 1.5 },
                 color: line_color.opacity(note_alpha),
                 what,
             });
@@ -813,6 +981,23 @@ pub(crate) fn emit_screens(
             border: Some(frame_border),
             what,
         });
+        if is_selected {
+            let outer = inflated(&drawn_frame, 2.5);
+            ops.push(DrawOp::Ring {
+                points: vec![
+                    outer.origin,
+                    point(outer.origin.x + outer.size.width, outer.origin.y),
+                    point(
+                        outer.origin.x + outer.size.width,
+                        outer.origin.y + outer.size.height,
+                    ),
+                    point(outer.origin.x, outer.origin.y + outer.size.height),
+                ],
+                width: 2.0,
+                color: colors.accent.opacity(frame_alpha),
+                what,
+            });
+        }
         let img_bounds = Bounds {
             origin: point(
                 drawn_frame.origin.x + FRAME_BEZEL,
@@ -926,6 +1111,159 @@ pub(crate) fn emit_screens(
     }
 
     hovered_screen
+}
+
+/// Inputs for drawing the point-at-code callout while adding a screenshot (#285).
+pub(crate) struct PendingEmit<'a> {
+    pub scene: &'a PartsScene,
+    pub view: &'a FrameView,
+    pub colors: &'a PartsColors,
+    pub room: (f32, f32),
+    pub line_bounds: Bounds<f32>,
+    pub row_bounds: Bounds<f32>,
+    pub pending: PendingScreenView<'a>,
+}
+
+/// Draws the leader line, dot, and plain lowercase prompt beside the suggested
+/// block in point-at-code mode, keeping clear of blocks, names, and buttons.
+pub(crate) fn emit_pending_screen(
+    ops: &mut Vec<DrawOp>,
+    input: &PendingEmit<'_>,
+    measure: &dyn Measure,
+) {
+    let PendingEmit {
+        scene,
+        view,
+        colors,
+        room,
+        line_bounds,
+        row_bounds,
+        pending,
+    } = *input;
+
+    let anchor = block_anchor(scene, view, pending.block);
+    let side = looks::block_side(scene, pending.block);
+    let fn_color = colors.part_color(side);
+    let pieces = vec![
+        Piece::plain("this screen comes from", colors.text, NOTE_SIZE),
+        Piece::plain(pending.function_name, fn_color, NOTE_SIZE).mono(),
+        Piece::plain(pending.place, colors.accent, PLACE_SIZE)
+            .mono()
+            .on_new_row(),
+        Piece::plain(PENDING_HINT, colors.text_quiet, NOTE_SIZE).on_new_row(),
+    ];
+    let mut laid = lay_out(&pieces, CALLOUT_MAX_W + 40.0, NOTE_HEIGHT, measure);
+    let (cw, ch) = laid.size();
+
+    let block_hulls: Vec<Vec<Pt>> = scene
+        .grounds
+        .iter()
+        .flat_map(|g| g.slabs.iter())
+        .flat_map(|s| s.blocks.iter())
+        .map(|b| box_outline(view, &b.area))
+        .collect();
+    let bridge_hulls: Vec<Vec<Pt>> = scene
+        .bridges
+        .iter()
+        .map(|b| box_outline(view, &b.area))
+        .collect();
+
+    let mut forbidden: Vec<Bounds<f32>> =
+        vec![inflated(&line_bounds, 10.0), inflated(&row_bounds, 10.0)];
+    for op in ops.iter() {
+        let keep = matches!(
+            op.what(),
+            Thing::BlockName(_)
+                | Thing::FileName(_)
+                | Thing::GroundName(_)
+                | Thing::FeatureName(_)
+                | Thing::Tag(_)
+                | Thing::Screen(_)
+                | Thing::ScreensLocal
+        );
+        if keep {
+            if let Some(b) = op_bounds(op, measure) {
+                forbidden.push(inflated(&b, NAME_PAD));
+            }
+        }
+    }
+
+    let top_limit = (line_bounds.origin.y + line_bounds.size.height + 12.0).max(SCREEN_EDGE);
+    let bottom_limit = (row_bounds.origin.y - 12.0).min(room.1 - SCREEN_EDGE);
+    let min_x = SCREEN_EDGE;
+    let max_x = (room.0 - SCREEN_EDGE).max(min_x + 40.0);
+
+    let is_clear = |r: Bounds<f32>| -> bool {
+        if !rect_inside(&r, min_x, top_limit, max_x, bottom_limit) {
+            return false;
+        }
+        let padded = inflated(&r, BLOCK_PAD);
+        if block_hulls.iter().any(|h| rect_meets_outline(&padded, h)) {
+            return false;
+        }
+        if bridge_hulls.iter().any(|h| rect_meets_outline(&r, h)) {
+            return false;
+        }
+        if forbidden.iter().any(|obs| overlaps(&r, obs, 0.0)) {
+            return false;
+        }
+        true
+    };
+
+    let anchor_box = Bounds {
+        origin: point(anchor.x - 16.0, anchor.y - 16.0),
+        size: size(32.0, 32.0),
+    };
+    let (bounds, on_left) = find_callout_place(
+        anchor_box,
+        (cw, ch),
+        (min_x, top_limit, max_x, bottom_limit),
+        &is_clear,
+        &block_hulls,
+        &[],
+    )
+    .unwrap_or_else(|| {
+        let on_left = anchor.x > room.0 * 0.6;
+        let x = if on_left {
+            (anchor.x - 28.0 - cw).clamp(min_x, (max_x - cw).max(min_x))
+        } else {
+            (anchor.x + 28.0).clamp(min_x, (max_x - cw).max(min_x))
+        };
+        let y = (anchor.y - ch * 0.5).clamp(top_limit, (bottom_limit - ch).max(top_limit));
+        (
+            Bounds {
+                origin: point(x, y),
+                size: size(cw, ch),
+            },
+            on_left,
+        )
+    });
+
+    if on_left {
+        laid.align_right();
+    }
+    let text_mid_y = bounds.origin.y + NOTE_HEIGHT / 2.0;
+    let text_end = if on_left {
+        point(bounds.origin.x + bounds.size.width + TEXT_GAP, text_mid_y)
+    } else {
+        point(bounds.origin.x - TEXT_GAP, text_mid_y)
+    };
+    let what = Thing::PendingScreen;
+    ops.push(DrawOp::Line {
+        from: anchor,
+        to: text_end,
+        width: 1.5,
+        color: colors.accent,
+        what,
+    });
+    ops.push(DrawOp::Ellipse {
+        center: anchor,
+        rx: DOT_RADIUS,
+        ry: DOT_RADIUS,
+        color: colors.accent,
+        what,
+    });
+    text_ops(ops, &laid, &pieces, bounds.origin, |_| (1.0, 0.0), what);
 }
 
 /// Emits a small 3-face isometric plinth at the base of the screenshot post,
@@ -1890,6 +2228,367 @@ mod tests {
             3,
             "SVG must embed all 3 PNGs as base64 data URIs"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pending_candidates_suggests_first_web_app_stop_on_b3_and_start_on_exact() {
+        let (dir, index, _store, picture) = webapp_fixture("pending-suggest", "strips");
+
+        let (b3_cands, b3_idx) = pending_candidates(&index, &picture, true).expect("B3 candidates");
+        assert!(b3_cands.len() >= 3);
+        assert_eq!(
+            b3_cands[b3_idx].function_name, "start",
+            "B3 must suggest the first web-app stop of the lead feature"
+        );
+
+        let (exact_cands, exact_idx) =
+            pending_candidates(&index, &picture, false).expect("exact candidates");
+        assert!(exact_cands.len() >= 3);
+        assert_eq!(
+            exact_cands[exact_idx].function_name, "start",
+            "exact picture must suggest the first starting block"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pending_screen_frame_highlights_block_with_callout_and_keep_cancel_buttons() {
+        use crate::canvas::parts_frame::ActionKey;
+
+        let theme = ThemeTokens::static_noir();
+        let colors = PartsColors::of(&theme);
+        let fonts = fonts_folder();
+        let measure = FontMeasure::new(&fonts);
+        let (dir, index, _store, picture) = webapp_fixture("pending-frame", "strips");
+        let (cands, chosen) = pending_candidates(&index, &picture, true).unwrap();
+        let pending = PendingScreen {
+            source: PendingSource::Bytes(Vec::new()),
+            candidates: cands,
+            chosen,
+        };
+        let features = picture.features.as_ref().unwrap();
+        let frame = build_frame(
+            &FrameInput {
+                scene: &features.scene,
+                words: &features.words,
+                camera: FIRST_CAMERA,
+                size: (1424.0, 838.0),
+                colors: &colors,
+                t: 30.0,
+                reduce_motion: true,
+                pointer: None,
+                press: None,
+                follow: [None; 3],
+                mode: PartsMode {
+                    explained: Some(ExplainedMode {
+                        agent: "Claude Code",
+                        words: Some(&features.said),
+                        progress: Progress::Shown,
+                    }),
+                    has_app: true,
+                    pending_screen: pending.as_view(),
+                    ..PartsMode::default()
+                },
+            },
+            &measure,
+        );
+
+        let headline: String = frame
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                DrawOp::Text {
+                    text,
+                    what: Thing::TopLine,
+                    ..
+                } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_eq!(headline, PENDING_HEADLINE);
+
+        assert!(frame.ops.iter().any(|op| matches!(
+            op,
+            DrawOp::Ring {
+                what: Thing::PendingScreen,
+                ..
+            }
+        )));
+        let callout: String = frame
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                DrawOp::Text {
+                    text,
+                    what: Thing::PendingScreen,
+                    ..
+                } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            callout.contains("this screen comes from start"),
+            "{callout}"
+        );
+        assert!(callout.contains(PENDING_HINT), "{callout}");
+        // Plain lowercase sentences never list key names.
+        assert!(
+            !callout.contains("Enter") && !callout.contains("Esc"),
+            "{callout}"
+        );
+
+        assert!(frame
+            .hits
+            .iter()
+            .any(|h| h.target == Target::Key(ActionKey::KeepScreen)));
+        assert!(frame
+            .hits
+            .iter()
+            .any(|h| h.target == Target::Key(ActionKey::CancelScreen)));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn screen_warning_renders_in_warning_color_next_to_row() {
+        let theme = ThemeTokens::static_noir();
+        let colors = PartsColors::of(&theme);
+        let fonts = fonts_folder();
+        let measure = FontMeasure::new(&fonts);
+        let (dir, _index, _store, picture) = webapp_fixture("screen-warning", "strips");
+        let features = picture.features.as_ref().unwrap();
+        let msg = "logo.svg is not a PNG, JPEG or WebP image, so und did not add it";
+        let frame = build_frame(
+            &FrameInput {
+                scene: &features.scene,
+                words: &features.words,
+                camera: FIRST_CAMERA,
+                size: (1424.0, 838.0),
+                colors: &colors,
+                t: 30.0,
+                reduce_motion: true,
+                pointer: None,
+                press: None,
+                follow: [None; 3],
+                mode: PartsMode {
+                    explained: Some(ExplainedMode {
+                        agent: "Claude Code",
+                        words: Some(&features.said),
+                        progress: Progress::Shown,
+                    }),
+                    has_app: true,
+                    screen_warning: Some(msg),
+                    ..PartsMode::default()
+                },
+            },
+            &measure,
+        );
+
+        let warning_ops: Vec<_> = frame
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                DrawOp::Text {
+                    text,
+                    color,
+                    what: Thing::ScreenWarning,
+                    ..
+                } => Some((text.as_str(), *color)),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !warning_ops.is_empty(),
+            "expected Thing::ScreenWarning text"
+        );
+        let joined: String = warning_ops
+            .iter()
+            .map(|(t, _)| *t)
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_eq!(joined, msg);
+        for (_, color) in warning_ops {
+            assert_eq!(
+                gpui::Hsla { a: 1.0, ..color },
+                colors.warning,
+                "refusal sentence must use theme warning color"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Writes SVG check pictures and 30 fps clip frames for `add-screen.mp4`
+    /// into `UND_PARTS_OUT/add-screen` (board B7, #285).
+    /// Run manually with:
+    /// `UND_PARTS_OUT=/tmp/und-add-screen cargo test -p und-app-gpui add_screen_svg_writes_stills_and_clip -- --ignored`
+    #[test]
+    #[ignore]
+    fn add_screen_svg_writes_stills_and_clip() {
+        let Ok(out) = std::env::var("UND_PARTS_OUT") else {
+            eprintln!("UND_PARTS_OUT is not set: nothing to write");
+            return;
+        };
+        let out_dir = PathBuf::from(&out).join("add-screen");
+        let frames_dir = out_dir.join("clip-frames");
+        let _ = std::fs::remove_dir_all(&out_dir);
+        std::fs::create_dir_all(&frames_dir).unwrap();
+
+        let theme = ThemeTokens::static_noir();
+        let colors = PartsColors::of(&theme);
+        let fonts = fonts_folder();
+        let measure = FontMeasure::new(&fonts);
+        let (dir, index, _store, picture) = webapp_fixture("add-screen-svg", "strips");
+        let features = picture.features.as_ref().unwrap();
+        let (cands, chosen) = pending_candidates(&index, &picture, true).unwrap();
+        let screens = three_test_screens(&index);
+
+        let render_mode = |mode: PartsMode<'_>, t: f32, rm: bool| {
+            let f = build_frame(
+                &FrameInput {
+                    scene: &features.scene,
+                    words: &features.words,
+                    camera: FIRST_CAMERA,
+                    size: (1424.0, 838.0),
+                    colors: &colors,
+                    t,
+                    reduce_motion: rm,
+                    pointer: None,
+                    press: None,
+                    follow: [None; 3],
+                    mode,
+                },
+                &measure,
+            );
+            to_svg(&f.ops, 1424.0, 838.0, colors.canvas, &fonts)
+        };
+        let base_explained = || {
+            Some(ExplainedMode {
+                agent: "Claude Code",
+                words: Some(&features.said),
+                progress: Progress::Shown,
+            })
+        };
+
+        // 1. Before screenshot: B3 with "Add a screenshot" 4th button.
+        let before = render_mode(
+            PartsMode {
+                explained: base_explained(),
+                has_app: true,
+                ..PartsMode::default()
+            },
+            30.0,
+            true,
+        );
+        std::fs::write(out_dir.join("01-before.svg"), &before).unwrap();
+
+        // 2. Point-at-code mode on suggested block (`start`).
+        let pending_first = PendingScreen {
+            source: PendingSource::Bytes(Vec::new()),
+            candidates: cands.clone(),
+            chosen,
+        };
+        let suggest = render_mode(
+            PartsMode {
+                explained: base_explained(),
+                has_app: true,
+                pending_screen: pending_first.as_view(),
+                ..PartsMode::default()
+            },
+            30.0,
+            true,
+        );
+        std::fs::write(out_dir.join("02-suggest.svg"), &suggest).unwrap();
+
+        // 3. Arrow moved to next block.
+        let next_idx = (chosen + 1) % cands.len();
+        let pending_next = PendingScreen {
+            source: PendingSource::Bytes(Vec::new()),
+            candidates: cands,
+            chosen: next_idx,
+        };
+        let moved = render_mode(
+            PartsMode {
+                explained: base_explained(),
+                has_app: true,
+                pending_screen: pending_next.as_view(),
+                ..PartsMode::default()
+            },
+            30.0,
+            true,
+        );
+        std::fs::write(out_dir.join("03-moved.svg"), &moved).unwrap();
+
+        // 4. Kept screenshot standing on its post.
+        let one_screen = &screens[..1];
+        let kept = render_mode(
+            PartsMode {
+                explained: base_explained(),
+                has_app: true,
+                screens: one_screen,
+                ..PartsMode::default()
+            },
+            30.0,
+            true,
+        );
+        std::fs::write(out_dir.join("04-kept.svg"), &kept).unwrap();
+
+        // 5. Selected screenshot showing Remove button.
+        let selected = render_mode(
+            PartsMode {
+                explained: base_explained(),
+                has_app: true,
+                screens: one_screen,
+                selected: Some(Target::Screen(one_screen[0].id)),
+                ..PartsMode::default()
+            },
+            30.0,
+            true,
+        );
+        std::fs::write(out_dir.join("05-selected.svg"), &selected).unwrap();
+
+        // 6. Refused image warning next to row.
+        let refused = render_mode(
+            PartsMode {
+                explained: base_explained(),
+                has_app: true,
+                screen_warning: Some(
+                    "logo.svg is not a PNG, JPEG or WebP image, so und did not add it",
+                ),
+                ..PartsMode::default()
+            },
+            30.0,
+            true,
+        );
+        std::fs::write(out_dir.join("06-refused.svg"), &refused).unwrap();
+
+        // Short 30 fps clip sequence: before -> suggest -> moved -> rising kept screenshot.
+        let mut frame_idx = 0usize;
+        for svg in [&before, &suggest, &moved] {
+            for _ in 0..20 {
+                std::fs::write(frames_dir.join(format!("f{frame_idx:04}.svg")), svg).unwrap();
+                frame_idx += 1;
+            }
+        }
+        for i in 0..36 {
+            let t = SCREEN_RISE_START + (i as f32 / 30.0);
+            let svg = render_mode(
+                PartsMode {
+                    explained: base_explained(),
+                    has_app: true,
+                    screens: one_screen,
+                    ..PartsMode::default()
+                },
+                t,
+                false,
+            );
+            std::fs::write(frames_dir.join(format!("f{frame_idx:04}.svg")), svg).unwrap();
+            frame_idx += 1;
+        }
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 

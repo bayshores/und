@@ -209,6 +209,10 @@ pub enum Thing {
     Screen(i64),
     /// "screenshots stay on your computer", at the bottom right (board B7).
     ScreensLocal,
+    /// Point-at-code highlight ring and callout while adding a screenshot (#285).
+    PendingScreen,
+    /// Warning sentence next to the action row when a screenshot is refused (#285).
+    ScreenWarning,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -360,6 +364,14 @@ pub enum ActionKey {
     SureFresh,
     /// After "Start fresh", Esc: keeps the map as it is.
     KeepMap,
+    /// On the picture, S: choose a screenshot to attach to its code (board B7).
+    AddScreen,
+    /// While pointing at a screenshot's code, Enter: keeps and stores it.
+    KeepScreen,
+    /// While pointing at a screenshot's code, Esc: discards it without storing.
+    CancelScreen,
+    /// With a screenshot selected, Delete: removes it.
+    RemoveScreen,
 }
 
 /// How many slabs and blocks rise when the picture builds itself, one
@@ -375,7 +387,7 @@ pub fn rising_count(scene: &PartsScene) -> usize {
 impl ActionKey {
     /// Every action, in the order they are declared.
     #[cfg(test)]
-    pub const ALL: [ActionKey; 44] = [
+    pub const ALL: [ActionKey; 48] = [
         ActionKey::Main,
         ActionKey::Open,
         ActionKey::FollowThis,
@@ -420,6 +432,10 @@ impl ActionKey {
         ActionKey::StartFresh,
         ActionKey::SureFresh,
         ActionKey::KeepMap,
+        ActionKey::AddScreen,
+        ActionKey::KeepScreen,
+        ActionKey::CancelScreen,
+        ActionKey::RemoveScreen,
     ];
 
     /// Its sound, played as its button goes down: what the action is
@@ -443,13 +459,14 @@ impl ActionKey {
             | ActionKey::Quiz
             | ActionKey::OtherCommands
             | ActionKey::NextRequest
-            | ActionKey::NextCommand => Moment::View,
+            | ActionKey::NextCommand
+            | ActionKey::CancelScreen => Moment::View,
             ActionKey::Next | ActionKey::Back => Moment::WalkStep,
             ActionKey::Done => Moment::WalkDone,
             ActionKey::Explain | ActionKey::TryAgain => Moment::AgentStart,
             ActionKey::NotNow | ActionKey::ShowExact => Moment::View,
             ActionKey::Move => Moment::Lift,
-            ActionKey::PutHere | ActionKey::PutBack => Moment::Land,
+            ActionKey::PutHere | ActionKey::PutBack | ActionKey::KeepScreen => Moment::Land,
             _ => Moment::Press,
         }
     }
@@ -467,8 +484,12 @@ impl ActionKey {
             | ActionKey::OpenFound
             | ActionKey::Walk
             | ActionKey::Explain
-            | ActionKey::TryAgain => "Enter",
-            ActionKey::NotNow | ActionKey::Stop | ActionKey::ShowExact => "Esc",
+            | ActionKey::TryAgain
+            | ActionKey::KeepScreen => "Enter",
+            ActionKey::NotNow
+            | ActionKey::Stop
+            | ActionKey::ShowExact
+            | ActionKey::CancelScreen => "Esc",
             ActionKey::OtherAgent => "A",
             ActionKey::WalkThis
             | ActionKey::KeepName
@@ -478,6 +499,8 @@ impl ActionKey {
             | ActionKey::FollowCommand => "Enter",
             ActionKey::CopySaid => "C",
             ActionKey::Lights | ActionKey::HideLights => "L",
+            ActionKey::AddScreen => "S",
+            ActionKey::RemoveScreen => "Delete",
             ActionKey::Move => "Space",
             ActionKey::PutBack => "Esc",
             ActionKey::Rename => "R",
@@ -544,6 +567,10 @@ impl ActionKey {
             ActionKey::StartFresh => "Start fresh",
             ActionKey::SureFresh => "Yes, start fresh",
             ActionKey::KeepMap => "Keep this map",
+            ActionKey::AddScreen => "Add a screenshot",
+            ActionKey::KeepScreen => "Keep",
+            ActionKey::CancelScreen => "Cancel",
+            ActionKey::RemoveScreen => "Remove",
         }
     }
 
@@ -569,6 +596,7 @@ impl ActionKey {
                 | ActionKey::KeepSaid
                 | ActionKey::PutHere
                 | ActionKey::FollowCommand
+                | ActionKey::KeepScreen
         )
     }
 }
@@ -1377,6 +1405,15 @@ pub struct PartsMode<'a> {
     pub walk_explain: Option<WalkExplainView<'a>>,
     /// Screenshots standing in the picture (board B7).
     pub screens: &'a [crate::canvas::screens::LoadedScreen],
+    /// True when the project has a web, phone, or desktop app part, so B3's
+    /// changing fourth button offers `S` ("Add a screenshot") while no
+    /// screenshots are stored yet (#282, #285).
+    pub has_app: bool,
+    /// Point-at-code state while adding a screenshot (#285).
+    pub pending_screen: Option<crate::canvas::screens::PendingScreenView<'a>>,
+    /// Plain sentence shown in warning color next to the action row when a
+    /// screenshot could not be added or removed (#275, #285).
+    pub screen_warning: Option<&'a str>,
 }
 
 /// The selected feature as the frame draws it.
@@ -3824,8 +3861,12 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         .filter(|(code, _, _, closing)| !closing && code.at.ground == 0)
         .map(|(code, _, _, _)| code.at.slab);
     let lit_slab = followed_slab.or(coded_slab);
+    let pending_screen = mode
+        .pending_screen
+        .filter(|_| !bare && following.is_none() && found.is_none() && mode.run.is_none());
     let dims = following.is_some()
         || found.is_some()
+        || pending_screen.is_some()
         || explained.is_some_and(|ex| ex.progress != Progress::Shown);
     let failed = match mode.run {
         Some(RunRow::Failed { error }) if following.is_none() => Some(error),
@@ -3849,6 +3890,14 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         // A failed run says why, in the agent's red.
         None if failed.is_some() => {
             vec![Piece::plain(failed.unwrap(), colors.claim, LINE_SIZE).bold()]
+        }
+        None if pending_screen.is_some() => {
+            vec![Piece::plain(
+                crate::canvas::screens::PENDING_HEADLINE,
+                colors.text,
+                LINE_SIZE,
+            )
+            .bold()]
         }
         None if !active_screens.is_empty() => {
             vec![Piece::plain(crate::canvas::screens::HEADLINE, colors.text, LINE_SIZE).bold()]
@@ -3995,9 +4044,25 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
     let dims = dims && explained.is_none_or(|ex| ex.out_of_date().is_none());
 
     // The key row.
+    let selected_screen = match mode.selected {
+        Some(Target::Screen(id))
+            if !foreign
+                && pending_screen.is_none()
+                && active_screens.iter().any(|(screen, _)| screen.id == id) =>
+        {
+            Some(id)
+        }
+        _ => None,
+    };
     let mut keys = Vec::new();
     let run = mode.run.filter(|_| following.is_none() && found.is_none());
     match (&following, mode.selected) {
+        (None, _) if pending_screen.is_some() => {
+            keys.extend([ActionKey::KeepScreen, ActionKey::CancelScreen]);
+        }
+        (None, _) if selected_screen.is_some() => {
+            keys.push(ActionKey::RemoveScreen);
+        }
         (None, _) if run.is_some() => keys.extend_from_slice(run.unwrap().keys()),
         (None, _) if found.is_some() => {
             let pin = if found.is_some_and(|found| found.pinned) {
@@ -4054,8 +4119,12 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
             if mode.edit.is_none() && !foreign {
                 keys.push(ActionKey::MakeYours);
             }
-            if mode.edit.is_none() && mode.has_lit {
-                keys.push(ActionKey::Lights);
+            if mode.edit.is_none() {
+                if !foreign && mode.has_app && mode.screens.is_empty() {
+                    keys.push(ActionKey::AddScreen);
+                } else if mode.has_lit {
+                    keys.push(ActionKey::Lights);
+                }
             }
         }
         (Some(following), _) if following.at_last() => {
@@ -4084,6 +4153,8 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         && found.is_none()
         && explained.is_none()
         && run.is_none()
+        && pending_screen.is_none()
+        && selected_screen.is_none()
     {
         keys.push(ActionKey::ByFeature);
     }
@@ -4092,6 +4163,8 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         && explained.is_none()
         && commands.is_none()
         && run.is_none()
+        && pending_screen.is_none()
+        && selected_screen.is_none()
     {
         keys.extend([ActionKey::Quiz, ActionKey::Building]);
     }
@@ -4199,15 +4272,55 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
     for place in &key_places {
         hits.push(place.plan.hit(place.left, row_y));
     }
+    // Plain warning sentence next to the action row when a screenshot was refused (#275, #285).
+    let screen_warning_plan = mode
+        .screen_warning
+        .filter(|text| !text.is_empty() && !bare && following.is_none())
+        .map(|text| {
+            let pieces = vec![Piece::plain(text, colors.warning, NOTE_SIZE)];
+            let row_end = key_places
+                .last()
+                .map_or(LEFT, |p| p.left + p.plan.width + 18.0);
+            let avail = room.0 - LEFT - row_end;
+            if avail >= 220.0 {
+                let laid = lay_out(&pieces, avail, NOTE_HEIGHT, measure);
+                let (w, h) = laid.size();
+                let y = (row_y - h / 2.0)
+                    .min(room.1 - h - 8.0)
+                    .max(line_origin.y + line_h + 12.0);
+                let bounds = Bounds {
+                    origin: point(row_end, y),
+                    size: size(w, h),
+                };
+                (pieces, laid, bounds)
+            } else {
+                let max_w = (room.0 - 2.0 * LEFT).max(160.0);
+                let laid = lay_out(&pieces, max_w, NOTE_HEIGHT, measure);
+                let (w, h) = laid.size();
+                let y = (row_y - ROW_ABOVE - h - 6.0).max(line_origin.y + line_h + 12.0);
+                let bounds = Bounds {
+                    origin: point(LEFT, y),
+                    size: size(w, h),
+                };
+                (pieces, laid, bounds)
+            }
+        });
     // The buttons' own room, and above them the key a pointed one shows;
     // while a way is followed, the tray.
-    let row_bounds = match &tray {
+    let mut row_bounds = match &tray {
         Some(tray) => tray.drawn,
         None => Bounds {
             origin: point(0.0, row_y - ROW_ABOVE),
             size: size(room.0, room.1 - (row_y - ROW_ABOVE)),
         },
     };
+    if let Some((_, _, wb)) = &screen_warning_plan {
+        let top = row_bounds.origin.y.min(wb.origin.y - 4.0);
+        row_bounds = Bounds {
+            origin: point(0.0, top),
+            size: size(room.0, (room.1 - top).max(0.0)),
+        };
+    }
 
     // Board C2: the paragraph to say out loud, in a column at the right;
     // the picture keeps to the left of it.
@@ -4491,7 +4604,9 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
     // They wait while the view glides back from a walked feature's
     // stops, so that no sentence lies over a block on the way.
     let gliding_back = mode.walk_view.is_some();
-    if let (Some(view), None, false, false) = (&view, &following, bare, gliding_back) {
+    if let (Some(view), None, None, false, false) =
+        (&view, &following, pending_screen, bare, gliding_back)
+    {
         let mut taken = vec![line_bounds, row_bounds];
         // The paragraph's whole column: a note above or below it would
         // read as part of it.
@@ -5056,13 +5171,26 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 // While a block is carried, only it is lit on the ground
                 // it hovers over; its edge shows the feature.
                 let lit = chosen(Target::Block(at))
+                    || pending_screen.is_some_and(|p| p.block == at)
                     || (picked(at.ground)
                         && edit.is_none_or(|edit| !edit.carrying || edit.block == Some(at)));
                 let faces = brighten(faces, if lit { LIT_BRIGHTEN } else { 0.0 });
-                let faces = match (&following, found) {
-                    (Some(following), _) => following.faces(StopOn::Block(at), faces, colors, rm).0,
-                    (None, Some(found)) => faces_for(found.look(StopOn::Block(at)), faces, colors),
-                    (None, None) => match (
+                let faces = match (&following, found, pending_screen) {
+                    (Some(following), _, _) => {
+                        following.faces(StopOn::Block(at), faces, colors, rm).0
+                    }
+                    (None, Some(found), _) => {
+                        faces_for(found.look(StopOn::Block(at)), faces, colors)
+                    }
+                    (None, None, Some(pending)) => {
+                        let look = if pending.block == at {
+                            Look::Now
+                        } else {
+                            Look::Dim
+                        };
+                        features::faces(look, faces, colors)
+                    }
+                    (None, None, None) => match (
                         lights,
                         explained.and_then(|ex| ex.look(scene, StopOn::Block(at))),
                     ) {
@@ -5083,6 +5211,24 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                     lift_px: 0.0,
                 };
                 box_ops(&mut ops, &view, &shown, Thing::Block(at));
+                // While pointing at the code behind a new screenshot, draw a
+                // crisp accent outline around the suggested block (#285).
+                if pending_screen.is_some_and(|p| p.block == at) {
+                    let outline = box_outline(&view, &area);
+                    let alpha = shown.alpha;
+                    ops.push(DrawOp::Ring {
+                        points: outline.clone(),
+                        width: 7.0,
+                        color: colors.accent.opacity(0.2 * alpha),
+                        what: Thing::PendingScreen,
+                    });
+                    ops.push(DrawOp::Ring {
+                        points: outline,
+                        width: 1.8,
+                        color: colors.accent.opacity(alpha),
+                        what: Thing::PendingScreen,
+                    });
+                }
                 // A function that changed since the person understood it
                 // has a gold edge.
                 if lights.is_some_and(|lights| lights.is_dim(scene.block(at).node)) {
@@ -5118,7 +5264,9 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                         faces_for(following.bridge_look_on(scene, b), colors.bridge, colors)
                     }
                     // The places found stand on the boxes; every bridge is dim.
-                    None if found.is_some() => faces_for(Look::Dim, colors.bridge, colors),
+                    None if found.is_some() || pending_screen.is_some() => {
+                        faces_for(Look::Dim, colors.bridge, colors)
+                    }
                     None if lights.is_some() => {
                         let lights = lights.expect("lights are on");
                         blend_faces(
@@ -5224,7 +5372,8 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 let Some(roof) = looks::name_face(&view, &a, top) else {
                     continue;
                 };
-                let pointed_here = chosen(Target::Block(at));
+                let pointed_here =
+                    chosen(Target::Block(at)) || pending_screen.is_some_and(|p| p.block == at);
                 let look = match (&following, found) {
                     (Some(following), _) => Some(following.block_look(at)),
                     (None, Some(found)) => Some(found.look(StopOn::Block(at))),
@@ -5965,12 +6114,30 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 reduce_motion: rm,
                 pointer,
                 pointed,
+                selected: selected_screen,
                 active: &active_screens,
             },
             measure,
         ) {
             pointed = Some(screen_hit);
         }
+    }
+
+    // Point-at-code callout while adding a screenshot (#285).
+    if let Some(pending) = pending_screen {
+        crate::canvas::screens::emit_pending_screen(
+            &mut ops,
+            &crate::canvas::screens::PendingEmit {
+                scene,
+                view: &view,
+                colors,
+                room,
+                line_bounds,
+                row_bounds,
+                pending,
+            },
+            measure,
+        );
     }
 
     // The top line: word by word, then the accent sweeps over the name.
@@ -6210,6 +6377,18 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
     }
 
     hits.retain(|hit| !matches!(hit.target, Target::Key(key) if unseen.contains(&key)));
+
+    // Plain warning sentence next to the action row when a screenshot was refused (#275, #285).
+    if let Some((pieces, laid, bounds)) = &screen_warning_plan {
+        text_ops(
+            &mut ops,
+            laid,
+            pieces,
+            bounds.origin,
+            |_| (1.0, 0.0),
+            Thing::ScreenWarning,
+        );
+    }
 
     // Beside the chosen block or bridge's label: where it covers no name
     // and keeps its room, within reach of it, else farther off.
@@ -9028,6 +9207,9 @@ mod tests {
                 lights_since: None,
                 walk_explain: None,
                 screens: &[],
+                has_app: false,
+                pending_screen: None,
+                screen_warning: None,
             },
         };
         build_frame(&input, &CharMeasure)

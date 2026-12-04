@@ -144,6 +144,17 @@ impl ShellWindow {
         let PartsClick::Target(target) = self.parts.release(position) else {
             return;
         };
+        if self.parts.pending_screen.is_some() {
+            match target {
+                Some(Target::Key(key)) => self.press_action(key, cx),
+                Some(Target::Block(block)) if self.parts.select_pending_block(block) => {
+                    sound::play(Moment::Select);
+                    cx.notify();
+                }
+                _ => {}
+            }
+            return;
+        }
         if self.parts.shows_lights() {
             match target {
                 Some(Target::Key(key)) => self.press_action(key, cx),
@@ -195,9 +206,22 @@ impl ShellWindow {
                     cx.notify();
                 }
             }
+            Some(Target::Screen(id)) => {
+                self.parts.screen_warning = None;
+                self.parts.edit = Default::default();
+                self.parts.selected = Some(Target::Screen(id));
+                sound::play(Moment::Select);
+                cx.notify();
+            }
             Some(Target::Key(key)) => self.press_action(key, cx),
-            // A click on empty canvas: a block's code flows back into it.
+            // A click on empty canvas: deselects a selected screenshot, or
+            // flows a block's code back into it.
             // A click on the tray itself is on the code being read.
+            None if self.parts.selected_screen_id().is_some() => {
+                self.parts.selected = None;
+                sound::play(Moment::Select);
+                cx.notify();
+            }
             None if !self.parts.over_tray(position) && self.parts.close_block_code() => {
                 sound::play(Moment::Select);
                 cx.notify();
@@ -250,6 +274,11 @@ impl ShellWindow {
         if !on_map || !self.shows_parts() {
             return false;
         }
+        // While pointing at the code behind a new screenshot, Esc cancels it.
+        if self.parts.pending_screen.is_some() {
+            self.press_action(ActionKey::CancelScreen, cx);
+            return true;
+        }
         // The offer, the run and a failed run have an Esc of their own.
         if let Some(FeatureKey::Press(action)) = self.parts.explain_key("escape") {
             self.press_action(action, cx);
@@ -299,6 +328,11 @@ impl ShellWindow {
             cx.notify();
             return true;
         }
+        if self.parts.screen_warning.take().is_some() {
+            sound::play(Moment::View);
+            cx.notify();
+            return true;
+        }
         false
     }
 
@@ -322,6 +356,40 @@ impl ShellWindow {
             return false;
         }
         let glides = !platform::reduce_motion_enabled();
+        // While pointing at the code behind a new screenshot, arrows/Tab move
+        // the suggested block, Enter keeps it, and Esc cancels it (#285).
+        if self.parts.pending_screen.is_some() {
+            match key {
+                "enter" => self.press_action(ActionKey::KeepScreen, cx),
+                "escape" => self.press_action(ActionKey::CancelScreen, cx),
+                "left" | "up" => {
+                    if self.parts.step_pending_screen(-1) {
+                        sound::play(Moment::Select);
+                        cx.notify();
+                    } else {
+                        sound::play(Moment::Cannot);
+                    }
+                }
+                "right" | "down" => {
+                    if self.parts.step_pending_screen(1) {
+                        sound::play(Moment::Select);
+                        cx.notify();
+                    } else {
+                        sound::play(Moment::Cannot);
+                    }
+                }
+                "tab" => {
+                    if self.parts.step_pending_screen(if back { -1 } else { 1 }) {
+                        sound::play(Moment::Select);
+                        cx.notify();
+                    } else {
+                        sound::play(Moment::Cannot);
+                    }
+                }
+                _ => {}
+            }
+            return true;
+        }
         if self.parts.lights.is_none() && self.parts.features().is_some() {
             self.refresh_lights();
         }
@@ -412,6 +480,35 @@ impl ShellWindow {
             self.press_action(ActionKey::MakeYours, cx);
             return true;
         }
+        // With a screenshot selected, Delete/Backspace removes it, and arrows
+        // cycle among screenshots (#285).
+        if self.parts.selected_screen_id().is_some() {
+            match key {
+                "delete" | "backspace" => {
+                    self.press_action(ActionKey::RemoveScreen, cx);
+                    return true;
+                }
+                "left" | "up" => {
+                    if self.parts.select_screen_step(-1) {
+                        sound::play(Moment::Select);
+                        cx.notify();
+                    } else {
+                        sound::play(Moment::Cannot);
+                    }
+                    return true;
+                }
+                "right" | "down" => {
+                    if self.parts.select_screen_step(1) {
+                        sound::play(Moment::Select);
+                        cx.notify();
+                    } else {
+                        sound::play(Moment::Cannot);
+                    }
+                    return true;
+                }
+                _ => {}
+            }
+        }
         // The picture by feature, a feature walked, and the exact picture
         // shown in its place have keys of their own.
         if let Some(action) = self.parts.feature_key(key) {
@@ -424,6 +521,24 @@ impl ShellWindow {
                     }
                 }
                 FeatureKey::Nothing => {}
+            }
+            return true;
+        }
+        // On the picture by feature with no feature selected, arrow keys can
+        // select existing screenshots for keyboard-only removal (#285).
+        if self.parts.shows_by_feature()
+            && self.parts.follow.is_none()
+            && self.parts.found.is_none()
+            && !self.parts.lights_on
+            && self.parts.edit.selected.is_none()
+            && matches!(key, "left" | "right" | "up" | "down")
+        {
+            let by = if matches!(key, "left" | "up") { -1 } else { 1 };
+            if self.parts.select_screen_step(by) {
+                sound::play(Moment::Select);
+                cx.notify();
+            } else {
+                sound::play(Moment::Cannot);
             }
             return true;
         }
@@ -515,6 +630,13 @@ impl ShellWindow {
                 };
                 self.press_action(action, cx);
             }
+            "s" if !self
+                .parts
+                .picture(&root)
+                .is_some_and(|picture| picture.commands.is_some()) =>
+            {
+                self.press_action(ActionKey::AddScreen, cx);
+            }
             "q" => self.press_action(ActionKey::Quiz, cx),
             "b" => self.press_action(ActionKey::Building, cx),
             "left" | "right" | "up" | "down" => {
@@ -524,7 +646,9 @@ impl ShellWindow {
                     "up" => (0, -1),
                     _ => (0, 1),
                 };
-                if self.parts.select_step(dx, dy) {
+                if self.parts.select_step(dx, dy)
+                    || (key == "up" && self.parts.select_screen_step(1))
+                {
                     sound::play(Moment::Select);
                     cx.notify();
                 } else {
@@ -1148,6 +1272,10 @@ impl ShellWindow {
                     self.start_fresh(&root, cx);
                 }
             }
+            ActionKey::AddScreen => self.prompt_add_screenshot(cx),
+            ActionKey::KeepScreen => self.keep_pending_screen(cx),
+            ActionKey::CancelScreen => self.cancel_pending_screen(cx),
+            ActionKey::RemoveScreen => self.remove_selected_screen(cx),
         }
     }
 
