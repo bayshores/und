@@ -1519,7 +1519,9 @@ func main() {
         let view = frame.view.as_ref().unwrap();
         let places = sign_places(&picture.scene, view, &commands.pages[0].said, &measure);
         let mut ops = Vec::new();
-        sign_ops(&mut ops, places, &commands.pages[0].said, &colors, &|_| 0.25);
+        sign_ops(&mut ops, places, &commands.pages[0].said, &colors, &|_| {
+            0.25
+        });
         let text_color = ops
             .iter()
             .find_map(|op| match op {
