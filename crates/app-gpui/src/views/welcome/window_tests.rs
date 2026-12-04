@@ -94,6 +94,16 @@ impl SampleProject {
         project
     }
 
+    /// A copy of `fixtures/cli-rust`, a multi-command Rust CLI project.
+    fn fixture_cli_rust(name: &str) -> Self {
+        let root =
+            std::env::temp_dir().join(format!("und-window-test-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let repository = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        crate::canvas::parts::sample::copy_folder(&repository.join("fixtures/cli-rust"), &root);
+        Self { root }
+    }
+
     /// A copy of `fixtures/webapp`, the project of the canned answers of
     /// `crates/core/tests/explain/`.
     fn fixture_webapp(name: &str) -> Self {
@@ -4308,4 +4318,165 @@ fn what_a_click_does_something_to_shows_the_hand_and_lights_up(cx: &mut TestAppC
     assert!(checked, "a block with its code showing was pointed at");
     point_at(cx, gpui::point(gpui::px(4.0), gpui::px(300.0)));
     assert!(window.read_with(cx, |window, _| !window.parts.over_button()));
+}
+
+/// Regression test for #557: keep the mouse cursor at one stationary (x, y)
+/// point and click repeatedly through a multi-command walk. Both `<` and `>`
+/// must stay at the exact same screen coordinates, keep advancing across
+/// commands (and stepping back across commands), and preserve the pointing
+/// hand hover state without moving the mouse.
+#[gpui::test]
+fn stationary_mouse_clicks_through_commands_without_button_shift_or_hover_drop(
+    cx: &mut TestAppContext,
+) {
+    use crate::canvas::parts_frame::{ActionKey, Target};
+
+    let _config = TestConfigFolder::new();
+    let project = SampleProject::fixture_cli_rust("stationary-walk");
+    let (window, cx) = open_window(&project, false, cx);
+    step(cx);
+    cx.simulate_keystrokes("escape");
+    wait_for(&window, cx, "the CLI picture shows", |window| {
+        window.shows_parts() && window.parts.has_begun()
+    });
+    wait_for(&window, cx, "FollowCommand button arrives", |window| {
+        window
+            .parts
+            .memo
+            .borrow()
+            .hits
+            .iter()
+            .any(|hit| hit.target == Target::Key(ActionKey::FollowCommand))
+    });
+
+    // Enter the command walk.
+    let start_btn = button_place(&window, cx, ActionKey::FollowCommand);
+    cx.simulate_click(start_btn, Modifiers::none());
+    wait_for(&window, cx, "command walk opens", |window| {
+        window.parts.reading().is_some()
+            && window
+                .parts
+                .memo
+                .borrow()
+                .hits
+                .iter()
+                .any(|hit| hit.target == Target::Key(ActionKey::Next))
+    });
+    for _ in 0..8 {
+        step(cx);
+    }
+
+    // Record the `<` and `>` button coordinates ONCE. Never re-query them
+    // while clicking: a real user keeps their mouse stationary.
+    let next_pos = button_place(&window, cx, ActionKey::Next);
+    let back_pos = button_place(&window, cx, ActionKey::Back);
+    let first_way = window.read_with(cx, |window, _| window.parts.follow.unwrap().way);
+
+    // Hover over `>` once and verify the pointing hand shows.
+    cx.simulate_mouse_move(next_pos, None, Modifiers::none());
+    step(cx);
+    assert!(
+        window.read_with(cx, |window, _| window.parts.over_button()),
+        "hovering Next shows pointing hand"
+    );
+
+    // Click at the exact same `next_pos` repeatedly until we cross into a
+    // second command (and advance at least once inside it).
+    let mut visited = vec![window.read_with(cx, |window, _| {
+        let f = window.parts.follow.unwrap();
+        (f.way, f.stop)
+    })];
+    let mut crossed_command = false;
+    for click in 0..10 {
+        let before = *visited.last().unwrap();
+        cx.simulate_click(next_pos, Modifiers::none());
+        for _ in 0..4 {
+            step(cx);
+        }
+        let (after, still_hand, next_now, back_now, can_back) =
+            window.read_with(cx, |window, _| {
+                let f = window.parts.follow.unwrap();
+                let memo = window.parts.memo.borrow();
+                let origin = memo.origin.unwrap();
+                let hit_center = |key: ActionKey| {
+                    memo.hits.iter().find_map(|hit| match hit.target {
+                        Target::Key(k) if k == key => Some(gpui::point(
+                            gpui::px(origin.x + hit.area.origin.x + hit.area.size.width / 2.0),
+                            gpui::px(origin.y + hit.area.origin.y + hit.area.size.height / 2.0),
+                        )),
+                        _ => None,
+                    })
+                };
+                (
+                    (f.way, f.stop),
+                    window.parts.over_button(),
+                    hit_center(ActionKey::Next),
+                    hit_center(ActionKey::Back),
+                    window.parts.can_press(ActionKey::Back),
+                )
+            });
+        assert_ne!(
+            after, before,
+            "click {click} at stationary next_pos advanced"
+        );
+        assert!(
+            still_hand,
+            "click {click}: pointing hand stayed active without moving the mouse"
+        );
+        assert!(
+            can_back,
+            "click {click}: Back stays enabled after leaving the very first stop"
+        );
+        let back_now = back_now.expect("Back button still exists");
+        assert!(
+            (f32::from(back_now.x) - f32::from(back_pos.x)).abs() < 0.5
+                && (f32::from(back_now.y) - f32::from(back_pos.y)).abs() < 0.5,
+            "click {click}: Back button shifted from {back_pos:?} to {back_now:?}"
+        );
+        visited.push(after);
+        if after.0 != first_way {
+            crossed_command = true;
+            if let Some(next_now) = next_now {
+                assert!(
+                    (f32::from(next_now.x) - f32::from(next_pos.x)).abs() < 0.5
+                        && (f32::from(next_now.y) - f32::from(next_pos.y)).abs() < 0.5,
+                    "click {click}: Next button shifted from {next_pos:?} to {next_now:?}"
+                );
+            }
+            if after.1 > 0 || next_now.is_none() {
+                break;
+            }
+        } else {
+            let next_now = next_now.expect("Next stays a circle before the final command's end");
+            assert!(
+                (f32::from(next_now.x) - f32::from(next_pos.x)).abs() < 0.5
+                    && (f32::from(next_now.y) - f32::from(next_pos.y)).abs() < 0.5,
+                "click {click}: Next button shifted from {next_pos:?} to {next_now:?}"
+            );
+        }
+    }
+    assert!(
+        crossed_command,
+        "stationary clicks on Next rolled seamlessly into the next command: {visited:?}"
+    );
+
+    // Now hover `<` once and click at the stationary `back_pos` all the way
+    // back across the command boundary to the very first stop.
+    cx.simulate_mouse_move(back_pos, None, Modifiers::none());
+    step(cx);
+    assert!(window.read_with(cx, |window, _| window.parts.over_button()));
+
+    for expected in visited.iter().rev().skip(1) {
+        cx.simulate_click(back_pos, Modifiers::none());
+        for _ in 0..4 {
+            step(cx);
+        }
+        let (now, still_hand) = window.read_with(cx, |window, _| {
+            let f = window.parts.follow.unwrap();
+            ((f.way, f.stop), window.parts.over_button())
+        });
+        assert_eq!(now, *expected, "stationary Back walked cleanly back");
+        assert!(still_hand, "Back kept pointing hand without mouse move");
+    }
+    drop(window);
 }

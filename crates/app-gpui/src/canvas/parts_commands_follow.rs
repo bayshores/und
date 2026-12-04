@@ -246,23 +246,35 @@ fn the_keys_walk_a_command_and_the_last_stop_offers_the_next_one() {
     assert!(state.step(-1));
     while state.step(1) {}
     assert_eq!(state.follow.unwrap().stop, count - 1);
-    // The last stop: Enter "next command", which is also a
-    // place to click.
+    // The last stop of a non-final command keeps the steady `<` and `>`
+    // circular buttons so they never morph or shift; `>` advances seamlessly
+    // into the next command, and `<` steps back into the previous command.
     let frame = frame_now(&state, &root, 30.0, true, &measure);
-    assert_eq!(keys(&frame), [ActionKey::Back, ActionKey::NextCommand]);
-    assert_eq!(ActionKey::NextCommand.label(), "Enter");
-    assert_eq!(ActionKey::NextCommand.words(), "Next command");
+    assert_eq!(keys(&frame), [ActionKey::Back, ActionKey::Next]);
     assert!(frame
         .hits
         .iter()
-        .any(|hit| hit.target == Target::Key(ActionKey::NextCommand)));
-    assert!(state.go_to_next_request());
+        .any(|hit| hit.target == Target::Key(ActionKey::Next)));
+    assert!(state.step_walk(1));
     assert_eq!(state.follow.unwrap().way, WayAt::Request(ways[1]));
     assert_eq!(
         state.follow.unwrap().stop,
         0,
         "the next command from its start"
     );
+    // On stop 0 of the second command, `<` stays active and steps back to
+    // the first command's last stop.
+    let frame = frame_now(&state, &root, 30.0, true, &measure);
+    assert!(
+        !frame.cannot.contains(&ActionKey::Back),
+        "back stays enabled when a previous command exists"
+    );
+    assert!(state.step_walk(-1));
+    assert_eq!(state.follow.unwrap().way, WayAt::Request(ways[0]));
+    assert_eq!(state.follow.unwrap().stop, count - 1);
+    assert!(state.step_walk(1));
+    assert_eq!(state.follow.unwrap().way, WayAt::Request(ways[1]));
+    assert_eq!(state.follow.unwrap().stop, 0);
     // The last command's last stop says done.
     while state.go_to_next_request() {}
     while state.step(1) {}
@@ -277,6 +289,95 @@ fn the_keys_walk_a_command_and_the_last_stop_offers_the_next_one() {
     std::thread::sleep(std::time::Duration::from_millis(450));
     let frame = frame_now(&state, &root, 30.0, true, &measure);
     assert_eq!(keys(&frame)[0], ActionKey::FollowCommand);
+}
+
+#[test]
+fn tray_and_walk_buttons_stay_in_place_across_steps_and_commands() {
+    let root = folder("cli-rust");
+    let picture = picture_of(&root, "cli-rust");
+    let ways: Vec<usize> = (0..picture.ways.len())
+        .filter(|&b| picture.ways[b].is_some())
+        .collect();
+    assert!(ways.len() > 1, "the sample has more than one command");
+    let measure = FontMeasure::new(&fonts_folder());
+    let mut state = opened(picture, &root);
+    assert!(state.start_following(ways[0]));
+
+    let button_rect = |frame: &Frame, key: ActionKey| {
+        frame
+            .ops
+            .iter()
+            .find_map(|op| match op {
+                DrawOp::Button {
+                    drawing,
+                    what: Thing::Key(k),
+                } if *k == key => Some(drawing.ring.bounds),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing button {key:?}"))
+    };
+
+    settle(&mut state);
+    let first = frame_now(&state, &root, 30.0, false, &measure);
+    let want_tray = first.tray.expect("first frame has tray");
+    let want_back = button_rect(&first, ActionKey::Back);
+    let want_next = button_rect(&first, ActionKey::Next);
+
+    let mut steps = 0usize;
+    loop {
+        settle(&mut state);
+        let frame = frame_now(&state, &root, 30.0, false, &measure);
+        let tray = frame.tray.expect("every stop has tray");
+        assert!(
+            (tray.origin.x - want_tray.origin.x).abs() < 0.01
+                && (tray.origin.y - want_tray.origin.y).abs() < 0.01
+                && (tray.size.width - want_tray.size.width).abs() < 0.01
+                && (tray.size.height - want_tray.size.height).abs() < 0.01,
+            "step {steps}: tray shifted from {want_tray:?} to {tray:?}"
+        );
+        let back = button_rect(&frame, ActionKey::Back);
+        assert!(
+            (back.origin.x - want_back.origin.x).abs() < 0.01
+                && (back.origin.y - want_back.origin.y).abs() < 0.01
+                && (back.size.width - want_back.size.width).abs() < 0.01
+                && (back.size.height - want_back.size.height).abs() < 0.01,
+            "step {steps}: Back button shifted from {want_back:?} to {back:?}"
+        );
+        if steps > 0 {
+            assert!(
+                !frame.cannot.contains(&ActionKey::Back),
+                "step {steps}: Back should stay enabled after the very first stop"
+            );
+        }
+        let has_more = state.follow.unwrap().stop + 1 < state.way().unwrap().stops.len()
+            || state.next_request().is_some();
+        if has_more {
+            assert_eq!(keys(&frame), [ActionKey::Back, ActionKey::Next]);
+            let next = button_rect(&frame, ActionKey::Next);
+            assert!(
+                (next.origin.x - want_next.origin.x).abs() < 0.01
+                    && (next.origin.y - want_next.origin.y).abs() < 0.01
+                    && (next.size.width - want_next.size.width).abs() < 0.01
+                    && (next.size.height - want_next.size.height).abs() < 0.01,
+                "step {steps}: Next button shifted from {want_next:?} to {next:?}"
+            );
+            assert!(state.step_walk(1));
+            steps += 1;
+        } else {
+            assert_eq!(keys(&frame), [ActionKey::Back, ActionKey::Done]);
+            let done = button_rect(&frame, ActionKey::Done);
+            assert!(
+                (done.origin.x - want_next.origin.x).abs() < 0.01
+                    && (done.origin.y - want_next.origin.y).abs() < 0.01,
+                "final stop: Done left/top moved from {want_next:?} to {done:?}"
+            );
+            break;
+        }
+    }
+    assert!(
+        steps >= 3,
+        "walked across multiple commands ({steps} steps)"
+    );
 }
 
 #[test]
@@ -314,6 +415,7 @@ fn with_motion_less_a_step_shows_its_end_at_once() {
                         since_begin: Some(30.0),
                         leaving: None,
                         block: None,
+                        ..Default::default()
                     },
                     ..Default::default()
                 },
@@ -810,6 +912,7 @@ fn with_a_block_s_code_open_no_sign_covers_a_sign_or_a_name() {
                         since_begin: None,
                         leaving: None,
                         block: Some((&code, 0, 30.0, false)),
+                        ..Default::default()
                     },
                     ..PartsMode::default()
                 },

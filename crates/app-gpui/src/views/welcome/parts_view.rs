@@ -39,6 +39,7 @@ impl ShellWindow {
         self.parts.can_offer =
             crate::theme::chosen_agent(&cx.global::<ThemeStore>().settings, found).is_some();
         let picture = self.parts.picture(&self.project.as_ref()?.root)?;
+        self.parts.sync_pointer_hover();
         let reduce_motion = platform::reduce_motion_enabled();
         let begins = !self.parts.has_begun();
         let t = self.parts.seconds();
@@ -170,7 +171,7 @@ impl ShellWindow {
                     cx.notify();
                 }
             }
-            Some(Target::Key(key)) => self.press_action(key, cx),
+            Some(Target::Key(key)) => self.click_action(key, cx),
             // A click on empty canvas: a block's code flows back into it.
             // A click on the tray itself is on the code being read.
             None if !self.parts.over_tray(position) && self.parts.close_block_code() => {
@@ -424,16 +425,17 @@ impl ShellWindow {
         {
             match key {
                 "enter" if at_last => {
-                    let next = self.parts.way().map(|way| way.next_key());
                     let enter = if self.parts.next_request().is_some() {
-                        next.unwrap_or(ActionKey::NextRequest)
+                        ActionKey::Next
                     } else {
                         ActionKey::Done
                     };
                     self.press_action(enter, cx);
                 }
                 "enter" => self.press_action(ActionKey::Next, cx),
-                "right" if !at_last => self.press_action(ActionKey::Next, cx),
+                "right" if !at_last || self.parts.next_request().is_some() => {
+                    self.press_action(ActionKey::Next, cx);
+                }
                 "left" => self.press_action(ActionKey::Back, cx),
                 "q" | "b" => {
                     self.parts.leave(false);
@@ -740,11 +742,30 @@ impl ShellWindow {
         PartsPicture::from_store(&proj.index, &store, &folder_display_name(root), root)
     }
 
-    /// A button is pressed, by its key or by a click: it goes down at once,
-    /// and its action runs when it is down. One code path for both, so a
-    /// click does what the key does. Its sound plays as the button goes
-    /// down, not when the action runs a moment later. An action that
-    /// cannot be done shakes its button and plays the "cannot" sound.
+    /// A button was clicked with the mouse: `mouse_down` and `mouse_up`
+    /// already animated the glass press and spring, so run its action right
+    /// away without re-playing a key-press sink or waiting for `PRESS_DOWN`.
+    fn click_action(&mut self, key: ActionKey, cx: &mut Context<Self>) {
+        if !self.parts.can_press(key) {
+            self.parts.button_cannot(key);
+            sound::play(Moment::Cannot);
+            cx.notify();
+            return;
+        }
+        self.parts.clear_press();
+        if matches!(key, ActionKey::Next | ActionKey::Back) {
+            self.run_action(key, cx);
+            return;
+        }
+        sound::play(key.sound());
+        sound::already_heard(|| self.run_action(key, cx));
+        cx.notify();
+    }
+
+    /// A button is pressed by its key: it goes down at once, and its action
+    /// runs when it is down. Its sound plays as the button goes down, not
+    /// when the action runs a moment later. An action that cannot be done
+    /// shakes its button and plays the "cannot" sound.
     fn press_action(&mut self, key: ActionKey, cx: &mut Context<Self>) {
         if !self.parts.can_press(key) {
             self.parts.button_cannot(key);
@@ -839,7 +860,10 @@ impl ShellWindow {
                 }
             }
             ActionKey::Next | ActionKey::Back => {
-                if self.parts.step(if key == ActionKey::Next { 1 } else { -1 }) {
+                if self
+                    .parts
+                    .step_walk(if key == ActionKey::Next { 1 } else { -1 })
+                {
                     sound::play(Moment::WalkStep);
                     cx.notify();
                 } else {
@@ -855,11 +879,6 @@ impl ShellWindow {
             }
             ActionKey::Walk | ActionKey::Exact | ActionKey::ByFeature | ActionKey::GotIt => {
                 if self.parts.run_feature_action(key) {
-                    cx.notify();
-                }
-            }
-            ActionKey::NextRequest | ActionKey::NextCommand => {
-                if self.parts.go_to_next_request() {
                     cx.notify();
                 }
             }
