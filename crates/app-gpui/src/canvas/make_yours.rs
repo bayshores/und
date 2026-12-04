@@ -106,9 +106,9 @@ const PRESET_KEYS_START: f32 = 4.1;
 const KEY_STEP: f32 = 0.12;
 const LINES_START: f32 = 1.4;
 const LINE_STEP: f32 = 0.14;
-const LINE_LEN: f32 = 0.3;
-/// The time a picture takes to light when its look is chosen.
-const CHOOSE_LEN: f32 = 0.25;
+const LINE_LEN: f32 = crate::anim::LINE_ARRIVE_SECS;
+/// The time a picture takes to light when its look is chosen (from `anim`).
+const CHOOSE_LEN: f32 = crate::anim::CHOOSE_LEN;
 
 /// The next spend rule in the cycle.
 fn next_spend(rule: SpendRule) -> SpendRule {
@@ -825,8 +825,8 @@ impl Layout {
 fn lit_share(input: &MakeYoursInput, column: usize) -> f32 {
     let current = LOOKS[column] == input.screen.look;
     let k = match input.was {
-        Some((_, since)) if !input.reduce_motion => ease_out_cubic(span(since, 0.0, CHOOSE_LEN)),
-        _ => 1.0,
+        Some((_, since)) => crate::anim::transition_share(since, CHOOSE_LEN, input.reduce_motion),
+        None => 1.0,
     };
     let was = input.was.is_some_and(|(was, _)| was == LOOKS[column]);
     match (current, was) {

@@ -17,9 +17,13 @@ use und_core::requests::{requests_in_store, Requests};
 use und_core::store::Store;
 use und_core::view::GraphIndex;
 
-use crate::anim::button::{ButtonBeat, ButtonTracker, Ms};
+use crate::anim::button::{ButtonBeat, ButtonTracker, ItemBeat, ItemTracker, Ms};
 use crate::anim::motion::{Spring, LIGHT_TRIP, SPRING_NOTE_FOLLOW};
-use crate::anim::{ease_out_cubic, lerp, CAMERA_GLIDE_MS};
+use crate::anim::{
+    ease_out_cubic, lerp, spring_settle, CAMERA_GLIDE_MS, HOVER_GRACE_MS, LIGHT_TRAIL_SECS,
+    PARALLAX_TRAIL_SECS, SINK_OUT_MS, VIEW_TRANSITION_SECS,
+};
+pub use crate::anim::{CLOSE_LEN, HIDE_LEN, LAND_LEN, LIFT_LEN, PRESS_DOWN};
 use crate::canvas::draw::shape::Pt;
 use crate::canvas::parts_buttons::Glass;
 use crate::canvas::parts_commands::{parts_words, program_name, CommandWords};
@@ -39,9 +43,6 @@ use crate::canvas::stack::StackCamera;
 
 /// The mouse may move this far between press and release and still click.
 const CLICK_SLACK: f32 = 3.0;
-/// A button's action runs when it has gone down: the down stroke of a
-/// press (`anim::button`).
-pub const PRESS_DOWN: Duration = Duration::from_millis(90);
 
 /// The picture of one project: its layout, its words, and the way of
 /// each bridge's request.
@@ -70,6 +71,9 @@ pub struct PartsPicture {
     pub screens: Vec<crate::canvas::screens::LoadedScreen>,
     /// True when the project has a web, phone, or desktop app part.
     pub has_app: bool,
+    /// Keys of shown features still missing a way after the last explain run
+    /// stopped early (`und_core::explain::stopped_missing_ways`, issue #427).
+    pub stopped_missing: Vec<String>,
 }
 
 /// True when the project holds a web, phone, or desktop app part (where B3's
@@ -252,6 +256,7 @@ impl PartsPicture {
             from_folder: None,
             screens: Vec::new(),
             has_app: has_app(index),
+            stopped_missing: Vec::new(),
         })
     }
 
@@ -276,6 +281,7 @@ impl PartsPicture {
             from_folder: None,
             screens: Vec::new(),
             has_app: has_app(index),
+            stopped_missing: Vec::new(),
         })
     }
 
@@ -296,6 +302,7 @@ impl PartsPicture {
             from_folder: self.from_folder.clone(),
             screens: self.screens.clone(),
             has_app: self.has_app,
+            stopped_missing: self.stopped_missing.clone(),
         })
     }
 
@@ -357,6 +364,11 @@ impl PartsPicture {
             picture.foreign = !store.is_mine();
             picture.from_folder = store.made_for_folder().map(str::to_string);
             picture.screens = screens;
+            picture.stopped_missing = if store.is_mine() {
+                und_core::explain::stopped_missing_ways(store).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
             return Some(picture);
         }
         let mut picture = Self::by_feature_from_store(index, store, project, root)?;
@@ -380,6 +392,11 @@ impl PartsPicture {
         let screens = crate::canvas::screens::app_shelf()
             .map(|shelf| crate::canvas::screens::load_screens(index, store, &shelf))
             .unwrap_or_default();
+        let stopped_missing = if store.is_mine() {
+            und_core::explain::stopped_missing_ways(store).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         Some(Self {
             scene: features.scene.clone(),
             words: features.words.clone(),
@@ -391,6 +408,7 @@ impl PartsPicture {
             from_folder: store.made_for_folder().map(str::to_string),
             screens,
             has_app: has_app(index),
+            stopped_missing,
         })
     }
 
@@ -535,6 +553,15 @@ pub struct ModeNow {
     pub carrying: bool,
     /// What the pointer is doing to each button it touched lately.
     pub buttons: Vec<(ActionKey, ButtonBeat)>,
+    /// What the pointer is doing to each non-button canvas item (block,
+    /// bridge, feature name, word, screenshot) it touched lately.
+    pub items: Vec<(Target, ItemBeat)>,
+    /// Smooth look/view transition: old picture, whether it was by-feature,
+    /// and eased progress `0.0..1.0` (`exact <-> by-feature`,
+    /// `strips <-> islands <-> building`).
+    pub transition: Option<(Rc<PartsPicture>, bool, f32)>,
+    /// Grounds on the picture by feature whose feature has no walk yet.
+    pub walkless_grounds: Vec<usize>,
     /// The feature the pointer is on (`PartsState::hover_feature`).
     pub hover_feature: Option<usize>,
     /// How far its buttons have grown out of their drop (`None`: fully).
@@ -565,8 +592,16 @@ pub struct ModeNow {
     pub walk_explain: Option<WalkExplain>,
     /// Point-at-code state while adding a screenshot (#285).
     pub pending_screen: Option<crate::canvas::screens::PendingScreen>,
+    /// Project screenshot candidate picker (#286).
+    pub candidate_picker: Option<crate::canvas::screens::CandidatePicker>,
     /// Warning sentence shown next to the action row when a screenshot is refused (#285).
     pub screen_warning: Option<String>,
+    /// How many shown features still lack a way after an earlier explain
+    /// run stopped early (issue #427).
+    pub stopped_missing: usize,
+    /// `Continue` can finish the missing ways (`stopped_missing > 0`, an
+    /// agent is chosen, and the map is ours).
+    pub can_continue: bool,
 }
 
 /// How high a selected block stands, as a share of a lifted one's
@@ -755,6 +790,19 @@ impl ModeNow {
                 .filter(|_| features.is_none())
                 .map(|commands| &commands.pages[commands.page].said),
             buttons: &self.buttons,
+            items: &self.items,
+            transition: self.transition.as_ref().filter(|_| !reduce_motion).map(
+                |(old_pic, old_by_feature, share)| {
+                    let (old_scene, old_words) = match old_pic.features.as_ref() {
+                        Some(old_features) if *old_by_feature => {
+                            (&old_features.scene, &old_features.words)
+                        }
+                        _ => (&old_pic.scene, &old_pic.words),
+                    };
+                    (old_scene, old_words, *share)
+                },
+            ),
+            walkless_grounds: &self.walkless_grounds,
             hover_feature: self.hover_feature,
             hover_morph: self.hover_morph,
             pointed_inert: self.pointed_inert,
@@ -792,7 +840,17 @@ impl ModeNow {
                 .pending_screen
                 .as_ref()
                 .and_then(|pending| pending.as_view()),
+            candidate_picker: self
+                .candidate_picker
+                .as_ref()
+                .map(|picker| picker.as_view()),
             screen_warning: self.screen_warning.as_deref(),
+            stopped_missing: if picture.foreign {
+                0
+            } else {
+                self.stopped_missing
+            },
+            can_continue: !picture.foreign && self.can_continue,
         }
     }
 
@@ -974,14 +1032,14 @@ struct MorphState {
     from: f32,
 }
 
-/// How long the buttons of a hovered name stay after the pointer left
-/// their corridor.
-const HOVER_GRACE_MS: Ms = 300.0;
-/// How long the buttons take to grow out of the drop and back.
-const MORPH_MS: f32 = 260.0;
-/// How the light trails the pointer, and the parallax (seconds).
-const LIGHT_TRAIL: f32 = 0.12;
-const PARALLAX_TRAIL: f32 = 0.2;
+/// Smooth look/view transition state (`exact <-> by-feature`,
+/// `strips <-> islands <-> building`).
+#[derive(Clone)]
+struct ViewTransition {
+    old_picture: Rc<PartsPicture>,
+    old_by_feature: bool,
+    began: Instant,
+}
 
 /// What the last painted frame left for the next one and for the mouse.
 #[derive(Default)]
@@ -1104,6 +1162,9 @@ pub struct PartsState {
     /// by feature came in another one: it fades while the new one builds
     /// (`parts_looks::fading`).
     old_look: Option<Rc<PartsPicture>>,
+    /// Smooth matching-node transition across look/view switches
+    /// (`exact <-> by-feature`, `strips <-> islands <-> building`).
+    view_transition: Option<ViewTransition>,
     /// Where the camera is going; `camera_now` is where it is.
     pub camera: StackCamera,
     glide: Option<(StackCamera, Instant)>,
@@ -1124,6 +1185,9 @@ pub struct PartsState {
     /// What the pointer does to the buttons: on, down, up, and the ones
     /// that could not do their action.
     buttons: ButtonTracker<ActionKey>,
+    /// What the pointer does to non-button canvas items (blocks, bridges,
+    /// feature names, words, screenshots): shared hover/press/cannot feel.
+    items: ItemTracker<Target>,
     /// Where the tracker's clock starts.
     clock: Instant,
     /// A test holds the clock still and moves it by hand (`freeze_clock`).
@@ -1232,18 +1296,12 @@ pub struct PartsState {
     pub walk_explain: WalkExplain,
     /// Point-at-code state while adding a screenshot (#285).
     pub pending_screen: Option<crate::canvas::screens::PendingScreen>,
+    /// Project screenshot candidate picker (#286).
+    pub candidate_picker: Option<crate::canvas::screens::CandidatePicker>,
     /// Plain sentence shown in warning color next to the row when a screenshot
     /// was refused (#275, #285).
     pub screen_warning: Option<String>,
 }
-
-/// How long a block takes to rise when it is lifted, and to land.
-pub const LIFT_LEN: Duration = Duration::from_millis(220);
-pub const LAND_LEN: Duration = Duration::from_millis(480);
-
-/// How long a hidden feature takes to sink, and the others to close up.
-pub const HIDE_LEN: Duration = Duration::from_millis(450);
-pub const CLOSE_LEN: Duration = Duration::from_millis(500);
 
 impl Default for PartsState {
     fn default() -> Self {
@@ -1258,6 +1316,7 @@ impl PartsState {
             building: HashSet::new(),
             shown_since: Cell::new(None),
             old_look: None,
+            view_transition: None,
             camera: FIRST_CAMERA,
             glide: None,
             drag: None,
@@ -1267,6 +1326,7 @@ impl PartsState {
             hover_feature: None,
             press: None,
             buttons: ButtonTracker::new(),
+            items: ItemTracker::new(),
             clock: crate::clock::now(),
             frozen_ms: Cell::new(None),
             glass_state: RefCell::new(GlassSmooth::default()),
@@ -1306,6 +1366,7 @@ impl PartsState {
             lights: None,
             walk_explain: WalkExplain::default(),
             pending_screen: None,
+            candidate_picker: None,
             screen_warning: None,
         }
     }
@@ -1323,6 +1384,7 @@ impl PartsState {
         self.tray_left = None;
         self.shown_since.set(None);
         self.old_look = None;
+        self.view_transition = None;
         self.camera = FIRST_CAMERA;
         self.glide = None;
         self.drag = None;
@@ -1330,6 +1392,7 @@ impl PartsState {
         self.pointed = None;
         self.press = None;
         self.buttons = ButtonTracker::new();
+        self.items = ItemTracker::new();
         self.follow = None;
         self.tour = false;
         self.found = None;
@@ -1350,6 +1413,7 @@ impl PartsState {
         self.carry_pictures.clear();
         self.fresh_asked = false;
         self.pending_screen = None;
+        self.candidate_picker = None;
         self.screen_warning = None;
         self.dismissed_stale = None;
         self.acknowledged_gone.clear();
@@ -1430,11 +1494,25 @@ impl PartsState {
             _ => (None, None),
         };
         if old_look.is_some() && look(&self.picture) != old_look {
-            self.shown_since.set(None);
-            self.old_look = old
+            self.old_look = None;
+            let old_pic = old
                 .filter(|(built_for, _)| built_for == root)
                 .map(|(_, picture)| picture);
+            // Smoothly glide matching items from the previous look when the
+            // picture by feature is showing; keep `shown_since` settled so
+            // nothing vanishes or rebuilds once `VIEW_TRANSITION_SECS` ends.
+            self.view_transition =
+                if self.by_feature == Some(true) && !crate::platform::reduce_motion_enabled() {
+                    old_pic.map(|old_picture| ViewTransition {
+                        old_picture,
+                        old_by_feature: true,
+                        began: crate::clock::now(),
+                    })
+                } else {
+                    None
+                };
         }
+        self.items = ItemTracker::new();
         self.pointed = None;
         // A request that is gone ends its walk, and the tour with it.
         self.tour = self.tour && kept.is_some();
@@ -1460,6 +1538,7 @@ impl PartsState {
         }
         self.fresh_asked = false;
         self.pending_screen = None;
+        self.candidate_picker = None;
         self.screen_warning = None;
         // A block's code stays in the tray only while its place in the
         // picture still holds the same file: the file may be gone, or
@@ -1491,9 +1570,37 @@ impl PartsState {
     /// their old places.
     pub fn features_changed(&mut self, root: &Path, picture: Option<PartsPicture>, closes: bool) {
         let old = self.picture(root);
+        let old_look = old
+            .as_ref()
+            .and_then(|p| p.features.as_ref())
+            .map(|f| f.look);
         self.picture = picture.map(|picture| (root.to_path_buf(), Rc::new(picture)));
+        let new_look = self
+            .picture
+            .as_ref()
+            .and_then(|(_, p)| p.features.as_ref())
+            .map(|f| f.look);
         self.hiding = None;
-        self.closing = old.filter(|_| closes).map(|old| (old, crate::clock::now()));
+        self.closing = old
+            .as_ref()
+            .filter(|_| closes)
+            .map(|old| (old.clone(), crate::clock::now()));
+        if !closes && old_look.is_some() && new_look != old_look {
+            self.old_look = None;
+            self.view_transition =
+                if self.by_feature == Some(true) && !crate::platform::reduce_motion_enabled() {
+                    old.map(|old_picture| ViewTransition {
+                        old_picture,
+                        old_by_feature: true,
+                        began: crate::clock::now(),
+                    })
+                } else {
+                    None
+                };
+        } else if closes || crate::platform::reduce_motion_enabled() {
+            self.view_transition = None;
+        }
+        self.items = ItemTracker::new();
         self.pointed = None;
         self.keep_edit();
         let out = self.picture_out_of_date();
@@ -1547,6 +1654,7 @@ impl PartsState {
             || self.active_out_of_date().is_some()
             || self.lights_on
             || self.pending_screen.is_some()
+            || self.candidate_picker.is_some()
         {
             return Answer::Pass;
         }
@@ -1787,6 +1895,7 @@ impl PartsState {
         self.lights_since = None;
         self.walk_explain = WalkExplain::default();
         self.pending_screen = None;
+        self.candidate_picker = None;
         self.screen_warning = None;
         true
     }
@@ -1811,6 +1920,62 @@ impl PartsState {
         self.picture = Some((built_for.clone(), Rc::new(updated)));
     }
 
+    /// Opens the `"found in your project"` candidate picker (#286).
+    pub fn begin_candidate_picker(&mut self, picker: crate::canvas::screens::CandidatePicker) {
+        self.selected = None;
+        self.pointed = None;
+        self.press = None;
+        self.edit = Default::default();
+        self.block_code = None;
+        self.found = None;
+        self.lights_on = false;
+        self.lights_since = None;
+        self.screen_warning = None;
+        self.pending_screen = None;
+        self.candidate_picker = Some(picker);
+    }
+
+    /// Closes the `"found in your project"` candidate picker without adding anything.
+    pub fn cancel_candidate_picker(&mut self) -> bool {
+        self.candidate_picker.take().is_some()
+    }
+
+    /// Moves the highlighted candidate in the project picker by `by` (+1 or -1).
+    pub fn step_candidate_picker(&mut self, by: isize) -> bool {
+        let Some(picker) = self.candidate_picker.as_mut() else {
+            return false;
+        };
+        let len = picker.candidates.len();
+        if len <= 1 {
+            return false;
+        }
+        let next = (picker.chosen as isize + by).rem_euclid(len as isize) as usize;
+        picker.chosen = next;
+        true
+    }
+
+    /// Consumes the candidate picker and returns the path at `idx`.
+    pub fn take_candidate_at(&mut self, idx: usize) -> Option<PathBuf> {
+        let path = self
+            .candidate_picker
+            .as_ref()
+            .and_then(|picker| picker.candidates.get(idx))
+            .map(|cand| cand.path.clone())?;
+        self.candidate_picker = None;
+        Some(path)
+    }
+
+    /// Consumes the candidate picker and returns the currently highlighted path.
+    pub fn take_chosen_candidate(&mut self) -> Option<PathBuf> {
+        let path = self
+            .candidate_picker
+            .as_ref()
+            .and_then(|picker| picker.current())
+            .map(|cand| cand.path.clone())?;
+        self.candidate_picker = None;
+        Some(path)
+    }
+
     /// Enters point-at-code mode for a chosen, pasted, or dropped screenshot (#285).
     pub fn begin_pending_screen(&mut self, pending: crate::canvas::screens::PendingScreen) {
         self.selected = None;
@@ -1822,6 +1987,7 @@ impl PartsState {
         self.lights_on = false;
         self.lights_since = None;
         self.screen_warning = None;
+        self.candidate_picker = None;
         self.pending_screen = Some(pending);
     }
 
@@ -1953,7 +2119,9 @@ impl PartsState {
         let press = self
             .press_now()
             .is_some_and(|(_, since)| !reduce_motion && since < 0.3);
-        let buttons = self.buttons.moving(self.now_ms());
+        let buttons = self.buttons.moving_for(self.now_ms(), reduce_motion);
+        let items = self.items.moving_for(self.now_ms(), reduce_motion);
+        let transition = self.transition_share(reduce_motion).is_some();
         let glass = self.glass_moves.get();
         let step = self.follow.is_some_and(|follow| {
             !reduce_motion
@@ -1984,6 +2152,8 @@ impl PartsState {
             || idle
             || press
             || buttons
+            || items
+            || transition
             || glass
             || step
             || tray
@@ -2045,6 +2215,7 @@ impl PartsState {
         self.block_code = None;
         self.tray_left = None;
         self.pending_screen = None;
+        self.candidate_picker = None;
         self.screen_warning = None;
         if self.follow.is_none() {
             self.start_reframe();
@@ -2067,6 +2238,24 @@ impl PartsState {
     // The picture by feature
     // -----------------------------------------------------------------
 
+    /// How far a look/view transition has progressed (`0.0..1.0`, eased),
+    /// or `None` when settled or under Motion: Less.
+    pub fn transition_share(&self, reduce_motion: bool) -> Option<(Rc<PartsPicture>, bool, f32)> {
+        if reduce_motion {
+            return None;
+        }
+        let tr = self.view_transition.as_ref()?;
+        let elapsed = crate::clock::since(tr.began).as_secs_f32();
+        if elapsed >= VIEW_TRANSITION_SECS {
+            return None;
+        }
+        Some((
+            tr.old_picture.clone(),
+            tr.old_by_feature,
+            ease_out_cubic((elapsed / VIEW_TRANSITION_SECS).clamp(0.0, 1.0)),
+        ))
+    }
+
     /// Shows the picture by feature. `false` when no agent explained the
     /// project.
     pub fn show_by_feature(&mut self) -> bool {
@@ -2079,6 +2268,17 @@ impl PartsState {
             return false;
         }
         let was_by_feature = self.by_feature == Some(true);
+        if !was_by_feature && self.has_begun() && !crate::platform::reduce_motion_enabled() {
+            if let Some((_, picture)) = self.picture.as_ref() {
+                self.view_transition = Some(ViewTransition {
+                    old_picture: picture.clone(),
+                    old_by_feature: false,
+                    began: crate::clock::now(),
+                });
+            }
+        } else if crate::platform::reduce_motion_enabled() {
+            self.view_transition = None;
+        }
         self.follow = None;
         self.tour = false;
         self.found = None;
@@ -2239,6 +2439,7 @@ impl PartsState {
             self.found = None;
             self.block_code = None;
             self.pending_screen = None;
+            self.candidate_picker = None;
             self.screen_warning = None;
             self.lights_on = true;
             self.lights_since = Some(crate::clock::now());
@@ -2320,16 +2521,53 @@ impl PartsState {
         self.pointed = None;
         self.walk_explain = WalkExplain::default();
         self.pending_screen = None;
+        self.candidate_picker = None;
         self.screen_warning = None;
         if by_feature {
             self.lights_on = false;
             self.lights_since = None;
+        }
+        if !crate::platform::reduce_motion_enabled() {
+            if let Some((_, picture)) = self.picture.as_ref() {
+                self.view_transition = Some(ViewTransition {
+                    old_picture: picture.clone(),
+                    old_by_feature: by_feature,
+                    began: crate::clock::now(),
+                });
+            }
+        } else {
+            self.view_transition = None;
         }
         self.by_feature = Some(!by_feature);
         if !by_feature {
             self.entered_by_feature = true;
         }
         true
+    }
+
+    /// `true` when feature `feature` (index in `Explained::features`) has a walk.
+    pub fn feature_has_walk(&self, feature: usize) -> bool {
+        self.picture
+            .as_ref()
+            .and_then(|(_, picture)| picture.features.as_ref())
+            .and_then(|features| features.walks.get(feature))
+            .is_some_and(|walk| !walk.stops.is_empty())
+    }
+
+    /// `true` when ground `g` on the picture by feature has a walk.
+    pub fn ground_has_walk(&self, g: usize) -> bool {
+        self.features()
+            .and_then(|f| f.scene.grounds.get(g)?.feature)
+            .is_some_and(|feature| self.feature_has_walk(feature))
+    }
+
+    /// The ground index `g` displaying feature `feature`, when shown.
+    pub fn feature_ground(&self, feature: usize) -> Option<usize> {
+        self.features()?
+            .scene
+            .grounds
+            .iter()
+            .position(|ground| ground.feature == Some(feature))
     }
 
     /// Walks feature `feature` (its place in `Explained::features`), from
@@ -2339,13 +2577,7 @@ impl PartsState {
         if !self.shows_by_feature() {
             return false;
         }
-        let walks = self
-            .picture
-            .as_ref()
-            .and_then(|(_, picture)| picture.features.as_ref())
-            .and_then(|features| features.walks.get(feature))
-            .is_some_and(|walk| !walk.stops.is_empty());
-        if !walks {
+        if !self.feature_has_walk(feature) {
             return false;
         }
         self.tour = false;
@@ -2408,6 +2640,9 @@ impl PartsState {
                 }
                 Some(match key {
                     "enter" => FeatureKey::Press(ActionKey::Walk),
+                    "c" if self.edit.selected.is_none() && self.can_continue() => {
+                        FeatureKey::Press(ActionKey::Continue)
+                    }
                     "s" => FeatureKey::Press(ActionKey::AddScreen),
                     "l" if self.lights.is_some() => FeatureKey::Press(ActionKey::Lights),
                     "delete" | "backspace" if self.selected_screen_id().is_some() => {
@@ -2445,6 +2680,29 @@ impl PartsState {
             }
             _ => None,
         }
+    }
+
+    /// The keys of the shown features still missing a way after an earlier
+    /// explain run stopped early (`PartsPicture::stopped_missing`, #427).
+    pub fn stopped_missing_ways(&self) -> &[String] {
+        self.picture
+            .as_ref()
+            .filter(|(_, picture)| !picture.foreign)
+            .map_or(&[], |(_, picture)| picture.stopped_missing.as_slice())
+    }
+
+    /// `true` when the feature picture can offer `Continue` to finish
+    /// missing ways after a stopped run: there are missing ways, an agent
+    /// is chosen, the map is ours, and nothing else is taking over.
+    pub fn can_continue(&self) -> bool {
+        self.can_offer
+            && self.shows_by_feature()
+            && self.explain.is_none()
+            && self.follow.is_none()
+            && self.found.is_none()
+            && !self.lights_on
+            && self.active_out_of_date().is_none()
+            && !self.stopped_missing_ways().is_empty()
     }
 
     /// The exact picture of a project no agent explained yet, with nothing
@@ -2859,9 +3117,10 @@ impl PartsState {
     }
 
     /// Way 1 offers the agent, or starts it (`run.step`), on the exact
-    /// picture; an update run keeps the picture by feature on screen.
+    /// picture; an update or continue run keeps the picture by feature on
+    /// screen.
     pub fn begin_explain(&mut self, run: ExplainRun) {
-        let is_update = run.is_update();
+        let keep_features = run.is_update() || run.is_continue();
         self.follow = None;
         self.tour = false;
         self.found = None;
@@ -2871,7 +3130,7 @@ impl PartsState {
         self.lights_on = false;
         self.lights_since = None;
         self.walk_explain = WalkExplain::default();
-        self.by_feature = is_update.then_some(true);
+        self.by_feature = keep_features.then_some(true);
         self.explain = Some(run);
     }
 
@@ -2899,6 +3158,7 @@ impl PartsState {
         let root = run.root.clone();
         let db = run.db.clone();
         let is_update = run.is_update();
+        let is_continue = run.is_continue();
         let overhead = agent_overhead(Some(&run.agent));
         if !polled.gone.is_empty() {
             self.acknowledged_gone.extend(polled.gone.iter().cloned());
@@ -2937,14 +3197,14 @@ impl PartsState {
                 if self.follow.is_none() {
                     let was_by_feature = self.shows_by_feature();
                     self.show_by_feature();
-                    if was_by_feature || is_update {
+                    if was_by_feature || is_update || is_continue {
                         self.entered_by_feature = false;
                     }
                 }
             }
             Some(Ended::Stopped) => {
                 self.explain = None;
-                self.by_feature = if is_update || self.by_feature_only() {
+                self.by_feature = if is_update || is_continue || self.by_feature_only() {
                     Some(true)
                 } else {
                     None
@@ -3036,6 +3296,24 @@ impl PartsState {
             buttons: self
                 .buttons
                 .beats(self.now_ms(), crate::platform::reduce_motion_enabled()),
+            items: self
+                .items
+                .beats(self.now_ms(), crate::platform::reduce_motion_enabled()),
+            transition: self.transition_share(crate::platform::reduce_motion_enabled()),
+            walkless_grounds: self
+                .features()
+                .map(|f| {
+                    f.scene
+                        .grounds
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(g, ground)| {
+                            let feature = ground.feature?;
+                            (!self.feature_has_walk(feature)).then_some(g)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
             hover_feature,
             hover_morph,
             pointed_inert: self
@@ -3053,7 +3331,10 @@ impl PartsState {
                 .at_feature_last_stop()
                 .then(|| self.walk_explain.clone()),
             pending_screen: self.pending_screen.clone(),
+            candidate_picker: self.candidate_picker.clone(),
             screen_warning: self.screen_warning.clone(),
+            stopped_missing: self.stopped_missing_ways().len(),
+            can_continue: self.can_continue(),
             tray: (
                 self.follow
                     .map(|follow| crate::clock::since(follow.began).as_secs_f32()),
@@ -3108,12 +3389,12 @@ impl PartsState {
                 t
             } else {
                 point(
-                    st.at.x + (t.x - st.at.x) * k(LIGHT_TRAIL),
-                    st.at.y + (t.y - st.at.y) * k(LIGHT_TRAIL),
+                    st.at.x + (t.x - st.at.x) * k(LIGHT_TRAIL_SECS),
+                    st.at.y + (t.y - st.at.y) * k(LIGHT_TRAIL_SECS),
                 )
             };
         }
-        st.presence += (want - st.presence) * k(LIGHT_TRAIL);
+        st.presence += (want - st.presence) * k(LIGHT_TRAIL_SECS);
         let aim = match target {
             Some(t) if !reduce => point(
                 -((t.x - room.0 / 2.0) / (room.0 / 2.0)).clamp(-1.0, 1.0),
@@ -3122,8 +3403,8 @@ impl PartsState {
             _ => point(0.0, 0.0),
         };
         st.parallax = point(
-            st.parallax.x + (aim.x - st.parallax.x) * k(PARALLAX_TRAIL),
-            st.parallax.y + (aim.y - st.parallax.y) * k(PARALLAX_TRAIL),
+            st.parallax.x + (aim.x - st.parallax.x) * k(PARALLAX_TRAIL_SECS),
+            st.parallax.y + (aim.y - st.parallax.y) * k(PARALLAX_TRAIL_SECS),
         );
         let moving = !reduce
             && ((st.presence - want).abs() > 0.01
@@ -3188,15 +3469,13 @@ impl PartsState {
         let now = self.now_ms();
         let mut st = self.morph_state.borrow_mut();
         let value = |st: &MorphState| -> f32 {
-            let x = ((now - st.since) as f32 / MORPH_MS).max(0.0);
+            let x = ((now - st.since) as f32 / SINK_OUT_MS).max(0.0);
             if st.entering {
                 if x >= 1.0 {
                     1.0
                 } else {
-                    // A spring: it goes a little past 1 once, then settles.
-                    st.from
-                        + (1.0 - st.from)
-                            * (1.0 - (-4.5 * x).exp() * (7.0 * x).cos() * (1.0 - x * x * x))
+                    // Shared spring settle: goes a little past 1 once, then settles.
+                    st.from + (1.0 - st.from) * (1.0 - spring_settle(x))
                 }
             } else {
                 st.from * (1.0 - ease_out_cubic(x))
@@ -3226,8 +3505,8 @@ impl PartsState {
         } else {
             0.0
         };
-        let settled_in = st.entering && (now - st.since) as f32 >= MORPH_MS;
-        let settled_out = !st.entering && (now - st.since) as f32 >= MORPH_MS;
+        let settled_in = st.entering && (now - st.since) as f32 >= SINK_OUT_MS;
+        let settled_out = !st.entering && (now - st.since) as f32 >= SINK_OUT_MS;
         if settled_out {
             st.feature = None;
         }
@@ -3277,6 +3556,23 @@ impl PartsState {
         self.buttons.cannot_do(key, now);
     }
 
+    /// A canvas item (such as a walkless feature name or dead bridge) could
+    /// not answer its click: it shakes and dims with the shared cannot curve.
+    pub fn item_cannot(&mut self, target: Target) {
+        let now = self.now_ms();
+        self.items.cannot_do(target, now);
+    }
+
+    /// The current hover/press/cannot beat for a canvas item, for tests.
+    #[cfg(test)]
+    pub fn item_beat(&self, target: Target) -> ItemBeat {
+        self.items.beat(
+            target,
+            self.now_ms(),
+            crate::platform::reduce_motion_enabled(),
+        )
+    }
+
     /// `true` while the pointer is on something a click does something
     /// to: a button, or a block, bridge or feature's name that answers a
     /// click. It shows a pointing hand.
@@ -3291,6 +3587,9 @@ impl PartsState {
     /// found one is chosen); a bridge follows its request. A word only
     /// lights the thing it names.
     pub fn click_answers(&self, target: Target) -> bool {
+        if self.candidate_picker.is_some() {
+            return matches!(target, Target::Key(_) | Target::ScreenCandidate(_));
+        }
         if let Some(pending) = &self.pending_screen {
             return match target {
                 Target::Key(_) => true,
@@ -3304,7 +3603,7 @@ impl PartsState {
         }
         match target {
             Target::Key(_) | Target::Screen(_) => true,
-            Target::Word(_) => false,
+            Target::Word(_) | Target::ScreenCandidate(_) => false,
             Target::Feature(_) => by_feature,
             Target::Bridge(bridge) => self
                 .picture
@@ -3508,6 +3807,12 @@ impl PartsState {
         let cannot = self.memo.borrow().cannot.clone();
         self.buttons
             .mouse_down(over, now, |key| !cannot.contains(&key));
+        // Non-button clickable items (blocks, bridges, feature names,
+        // screenshots) also press down using the same shared tracker.
+        let item_over = self
+            .pressed_on
+            .filter(|t| !matches!(t, Target::Key(_)) && self.click_answers(*t));
+        self.items.mouse_down(item_over, now, |_| true);
     }
 
     /// The mouse moved. With the button down it turns and tilts the
@@ -3548,10 +3853,20 @@ impl PartsState {
             };
             let now = self.now_ms();
             let rm = crate::platform::reduce_motion_enabled();
-            // Pointing at a button, or leaving it, starts its light.
+            // Pointing at a button or canvas item, or leaving it, starts its light.
             let lights = !self.buttons.pointer_moved(over, now, rm).is_empty();
+            let item_over = under.filter(|t| {
+                !matches!(t, Target::Key(_))
+                    && (self.click_answers(*t) || matches!(t, Target::Word(_)))
+            });
+            let item_lights = !self.items.pointer_moved(item_over, now, rm).is_empty();
             // The light and the parallax follow the pointer.
-            return changed || lights || self.buttons.moving(now) || !rm;
+            return changed
+                || lights
+                || item_lights
+                || self.buttons.moving_for(now, rm)
+                || self.items.moving_for(now, rm)
+                || !rm;
         }
         let Some((from, last, moved)) = self.drag else {
             return false;
@@ -3561,6 +3876,7 @@ impl PartsState {
             return false;
         }
         // The hand takes over from a move under way.
+        self.items.cancel_press(self.now_ms());
         self.camera = self.camera_now();
         self.glide = None;
         self.camera.turn += f32::from(position.x - last.x) * 0.4;
@@ -3586,7 +3902,10 @@ impl PartsState {
         let now = self.now_ms();
         let rm = crate::platform::reduce_motion_enabled();
         self.buttons.pointer_moved(None, now, rm);
-        self.pointed.take().is_some() || self.buttons.moving(now)
+        self.items.pointer_moved(None, now, rm);
+        self.pointed.take().is_some()
+            || self.buttons.moving_for(now, rm)
+            || self.items.moving_for(now, rm)
     }
 
     pub fn release(&mut self, position: Point<Pixels>) -> PartsClick {
@@ -3595,6 +3914,10 @@ impl PartsState {
         }
         let (over, now) = (self.button_at(position), self.now_ms());
         self.buttons.mouse_up(over, now);
+        let item_over = self
+            .target_at(position)
+            .filter(|t| !matches!(t, Target::Key(_)));
+        self.items.mouse_up(item_over, now);
         match self.drag.take() {
             Some((_, _, false)) => PartsClick::Target(self.pressed_on.take()),
             _ => {

@@ -20,7 +20,7 @@ use und_core::layout_stack::StackProjection;
 use und_core::parts::PartKind;
 use und_core::view::GraphIndex;
 
-use crate::anim::button::ButtonBeat;
+use crate::anim::button::{cannot_dip, cannot_shake_dx, ButtonBeat, ItemBeat};
 use crate::anim::motion::{
     accent_sweep, block_rise, block_rise_start, bridge_grow, bridge_light, ground_settle, key_drop,
     note_arrival, span, word_arrival, GROUND_SETTLE_PX, TOP_LINE_WORDS,
@@ -111,6 +111,14 @@ const GROUND_NAME_HEIGHT: f32 = 26.0;
 pub(crate) const NAME_EDGE: f32 = 24.0;
 /// How far a lit bridge lifts, in pixels.
 const BRIDGE_LIFT_PX: f32 = 4.0;
+/// How far a pressed bridge sinks, in pixels.
+const BRIDGE_PRESS_SINK_PX: f32 = 2.5;
+/// How far a hovered block lifts subtly, and how far a pressed block sinks.
+const BLOCK_HOVER_LIFT_PX: f32 = 2.5;
+const BLOCK_PRESS_SINK_PX: f32 = 3.5;
+/// How far a hovered feature name lifts subtly, and how far a pressed one sinks.
+const FEATURE_NAME_HOVER_LIFT_PX: f32 = 1.5;
+const FEATURE_NAME_PRESS_SINK_PX: f32 = 2.0;
 /// How much a lit block or bridge mixes toward white.
 const LIT_BRIGHTEN: f32 = 0.22;
 /// A block or slab takes this long to rise (as `motion::block_rise`).
@@ -211,6 +219,8 @@ pub enum Thing {
     ScreensLocal,
     /// Point-at-code highlight ring and callout while adding a screenshot (#285).
     PendingScreen,
+    /// One project image offered in the "found in your project" picker (#286).
+    ScreenCandidate(usize),
     /// Warning sentence next to the action row when a screenshot is refused (#285).
     ScreenWarning,
 }
@@ -310,6 +320,9 @@ pub enum ActionKey {
     ByFeature,
     /// While a feature is walked, G: back to the picture by feature.
     GotIt,
+    /// On the picture by feature after a stopped run, C: finishes only the
+    /// remaining missing ways (`Job::continue_ways`, issue #427).
+    Continue,
     /// On the offer, Enter: the agent explains the project.
     Explain,
     /// On the offer, Esc: the exact picture with its usual keys.
@@ -366,9 +379,13 @@ pub enum ActionKey {
     KeepMap,
     /// On the picture, S: choose a screenshot to attach to its code (board B7).
     AddScreen,
+    /// In the "found in your project" picker, Enter: use the selected image (#286).
+    PickScreenCandidate,
+    /// In the "found in your project" picker, F: open the file chooser instead (#286).
+    ChooseScreenFile,
     /// While pointing at a screenshot's code, Enter: keeps and stores it.
     KeepScreen,
-    /// While pointing at a screenshot's code, Esc: discards it without storing.
+    /// While pointing at a screenshot's code or picking a candidate, Esc: cancels.
     CancelScreen,
     /// With a screenshot selected, Delete: removes it.
     RemoveScreen,
@@ -387,7 +404,7 @@ pub fn rising_count(scene: &PartsScene) -> usize {
 impl ActionKey {
     /// Every action, in the order they are declared.
     #[cfg(test)]
-    pub const ALL: [ActionKey; 48] = [
+    pub const ALL: [ActionKey; 51] = [
         ActionKey::Main,
         ActionKey::Open,
         ActionKey::FollowThis,
@@ -408,6 +425,7 @@ impl ActionKey {
         ActionKey::MakeYours,
         ActionKey::ByFeature,
         ActionKey::GotIt,
+        ActionKey::Continue,
         ActionKey::Explain,
         ActionKey::NotNow,
         ActionKey::OtherAgent,
@@ -433,6 +451,8 @@ impl ActionKey {
         ActionKey::SureFresh,
         ActionKey::KeepMap,
         ActionKey::AddScreen,
+        ActionKey::PickScreenCandidate,
+        ActionKey::ChooseScreenFile,
         ActionKey::KeepScreen,
         ActionKey::CancelScreen,
         ActionKey::RemoveScreen,
@@ -463,7 +483,7 @@ impl ActionKey {
             | ActionKey::CancelScreen => Moment::View,
             ActionKey::Next | ActionKey::Back => Moment::WalkStep,
             ActionKey::Done => Moment::WalkDone,
-            ActionKey::Explain | ActionKey::TryAgain => Moment::AgentStart,
+            ActionKey::Explain | ActionKey::TryAgain | ActionKey::Continue => Moment::AgentStart,
             ActionKey::NotNow | ActionKey::ShowExact => Moment::View,
             ActionKey::Move => Moment::Lift,
             ActionKey::PutHere | ActionKey::PutBack | ActionKey::KeepScreen => Moment::Land,
@@ -485,6 +505,7 @@ impl ActionKey {
             | ActionKey::Walk
             | ActionKey::Explain
             | ActionKey::TryAgain
+            | ActionKey::PickScreenCandidate
             | ActionKey::KeepScreen => "Enter",
             ActionKey::NotNow
             | ActionKey::Stop
@@ -497,9 +518,10 @@ impl ActionKey {
             | ActionKey::KeepSaid
             | ActionKey::PutHere
             | ActionKey::FollowCommand => "Enter",
-            ActionKey::CopySaid => "C",
+            ActionKey::CopySaid | ActionKey::Continue => "C",
             ActionKey::Lights | ActionKey::HideLights => "L",
             ActionKey::AddScreen => "S",
+            ActionKey::ChooseScreenFile => "F",
             ActionKey::RemoveScreen => "Delete",
             ActionKey::Move => "Space",
             ActionKey::PutBack => "Esc",
@@ -558,6 +580,7 @@ impl ActionKey {
             ActionKey::Lights => "Show what I understand",
             ActionKey::HideLights => "Hide lights",
             ActionKey::KeepSaid => "Keep",
+            ActionKey::Continue => "Continue",
             ActionKey::Explain => "Explain it",
             ActionKey::NotNow => "Not now",
             ActionKey::OtherAgent => "Other agent",
@@ -568,6 +591,8 @@ impl ActionKey {
             ActionKey::SureFresh => "Yes, start fresh",
             ActionKey::KeepMap => "Keep this map",
             ActionKey::AddScreen => "Add a screenshot",
+            ActionKey::PickScreenCandidate => "Use this image",
+            ActionKey::ChooseScreenFile => "Choose another file",
             ActionKey::KeepScreen => "Keep",
             ActionKey::CancelScreen => "Cancel",
             ActionKey::RemoveScreen => "Remove",
@@ -588,6 +613,7 @@ impl ActionKey {
                 | ActionKey::NextCommand
                 | ActionKey::OpenFound
                 | ActionKey::Walk
+                | ActionKey::Continue
                 | ActionKey::Explain
                 | ActionKey::TryAgain
                 | ActionKey::WalkThis
@@ -596,6 +622,7 @@ impl ActionKey {
                 | ActionKey::KeepSaid
                 | ActionKey::PutHere
                 | ActionKey::FollowCommand
+                | ActionKey::PickScreenCandidate
                 | ActionKey::KeepScreen
         )
     }
@@ -716,6 +743,8 @@ pub enum Target {
     Key(ActionKey),
     /// A screenshot standing in the picture (board B7), by screen id.
     Screen(i64),
+    /// A project image candidate in the "found in your project" picker (#286).
+    ScreenCandidate(usize),
 }
 
 /// A place the pointer can point at. Words of one run share a `group`.
@@ -1376,6 +1405,14 @@ pub struct PartsMode<'a> {
     /// What the pointer is doing to each button it has touched lately
     /// (`anim::button::ButtonTracker`).
     pub buttons: &'a [(ActionKey, ButtonBeat)],
+    /// What the pointer is doing to each non-button canvas item (block,
+    /// bridge, feature name, word, screenshot) using the same shared tracker.
+    pub items: &'a [(Target, ItemBeat)],
+    /// Smooth matching-node transition from an earlier look or view:
+    /// `(old_scene, old_words, eased_share)` where `share` goes `0.0 -> 1.0`.
+    pub transition: Option<(&'a PartsScene, &'a PartsWords, f32)>,
+    /// Grounds on the picture by feature whose feature has no walk yet.
+    pub walkless_grounds: &'a [usize],
     /// The feature whose name the pointer is on, or on the buttons beside
     /// it: on the picture by feature its name lights and its buttons
     /// (rename, hide) show, as for a chosen feature.
@@ -1411,9 +1448,18 @@ pub struct PartsMode<'a> {
     pub has_app: bool,
     /// Point-at-code state while adding a screenshot (#285).
     pub pending_screen: Option<crate::canvas::screens::PendingScreenView<'a>>,
+    /// Project image picker shown before the file chooser when project
+    /// screenshots exist (board B7, #286).
+    pub candidate_picker: Option<crate::canvas::screens::CandidatePickerView<'a>>,
     /// Plain sentence shown in warning color next to the action row when a
     /// screenshot could not be added or removed (#275, #285).
     pub screen_warning: Option<&'a str>,
+    /// How many shown features still lack a way after an earlier explain
+    /// run stopped early (`und_core::explain::stopped_missing_ways`, #427).
+    pub stopped_missing: usize,
+    /// `Continue` can finish the missing ways (`stopped_missing > 0`, an
+    /// agent is chosen, and the map is ours).
+    pub can_continue: bool,
 }
 
 /// The selected feature as the frame draws it.
@@ -2846,27 +2892,36 @@ fn word_hits(hits: &mut Vec<Hit>, laid: &Laid, pieces: &[Piece], origin: Pt, gro
     }
 }
 
-/// A line under each box of the pointed run.
+/// A line under each box of the pointed run, scaled by `strength` (`0..=1`)
+/// for smooth hover ease-in/out. Under Motion: Less, the full width is drawn
+/// at once (`reduce_motion = true`).
 fn underline_ops(
     ops: &mut Vec<DrawOp>,
     hits: &[Hit],
     pointed: Option<usize>,
+    strength: f32,
+    reduce_motion: bool,
     color_of: impl Fn(&Hit) -> (Hsla, f32),
     what: Thing,
 ) {
     let Some(group) = pointed else {
         return;
     };
+    let strength = strength.clamp(0.0, 1.0);
+    if strength <= 0.01 {
+        return;
+    }
     for hit in hits.iter().filter(|hit| hit.group == group) {
         let (color, font) = color_of(hit);
         let y = hit.area.origin.y + hit.area.size.height / 2.0 + font * 0.36 + 3.0;
+        let width_scale = if reduce_motion { 1.0 } else { strength };
         ops.push(DrawOp::Rect {
             bounds: Bounds {
                 origin: point(hit.area.origin.x, y),
-                size: size(hit.area.size.width, 1.5),
+                size: size(hit.area.size.width * width_scale, 1.5),
             },
             radius: 0.0,
-            fill: color,
+            fill: color.opacity(strength),
             border: None,
             what,
         });
@@ -3812,7 +3867,22 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         }
         _ => None,
     };
-    let scene = blended.as_ref().map_or(scene, |(scene, _)| scene);
+    // Smooth look/view transition (`exact <-> by-feature`, `strips <-> islands <-> building`):
+    // interpolate matching blocks, slabs, grounds, and bridges from their old
+    // world boxes to their new ones while gliding the framing between views.
+    let transition_blend = match mode.transition {
+        Some((old_scene, _, share)) if !rm && share < 1.0 && blended.is_none() => {
+            let left = (1.0 - share).clamp(0.0, 1.0);
+            Some(blend_scenes_by_node(old_scene, scene, left))
+        }
+        _ => None,
+    };
+    let scene = blended
+        .as_ref()
+        .map(|(scene, _)| scene)
+        .or_else(|| transition_blend.as_ref().map(|(scene, _)| scene))
+        .unwrap_or(scene);
+    let transition_matched = transition_blend.as_ref().map(|(_, matched)| matched);
     // How far each ground still is from its place, for the footprint of a
     // carried block, which moves with its ground.
     let ground_left: Vec<(f32, f32, f32)> = blended
@@ -3864,9 +3934,17 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
     let pending_screen = mode
         .pending_screen
         .filter(|_| !bare && following.is_none() && found.is_none() && mode.run.is_none());
+    let candidate_picker = mode.candidate_picker.filter(|_| {
+        !bare
+            && following.is_none()
+            && found.is_none()
+            && mode.run.is_none()
+            && pending_screen.is_none()
+    });
     let dims = following.is_some()
         || found.is_some()
         || pending_screen.is_some()
+        || candidate_picker.is_some()
         || explained.is_some_and(|ex| ex.progress != Progress::Shown);
     let failed = match mode.run {
         Some(RunRow::Failed { error }) if following.is_none() => Some(error),
@@ -3879,6 +3957,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         && mode.run.is_none()
         && commands.is_none()
         && lights.is_none()
+        && candidate_picker.is_none()
         && explained.is_none_or(|ex| ex.progress == Progress::Shown);
     let active_screens = if screens_allowed && !mode.screens.is_empty() {
         crate::canvas::screens::active_screens(scene, mode.screens)
@@ -3894,6 +3973,14 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         None if pending_screen.is_some() => {
             vec![Piece::plain(
                 crate::canvas::screens::PENDING_HEADLINE,
+                colors.text,
+                LINE_SIZE,
+            )
+            .bold()]
+        }
+        None if candidate_picker.is_some() => {
+            vec![Piece::plain(
+                crate::canvas::screens::CANDIDATES_HEADLINE,
                 colors.text,
                 LINE_SIZE,
             )
@@ -3935,6 +4022,17 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
     let mark = explained
         .filter(|_| following.is_none())
         .and_then(|ex| features::gone_pieces(&ex, colors));
+    // After a stopped explain run with features still missing ways: a short
+    // plain lowercase notice under the headline (issue #427).
+    let stopped_mark = explained
+        .filter(|ex| {
+            ex.progress == Progress::Shown
+                && following.is_none()
+                && found.is_none()
+                && !mode.foreign
+                && mode.run.is_none()
+        })
+        .and_then(|_| features::stopped_pieces(mode.stopped_missing, colors));
     // Under an agent's sentence for a step: its notes.
     let said_mark = following.as_ref().and_then(|following| {
         let stop = following.way.stops.get(following.stop)?;
@@ -3966,6 +4064,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         vec![Piece::plain(&said, colors.warning, NOTE_SIZE)]
     });
     let mark = mark
+        .or(stopped_mark)
         .or(said_mark)
         .or_else(|| {
             let left_out = commands.and_then(|said| said.left_out_pieces(colors, NOTE_SIZE));
@@ -4048,6 +4147,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         Some(Target::Screen(id))
             if !foreign
                 && pending_screen.is_none()
+                && candidate_picker.is_none()
                 && active_screens.iter().any(|(screen, _)| screen.id == id) =>
         {
             Some(id)
@@ -4059,6 +4159,13 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
     match (&following, mode.selected) {
         (None, _) if pending_screen.is_some() => {
             keys.extend([ActionKey::KeepScreen, ActionKey::CancelScreen]);
+        }
+        (None, _) if candidate_picker.is_some() => {
+            keys.extend([
+                ActionKey::PickScreenCandidate,
+                ActionKey::ChooseScreenFile,
+                ActionKey::CancelScreen,
+            ]);
         }
         (None, _) if selected_screen.is_some() => {
             keys.push(ActionKey::RemoveScreen);
@@ -4105,6 +4212,9 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
             keys.push(ActionKey::HideLights);
         }
         (None, _) if explained.is_some() => {
+            if mode.can_continue && mode.edit.is_none() && !foreign {
+                keys.push(ActionKey::Continue);
+            }
             if mode.walk.is_some() && mode.edit.is_none() {
                 keys.push(ActionKey::Walk);
             }
@@ -4154,6 +4264,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         && explained.is_none()
         && run.is_none()
         && pending_screen.is_none()
+        && candidate_picker.is_none()
         && selected_screen.is_none()
     {
         keys.push(ActionKey::ByFeature);
@@ -4164,6 +4275,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         && commands.is_none()
         && run.is_none()
         && pending_screen.is_none()
+        && candidate_picker.is_none()
         && selected_screen.is_none()
     {
         keys.extend([ActionKey::Quiz, ActionKey::Building]);
@@ -4222,11 +4334,16 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         }
     }
     // An action that cannot be done now keeps its button, dimmed.
-    let cannot: Vec<ActionKey> = keys
+    let mut cannot: Vec<ActionKey> = keys
         .iter()
         .copied()
         .filter(|&key| !can_press(key, following.as_ref()))
         .collect();
+    if let Some(edit) = mode.edit {
+        if mode.walkless_grounds.contains(&edit.ground) && !cannot.contains(&ActionKey::WalkThis) {
+            cannot.push(ActionKey::WalkThis);
+        }
+    }
     let words_of = |key: ActionKey| match key {
         ActionKey::LightUp if next_light.is_some() => next_light
             .map(|(name, _)| format!("Light up {name}"))
@@ -4330,12 +4447,23 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         let laid = lay_out(&pieces, width, size * lights::SAID_LINE, measure);
         (pieces, laid, x)
     });
+    let picker_shift = candidate_picker
+        .map(|picker| crate::canvas::screens::candidate_picture_shift(picker, room, measure))
+        .unwrap_or(0.0);
     let fit_width = mode
         .fit_width
+        .or((picker_shift > 0.0).then(|| (room.0 - picker_shift).max(120.0)))
         .or(said.as_ref().map(|(_, _, x)| x - SAID_GAP));
     // A file name keeps `NAME_EDGE` from the window's sides, as the
     // grounds' names do.
-    let name_sides = (NAME_EDGE, fit_width.unwrap_or(room.0) - NAME_EDGE);
+    let name_sides = if picker_shift > 0.0 {
+        (
+            picker_shift + NAME_EDGE,
+            (room.0 - NAME_EDGE).max(picker_shift + NAME_EDGE + 40.0),
+        )
+    } else {
+        (NAME_EDGE, fit_width.unwrap_or(room.0) - NAME_EDGE)
+    };
 
     // A headline of two lines and the mark push the picture down. When
     // screenshots stand in the picture, reserve clean sky above the scene
@@ -4532,7 +4660,25 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
             view => view,
         }
     };
-    let mut view = fit_of(scene, words);
+    let mut view = match mode.transition {
+        Some((old_scene, old_words, share)) if !rm && share < 1.0 && blended.is_none() => {
+            match (
+                fit_of(old_scene, old_words),
+                fit_of(input.scene, input.words),
+            ) {
+                (Some(old_v), Some(new_v)) => {
+                    Some(view_between(old_v, new_v, share.clamp(0.0, 1.0)))
+                }
+                (_, new_v) => new_v,
+            }
+        }
+        _ => fit_of(scene, words),
+    };
+    if picker_shift > 0.0 {
+        if let Some(ref mut v) = view {
+            v.left += picker_shift;
+        }
+    }
     // While a block is carried the view holds still: fitted once so that
     // every place the block can go stays in it, and gliding there when
     // the block is lifted and back once it is down.
@@ -4604,9 +4750,14 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
     // They wait while the view glides back from a walked feature's
     // stops, so that no sentence lies over a block on the way.
     let gliding_back = mode.walk_view.is_some();
-    if let (Some(view), None, None, false, false) =
-        (&view, &following, pending_screen, bare, gliding_back)
-    {
+    if let (Some(view), None, None, None, false, false) = (
+        &view,
+        &following,
+        pending_screen,
+        candidate_picker,
+        bare,
+        gliding_back,
+    ) {
         let mut taken = vec![line_bounds, row_bounds];
         // The paragraph's whole column: a note above or below it would
         // read as part of it.
@@ -5025,13 +5176,40 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         .edit
         .or(hover_edit)
         .filter(|_| explained.is_some() && following.is_none() && lights.is_none());
+    let item_beat = |target: Target| -> Option<ItemBeat> {
+        mode.items
+            .iter()
+            .find(|(key, _)| *key == target)
+            .map(|(_, beat)| *beat)
+    };
+    let item_lit = |target: Target, fallback: bool| -> f32 {
+        match item_beat(target) {
+            Some(beat) => beat.lit,
+            None if fallback => 1.0,
+            None => 0.0,
+        }
+    };
     let picked = |g: usize| edit.is_some_and(|edit| edit.ground == g);
-    let lit_ground = |g: usize| match pointed {
-        _ if picked(g) => true,
-        Some(Target::Word(Names::Ground(lit))) => lit == g,
-        Some(Target::Word(Names::Project)) => true,
-        Some(Target::Word(Names::Answering)) => scene.grounds[g].side == GroundSide::Answers,
-        _ => false,
+    let ground_lit_strength = |g: usize| -> f32 {
+        if picked(g) {
+            return 1.0;
+        }
+        let mut lit = item_lit(Target::Feature(g), pointed == Some(Target::Feature(g)));
+        lit = lit.max(item_lit(
+            Target::Word(Names::Ground(g)),
+            pointed == Some(Target::Word(Names::Ground(g))),
+        ));
+        lit = lit.max(item_lit(
+            Target::Word(Names::Project),
+            pointed == Some(Target::Word(Names::Project)),
+        ));
+        if scene.grounds[g].side == GroundSide::Answers {
+            lit = lit.max(item_lit(
+                Target::Word(Names::Answering),
+                pointed == Some(Target::Word(Names::Answering)),
+            ));
+        }
+        lit
     };
     // The block whose code is in the tray stays chosen while it shows.
     let coded = mode
@@ -5042,7 +5220,18 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
     let chosen = |target: Target| {
         pointed == Some(target) || mode.selected == Some(target) || coded == Some(target)
     };
-    let lit_bridge = |b: usize| bridge_lit(pointed, b) || mode.selected == Some(Target::Bridge(b));
+    let bridge_lit_strength = |b: usize| -> f32 {
+        if mode.selected == Some(Target::Bridge(b)) {
+            return 1.0;
+        }
+        let own = item_lit(Target::Bridge(b), pointed == Some(Target::Bridge(b)));
+        let by_word = item_lit(
+            Target::Word(Names::Bridges),
+            pointed == Some(Target::Word(Names::Bridges)),
+        );
+        own.max(by_word)
+    };
+    let lit_bridge = |b: usize| bridge_lit_strength(b) > 0.01;
 
     let Some(view) = view else {
         return Frame {
@@ -5068,6 +5257,18 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         }
     }
     let rise = |item: PartsItem| -> (f32, f32) {
+        if let (Some(matched), Some((_, _, share))) = (transition_matched, mode.transition) {
+            let is_matched = match item {
+                PartsItem::Block(at) => matched.blocks.contains(&scene.block(at).node),
+                PartsItem::Slab(at) => matched.slabs.contains(&scene.slab(at).file),
+                _ => true,
+            };
+            return if is_matched {
+                (1.0, 1.0)
+            } else {
+                (share.clamp(0.0, 1.0), share.clamp(0.0, 1.0))
+            };
+        }
         let start = block_rise_start(rise_rank.get(&item).copied().unwrap_or(0));
         let raw = if rm { 1.0 } else { span(t, start, RISE_LEN) };
         (block_rise(t, start, rm), raw)
@@ -5080,7 +5281,11 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
     for item in scene.paint_order(&view.projection) {
         match item {
             PartsItem::Ground(g) => {
-                let settle = ground_settle(t, g, rm);
+                let settle = if transition_matched.is_some() {
+                    1.0
+                } else {
+                    ground_settle(t, g, rm)
+                };
                 let shown = Shown {
                     area: scene.grounds[g].area,
                     faces: colors.ground,
@@ -5096,7 +5301,8 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 if let Some(following) = following.as_ref().filter(|_| walking) {
                     call_line_ops(&mut ops, scene, &view, following, g, colors, rm);
                 }
-                if lit_ground(g) {
+                let rim_lit = ground_lit_strength(g);
+                if rim_lit > 0.01 {
                     let a = scene.grounds[g].area;
                     let y = a.y + a.height;
                     let ring = vec![
@@ -5109,13 +5315,13 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                     ops.push(DrawOp::Ring {
                         points: ring.clone(),
                         width: 9.0,
-                        color: tint.opacity(0.14),
+                        color: tint.opacity(0.14 * rim_lit),
                         what: Thing::Rim(g),
                     });
                     ops.push(DrawOp::Ring {
                         points: ring,
                         width: 1.5,
-                        color: tint.opacity(0.9),
+                        color: tint.opacity(0.9 * rim_lit),
                         what: Thing::Rim(g),
                     });
                 }
@@ -5161,7 +5367,11 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 let slab = scene.slab(slab_at).area;
                 let (slab_grow, _) = rise(PartsItem::Slab(slab_at));
                 let mut area = scene.block(at).area;
-                area.y = slab.y + slab.height * slab_grow;
+                let keep_interpolated_y = transition_matched
+                    .is_some_and(|matched| matched.blocks.contains(&scene.block(at).node));
+                if !keep_interpolated_y {
+                    area.y = slab.y + slab.height * slab_grow;
+                }
                 area.height = (area.height * grow).max(0.01);
                 let faces = match looks::block_side(scene, at) {
                     GroundSide::Sends => colors.sends,
@@ -5170,19 +5380,32 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 // The blocks of a selected feature are lit with its edge.
                 // While a block is carried, only it is lit on the ground
                 // it hovers over; its edge shows the feature.
-                let lit = chosen(Target::Block(at))
+                let beat = item_beat(Target::Block(at)).unwrap_or_default();
+                let selected_here = mode.selected == Some(Target::Block(at))
+                    || coded == Some(Target::Block(at))
                     || pending_screen.is_some_and(|p| p.block == at)
                     || (picked(at.ground)
                         && edit.is_none_or(|edit| !edit.carrying || edit.block == Some(at)));
-                let faces = brighten(faces, if lit { LIT_BRIGHTEN } else { 0.0 });
-                let faces = match (&following, found, pending_screen) {
-                    (Some(following), _, _) => {
+                let hover_lit = if selected_here {
+                    1.0
+                } else {
+                    item_lit(Target::Block(at), pointed == Some(Target::Block(at)))
+                };
+                let dip = beat.cannot_since.map_or(0.0, cannot_dip);
+                let faces = brighten(faces, LIT_BRIGHTEN * hover_lit);
+                let faces = if dip > 0.0 {
+                    blend_faces(faces, colors.ground, 0.35 * dip)
+                } else {
+                    faces
+                };
+                let faces = match (&following, found, pending_screen, candidate_picker) {
+                    (Some(following), _, _, _) => {
                         following.faces(StopOn::Block(at), faces, colors, rm).0
                     }
-                    (None, Some(found), _) => {
+                    (None, Some(found), _, _) => {
                         faces_for(found.look(StopOn::Block(at)), faces, colors)
                     }
-                    (None, None, Some(pending)) => {
+                    (None, None, Some(pending), _) => {
                         let look = if pending.block == at {
                             Look::Now
                         } else {
@@ -5190,7 +5413,8 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                         };
                         features::faces(look, faces, colors)
                     }
-                    (None, None, None) => match (
+                    (None, None, None, Some(_)) => features::faces(Look::Dim, faces, colors),
+                    (None, None, None, None) => match (
                         lights,
                         explained.and_then(|ex| ex.look(scene, StopOn::Block(at))),
                     ) {
@@ -5204,13 +5428,29 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                         (None, None) => faces,
                     },
                 };
+                // A block answers like a block: subtle tactile lift on hover
+                // and crisp sink/spring on press. Motion: Less keeps it still
+                // (color-only brightening / cannot dip).
+                let block_lift_px = if rm {
+                    0.0
+                } else {
+                    let lift_hover = if selected_here { 0.0 } else { beat.lit };
+                    BLOCK_HOVER_LIFT_PX * lift_hover - BLOCK_PRESS_SINK_PX * beat.sink
+                };
+                let block_shake_dx = beat.cannot_since.map_or(0.0, |ms| cannot_shake_dx(ms, rm));
+                let before_box = ops.len();
                 let shown = Shown {
                     area,
                     faces,
                     alpha: (raw * 5.0).min(1.0),
-                    lift_px: 0.0,
+                    lift_px: block_lift_px,
                 };
                 box_ops(&mut ops, &view, &shown, Thing::Block(at));
+                if block_shake_dx.abs() > 1e-4 {
+                    for op in &mut ops[before_box..] {
+                        *op = shift_op(op.clone(), point(block_shake_dx, 0.0));
+                    }
+                }
                 // While pointing at the code behind a new screenshot, draw a
                 // crisp accent outline around the suggested block (#285).
                 if pending_screen.is_some_and(|p| p.block == at) {
@@ -5249,7 +5489,17 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 }
             }
             PartsItem::Bridge(b) => {
-                let grow = bridge_grow(t, bridge_rank(b), rm);
+                let grow = if let (Some(matched), Some((_, _, share))) =
+                    (transition_matched, mode.transition)
+                {
+                    if matched.bridges.contains(&b) {
+                        1.0
+                    } else {
+                        share.clamp(0.0, 1.0)
+                    }
+                } else {
+                    bridge_grow(t, bridge_rank(b), rm)
+                };
                 if grow <= 0.0 {
                     continue;
                 }
@@ -5258,13 +5508,18 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 let far = area.z + area.depth;
                 area.depth *= grow;
                 area.z = far - area.depth;
-                let lit = lit_bridge(b);
+                let beat = item_beat(Target::Bridge(b)).unwrap_or_default();
+                let lit_strength = bridge_lit_strength(b);
+                let dip = beat.cannot_since.map_or(0.0, cannot_dip);
                 let faces = match &following {
                     Some(following) => {
                         faces_for(following.bridge_look_on(scene, b), colors.bridge, colors)
                     }
                     // The places found stand on the boxes; every bridge is dim.
-                    None if found.is_some() || pending_screen.is_some() => {
+                    None if found.is_some()
+                        || pending_screen.is_some()
+                        || candidate_picker.is_some() =>
+                    {
                         faces_for(Look::Dim, colors.bridge, colors)
                     }
                     None if lights.is_some() => {
@@ -5277,16 +5532,57 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                     }
                     None => match explained.and_then(|ex| ex.bridge_look(scene, b)) {
                         Some(look) => features::faces(look, colors.bridge, colors),
-                        None => brighten(colors.bridge, if lit { LIT_BRIGHTEN } else { 0.0 }),
+                        None => brighten(colors.bridge, LIT_BRIGHTEN * lit_strength),
                     },
                 };
+                let faces = if dip > 0.0 {
+                    blend_faces(faces, colors.ground, 0.35 * dip)
+                } else {
+                    faces
+                };
+                let lift_px = if rm {
+                    0.0
+                } else {
+                    BRIDGE_LIFT_PX * lit_strength - BRIDGE_PRESS_SINK_PX * beat.sink
+                };
+                let shake_dx = beat.cannot_since.map_or(0.0, |ms| cannot_shake_dx(ms, rm));
+                let before_bridge = ops.len();
                 let shown = Shown {
                     area,
                     faces,
                     alpha: (grow * 4.0).min(1.0),
-                    lift_px: if lit { BRIDGE_LIFT_PX } else { 0.0 },
+                    lift_px,
                 };
                 box_ops(&mut ops, &view, &shown, Thing::Bridge(b));
+                // A bridge answers by lighting along its length from the
+                // sending end toward the server end.
+                if lit_strength > 0.01
+                    && following.is_none()
+                    && found.is_none()
+                    && pending_screen.is_none()
+                    && candidate_picker.is_none()
+                {
+                    let top_y = area.y + area.height;
+                    let mid_x = area.x + area.width / 2.0;
+                    let z_start = area.z + area.depth;
+                    let sweep = if rm { 1.0 } else { lit_strength };
+                    let z_end = z_start - area.depth * sweep;
+                    let p0 = view.at(mid_x, top_y, z_start);
+                    let p1 = view.at(mid_x, top_y, z_end);
+                    ops.push(DrawOp::Line {
+                        from: point(p0.x, p0.y - lift_px),
+                        to: point(p1.x, p1.y - lift_px),
+                        width: 2.2,
+                        color: mix(colors.bridge_word, colors.white, 0.55)
+                            .opacity(0.85 * lit_strength * shown.alpha),
+                        what: Thing::Bridge(b),
+                    });
+                }
+                if shake_dx.abs() > 1e-4 {
+                    for op in &mut ops[before_bridge..] {
+                        *op = shift_op(op.clone(), point(shake_dx, 0.0));
+                    }
+                }
             }
         }
     }
@@ -5323,8 +5619,9 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
             a.y + a.height,
             a.z + a.depth * (1.0 - along),
         );
-        if lit_bridge(b) {
-            center.y -= BRIDGE_LIFT_PX;
+        if lit_bridge(b) && !rm {
+            let beat = item_beat(Target::Bridge(b)).unwrap_or_default();
+            center.y -= BRIDGE_LIFT_PX * bridge_lit_strength(b) - BRIDGE_PRESS_SINK_PX * beat.sink;
         }
         let s = light.strength;
         for (rx, ry, tint, alpha) in [
@@ -5367,11 +5664,30 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 }
                 let width = measure.width(name, BLOCK_NAME_SIZE, FontWeight::NORMAL, true);
                 let a = block.area;
-                let top = slab.area.y + slab.area.height * slab_grow + a.height * grow;
+                let keep_interpolated_y =
+                    transition_matched.is_some_and(|matched| matched.blocks.contains(&block.node));
+                let top = if keep_interpolated_y {
+                    a.y + a.height * grow
+                } else {
+                    slab.area.y + slab.area.height * slab_grow + a.height * grow
+                };
                 // On the building, a window's name lies on its face.
                 let Some(roof) = looks::name_face(&view, &a, top) else {
                     continue;
                 };
+                let beat = item_beat(Target::Block(at)).unwrap_or_default();
+                let selected_here = mode.selected == Some(Target::Block(at))
+                    || coded == Some(Target::Block(at))
+                    || pending_screen.is_some_and(|p| p.block == at)
+                    || (picked(at.ground)
+                        && edit.is_none_or(|edit| !edit.carrying || edit.block == Some(at)));
+                let name_lift_px = if rm {
+                    0.0
+                } else {
+                    let lift_hover = if selected_here { 0.0 } else { beat.lit };
+                    BLOCK_HOVER_LIFT_PX * lift_hover - BLOCK_PRESS_SINK_PX * beat.sink
+                };
+                let name_shake_dx = beat.cannot_since.map_or(0.0, |ms| cannot_shake_dx(ms, rm));
                 let pointed_here =
                     chosen(Target::Block(at)) || pending_screen.is_some_and(|p| p.block == at);
                 let look = match (&following, found) {
@@ -5423,8 +5739,8 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 ops.push(DrawOp::Text {
                     text: name.clone(),
                     at: point(
-                        middle.x - width / 2.0,
-                        middle.y - size * 9.0 / BLOCK_NAME_SIZE,
+                        middle.x - width / 2.0 + name_shake_dx,
+                        middle.y - size * 9.0 / BLOCK_NAME_SIZE - name_lift_px,
                     ),
                     size,
                     line_height: 18.0 * size / BLOCK_NAME_SIZE,
@@ -5569,8 +5885,9 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
             continue;
         }
         let tint = colors.part_color(ground.side);
-        let tint = if lit_ground(g) {
-            mix(tint, colors.white, 0.5)
+        let rim_lit = ground_lit_strength(g);
+        let tint = if rim_lit > 0.01 {
+            mix(tint, colors.white, 0.5 * rim_lit)
         } else {
             tint
         };
@@ -5590,6 +5907,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
     let typed_name = edit.and_then(|edit| Some((edit.ground, edit.typing?)));
     let mut picked_name = None;
     if let Some(said) = explained.and_then(|ex| ex.words) {
+        let names_start = ops.len();
         let boxes = looks::feature_name_ops(
             &mut ops,
             scene,
@@ -5605,7 +5923,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                     (Some(lights), Some(f)) if !lights.lit_features.contains(&f) => UNLIT_NAME,
                     _ => 1.0,
                 };
-                dim * if rm {
+                dim * if rm || transition_matched.is_some() {
                     1.0
                 } else {
                     crate::anim::ease_out_cubic(
@@ -5614,6 +5932,32 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 }
             },
         );
+        // Apply smooth hover/press/cannot feel to feature names using the
+        // shared `ItemTracker` beats (color-only under Motion: Less).
+        for op in &mut ops[names_start..] {
+            if let DrawOp::Text {
+                at,
+                color,
+                what: Thing::FeatureName(g),
+                ..
+            } = op
+            {
+                let beat = item_beat(Target::Feature(*g)).unwrap_or_default();
+                let lit = item_lit(Target::Feature(*g), pointed == Some(Target::Feature(*g)));
+                if lit > 0.01 {
+                    *color = mix(*color, colors.white, 0.32 * lit);
+                }
+                if !rm {
+                    at.y -= FEATURE_NAME_HOVER_LIFT_PX * beat.lit
+                        - FEATURE_NAME_PRESS_SINK_PX * beat.sink;
+                }
+                if let Some(ms) = beat.cannot_since {
+                    at.x += cannot_shake_dx(ms, rm);
+                    let dip = cannot_dip(ms);
+                    *color = color.opacity((1.0 - 0.45 * dip).clamp(0.25, 1.0));
+                }
+            }
+        }
         // A name the window would cut (the view frames a walked
         // feature's stops) is left out whole, and so is one that falls into
         // the top line or the keys.
@@ -6071,10 +6415,15 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         );
         let (first, last) = note_groups[number];
         let in_note = pointed_group.filter(|g| *g > first && *g <= last);
+        let note_word_lit = in_note
+            .and_then(|g| hits.iter().find(|hit| hit.group == g))
+            .map_or(0.0, |hit| item_lit(hit.target, true));
         underline_ops(
             &mut ops,
             &hits,
             in_note,
+            note_word_lit,
+            rm,
             |hit| {
                 let color = match hit.target {
                     Target::Word(Names::Bridges) => colors.bridge_word,
@@ -6138,6 +6487,25 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
             },
             measure,
         );
+    }
+
+    // "found in your project" candidate list while adding a screenshot (#286).
+    if let Some(picker) = candidate_picker {
+        if let Some(cand_hit) = crate::canvas::screens::emit_candidate_picker(
+            &mut ops,
+            &mut hits,
+            &crate::canvas::screens::CandidatePickerEmit {
+                colors,
+                room,
+                line_bounds,
+                row_bounds,
+                pointer,
+                picker,
+            },
+            measure,
+        ) {
+            pointed = Some(cand_hit);
+        }
     }
 
     // The top line: word by word, then the accent sweeps over the name.
@@ -6204,10 +6572,15 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         hits.iter()
             .any(|hit| hit.group == *g && contains(&line_bounds, hit.area.origin))
     });
+    let line_word_lit = line_group
+        .and_then(|g| hits.iter().find(|hit| hit.group == g))
+        .map_or(0.0, |hit| item_lit(hit.target, true));
     underline_ops(
         &mut ops,
         &hits,
         line_group,
+        line_word_lit,
+        rm,
         |_| (colors.accent, LINE_SIZE),
         Thing::TopLine,
     );
@@ -6941,21 +7314,32 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         .or(pointed);
     let mut lines = Vec::new();
     if let (Some(_), Some(target)) = (pointer, under) {
-        let says = match target {
-            Target::Block(_) if following.is_none() && explained.is_none() => {
-                Some("click to see its code")
+        let says = if candidate_picker.is_some() || pending_screen.is_some() {
+            None
+        } else {
+            match target {
+                Target::Block(_) if following.is_none() && explained.is_none() => {
+                    Some("click to see its code")
+                }
+                Target::Bridge(_) if following.is_none() && mode.can_follow => {
+                    Some("click to see what happens")
+                }
+                Target::Feature(_) if edit.is_some() || hovering => {
+                    Some("click to see how it works")
+                }
+                _ => None,
             }
-            Target::Bridge(_) if following.is_none() && mode.can_follow => {
-                Some("click to see what happens")
-            }
-            Target::Feature(_) if edit.is_some() || hovering => Some("click to see how it works"),
-            _ => None,
         };
         lines.extend(says.map(str::to_string));
     }
     // Over words the agent wrote, who wrote them and when, under what a
     // click does.
-    if let (Some(at), Some(ex)) = (pointer, explained.as_ref()) {
+    if let (Some(at), Some(ex)) = (
+        pointer,
+        explained
+            .as_ref()
+            .filter(|_| candidate_picker.is_none() && pending_screen.is_none()),
+    ) {
         // While a feature is walked, the title is the agent's sentence for
         // the step: the hint names that feature's agent and time.
         let walked = following.as_ref().and_then(|following| {
@@ -7150,6 +7534,100 @@ fn hint_ops(
 /// start, 0 there): each ground, slab, block and bridge of `new` that
 /// `old` has too stands between its two places. A ground is found by its
 /// feature, a slab by its file, a block by its function wherever it was,
+/// Items matched between an old scene and a new scene during a look or view
+/// transition (`exact <-> by-feature`, `strips <-> islands <-> building`).
+struct TransitionMatched {
+    blocks: std::collections::HashSet<usize>,
+    slabs: std::collections::HashSet<usize>,
+    bridges: std::collections::HashSet<usize>,
+}
+
+/// Blends `old` and `new` scenes for a look/view switch (`left = 1.0` at start,
+/// `0.0` at end): matches blocks by `block.node`, slabs by `slab.file`,
+/// grounds by feature index / name / side, and bridges by `(from, to, path)`.
+/// Each block's resting vertical position (`slab.y + slab.height`) is preserved
+/// so blocks glide smoothly between elevations (e.g. strips <-> building).
+fn blend_scenes_by_node(
+    old: &PartsScene,
+    new: &PartsScene,
+    left: f32,
+) -> (PartsScene, TransitionMatched) {
+    let mix = |a: Box3, b: Box3| Box3 {
+        x: b.x + (a.x - b.x) * left,
+        y: b.y + (a.y - b.y) * left,
+        z: b.z + (a.z - b.z) * left,
+        width: b.width + (a.width - b.width) * left,
+        height: b.height + (a.height - b.height) * left,
+        depth: b.depth + (a.depth - b.depth) * left,
+    };
+    let blocks_before: std::collections::HashMap<usize, Box3> = old
+        .grounds
+        .iter()
+        .flat_map(|ground| &ground.slabs)
+        .flat_map(|slab| {
+            let top = slab.area.y + slab.area.height;
+            slab.blocks.iter().map(move |block| {
+                let mut area = block.area;
+                area.y = top;
+                (block.node, area)
+            })
+        })
+        .collect();
+    let slabs_before: std::collections::HashMap<usize, Box3> = old
+        .grounds
+        .iter()
+        .flat_map(|ground| &ground.slabs)
+        .map(|slab| (slab.file, slab.area))
+        .collect();
+    let mut matched = TransitionMatched {
+        blocks: std::collections::HashSet::new(),
+        slabs: std::collections::HashSet::new(),
+        bridges: std::collections::HashSet::new(),
+    };
+    let mut scene = new.clone();
+    for ground in &mut scene.grounds {
+        let was_ground = old
+            .grounds
+            .iter()
+            .find(|was| {
+                (ground.feature.is_some() && was.feature == ground.feature)
+                    || (!ground.name.is_empty() && was.name == ground.name)
+            })
+            .or_else(|| old.grounds.iter().find(|was| was.side == ground.side));
+        if let Some(was) = was_ground {
+            ground.area = mix(was.area, ground.area);
+        }
+        for slab in &mut ground.slabs {
+            let new_top = slab.area.y + slab.area.height;
+            if let Some(&was_slab) = slabs_before.get(&slab.file) {
+                slab.area = mix(was_slab, slab.area);
+                matched.slabs.insert(slab.file);
+            }
+            for block in &mut slab.blocks {
+                let mut target = block.area;
+                target.y = new_top;
+                if let Some(&was_block) = blocks_before.get(&block.node) {
+                    block.area = mix(was_block, target);
+                    matched.blocks.insert(block.node);
+                } else {
+                    block.area = target;
+                }
+            }
+        }
+    }
+    for (b, bridge) in scene.bridges.iter_mut().enumerate() {
+        if let Some(was) = old
+            .bridges
+            .iter()
+            .find(|was| was.from == bridge.from && was.to == bridge.to && was.path == bridge.path)
+        {
+            bridge.area = mix(was.area, bridge.area);
+            matched.bridges.insert(b);
+        }
+    }
+    (scene, matched)
+}
+
 /// a bridge by its two ends; what is new moves with its ground. Also how
 /// far each ground still is from its place.
 #[allow(clippy::type_complexity)]
@@ -8178,15 +8656,6 @@ fn motion_sweep_start() -> f32 {
     crate::anim::motion::ACCENT_SWEEP_START
 }
 
-/// A bridge lights up while the pointer is on it or on the word "bridge".
-fn bridge_lit(pointed: Option<Target>, bridge: usize) -> bool {
-    match pointed {
-        Some(Target::Bridge(b)) => b == bridge,
-        Some(Target::Word(Names::Bridges)) => true,
-        _ => false,
-    }
-}
-
 /// True while something in the frame still moves by itself: the build,
 /// a key going down, or the idle lights and breath.
 pub fn frame_moves(t: f32, reduce_motion: bool, press: Option<(ActionKey, f32)>) -> bool {
@@ -9197,6 +9666,9 @@ mod tests {
                 held_fit: None,
                 commands: None,
                 buttons: &[],
+                items: &[],
+                transition: None,
+                walkless_grounds: &[],
                 hover_feature: None,
                 now_ms: 0,
                 hover_morph: None,
@@ -9209,7 +9681,10 @@ mod tests {
                 screens: &[],
                 has_app: false,
                 pending_screen: None,
+                candidate_picker: None,
                 screen_warning: None,
+                stopped_missing: 0,
+                can_continue: false,
             },
         };
         build_frame(&input, &CharMeasure)
@@ -10436,5 +10911,557 @@ mod tests {
         ];
         assert!(!rect_meets_outline(&at(7.5, 7.5), &diamond));
         assert!(rect_meets_outline(&at(4.0, 4.0), &diamond));
+    }
+
+    #[test]
+    fn largest_fixture_frame_is_quick() {
+        let (_, picture) = crate::canvas::parts::sample::explained("bench-webapp", |_| {});
+        let rounds = 40u32;
+        let colors = colors();
+        let exact_start = Instant::now();
+        for round in 0..rounds {
+            let mode = crate::canvas::parts::ModeNow {
+                by_feature: Some(false),
+                ..Default::default()
+            };
+            let (scene, words) = mode.scene(&picture);
+            let input = FrameInput {
+                scene,
+                words,
+                camera: FIRST_CAMERA,
+                colors: &colors,
+                size: (1424.0, 838.0),
+                t: 5.0 + round as f32 * 0.016,
+                reduce_motion: false,
+                pointer: None,
+                press: None,
+                follow: [None; 3],
+                mode: mode.with(&picture, 1424.0, false),
+            };
+            std::hint::black_box(build_frame(&input, &CharMeasure));
+        }
+        let exact_ms = exact_start.elapsed().as_secs_f64() * 1000.0 / f64::from(rounds);
+
+        let feature_start = Instant::now();
+        for round in 0..rounds {
+            let mode = crate::canvas::parts::ModeNow {
+                by_feature: Some(true),
+                ..Default::default()
+            };
+            let (scene, words) = mode.scene(&picture);
+            let input = FrameInput {
+                scene,
+                words,
+                camera: FIRST_CAMERA,
+                colors: &colors,
+                size: (1424.0, 838.0),
+                t: 5.0 + round as f32 * 0.016,
+                reduce_motion: false,
+                pointer: None,
+                press: None,
+                follow: [None; 3],
+                mode: mode.with(&picture, 1424.0, false),
+            };
+            std::hint::black_box(build_frame(&input, &CharMeasure));
+        }
+        let feature_ms = feature_start.elapsed().as_secs_f64() * 1000.0 / f64::from(rounds);
+
+        let trans_start = Instant::now();
+        for round in 0..rounds {
+            let mode = crate::canvas::parts::ModeNow {
+                by_feature: Some(true),
+                transition: Some((std::rc::Rc::new(picture.clone()), false, 0.45)),
+                ..Default::default()
+            };
+            let (scene, words) = mode.scene(&picture);
+            let input = FrameInput {
+                scene,
+                words,
+                camera: FIRST_CAMERA,
+                colors: &colors,
+                size: (1424.0, 838.0),
+                t: 5.0 + round as f32 * 0.016,
+                reduce_motion: false,
+                pointer: None,
+                press: None,
+                follow: [None; 3],
+                mode: mode.with(&picture, 1424.0, false),
+            };
+            std::hint::black_box(build_frame(&input, &CharMeasure));
+        }
+        let trans_ms = trans_start.elapsed().as_secs_f64() * 1000.0 / f64::from(rounds);
+        eprintln!(
+            "largest fixture (webapp): exact={exact_ms:.3} ms/frame, by-feature={feature_ms:.3} ms/frame, transition={trans_ms:.3} ms/frame"
+        );
+        assert!(exact_ms < 16.0, "exact frame took {exact_ms:.3} ms");
+        assert!(
+            feature_ms < 16.0,
+            "by-feature frame took {feature_ms:.3} ms"
+        );
+        assert!(trans_ms < 16.0, "transition frame took {trans_ms:.3} ms");
+    }
+
+    #[test]
+    fn canvas_items_answer_hover_press_cannot_and_respect_less_motion() {
+        let (_, picture) = crate::canvas::parts::sample::explained("item-beats", |_| {});
+        let colors = colors();
+        let at = BlockRef {
+            ground: 0,
+            slab: 0,
+            block: 0,
+        };
+        let block_top_y = |frame: &Frame, block: BlockRef| -> f32 {
+            frame
+                .ops
+                .iter()
+                .filter_map(|op| match op {
+                    DrawOp::Polygon { points, what, .. } if *what == Thing::Block(block) => {
+                        points.iter().map(|p| p.y).reduce(f32::min)
+                    }
+                    _ => None,
+                })
+                .reduce(f32::min)
+                .expect("block polygons")
+        };
+        let build_exact = |items: &[(Target, ItemBeat)], rm: bool| -> Frame {
+            build_frame(
+                &FrameInput {
+                    scene: &picture.scene,
+                    words: &picture.words,
+                    camera: FIRST_CAMERA,
+                    colors: &colors,
+                    size: (1424.0, 838.0),
+                    t: 30.0,
+                    reduce_motion: rm,
+                    pointer: None,
+                    press: None,
+                    follow: [None; 3],
+                    mode: PartsMode {
+                        can_follow: true,
+                        items,
+                        ..Default::default()
+                    },
+                },
+                &CharMeasure,
+            )
+        };
+
+        // Block: lifts subtly on hover, sinks on press, stays still under Motion: Less.
+        let rest = build_exact(&[], false);
+        let hovered = build_exact(
+            &[(
+                Target::Block(at),
+                ItemBeat {
+                    lit: 1.0,
+                    sink: 0.0,
+                    cannot_since: None,
+                },
+            )],
+            false,
+        );
+        let pressed = build_exact(
+            &[(
+                Target::Block(at),
+                ItemBeat {
+                    lit: 1.0,
+                    sink: 1.0,
+                    cannot_since: None,
+                },
+            )],
+            false,
+        );
+        let hovered_rm = build_exact(
+            &[(
+                Target::Block(at),
+                ItemBeat {
+                    lit: 1.0,
+                    sink: 0.0,
+                    cannot_since: None,
+                },
+            )],
+            true,
+        );
+        let y_rest = block_top_y(&rest, at);
+        let y_hover = block_top_y(&hovered, at);
+        let y_press = block_top_y(&pressed, at);
+        let y_hover_rm = block_top_y(&hovered_rm, at);
+        assert!(
+            y_hover < y_rest - 1.5,
+            "block lifts on hover: {y_hover} vs {y_rest}"
+        );
+        assert!(
+            y_press > y_hover + 2.0,
+            "block sinks on press: {y_press} vs {y_hover}"
+        );
+        assert!(
+            (y_hover_rm - y_rest).abs() < 1e-3,
+            "Motion: Less keeps block still (color-only): {y_hover_rm} vs {y_rest}"
+        );
+
+        // Bridge: lights along its length (Line op grows with lit), instant full line under Motion: Less.
+        let bridge_line_len = |frame: &Frame, b: usize| -> Option<f32> {
+            frame.ops.iter().find_map(|op| match op {
+                DrawOp::Line { from, to, what, .. } if *what == Thing::Bridge(b) => {
+                    Some(((to.x - from.x).powi(2) + (to.y - from.y).powi(2)).sqrt())
+                }
+                _ => None,
+            })
+        };
+        assert_eq!(bridge_line_len(&rest, 0), None);
+        let bridge_half = build_exact(
+            &[(
+                Target::Bridge(0),
+                ItemBeat {
+                    lit: 0.5,
+                    sink: 0.0,
+                    cannot_since: None,
+                },
+            )],
+            false,
+        );
+        let bridge_full = build_exact(
+            &[(
+                Target::Bridge(0),
+                ItemBeat {
+                    lit: 1.0,
+                    sink: 0.0,
+                    cannot_since: None,
+                },
+            )],
+            false,
+        );
+        let bridge_half_rm = build_exact(
+            &[(
+                Target::Bridge(0),
+                ItemBeat {
+                    lit: 0.5,
+                    sink: 0.0,
+                    cannot_since: None,
+                },
+            )],
+            true,
+        );
+        let len_half = bridge_line_len(&bridge_half, 0).expect("bridge highlight at 0.5");
+        let len_full = bridge_line_len(&bridge_full, 0).expect("bridge highlight at 1.0");
+        let len_rm =
+            bridge_line_len(&bridge_half_rm, 0).expect("bridge highlight with less motion");
+        assert!(
+            len_half > 1.0 && len_full > len_half * 1.5,
+            "highlight sweeps along bridge length: {len_half} -> {len_full}"
+        );
+        assert!(
+            (len_rm - len_full).abs() < 1.0,
+            "Motion: Less draws full bridge highlight without sweep: {len_rm} vs {len_full}"
+        );
+
+        // Feature name: shakes sideways & dims on cannot, dims without moving under Motion: Less;
+        // walkless selected feature puts ActionKey::WalkThis in `cannot`.
+        let features = picture.features.as_ref().expect("explained features");
+        let g = features
+            .scene
+            .grounds
+            .iter()
+            .position(|ground| ground.feature.is_some())
+            .expect("feature ground");
+        let feature_text_pos = |frame: &Frame| -> (Pt, f32) {
+            frame
+                .ops
+                .iter()
+                .find_map(|op| match op {
+                    DrawOp::Text {
+                        at, color, what, ..
+                    } if *what == Thing::FeatureName(g) => Some((*at, color.a)),
+                    _ => None,
+                })
+                .expect("feature name op")
+        };
+        let build_feature = |items: &[(Target, ItemBeat)], walkless: &[usize], rm: bool| -> Frame {
+            build_frame(
+                &FrameInput {
+                    scene: &features.scene,
+                    words: &features.words,
+                    camera: FIRST_CAMERA,
+                    colors: &colors,
+                    size: (1424.0, 838.0),
+                    t: 30.0,
+                    reduce_motion: rm,
+                    pointer: None,
+                    press: None,
+                    follow: [None; 3],
+                    mode: PartsMode {
+                        explained: Some(ExplainedMode {
+                            agent: "Claude Code",
+                            words: Some(&features.said),
+                            progress: Progress::Shown,
+                        }),
+                        edit: Some(EditView {
+                            ground: g,
+                            typing: None,
+                            refused: None,
+                            block: None,
+                            lift: 0.0,
+                            carrying: false,
+                        }),
+                        items,
+                        walkless_grounds: walkless,
+                        ..Default::default()
+                    },
+                },
+                &CharMeasure,
+            )
+        };
+        let feat_rest = build_feature(&[], &[], false);
+        let feat_cannot = build_feature(
+            &[(
+                Target::Feature(g),
+                ItemBeat {
+                    lit: 0.0,
+                    sink: 0.0,
+                    cannot_since: Some(25.0),
+                },
+            )],
+            &[g],
+            false,
+        );
+        let feat_cannot_rm = build_feature(
+            &[(
+                Target::Feature(g),
+                ItemBeat {
+                    lit: 0.0,
+                    sink: 0.0,
+                    cannot_since: Some(25.0),
+                },
+            )],
+            &[g],
+            true,
+        );
+        assert!(feat_cannot.cannot.contains(&ActionKey::WalkThis));
+        let (pos_rest, alpha_rest) = feature_text_pos(&feat_rest);
+        let (pos_cannot, alpha_cannot) = feature_text_pos(&feat_cannot);
+        let (pos_cannot_rm, alpha_cannot_rm) = feature_text_pos(&feat_cannot_rm);
+        assert!(
+            (pos_cannot.x - pos_rest.x).abs() > 0.2,
+            "cannot shakes feature name sideways: {pos_cannot:?} vs {pos_rest:?}"
+        );
+        assert!(alpha_cannot < alpha_rest);
+        assert!(
+            (pos_cannot_rm.x - pos_rest.x).abs() < 1e-3,
+            "Motion: Less does not shake feature name: {pos_cannot_rm:?} vs {pos_rest:?}"
+        );
+        assert!(
+            alpha_cannot_rm < alpha_rest,
+            "Motion: Less still dims feature name on cannot"
+        );
+    }
+
+    #[test]
+    fn matching_blocks_interpolate_smoothly_across_looks_and_views_and_snap_with_less_motion() {
+        let strips_look = crate::canvas::parts_looks::sample::in_look(
+            crate::canvas::parts_looks::sample::Project::Webapp,
+            "strips",
+        );
+        let building_look = crate::canvas::parts_looks::sample::in_look(
+            crate::canvas::parts_looks::sample::Project::Webapp,
+            "building",
+        );
+        let whole = strips_look.whole.as_ref().expect("exact picture");
+        let colors = colors();
+        let block_center_by_node = |frame: &Frame, scene: &PartsScene, node: usize| -> Option<Pt> {
+            let mut target_ref = None;
+            for (g, ground) in scene.grounds.iter().enumerate() {
+                for (s, slab) in ground.slabs.iter().enumerate() {
+                    for (b, block) in slab.blocks.iter().enumerate() {
+                        if block.node == node {
+                            target_ref = Some(BlockRef {
+                                ground: g,
+                                slab: s,
+                                block: b,
+                            });
+                        }
+                    }
+                }
+            }
+            let block_ref = target_ref?;
+            let (mut x_sum, mut y_sum, mut count) = (0.0f32, 0.0f32, 0usize);
+            for op in &frame.ops {
+                if let DrawOp::Polygon { points, what, .. } = op {
+                    if *what == Thing::Block(block_ref) {
+                        for p in points {
+                            x_sum += p.x;
+                            y_sum += p.y;
+                            count += 1;
+                        }
+                    }
+                }
+            }
+            (count > 0).then(|| point(x_sum / count as f32, y_sum / count as f32))
+        };
+
+        // 1. Exact -> By-feature (strips) matching-node interpolation.
+        let exact_scene = &whole.scene;
+        let feature_scene = &strips_look.features.scene;
+        let shared_node = exact_scene
+            .grounds
+            .iter()
+            .flat_map(|g| &g.slabs)
+            .flat_map(|s| &s.blocks)
+            .map(|b| b.node)
+            .find(|&n| {
+                feature_scene
+                    .grounds
+                    .iter()
+                    .flat_map(|g| &g.slabs)
+                    .flat_map(|s| &s.blocks)
+                    .any(|b| b.node == n)
+            })
+            .expect("shared node between exact and by-feature");
+
+        let exact_frame = build_frame(
+            &FrameInput {
+                scene: exact_scene,
+                words: &whole.words,
+                camera: FIRST_CAMERA,
+                colors: &colors,
+                size: (1424.0, 838.0),
+                t: 30.0,
+                reduce_motion: false,
+                pointer: None,
+                press: None,
+                follow: [None; 3],
+                mode: PartsMode::default(),
+            },
+            &CharMeasure,
+        );
+        let mid_frame = build_frame(
+            &FrameInput {
+                scene: feature_scene,
+                words: &strips_look.features.words,
+                camera: FIRST_CAMERA,
+                colors: &colors,
+                size: (1424.0, 838.0),
+                t: 30.0,
+                reduce_motion: false,
+                pointer: None,
+                press: None,
+                follow: [None; 3],
+                mode: PartsMode {
+                    transition: Some((exact_scene, &whole.words, 0.5)),
+                    ..Default::default()
+                },
+            },
+            &CharMeasure,
+        );
+        let end_frame = build_frame(
+            &FrameInput {
+                scene: feature_scene,
+                words: &strips_look.features.words,
+                camera: FIRST_CAMERA,
+                colors: &colors,
+                size: (1424.0, 838.0),
+                t: 30.0,
+                reduce_motion: false,
+                pointer: None,
+                press: None,
+                follow: [None; 3],
+                mode: PartsMode::default(),
+            },
+            &CharMeasure,
+        );
+        let rm_mid_frame = build_frame(
+            &FrameInput {
+                scene: feature_scene,
+                words: &strips_look.features.words,
+                camera: FIRST_CAMERA,
+                colors: &colors,
+                size: (1424.0, 838.0),
+                t: 30.0,
+                reduce_motion: true,
+                pointer: None,
+                press: None,
+                follow: [None; 3],
+                mode: PartsMode {
+                    transition: Some((exact_scene, &whole.words, 0.5)),
+                    ..Default::default()
+                },
+            },
+            &CharMeasure,
+        );
+        let p_start = block_center_by_node(&exact_frame, exact_scene, shared_node).unwrap();
+        let p_mid = block_center_by_node(&mid_frame, feature_scene, shared_node).unwrap();
+        let p_end = block_center_by_node(&end_frame, feature_scene, shared_node).unwrap();
+        let p_rm = block_center_by_node(&rm_mid_frame, feature_scene, shared_node).unwrap();
+        let dist = |a: Pt, b: Pt| ((a.x - b.x).powi(2) + (a.y - b.y).powi(2)).sqrt();
+        assert!(
+            dist(p_start, p_end) > 5.0,
+            "node moves between views: {p_start:?} -> {p_end:?}"
+        );
+        assert!(
+            dist(p_mid, p_start) > 1.0 && dist(p_mid, p_end) > 1.0,
+            "mid-transition lies between old and new positions: {p_start:?} -> {p_mid:?} -> {p_end:?}"
+        );
+        assert!(
+            dist(p_rm, p_end) < 1e-2,
+            "Motion: Less snaps straight to target position: {p_rm:?} vs {p_end:?}"
+        );
+
+        // 2. Strips -> Building look switch: matching block glides smoothly in 3D/screen space.
+        let b_scene = &building_look.features.scene;
+        let look_node = feature_scene
+            .grounds
+            .iter()
+            .flat_map(|g| &g.slabs)
+            .flat_map(|s| &s.blocks)
+            .map(|b| b.node)
+            .find(|&n| {
+                b_scene
+                    .grounds
+                    .iter()
+                    .flat_map(|g| &g.slabs)
+                    .flat_map(|s| &s.blocks)
+                    .any(|b| b.node == n)
+            })
+            .expect("shared node between strips and building");
+        let b_mid = build_frame(
+            &FrameInput {
+                scene: b_scene,
+                words: &building_look.features.words,
+                camera: FIRST_CAMERA,
+                colors: &colors,
+                size: (1424.0, 838.0),
+                t: 0.05,
+                reduce_motion: false,
+                pointer: None,
+                press: None,
+                follow: [None; 3],
+                mode: PartsMode {
+                    transition: Some((feature_scene, &strips_look.features.words, 0.5)),
+                    ..Default::default()
+                },
+            },
+            &CharMeasure,
+        );
+        let b_end = build_frame(
+            &FrameInput {
+                scene: b_scene,
+                words: &building_look.features.words,
+                camera: FIRST_CAMERA,
+                colors: &colors,
+                size: (1424.0, 838.0),
+                t: 30.0,
+                reduce_motion: false,
+                pointer: None,
+                press: None,
+                follow: [None; 3],
+                mode: PartsMode::default(),
+            },
+            &CharMeasure,
+        );
+        let b_p_mid = block_center_by_node(&b_mid, b_scene, look_node)
+            .expect("matched block stays visible at t=0.05 during look switch");
+        let b_p_end = block_center_by_node(&b_end, b_scene, look_node).unwrap();
+        assert!(
+            dist(b_p_mid, b_p_end) > 2.0,
+            "strips -> building glides smoothly: {b_p_mid:?} -> {b_p_end:?}"
+        );
     }
 }

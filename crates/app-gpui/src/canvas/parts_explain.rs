@@ -10,7 +10,8 @@ use std::thread::JoinHandle;
 
 use und_core::agents::{AgentCommand, Found};
 use und_core::explain::{
-    estimate, recipe_task, strip_controls, update_estimate, Explained, Job, JobEvent, SaidRecipe,
+    continue_estimate, estimate, recipe_task, strip_controls, update_estimate, Explained, Job,
+    JobEvent, SaidRecipe,
 };
 use und_core::store::Store;
 use und_core::view::GraphIndex;
@@ -44,6 +45,24 @@ pub fn agent_overhead(agent: Option<&AgentCommand>) -> usize {
         Some(AgentCommand::Known { agent, .. }) => agent.overhead_tokens,
         Some(AgentCommand::Other(_)) | None => 0,
     }
+}
+
+/// und's estimate of the tokens `agent` spends finishing the missing ways
+/// of a stopped run (`explain::continue_estimate`). 0 when nothing is
+/// missing or the map cannot be read.
+pub fn continue_estimate_for(
+    root: &Path,
+    db: Option<&Path>,
+    agent: Option<&AgentCommand>,
+) -> usize {
+    let overhead = agent_overhead(agent);
+    let db = db.map_or_else(|| Store::default_path(root), Path::to_path_buf);
+    let counted = (|| {
+        let store = Store::open(&db).ok()?;
+        let index = GraphIndex::new(store.load_graph().ok()?);
+        continue_estimate(&index, &store, root, overhead).ok()
+    })();
+    counted.map_or(0, |estimate| estimate.total)
 }
 
 /// und's estimate of the tokens `agent` spends updating `keys`. 0 when
@@ -199,6 +218,9 @@ pub struct Polled {
 pub enum RunKind {
     /// Explain the whole project (`Job::new`).
     Explain,
+    /// Finish task B only for stored features still missing a way after an
+    /// earlier run stopped early (`Job::continue_ways`).
+    ContinueWays { keys: Vec<String> },
     /// Update only these out-of-date features (`Job::update`).
     Update { keys: Vec<String> },
     /// Update every shown feature after a words change (`Job::update_all`).
@@ -287,6 +309,31 @@ impl ExplainRun {
         }
     }
 
+    /// Finish task B only for the stored features `keys` still missing a way
+    /// after an earlier run stopped early (`Job::continue_ways`).
+    pub fn continue_ways(
+        root: &Path,
+        db: Option<&Path>,
+        agent: AgentCommand,
+        keys: Vec<String>,
+        estimate: usize,
+    ) -> Self {
+        Self {
+            kind: RunKind::ContinueWays { keys },
+            root: root.to_path_buf(),
+            db: db.map(Path::to_path_buf),
+            agent_name: shown_name(&agent),
+            agent,
+            estimate,
+            step: Step::Offer,
+            features: None,
+            reading: Vec::new(),
+            done: Vec::new(),
+            used: 0,
+            thread: None,
+        }
+    }
+
     /// An update of the out-of-date features `keys` with `agent`.
     pub fn update(
         root: &Path,
@@ -359,6 +406,12 @@ impl ExplainRun {
         }
     }
 
+    /// `true` when this run is finishing missing ways after a stopped run
+    /// (`RunKind::ContinueWays`).
+    pub fn is_continue(&self) -> bool {
+        matches!(self.kind, RunKind::ContinueWays { .. })
+    }
+
     /// `true` when this run is updating features (`RunKind::Update` or `RunKind::UpdateAll`).
     pub fn is_update(&self) -> bool {
         matches!(
@@ -385,6 +438,13 @@ impl ExplainRun {
         if self.step != Step::Running && !same_command(&agent, &self.agent) {
             match &self.kind {
                 RunKind::Explain => *self = Self::offer(&self.root, self.db.as_deref(), agent),
+                RunKind::ContinueWays { keys } => {
+                    let keys = keys.clone();
+                    let estimate =
+                        continue_estimate_for(&self.root, self.db.as_deref(), Some(&agent));
+                    *self =
+                        Self::continue_ways(&self.root, self.db.as_deref(), agent, keys, estimate);
+                }
                 RunKind::Update { keys } => {
                     let keys = keys.clone();
                     let estimate =
@@ -422,7 +482,9 @@ impl ExplainRun {
         self.step = Step::Running;
         self.features = match &self.kind {
             RunKind::Explain | RunKind::Recipe { .. } => None,
-            RunKind::Update { keys } | RunKind::UpdateAll { keys } => Some(keys.clone()),
+            RunKind::ContinueWays { keys }
+            | RunKind::Update { keys }
+            | RunKind::UpdateAll { keys } => Some(keys.clone()),
         };
         self.reading.clear();
         self.done.clear();
@@ -431,6 +493,12 @@ impl ExplainRun {
         let events = Arc::new(Mutex::new(Vec::new()));
         let job = match &self.kind {
             RunKind::Explain => Job::new(
+                &self.root,
+                self.db.as_deref(),
+                self.agent.clone(),
+                self.estimate,
+            ),
+            RunKind::ContinueWays { .. } => Job::continue_ways(
                 &self.root,
                 self.db.as_deref(),
                 self.agent.clone(),
@@ -533,7 +601,7 @@ impl ExplainRun {
                         polled.said = Some(*said);
                         polled.stored = true;
                     }
-                    if self.is_update()
+                    if (self.is_update() || self.is_continue())
                         && !report.stopped
                         && report.ways.is_empty()
                         && !report.failed.is_empty()
@@ -547,7 +615,10 @@ impl ExplainRun {
                 JobEvent::Failed(why) => {
                     polled.ended = Some(
                         if stopped
-                            && (self.features.is_none() || self.is_update() || self.is_recipe())
+                            && (self.features.is_none()
+                                || self.is_update()
+                                || self.is_continue()
+                                || self.is_recipe())
                         {
                             Ended::Stopped
                         } else {
@@ -585,17 +656,20 @@ impl ExplainRun {
     pub fn now(&self) -> RunNow {
         let updating = match &self.kind {
             RunKind::Explain | RunKind::Recipe { .. } => Vec::new(),
-            RunKind::Update { keys } | RunKind::UpdateAll { keys } => keys.clone(),
+            RunKind::ContinueWays { keys }
+            | RunKind::Update { keys }
+            | RunKind::UpdateAll { keys } => keys.clone(),
         };
         RunNow {
             agent_name: self.agent_name.clone(),
             estimate: self.estimate,
             used: self.used,
             step: self.step.clone(),
-            features_known: self.features.is_some() || self.is_update(),
+            features_known: self.features.is_some() || self.is_update() || self.is_continue(),
             reading: self.reading.last().cloned(),
             done: self.done.clone(),
             is_update: self.is_update(),
+            is_continue: self.is_continue(),
             updating,
             out_of_date: None,
         }
@@ -618,8 +692,10 @@ pub struct RunNow {
     pub done: Vec<String>,
     /// `true` while updating out-of-date features (`RunKind::Update`).
     pub is_update: bool,
-    /// The stale features being updated, so only these dim or mark while
-    /// unchanged features keep their own look.
+    /// `true` while finishing missing ways after a stopped run (`RunKind::ContinueWays`).
+    pub is_continue: bool,
+    /// The stale or missing features being read, so only these dim or mark
+    /// while unchanged or already-explained features keep their own look.
     pub updating: Vec<String>,
     /// Board B6's out-of-date state when no agent run is active.
     pub out_of_date: Option<OutOfDate>,
@@ -638,6 +714,7 @@ impl RunNow {
             reading: None,
             done: Vec::new(),
             is_update: false,
+            is_continue: false,
             updating: Vec::new(),
             out_of_date: Some(out),
         }
@@ -654,6 +731,13 @@ impl RunNow {
         if self.is_update {
             return Some(Progress::Updating {
                 updating: &self.updating,
+                reading: self.reading.as_deref(),
+                done: &self.done,
+            });
+        }
+        if self.is_continue {
+            return Some(Progress::Continuing {
+                missing: &self.updating,
                 reading: self.reading.as_deref(),
                 done: &self.done,
             });

@@ -89,7 +89,10 @@ impl ShellWindow {
             painted_at: self.parts.painted_at.clone(),
             actions: PartsActions {
                 on_press: Rc::new(move |position, _window, cx| {
-                    let _ = on_press.update(cx, |this, _| this.parts.press_at(position));
+                    let _ = on_press.update(cx, |this, cx| {
+                        this.parts.press_at(position);
+                        cx.notify();
+                    });
                 }),
                 on_move: Rc::new(move |position, pressed, _window, cx| {
                     let _ = on_move.update(cx, |this, cx| {
@@ -144,6 +147,14 @@ impl ShellWindow {
         let PartsClick::Target(target) = self.parts.release(position) else {
             return;
         };
+        if self.parts.candidate_picker.is_some() {
+            match target {
+                Some(Target::Key(key)) => self.press_action(key, cx),
+                Some(Target::ScreenCandidate(idx)) => self.pick_project_candidate_at(idx, cx),
+                _ => {}
+            }
+            return;
+        }
         if self.parts.pending_screen.is_some() {
             match target {
                 Some(Target::Key(key)) => self.press_action(key, cx),
@@ -167,7 +178,15 @@ impl ShellWindow {
                         if self.parts.start_walk(feature) {
                             sound::play(Moment::View);
                             cx.notify();
+                        } else {
+                            self.parts.item_cannot(Target::Feature(g));
+                            sound::play(Moment::Cannot);
+                            cx.notify();
                         }
+                    } else {
+                        self.parts.item_cannot(Target::Feature(g));
+                        sound::play(Moment::Cannot);
+                        cx.notify();
                     }
                 }
                 _ => {}
@@ -176,10 +195,19 @@ impl ShellWindow {
         }
         if self.parts.click_feature(target) {
             // A click on a feature's name does the main thing at once:
-            // "how it works", as Enter would on the chosen name. A click
-            // on a block of it chooses the block, and its buttons show.
-            if matches!(target, Some(Target::Feature(_))) {
-                self.press_action(ActionKey::WalkThis, cx);
+            // "how it works", as Enter would on the chosen name. A feature
+            // with no walk answers with a shake/dim and the "cannot" sound
+            // instead of a silent dead click. A click on a block of it
+            // chooses the block, and its buttons show.
+            if let Some(Target::Feature(g)) = target {
+                if self.parts.ground_has_walk(g) {
+                    self.press_action(ActionKey::WalkThis, cx);
+                } else {
+                    self.parts.item_cannot(Target::Feature(g));
+                    self.parts.button_cannot(ActionKey::WalkThis);
+                    sound::play(Moment::Cannot);
+                    cx.notify();
+                }
             } else {
                 sound::play(Moment::Select);
                 cx.notify();
@@ -203,6 +231,10 @@ impl ShellWindow {
             Some(Target::Bridge(bridge)) => {
                 if self.parts.start_following(bridge) {
                     sound::play(Moment::View);
+                    cx.notify();
+                } else {
+                    self.parts.item_cannot(Target::Bridge(bridge));
+                    sound::play(Moment::Cannot);
                     cx.notify();
                 }
             }
@@ -274,8 +306,9 @@ impl ShellWindow {
         if !on_map || !self.shows_parts() {
             return false;
         }
-        // While pointing at the code behind a new screenshot, Esc cancels it.
-        if self.parts.pending_screen.is_some() {
+        // While picking a project image or pointing at the code behind a new
+        // screenshot, Esc cancels cleanly without adding anything.
+        if self.parts.candidate_picker.is_some() || self.parts.pending_screen.is_some() {
             self.press_action(ActionKey::CancelScreen, cx);
             return true;
         }
@@ -356,6 +389,42 @@ impl ShellWindow {
             return false;
         }
         let glides = !platform::reduce_motion_enabled();
+        // While offering project images in "found in your project", arrows/Tab
+        // move the selection, Enter picks the highlighted image, F opens the
+        // file chooser, and Esc cancels cleanly (#286).
+        if self.parts.candidate_picker.is_some() {
+            match key {
+                "enter" => self.press_action(ActionKey::PickScreenCandidate, cx),
+                "f" => self.press_action(ActionKey::ChooseScreenFile, cx),
+                "escape" => self.press_action(ActionKey::CancelScreen, cx),
+                "left" | "up" => {
+                    if self.parts.step_candidate_picker(-1) {
+                        sound::play(Moment::Select);
+                        cx.notify();
+                    } else {
+                        sound::play(Moment::Cannot);
+                    }
+                }
+                "right" | "down" => {
+                    if self.parts.step_candidate_picker(1) {
+                        sound::play(Moment::Select);
+                        cx.notify();
+                    } else {
+                        sound::play(Moment::Cannot);
+                    }
+                }
+                "tab" => {
+                    if self.parts.step_candidate_picker(if back { -1 } else { 1 }) {
+                        sound::play(Moment::Select);
+                        cx.notify();
+                    } else {
+                        sound::play(Moment::Cannot);
+                    }
+                }
+                _ => {}
+            }
+            return true;
+        }
         // While pointing at the code behind a new screenshot, arrows/Tab move
         // the suggested block, Enter keeps it, and Esc cancels it (#285).
         if self.parts.pending_screen.is_some() {
@@ -517,6 +586,12 @@ impl ShellWindow {
                 FeatureKey::Walk(feature) => {
                     if self.parts.start_walk(feature) {
                         sound::play(Moment::View);
+                        cx.notify();
+                    } else {
+                        if let Some(g) = self.parts.feature_ground(feature) {
+                            self.parts.item_cannot(Target::Feature(g));
+                        }
+                        sound::play(Moment::Cannot);
                         cx.notify();
                     }
                 }
@@ -761,11 +836,20 @@ impl ShellWindow {
         let rm = platform::reduce_motion_enabled();
         match change {
             EditChange::Walk(key) => {
-                self.parts.key_down(ActionKey::WalkThis);
                 if let Some(feature) = self.parts.feature_place(&key) {
                     if self.parts.start_walk(feature) {
+                        self.parts.key_down(ActionKey::WalkThis);
                         sound::play(Moment::View);
+                    } else {
+                        self.parts.button_cannot(ActionKey::WalkThis);
+                        if let Some(g) = self.parts.feature_ground(feature) {
+                            self.parts.item_cannot(Target::Feature(g));
+                        }
+                        sound::play(Moment::Cannot);
                     }
+                } else {
+                    self.parts.button_cannot(ActionKey::WalkThis);
+                    sound::play(Moment::Cannot);
                 }
             }
             EditChange::Rename { key, name } => {
@@ -1106,6 +1190,9 @@ impl ShellWindow {
             ActionKey::Update => {
                 self.start_update(cx);
             }
+            ActionKey::Continue => {
+                self.start_continue(cx);
+            }
             ActionKey::Later => {
                 if self.parts.dismiss_out_of_date() {
                     cx.notify();
@@ -1273,6 +1360,8 @@ impl ShellWindow {
                 }
             }
             ActionKey::AddScreen => self.prompt_add_screenshot(cx),
+            ActionKey::PickScreenCandidate => self.pick_chosen_candidate(cx),
+            ActionKey::ChooseScreenFile => self.open_screenshot_file_chooser(cx),
             ActionKey::KeepScreen => self.keep_pending_screen(cx),
             ActionKey::CancelScreen => self.cancel_pending_screen(cx),
             ActionKey::RemoveScreen => self.remove_selected_screen(cx),
