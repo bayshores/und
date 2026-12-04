@@ -351,7 +351,7 @@ pub fn render_toolbar(
             .cursor_pointer()
             .flex()
             .items_center()
-            .justify_start()
+            .justify_center()
             .font_family(FONT_UI_FAMILY)
             .text_size(px(12.5))
             .font_weight(FontWeight::NORMAL)

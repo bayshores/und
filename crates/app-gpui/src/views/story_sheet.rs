@@ -12,10 +12,9 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
-    div, linear_color_stop, linear_gradient, point, px, rgb, rgba, svg, AnimationExt, AnyElement,
-    ClickEvent, ClipboardItem, Context, Entity, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
-    Subscription, Window,
+    div, point, px, rgb, rgba, svg, AnimationExt, AnyElement, ClickEvent, ClipboardItem, Context,
+    Entity, FontWeight, InteractiveElement, IntoElement, ParentElement, Render, ScrollHandle,
+    SharedString, StatefulInteractiveElement, Styled, Subscription, Window,
 };
 
 use crate::anim::{ease_out_anim, SHEET_TRANSITION_MS};
@@ -535,18 +534,6 @@ impl Render for StorySheet {
             .child(chapter_list)
             .child(stop_in_full);
 
-        let bottom_fade = div()
-            .absolute()
-            .left_0()
-            .right_0()
-            .bottom_0()
-            .h(px(18.0))
-            .bg(linear_gradient(
-                180.0,
-                linear_color_stop(rgba(theme.surface_sheet << 8), 0.0),
-                linear_color_stop(rgb(theme.surface_sheet), 1.0),
-            ));
-
         div()
             .id("story-sheet-panel")
             .size_full()
@@ -577,8 +564,7 @@ impl Render for StorySheet {
                             .pr(px(2.0))
                             .pb(px(18.0))
                             .child(body),
-                    )
-                    .child(bottom_fade),
+                    ),
             )
             .child(self.render_footer(&state, &theme, cx))
     }

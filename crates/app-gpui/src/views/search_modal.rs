@@ -655,6 +655,7 @@ pub fn render_search_modal(props: SearchModalProps<'_>, actions: SearchModalActi
         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
             on_close_backdrop(window, cx);
         })
+        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
         .child(
             glass_panel(
                 theme,
@@ -669,6 +670,7 @@ pub fn render_search_modal(props: SearchModalProps<'_>, actions: SearchModalActi
             .flex()
             .flex_col()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
             .on_key_down(move |event, window, cx| {
                 cx.stop_propagation();
                 on_key(event, window, cx);

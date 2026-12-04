@@ -197,11 +197,13 @@ fn assert_no_horizontal_overlap(left_box: Bounds<Pixels>, right_box: Bounds<Pixe
     );
 }
 
-/// Checks Settings/Themes geometry invariants for every selector currently
-/// mounted. Gracefully upgrades to strict row/card/overflow gates as soon as
-/// Track 1 (`glass-core-author`) adds `settings-card`, `settings-row-*`,
-/// `settings-editor-last-pill`, and `settings-switch-track-*` selectors.
-fn assert_settings_geometry(cx: &mut VisualTestContext, viewport_w: f32, section_label: &str) {
+/// Strictly checks Settings/Themes geometry invariants across every section.
+fn assert_settings_geometry(
+    cx: &mut VisualTestContext,
+    viewport_w: f32,
+    section: SettingsSection,
+    section_label: &str,
+) {
     // 1. Left navigation rail items must always exist, share a left edge, and share equal height.
     let nav_items: Vec<(&str, Bounds<Pixels>)> = [
         "settings-nav-themes",
@@ -226,26 +228,88 @@ fn assert_settings_geometry(cx: &mut VisualTestContext, viewport_w: f32, section
         );
     }
 
-    // 2. When Track 1's `settings-card` + `settings-row-*` selectors are present,
-    //    enforce strict alignment, equal row heights, breathing room, and zero right-edge overflow.
-    if let Some(card) = cx.debug_bounds("settings-card") {
-        assert!(
-            right(card) <= viewport_w + 0.5,
-            "{section_label}: settings-card right ({:.1}) overflows viewport ({viewport_w})",
-            right(card)
-        );
-        let single_line_rows: Vec<(&str, Bounds<Pixels>)> = [
-            "settings-row-motion",
-            "settings-row-sounds",
-            "settings-row-updates",
-            "settings-row-auto-updates",
-            "settings-row-prereleases",
-            "settings-row-agent",
-        ]
-        .into_iter()
-        .filter_map(|sel| cx.debug_bounds(sel).map(|b| (sel, b)))
-        .collect();
-        if single_line_rows.len() >= 2 {
+    // 2. Outer Liquid Glass Settings card must always be mounted and inside the viewport.
+    let card = cx
+        .debug_bounds("settings-card")
+        .unwrap_or_else(|| panic!("{section_label}: missing `settings-card` selector"));
+    assert!(
+        right(card) <= viewport_w + 0.5,
+        "{section_label}: settings-card right ({:.1}) overflows viewport ({viewport_w})",
+        right(card)
+    );
+
+    match section {
+        SettingsSection::Themes => {
+            let mode_track = cx
+                .debug_bounds("settings-switch-track-mode")
+                .unwrap_or_else(|| panic!("{section_label}: missing `settings-switch-track-mode`"));
+            assert_no_right_overflow(card, mode_track, 10.0, "settings-switch-track-mode");
+
+            let motion_row = cx
+                .debug_bounds("settings-row-motion")
+                .unwrap_or_else(|| panic!("{section_label}: missing `settings-row-motion`"));
+            let motion_track = cx
+                .debug_bounds("settings-switch-track-motion")
+                .unwrap_or_else(|| {
+                    panic!("{section_label}: missing `settings-switch-track-motion`")
+                });
+            assert!(
+                f32::from(motion_row.size.height) >= 48.0 - 0.5,
+                "{section_label}: `settings-row-motion` height too small: {:?}",
+                motion_row.size.height
+            );
+            assert_no_right_overflow(card, motion_row, 0.0, "settings-row-motion");
+            assert_vertical_breathing_room(
+                motion_row,
+                motion_track,
+                6.0,
+                "settings-switch-track-motion",
+            );
+            assert_no_right_overflow(card, motion_track, 10.0, "settings-switch-track-motion");
+        }
+        SettingsSection::Agents => {
+            let rows: Vec<(&str, Bounds<Pixels>)> = ["settings-row-spend", "settings-row-agent"]
+                .into_iter()
+                .map(|sel| {
+                    (
+                        sel,
+                        cx.debug_bounds(sel)
+                            .unwrap_or_else(|| panic!("{section_label}: missing selector `{sel}`")),
+                    )
+                })
+                .collect();
+            assert_equal_row_heights_and_left_edge(&rows, 48.0, 1.5, 0.5, section_label);
+            for &(name, row_bounds) in &rows {
+                assert_no_right_overflow(card, row_bounds, 0.0, name);
+            }
+            for (row_sel, track_sel) in [
+                ("settings-row-spend", "settings-switch-track-spend"),
+                ("settings-row-agent", "settings-switch-track-agent"),
+            ] {
+                let row_b = cx.debug_bounds(row_sel).unwrap();
+                let track_b = cx
+                    .debug_bounds(track_sel)
+                    .unwrap_or_else(|| panic!("{section_label}: missing `{track_sel}`"));
+                assert_vertical_breathing_room(row_b, track_b, 6.0, track_sel);
+                assert_no_right_overflow(card, track_b, 10.0, track_sel);
+            }
+        }
+        SettingsSection::General => {
+            let single_line_rows: Vec<(&str, Bounds<Pixels>)> = [
+                "settings-row-sounds",
+                "settings-row-updates",
+                "settings-row-auto-updates",
+                "settings-row-prereleases",
+            ]
+            .into_iter()
+            .map(|sel| {
+                (
+                    sel,
+                    cx.debug_bounds(sel)
+                        .unwrap_or_else(|| panic!("{section_label}: missing selector `{sel}`")),
+                )
+            })
+            .collect();
             assert_equal_row_heights_and_left_edge(
                 &single_line_rows,
                 48.0,
@@ -253,25 +317,47 @@ fn assert_settings_geometry(cx: &mut VisualTestContext, viewport_w: f32, section
                 0.5,
                 section_label,
             );
-        }
-        for &(name, row_bounds) in &single_line_rows {
-            assert_no_right_overflow(card, row_bounds, 0.0, name);
-        }
-        if let Some(editor_last_pill) = cx.debug_bounds("settings-editor-last-pill") {
+            for &(name, row_bounds) in &single_line_rows {
+                assert_no_right_overflow(card, row_bounds, 0.0, name);
+            }
+
+            let editor_row = cx
+                .debug_bounds("settings-row-editor")
+                .unwrap_or_else(|| panic!("{section_label}: missing `settings-row-editor`"));
+            assert!(
+                (f32::from(editor_row.origin.x) - f32::from(single_line_rows[0].1.origin.x)).abs()
+                    <= 0.5,
+                "{section_label}: `settings-row-editor` left edge misaligned from single-line rows"
+            );
+            assert_no_right_overflow(card, editor_row, 0.0, "settings-row-editor");
+
+            let editor_track = cx
+                .debug_bounds("settings-switch-track-editor")
+                .unwrap_or_else(|| {
+                    panic!("{section_label}: missing `settings-switch-track-editor`")
+                });
+            assert_no_right_overflow(card, editor_track, 10.0, "settings-switch-track-editor");
+
+            let editor_last_pill = cx
+                .debug_bounds("settings-editor-last-pill")
+                .unwrap_or_else(|| panic!("{section_label}: missing `settings-editor-last-pill`"));
             assert_no_right_overflow(card, editor_last_pill, 10.0, "settings-editor-last-pill");
-        }
-        for (row_sel, track_sel) in [
-            ("settings-row-motion", "settings-switch-track-motion"),
-            ("settings-row-sounds", "settings-switch-track-sounds"),
-            ("settings-row-auto-updates", "settings-switch-track-auto"),
-            (
-                "settings-row-prereleases",
-                "settings-switch-track-prereleases",
-            ),
-        ] {
-            if let (Some(row_b), Some(track_b)) =
-                (cx.debug_bounds(row_sel), cx.debug_bounds(track_sel))
-            {
+
+            for (row_sel, track_sel) in [
+                ("settings-row-sounds", "settings-switch-track-sounds"),
+                (
+                    "settings-row-auto-updates",
+                    "settings-switch-track-auto-updates",
+                ),
+                (
+                    "settings-row-prereleases",
+                    "settings-switch-track-prereleases",
+                ),
+            ] {
+                let row_b = cx.debug_bounds(row_sel).unwrap();
+                let track_b = cx
+                    .debug_bounds(track_sel)
+                    .unwrap_or_else(|| panic!("{section_label}: missing `{track_sel}`"));
                 assert_vertical_breathing_room(row_b, track_b, 6.0, track_sel);
                 assert_no_right_overflow(card, track_b, 10.0, track_sel);
             }
@@ -279,17 +365,15 @@ fn assert_settings_geometry(cx: &mut VisualTestContext, viewport_w: f32, section
     }
 }
 
-/// Checks 3D canvas scene-mode selectors whenever Track 2 (`bespoke-3d-author`)
-/// emits `canvas-mode-parts` / `canvas-mode-stack`.
-fn assert_bespoke_canvas_if_instrumented(cx: &mut VisualTestContext, tab_label: &str) {
+/// Strictly verifies bespoke 3D `Parts` canvas mode is mounted and legacy
+/// `Stack` building is NEVER rendered on workspace tabs.
+fn assert_bespoke_canvas(cx: &mut VisualTestContext, tab_label: &str) {
     let has_parts = cx.debug_bounds("canvas-mode-parts").is_some();
     let has_stack = cx.debug_bounds("canvas-mode-stack").is_some();
-    if has_parts || has_stack {
-        assert!(
-            has_parts && !has_stack,
-            "{tab_label}: expected bespoke `canvas-mode-parts` and NO `canvas-mode-stack` (parts={has_parts}, stack={has_stack})"
-        );
-    }
+    assert!(
+        has_parts && !has_stack,
+        "{tab_label}: expected bespoke `canvas-mode-parts` and NO `canvas-mode-stack` (parts={has_parts}, stack={has_stack})"
+    );
 }
 
 /// Opens a fresh headless `ShellWindow` on Welcome, then walks the entire user
@@ -346,7 +430,7 @@ fn walk_full_user_journey(project: &QaFixtureProject, cx: &mut TestAppContext) {
             // Map tab
             cx.update(|window, cx| window.dispatch_action(Box::new(TabMap), cx));
             tick(cx);
-            assert_bespoke_canvas_if_instrumented(cx, &format!("Map {theme_id:?} {w}x{h}"));
+            assert_bespoke_canvas(cx, &format!("Map {theme_id:?} {w}x{h}"));
 
             // Story tab: step through all 6 stops and check button geometry + stop rows.
             cx.update(|window, cx| window.dispatch_action(Box::new(TabStory), cx));
@@ -372,15 +456,12 @@ fn walk_full_user_journey(project: &QaFixtureProject, cx: &mut TestAppContext) {
                 "expected Story stop rows to draw at {w}x{h}"
             );
             assert_equal_row_heights_and_left_edge(&story_rows, 20.0, 4.0, 0.5, "Story stop rows");
-            assert_bespoke_canvas_if_instrumented(
-                cx,
-                &format!("Story step 1 {theme_id:?} {w}x{h}"),
-            );
+            assert_bespoke_canvas(cx, &format!("Story step 1 {theme_id:?} {w}x{h}"));
 
             for step_idx in 1..6 {
                 cx.simulate_keystrokes("right");
                 tick(cx);
-                assert_bespoke_canvas_if_instrumented(
+                assert_bespoke_canvas(
                     cx,
                     &format!("Story step {} {theme_id:?} {w}x{h}", step_idx + 1),
                 );
@@ -393,12 +474,12 @@ fn walk_full_user_journey(project: &QaFixtureProject, cx: &mut TestAppContext) {
             // Quiz tab
             cx.update(|window, cx| window.dispatch_action(Box::new(TabQuiz), cx));
             tick(cx);
-            assert_bespoke_canvas_if_instrumented(cx, &format!("Quiz {theme_id:?} {w}x{h}"));
+            assert_bespoke_canvas(cx, &format!("Quiz {theme_id:?} {w}x{h}"));
 
             // Changes tab
             cx.update(|window, cx| window.dispatch_action(Box::new(TabChanges), cx));
             tick(cx);
-            assert_bespoke_canvas_if_instrumented(cx, &format!("Changes {theme_id:?} {w}x{h}"));
+            assert_bespoke_canvas(cx, &format!("Changes {theme_id:?} {w}x{h}"));
 
             // Back to Map, then open all 3 Settings tabs and check layout geometry.
             cx.update(|window, cx| window.dispatch_action(Box::new(TabMap), cx));
@@ -414,6 +495,7 @@ fn walk_full_user_journey(project: &QaFixtureProject, cx: &mut TestAppContext) {
                 assert_settings_geometry(
                     cx,
                     w,
+                    section,
                     &format!("Settings::{section:?} {theme_id:?} {w}x{h}"),
                 );
                 if section == SettingsSection::Agents {

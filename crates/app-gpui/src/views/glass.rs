@@ -39,7 +39,7 @@ pub const CARD_RADIUS: f32 = 12.0;
 /// Recessed code well corner radius (matches `parts_tray.rs`).
 pub const CODE_WELL_RADIUS: f32 = 8.0;
 /// Standard Settings single-line row dimensions.
-pub const SETTING_ROW_MIN_H: f32 = 48.0;
+pub const SETTING_ROW_MIN_H: f32 = 52.0;
 pub const SETTING_ROW_PX: f32 = 18.0;
 pub const SETTING_ROW_PY: f32 = 9.0;
 

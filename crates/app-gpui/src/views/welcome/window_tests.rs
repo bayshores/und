@@ -10773,11 +10773,14 @@ fn ux_overhaul_layout_geometry_invariants(cx: &mut TestAppContext) {
     assert!((f32::from(r_claude.origin.x) - f32::from(r_codex.origin.x)).abs() <= 0.5);
     assert!((f32::from(r_codex.origin.x) - f32::from(r_agy.origin.x)).abs() <= 0.5);
 
-    // 3. Settings: general rows (`motion`/`sounds` equal height + stacked `open code in` fits).
+    // 3. Settings: themes (`motion`) & general (`sounds` + stacked `open code in`) alignment.
+    window.update(cx, |w, cx| w.open_settings(SettingsSection::Themes, cx));
+    step(cx);
+    let row_motion = cx.debug_bounds("settings-row-motion").expect("motion row");
+
     window.update(cx, |w, cx| w.open_settings(SettingsSection::General, cx));
     step(cx);
     let card_g = cx.debug_bounds("settings-card").expect("card general");
-    let row_motion = cx.debug_bounds("settings-row-motion").expect("motion row");
     let row_sounds = cx.debug_bounds("settings-row-sounds").expect("sounds row");
     let row_editor = cx.debug_bounds("settings-row-editor").expect("editor row");
     let last_editor = cx

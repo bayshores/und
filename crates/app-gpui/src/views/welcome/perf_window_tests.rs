@@ -301,6 +301,7 @@ fn synthetic_parts_picture(with_bridges: bool) -> PartsPicture {
         from_folder: None,
         screens: Vec::new(),
         has_app: true,
+        general: false,
         stopped_missing: Vec::new(),
     }
 }

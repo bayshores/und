@@ -24,6 +24,8 @@ use std::path::{Path, PathBuf};
 const TEST_ONLY_FILES: &[&str] = &[
     "perf_counters.rs",
     "perf_guards.rs",
+    "qa/capture.rs",
+    "qa/window_flows.rs",
     "canvas/parts_commands_follow.rs",
     "canvas/parts_svg.rs",
     "canvas/perf_budgets.rs",
@@ -56,10 +58,15 @@ const RENDER_AND_PAINT_MODULES: &[&str] = &[
     "views/catchup_sheet.rs",
     "views/changes.rs",
     "views/diff_sheet.rs",
+    "views/glass.rs",
     "views/glass_button.rs",
     "views/outline_sheet.rs",
     "views/quiz_sheet.rs",
     "views/search_modal.rs",
+    "views/settings/agents.rs",
+    "views/settings/general.rs",
+    "views/settings/mod.rs",
+    "views/settings/themes.rs",
     "views/story_sheet.rs",
     "views/themes_popover.rs",
     "views/toolbar.rs",
@@ -86,6 +93,7 @@ const ALLOW_OVERFLOW_Y_SCROLL: &[&str] = &[
     "views/diff_sheet.rs",     // hard-capped at MAX_VISIBLE_LINES (60)
     "views/quiz_sheet.rs",     // tracked separately while settings/sheets UX overhaul lands
     "views/search_modal.rs",   // hard-capped search result list
+    "views/settings/mod.rs",   // bounded settings panel (<= 8 fixed rows)
     "views/story_sheet.rs",    // tracked separately while settings/sheets UX overhaul lands
     "views/themes_popover.rs", // tracked separately while settings/sheets UX overhaul lands
 ];

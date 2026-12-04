@@ -874,10 +874,7 @@ fn render_changes_list(
                 .into_any_element(),
         }
     })
-    .size_full()
-    .px(px(22.0))
-    .pt(px(16.0))
-    .pb(px(18.0));
+    .size_full();
 
     div()
         .id("changes-list-panel")
@@ -891,6 +888,9 @@ fn render_changes_list(
                 .flex_1()
                 .min_h_0()
                 .w_full()
+                .px(px(22.0))
+                .pt(px(16.0))
+                .pb(px(18.0))
                 .child(virtual_list),
         )
         .into_any_element()

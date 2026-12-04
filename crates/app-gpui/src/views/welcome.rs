@@ -69,6 +69,10 @@ use crate::views::diff_sheet::{
     diff_fingerprint, render_diff_sheet, CachedDiffProof, DiffSheetActions, DiffSheetProps,
 };
 use crate::views::frame::workspace;
+use crate::views::glass::{
+    glass_card, glass_panel, glass_pill, GlassPillStyle, GlassSurfaceTone, PILL_HEIGHT_ACTION,
+    PILL_HEIGHT_SWITCH, POPOVER_RADIUS,
+};
 use crate::views::glass_button::glass_button;
 use crate::views::outline_sheet::{
     render_outline_sheet, OutlineCache, OutlineOffer, OutlineSheetProps,
@@ -5676,10 +5680,6 @@ impl Render for ShellWindow {
                 SharedString::from(format!("projects-popover-open-{}", self.projects_open_gen))
             };
             let current_root = self.project.as_ref().map(|p| p.root.clone());
-            let shadow_color = match theme.mode {
-                ThemeMode::Light => hsla(0.6, 0.12, 0.08, 0.12),
-                ThemeMode::Dark => hsla(0.0, 0.0, 0.0, 0.45),
-            };
             let recent_rows: Vec<AnyElement> = recent_projects
                 .iter()
                 .take(6)
@@ -5688,33 +5688,29 @@ impl Render for ShellWindow {
                     let is_current = current_root.as_ref() == Some(&item.path);
                     let path_for_click = item.path.clone();
                     let short_path = abbreviate_path(&item.path);
-                    let mut row = div()
+                    let bg_hex = if is_current {
+                        theme.surface_elevated
+                    } else {
+                        theme.surface_primary
+                    };
+                    let mut row = glass_card(&theme, bg_hex, 10.0)
                         .id(SharedString::from(format!("projects-popover-item-{idx}")))
                         .w_full()
-                        .rounded(px(10.0))
                         .px(px(11.0))
                         .py(px(9.0))
-                        .border_1()
                         .flex()
                         .flex_col()
                         .gap(px(2.0));
                     if is_current {
-                        row = row
-                            .bg(rgb(theme.surface_elevated))
-                            .border_color(rgba(theme.border_strong))
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        row = row.cursor_pointer().on_click(cx.listener(
+                            |this, _: &ClickEvent, _, cx| {
                                 this.close_projects(cx);
-                            }));
+                            },
+                        ));
                     } else {
                         row = row
-                            .bg(rgb(theme.surface_primary))
-                            .border_color(rgba(theme.border_subtle))
                             .cursor_pointer()
-                            .hover(|s| {
-                                s.bg(rgb(theme.surface_elevated))
-                                    .border_color(rgba(theme.border_strong))
-                            })
+                            .hover(|s| s.bg(rgb(theme.surface_elevated)))
                             .active(|s| s.opacity(0.8))
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                 this.projects_open = false;
@@ -5792,103 +5788,88 @@ impl Render for ShellWindow {
                             this.close_projects(cx);
                         }),
                     )
+                    .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
                     .child(
-                        div()
-                            .id("projects-popover-card")
-                            .absolute()
-                            .top(px(52.0))
-                            .right(px(96.0))
-                            .w(px(330.0))
-                            .rounded(px(16.0))
-                            .bg(rgb(theme.popover_bg))
-                            .border_1()
-                            .border_color(rgba(theme.border_strong))
-                            .shadow(vec![BoxShadow {
-                                color: shadow_color,
-                                offset: point(px(0.0), px(14.0)),
-                                blur_radius: px(32.0),
-                                spread_radius: px(0.0),
-                            }])
-                            .p(px(14.0))
-                            .flex()
-                            .flex_col()
-                            .gap(px(10.0))
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(
-                                        div()
-                                            .font_family(FONT_UI_FAMILY)
-                                            .text_size(px(14.0))
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(rgb(theme.text_primary))
-                                            .child("projects"),
+                        glass_panel(
+                            &theme,
+                            theme.popover_bg,
+                            POPOVER_RADIUS,
+                            GlassSurfaceTone::Popover,
+                        )
+                        .id("projects-popover-card")
+                        .debug_selector(|| "projects-popover-card".to_string())
+                        .absolute()
+                        .top(px(52.0))
+                        .right(px(96.0))
+                        .w(px(330.0))
+                        .p(px(14.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.0))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .font_family(FONT_UI_FAMILY)
+                                        .text_size(px(14.0))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(theme.text_primary))
+                                        .child("projects"),
+                                )
+                                .child(
+                                    glass_pill(
+                                        "projects-welcome-btn",
+                                        "Start screen",
+                                        GlassPillStyle::Quiet,
+                                        PILL_HEIGHT_SWITCH,
+                                        theme.popover_bg,
+                                        &theme,
                                     )
-                                    .child(
-                                        div()
-                                            .id("projects-welcome-btn")
-                                            .px(px(9.0))
-                                            .py(px(4.0))
-                                            .rounded(px(7.0))
-                                            .cursor_pointer()
-                                            .font_family(FONT_UI_FAMILY)
-                                            .text_size(px(12.5))
-                                            .font_weight(FontWeight::NORMAL)
-                                            .text_color(rgb(theme.text_secondary))
-                                            .hover(|s| {
-                                                s.bg(rgba(theme.control_hover_bg))
-                                                    .text_color(rgb(theme.text_primary))
-                                            })
-                                            .active(|s| s.opacity(0.78))
-                                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                                this.projects_open = false;
-                                                this.projects_closing = false;
-                                                this.return_to_welcome(cx);
-                                            }))
-                                            .child("Start screen"),
-                                    ),
+                                    .on_click(cx.listener(
+                                        |this, _: &ClickEvent, _, cx| {
+                                            this.projects_open = false;
+                                            this.projects_closing = false;
+                                            this.return_to_welcome(cx);
+                                        },
+                                    )),
+                                ),
+                        )
+                        .child(
+                            glass_pill(
+                                "projects-open-folder-btn",
+                                "Open another folder",
+                                GlassPillStyle::Main,
+                                PILL_HEIGHT_ACTION,
+                                theme.popover_bg,
+                                &theme,
                             )
-                            .child(
-                                div()
-                                    .id("projects-open-folder-btn")
-                                    .w_full()
-                                    .h(px(36.0))
-                                    .rounded(px(10.0))
-                                    .bg(rgb(theme.primary_cta_bg))
-                                    .border_1()
-                                    .border_color(rgba(theme.border_strong))
-                                    .cursor_pointer()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .font_family(FONT_UI_FAMILY)
-                                    .text_size(px(13.0))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(theme.primary_cta_text))
-                                    .active(|s| s.opacity(0.84))
-                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                        this.projects_open = false;
-                                        this.projects_closing = false;
-                                        this.prompt_open_folder(cx);
-                                    }))
-                                    .child("Open another folder"),
-                            )
-                            .child(div().flex().flex_col().gap(px(6.0)).children(recent_rows))
-                            .with_animation(
-                                anim_id,
-                                ease_out_anim(if closing {
-                                    POPOVER_CLOSE_MS
-                                } else {
-                                    POPOVER_TRANSITION_MS
-                                }),
-                                move |el, t| {
-                                    let p = if closing { 1.0 - t } else { t };
-                                    el.opacity(p).top(px(44.0 + 8.0 * p))
+                            .w_full()
+                            .on_click(cx.listener(
+                                |this, _: &ClickEvent, _, cx| {
+                                    this.projects_open = false;
+                                    this.projects_closing = false;
+                                    this.prompt_open_folder(cx);
                                 },
-                            ),
+                            )),
+                        )
+                        .child(div().flex().flex_col().gap(px(6.0)).children(recent_rows))
+                        .with_animation(
+                            anim_id,
+                            ease_out_anim(if closing {
+                                POPOVER_CLOSE_MS
+                            } else {
+                                POPOVER_TRANSITION_MS
+                            }),
+                            move |el, t| {
+                                let p = if closing { 1.0 - t } else { t };
+                                el.opacity(p).top(px(44.0 + 8.0 * p))
+                            },
+                        ),
                     ),
             );
         }
@@ -5922,6 +5903,7 @@ impl Render for ShellWindow {
                             this.close_themes(cx);
                         }),
                     )
+                    .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
                     .child(
                         div()
                             .absolute()

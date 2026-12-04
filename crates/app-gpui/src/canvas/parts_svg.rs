@@ -494,7 +494,8 @@ pub fn glass_specimen_ops(theme: &crate::theme::ThemeTokens, measure: &dyn Measu
 
     use crate::anim::button::ButtonBeat;
     use crate::canvas::draw::button::{
-        button_drawing, ButtonColors, ButtonLight, ButtonSpec, HEIGHT, WORDS_PAD, WORDS_SIZE,
+        button_drawing, button_drawing_with_height, pill_ink_for, ButtonColors, ButtonLight,
+        ButtonSpec, HEIGHT, WORDS_PAD, WORDS_SIZE,
     };
     use crate::canvas::draw::marks::MarkId;
     use crate::canvas::parts_frame::{color, Thing};
@@ -588,7 +589,7 @@ pub fn glass_specimen_ops(theme: &crate::theme::ThemeTokens, measure: &dyn Measu
         x += w + 12.0;
     }
 
-    // Row 2: Round glass icon buttons
+    // Row 2: Round glass icon buttons + compact Liquid Glass UI pills (34px / 32px / 26px)
     let marks = [MarkId::Back, MarkId::Next, MarkId::Rename, MarkId::Hide];
     let mut mx = 28.0_f32;
     let row2_y = 148.0_f32;
@@ -615,6 +616,64 @@ pub fn glass_specimen_ops(theme: &crate::theme::ThemeTokens, measure: &dyn Measu
             what: Thing::TopLine,
         });
         mx += HEIGHT + 10.0;
+    }
+
+    // Compact 34px / 32px / 26px Liquid Glass pills from `views/glass.rs`.
+    let compact_pills = [
+        ("Action 34px", 34.0_f32, true, 1.0_f32, 12.5_f32, 14.0_f32),
+        (
+            "Toolbar 32px",
+            32.0_f32,
+            false,
+            0.56_f32,
+            12.5_f32,
+            12.0_f32,
+        ),
+        ("Switch 26px", 26.0_f32, true, 0.96_f32, 12.0_f32, 10.0_f32),
+    ];
+    let mut cx_pill = mx + 14.0;
+    for (label, pill_h, main, rim_scale, font_sz, pad_x) in compact_pills {
+        let tw = measure.width(label, font_sz, FontWeight::NORMAL, false);
+        let w = (tw + pad_x * 2.0).max(pill_h);
+        let drawing = button_drawing_with_height(
+            &ButtonSpec {
+                left: cx_pill,
+                middle: row2_y,
+                width: w,
+                mark: None,
+                main,
+                can: true,
+                beat: ButtonBeat::default(),
+                reduce_motion: true,
+                opacity: 1.0,
+                drop_px: 0.0,
+                light: ButtonLight::REST,
+                stretch: 0.0,
+            },
+            pill_h,
+            rim_scale,
+            &colors,
+        );
+        ops.push(DrawOp::Button {
+            drawing: Box::new(drawing),
+            what: Thing::TopLine,
+        });
+        ops.push(DrawOp::Text {
+            text: label.to_string(),
+            at: point(cx_pill + (w - tw) * 0.5, row2_y - font_sz * 0.65),
+            size: font_sz,
+            line_height: font_sz * 1.3,
+            color: pill_ink_for(&colors, main, true, 0.0),
+            weight: if main {
+                FontWeight::BOLD
+            } else {
+                FontWeight::NORMAL
+            },
+            mono: false,
+            halo: None,
+            what: Thing::TopLine,
+        });
+        cx_pill += w + 10.0;
     }
 
     // Row 3: Recessed tray card + code well preview

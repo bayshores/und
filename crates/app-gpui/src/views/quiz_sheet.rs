@@ -16,9 +16,9 @@ use std::rc::Rc;
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    canvas, div, linear_color_stop, linear_gradient, point, px, rgb, rgba, svg, AnimationExt,
-    AnyElement, ClickEvent, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    PathBuilder, SharedString, StatefulInteractiveElement, Styled, Window,
+    canvas, div, point, px, rgb, rgba, svg, AnimationExt, AnyElement, ClickEvent, FontWeight,
+    InteractiveElement, IntoElement, ParentElement, PathBuilder, SharedString,
+    StatefulInteractiveElement, Styled, Window,
 };
 use und_core::plain::{line_glosses, plain_role_for_file, LineGloss};
 use und_core::rehearse::{Choice, Question};
@@ -315,18 +315,6 @@ pub fn render_quiz_sheet(props: QuizSheetProps<'_>, actions: QuizSheetActions) -
             |el, t| el.opacity(0.25 + 0.75 * t).mt(px((1.0 - t) * 7.0)),
         );
 
-    let bottom_fade = div()
-        .absolute()
-        .left_0()
-        .right_0()
-        .bottom_0()
-        .h(px(18.0))
-        .bg(linear_gradient(
-            180.0,
-            linear_color_stop(rgba(theme.surface_sheet << 8), 0.0),
-            linear_color_stop(rgb(theme.surface_sheet), 1.0),
-        ));
-
     div()
         .id("docked-quiz-sheet")
         .size_full()
@@ -353,8 +341,7 @@ pub fn render_quiz_sheet(props: QuizSheetProps<'_>, actions: QuizSheetActions) -
                         .pt(px(8.0))
                         .pb(px(22.0))
                         .child(animated_body),
-                )
-                .child(bottom_fade),
+                ),
         )
         .children(footer)
         .into_any_element()
