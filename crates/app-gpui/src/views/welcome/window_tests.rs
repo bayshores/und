@@ -958,12 +958,20 @@ fn use_the_three_ways_in(less_motion: bool, cx: &mut TestAppContext) {
     });
     assert_eq!(bridges, ways, "every request, in order");
 
-    // `3`: the line of way 3 takes the typing; the small picture lights
-    // what matches, and Enter shows the places on the picture.
+    // `3`: highlights way 3; Enter focuses its line so it takes typing, the
+    // small picture lights what matches, and Enter shows the places on the
+    // picture.
     open_again(&project, &window, cx);
     cx.simulate_keystrokes("3");
     step(cx);
-    assert!(asks(&window, cx), "way 3 waits for the words");
+    assert!(asks(&window, cx), "way 3 waits to be focused");
+    assert!(window.read_with(cx, |window, _| {
+        let ways = window.ways_in.as_ref().unwrap();
+        ways.chosen == 2 && !ways.typing
+    }));
+    cx.simulate_keystrokes("enter");
+    step(cx);
+    assert!(window.read_with(cx, |window, _| { window.ways_in.as_ref().unwrap().typing }));
     cx.simulate_keystrokes("m a k e space c r e a t e space s c a n");
     let (typed, found) = window.read_with(cx, |window, _| {
         let ways = window.ways_in.as_ref().unwrap();
@@ -1014,7 +1022,7 @@ fn use_the_three_ways_in(less_motion: bool, cx: &mut TestAppContext) {
 
     // Words that match nothing: the screen says so, and Enter stays.
     open_again(&project, &window, cx);
-    cx.simulate_keystrokes("3 q z x j");
+    cx.simulate_keystrokes("3 enter q z x j");
     assert!(window.read_with(cx, |window, _| {
         window.ways_in.as_ref().unwrap().nothing_found()
     }));
@@ -1070,6 +1078,159 @@ fn a_project_opens_on_the_question_with_three_ways_in(cx: &mut TestAppContext) {
 #[gpui::test]
 fn the_three_ways_in_work_with_less_motion(cx: &mut TestAppContext) {
     use_the_three_ways_in(true, cx);
+}
+
+/// Selecting way 3 does not hijack 1, 2 or /; Enter or a click on way 3's
+/// line focuses typing (so 1, 2 and / go into the line), first Esc exits
+/// and clears typing, second Esc leaves for the map, and Enter submits (#406).
+#[gpui::test]
+fn way_three_typing_requires_enter_or_click_and_escape_steps_back(cx: &mut TestAppContext) {
+    let _config = TestConfigFolder::new();
+    let project = SampleProject::web_app_and_server("way3-typing-keys");
+    let (window, cx) = open_window(&project, true, cx);
+    step(cx);
+    assert!(asks(&window, cx));
+
+    let way_state = |window: &Entity<ShellWindow>, cx: &mut VisualTestContext| {
+        window.read_with(cx, |window, _| {
+            window.ways_in.as_ref().map(|ways| {
+                (
+                    ways.chosen,
+                    ways.typing,
+                    ways.typed.clone(),
+                    ways.found.len(),
+                )
+            })
+        })
+    };
+    let search_open = |window: &Entity<ShellWindow>, cx: &mut VisualTestContext| {
+        window.read_with(cx, |window, _| window.project.as_ref().unwrap().search_open)
+    };
+
+    // 1. Selecting way 3 via arrow keys does not focus typing: letters do
+    // not enter the line, and /, 1 and 2 keep working as shortcuts.
+    cx.simulate_keystrokes("right right");
+    assert_eq!(way_state(&window, cx), Some((2, false, String::new(), 0)));
+    cx.simulate_keystrokes("a b");
+    assert_eq!(way_state(&window, cx), Some((2, false, String::new(), 0)));
+    cx.simulate_keystrokes("/");
+    step(cx);
+    assert!(
+        search_open(&window, cx),
+        "/ opens search while way 3 is not typing"
+    );
+    cx.simulate_keystrokes("escape");
+    wait_for(&window, cx, "Esc closes search", |window| {
+        !window.project.as_ref().unwrap().search_open
+    });
+    assert!(
+        asks(&window, cx),
+        "closing search stays on the first screen"
+    );
+    cx.simulate_keystrokes("1");
+    wait_for(&window, cx, "1 still goes way 1", |window| {
+        window.ways_in.is_none() && window.parts.follow.is_some()
+    });
+
+    // Selecting way 3 via `3` also keeps `2` working.
+    open_again(&project, &window, cx);
+    cx.simulate_keystrokes("3");
+    assert_eq!(way_state(&window, cx), Some((2, false, String::new(), 0)));
+    cx.simulate_keystrokes("2");
+    wait_for(&window, cx, "2 still goes way 2", |window| {
+        window.ways_in.is_none()
+            && window.project.as_ref().unwrap().active_tab == ActiveTab::Changes
+    });
+
+    // 2. Pressing Enter on way 3 focuses typing: 1, 2, / and letters enter
+    // the line instead of triggering shortcuts.
+    open_again(&project, &window, cx);
+    cx.simulate_keystrokes("3 enter");
+    assert_eq!(way_state(&window, cx), Some((2, true, String::new(), 0)));
+    cx.simulate_keystrokes("1 2 / s c a n");
+    assert!(asks(&window, cx));
+    assert!(!search_open(&window, cx), "/ is typed while focused");
+    assert_eq!(tab(&window, cx), ActiveTab::Map);
+    assert_eq!(
+        way_state(&window, cx).map(|(c, t, text, _)| (c, t, text)),
+        Some((2, true, "12/scan".to_string()))
+    );
+    cx.simulate_keystrokes("backspace");
+    assert_eq!(
+        way_state(&window, cx).map(|(c, t, text, _)| (c, t, text)),
+        Some((2, true, "12/sca".to_string()))
+    );
+
+    // 3. First Esc exits and clears typing while staying on the first
+    // screen; shortcuts work again, and second Esc leaves for the map.
+    cx.simulate_keystrokes("escape");
+    step(cx);
+    assert!(asks(&window, cx), "first Esc stays on the first screen");
+    assert_eq!(way_state(&window, cx), Some((2, false, String::new(), 0)));
+    cx.simulate_keystrokes("/");
+    step(cx);
+    assert!(search_open(&window, cx), "/ works again after first Esc");
+    cx.simulate_keystrokes("escape");
+    wait_for(&window, cx, "Esc closes search again", |window| {
+        !window.project.as_ref().unwrap().search_open
+    });
+    cx.simulate_keystrokes("escape");
+    wait_for(&window, cx, "second Esc leaves for the map", |window| {
+        window.ways_in.is_none()
+    });
+    assert!(shows_parts(&window, cx));
+
+    // 4. Clicking way 3's typing line focuses typing (even from way 1),
+    // accepts 1/2//, and submitting typed text with Enter opens found places.
+    open_again(&project, &window, cx);
+    assert_eq!(way_state(&window, cx), Some((0, false, String::new(), 0)));
+    wait_for(&window, cx, "way 3's typing area is painted", |window| {
+        window
+            .ways_in
+            .as_ref()
+            .is_some_and(|ways| ways.memo.borrow().typing_area.is_some())
+    });
+    let typing_point = window.read_with(cx, |window, _| {
+        let memo = window.ways_in.as_ref().unwrap().memo.borrow();
+        let origin = memo.origin?;
+        let area = memo.typing_area?;
+        Some(gpui::point(
+            gpui::px(origin.x + area.origin.x + area.size.width / 2.0),
+            gpui::px(origin.y + area.origin.y + area.size.height / 2.0),
+        ))
+    });
+    cx.simulate_click(
+        typing_point.expect("typing area painted"),
+        Modifiers::none(),
+    );
+    step(cx);
+    assert_eq!(way_state(&window, cx), Some((2, true, String::new(), 0)));
+    cx.simulate_keystrokes("1 2 /");
+    assert!(!search_open(&window, cx));
+    assert_eq!(
+        way_state(&window, cx).map(|(c, t, text, _)| (c, t, text)),
+        Some((2, true, "12/".to_string()))
+    );
+    // Clear with Esc, click the typing line again, type a real query, and
+    // submit with Enter.
+    cx.simulate_keystrokes("escape");
+    step(cx);
+    assert_eq!(way_state(&window, cx), Some((2, false, String::new(), 0)));
+    cx.simulate_click(typing_point.unwrap(), Modifiers::none());
+    step(cx);
+    cx.simulate_keystrokes("c r e a t e space s c a n");
+    assert!(window.read_with(cx, |window, _| {
+        let ways = window.ways_in.as_ref().unwrap();
+        ways.typing && ways.typed == "create scan" && !ways.found.is_empty()
+    }));
+    cx.simulate_keystrokes("enter");
+    wait_for(&window, cx, "Enter submits typed text", |window| {
+        window.ways_in.is_none() && window.parts.found.is_some()
+    });
+    let found_typed = window.read_with(cx, |window, _| {
+        window.parts.found.as_ref().unwrap().typed.clone()
+    });
+    assert_eq!(found_typed, "create scan");
 }
 
 /// Opens the window with no project, with these agents "found", and
@@ -3290,7 +3451,7 @@ fn keys_typed_over_the_settings_panel_go_nowhere(cx: &mut TestAppContext) {
     };
 
     // Way 3's line.
-    cx.simulate_keystrokes("3 m a");
+    cx.simulate_keystrokes("3 enter m a");
     let typed = |window: &Entity<ShellWindow>, cx: &mut VisualTestContext| {
         window.read_with(cx, |window, _| {
             window.ways_in.as_ref().map(|ways| ways.typed.clone())
