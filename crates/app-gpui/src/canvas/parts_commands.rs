@@ -23,7 +23,7 @@ use crate::canvas::parts_frame::{
 };
 
 /// The headline after the project's name.
-pub const HEADLINE: &str = "is a command-line tool, each white sign is a command you can type";
+pub const HEADLINE: &str = "is a command-line tool. each sign is a command you can type";
 /// The names of the two grounds.
 pub const TOOL_NAME: &str = "the tool";
 pub const LIBRARY_NAME: &str = "its library";
@@ -182,6 +182,7 @@ impl CommandWords {
                 .whole(),
             Piece::plain(&shared.spot.said(), colors.accent, place)
                 .mono()
+                .whole()
                 .on_new_row(),
         ]
     }
@@ -205,6 +206,7 @@ impl CommandWords {
             Piece::plain(&odd.file, colors.warning, size).mono().whole(),
             Piece::plain(&odd.spot.said(), colors.accent, place)
                 .mono()
+                .whole()
                 .on_new_row(),
         ]
     }
@@ -752,8 +754,9 @@ pub(crate) mod tests {
     /// A place said as `path:line`, in the mono face.
     fn is_place(text: &str, mono: bool) -> bool {
         mono && text
-            .rsplit_once(':')
-            .is_some_and(|(path, line)| path.contains('.') && line.parse::<u32>().is_ok())
+            .strip_prefix("line ")
+            .and_then(|rest| rest.split_once(" of "))
+            .is_some_and(|(line, path)| line.parse::<u32>().is_ok() && path.contains('.'))
     }
 
     #[test]

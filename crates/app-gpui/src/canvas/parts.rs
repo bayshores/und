@@ -4420,7 +4420,7 @@ mod tests {
             .start
             .as_ref()
             .expect("the web app starts somewhere");
-        assert_eq!(start.said(), "src/main.tsx:3");
+        assert_eq!(start.said(), "line 3 of src/main.tsx");
         let warning = picture.words.warning.as_ref().expect("DELETE has no route");
         assert_eq!(warning.request, "DELETE /scans/*");
     }
@@ -4796,7 +4796,7 @@ mod feature_screens {
         );
         assert_eq!(
             texts(&frame.ops, |what| matches!(what, Thing::KeyWords(_))),
-            "How it works Exact picture Make it yours Add a screenshot"
+            "How it works Exact map Make it yours Add a screenshot"
         );
         assert!(frame
             .ops

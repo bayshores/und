@@ -198,7 +198,7 @@ pub fn render_quiz_sheet(props: QuizSheetProps<'_>, actions: QuizSheetActions) -
                 .on_click(move |_: &ClickEvent, window, cx| on_next(window, cx)),
             )
             .child(
-                quiet_pill("quiz-open-map-btn", "Show it on the map", theme).on_click(
+                quiet_pill("quiz-open-map-btn", "Show on map", theme).on_click(
                     move |_: &ClickEvent, window, cx| {
                         on_open_map(open_target.clone(), window, cx);
                     },

@@ -4054,7 +4054,7 @@ impl ShellWindow {
                         let _ = weak_copy.update(cx, |this, cx| {
                             if let Some(proj) = this.project.as_mut() {
                                 proj.changes.copied_notice =
-                                    Some(format!("copied, paste it into {pasted_into}"));
+                                    Some(format!("copied. paste it into {pasted_into}"));
                                 cx.notify();
                             }
                         });

@@ -549,7 +549,7 @@ impl ActionKey {
             ActionKey::Open => "Show code",
             ActionKey::FollowThis => "See what happens",
             ActionKey::Quiz => "Quiz me",
-            ActionKey::Building => "The building",
+            ActionKey::Building => "Building",
             ActionKey::Next => "Next",
             ActionKey::Back => "Back",
             ActionKey::Done => "Done",
@@ -561,7 +561,7 @@ impl ActionKey {
             ActionKey::Update => "Update it",
             ActionKey::Later => "Later",
             ActionKey::Walk => "How it works",
-            ActionKey::Exact => "Exact picture",
+            ActionKey::Exact => "Exact map",
             ActionKey::MakeYours => "Make it yours",
             ActionKey::ByFeature => "What it does",
             ActionKey::GotIt => "Got it",
@@ -949,7 +949,7 @@ pub trait Measure {
     fn width(&self, text: &str, size: f32, weight: FontWeight, mono: bool) -> f32;
 }
 
-/// A place in the code, said as `src/main.tsx:3`.
+/// A place in the code, said as `line 3 of src/main.tsx`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CodeSpot {
     pub block: BlockRef,
@@ -960,7 +960,7 @@ pub struct CodeSpot {
 
 impl CodeSpot {
     pub fn said(&self) -> String {
-        format!("{}:{}", self.path, self.line)
+        format!("line {} of {}", self.line, self.path)
     }
 }
 
@@ -1948,6 +1948,7 @@ fn note_pieces(
                 Piece::plain("it starts here", text, NOTE_SIZE),
                 Piece::plain(&place, colors.accent, PLACE_SIZE)
                     .mono()
+                    .whole()
                     .on_new_row(),
             ]
         }
@@ -1988,6 +1989,7 @@ fn note_pieces(
                     .whole(),
                 Piece::plain(&warning.spot.said(), colors.warning, PLACE_SIZE)
                     .mono()
+                    .whole()
                     .on_new_row(),
             ]
         }
@@ -2571,7 +2573,7 @@ fn busy_shapes(
                 bounds,
                 hull: rect_hull(&bounds),
                 hard: true,
-                line_cost: 60.0,
+                line_cost: 400.0,
                 no_line: true,
             });
         }
@@ -9201,7 +9203,7 @@ mod tests {
         let frame = idle(&picture);
         assert_eq!(
             said(&frame, Thing::Note(NoteKind::Start)),
-            "it starts here src/main.tsx:3"
+            "it starts here line 3 of src/main.tsx"
         );
         assert_eq!(
             said(&frame, Thing::Note(NoteKind::Bridge)),
@@ -9209,7 +9211,7 @@ mod tests {
         );
         assert_eq!(
             said(&frame, Thing::Note(NoteKind::Warning)),
-            "nothing on the server answers DELETE /scans/* src/api.ts:20"
+            "nothing on the server answers DELETE /scans/* line 20 of src/api.ts"
         );
         // The words that name things are bold and in the thing's color.
         let colors = colors();
@@ -9317,7 +9319,7 @@ mod tests {
         );
         assert_eq!(
             texts(&frame, |what| matches!(what, Thing::KeyWords(_))),
-            ["See what happens", "Quiz me", "The building"]
+            ["See what happens", "Quiz me", "Building"]
         );
         // The words are plain, not bold, and sit in the middle of their
         // button.

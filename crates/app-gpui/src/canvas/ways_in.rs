@@ -36,13 +36,13 @@ use crate::theme::ThemeMode;
 
 /// The words of the three ways in.
 pub const CHOICES: [&str; 3] = [
-    "Tell me what this project does",
-    "What changed while I was away?",
-    "I want to change something",
+    "Explain this project",
+    "Show what changed",
+    "Change something",
 ];
 /// The words of the two buttons of the bottom row.
 pub const GO_WORDS: &str = "Go";
-pub const MAP_WORDS: &str = "Just show me the map";
+pub const MAP_WORDS: &str = "Just the map";
 pub const QUESTION: &str = "what did you come for?";
 /// Said under way 3 before its line takes typing.
 pub const TYPE_PROMPT: &str = "type what you want to change";
@@ -1299,10 +1299,7 @@ mod tests {
             "way 3 has no line yet"
         );
         assert_eq!(said(&frame, Part::RowWords(WayKey::Go)), "Go");
-        assert_eq!(
-            said(&frame, Part::RowWords(WayKey::Map)),
-            "Just show me the map"
-        );
+        assert_eq!(said(&frame, Part::RowWords(WayKey::Map)), "Just the map");
 
         // Nothing changed: the normal color. More than one: "files".
         let mut quiet = input(&setup, 6.0);

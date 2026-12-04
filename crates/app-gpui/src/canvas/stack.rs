@@ -1009,7 +1009,7 @@ impl FlagSign {
             Self::AgentSearched => Some("the agent searched here"),
             Self::AgentEdited => Some("the agent changed this"),
             Self::EditedNow => Some("someone is changing this now"),
-            Self::Pinned => Some("start here"),
+            Self::Pinned => Some("pinned for your agent"),
             Self::Known => Some("you know this"),
             Self::KnownChanged => Some("changed since you learned it"),
             _ => None,
@@ -2561,7 +2561,7 @@ mod tests {
         // The signs of the tabs keep the name of the file on their tag.
         assert_eq!(FlagSign::Edited.words(), None);
         // A pin says what it is for, and no more than that.
-        assert_eq!(FlagSign::Pinned.words(), Some("start here"));
+        assert_eq!(FlagSign::Pinned.words(), Some("pinned for your agent"));
         // The two marks of the understood map are told apart by words.
         assert_eq!(FlagSign::Known.words(), Some("you know this"));
         assert_eq!(

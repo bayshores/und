@@ -28,9 +28,9 @@
 
 <br />
 
-<img src="docs/app-picture.png" alt="The Map tab of the und desktop app showing und's own code: a row of blue blocks with a white sign for each command, such as und scan and und explain, joined by light beams to brown blocks for the library files they use" width="100%" />
+<img src="docs/app-picture.png" alt="The Map tab of the und desktop app showing und's own code: a row of blue blocks with a sign for each command, such as und scan and und explain, joined by light beams to brown blocks for the library files they use" width="100%" />
 
-<sub>und's own code in the desktop app. und is a command-line tool, so each white sign is a command you can type, and each beam leads to the library code that the command uses.</sub>
+<sub>und's own code in the desktop app. und is a command-line tool, so each sign is a command you can type, and each beam leads to the library code that the command uses.</sub>
 
 </div>
 
@@ -38,56 +38,56 @@
 
 ## Why und
 
-You build with AI coding agents. The project works. Then someone asks how it works, and you cannot say.
+You build with AI coding agents, and the project works. Then someone asks how it works, and you cannot say.
 
-und reads your code with a parser ([tree-sitter](https://tree-sitter.github.io/)) and finds every file, function, link between files, request and command. This part of the map is never written by an AI, so nothing in it is made up.
+und reads your code with a parser ([tree-sitter](https://tree-sitter.github.io/)) and finds every file, function, link between files, request and command. This part of the map is exact, read from the code, so nothing in it is made up.
 
-If you ask, your own coding agent adds more on top: the features of the project (the things a person can do with it), their names, and a short walk through the code of each one. You can use any coding agent, and und needs no API key for it. und checks that every function and request in the agent's answer points at real code, and drops what does not. Without an agent you still get the exact picture, read from the code.
+If you ask, your own coding agent adds more on top: the features of the project (the things a person can do with it), their names, and a short walk-through of the code of each one. You can use any coding agent, and und needs no API key for it. und checks that every function and request in the agent's answer points at real code, and drops what does not. Without an agent you still get the exact map, read from the code.
 
 ## What it does
 
 <table>
   <tr>
     <td width="40%" valign="top">
-      <h3>The picture</h3>
-      <p>The Map tab draws your project by its parts. A project with a web app and its own server is drawn as two grounds, one for each, with a bridge for every request the web app sends to the server, like <code>GET /users</code>. A command-line tool is drawn as a row of white signs, one for each command. Each block is a function or a file. Other projects are drawn as the Stack, a building with one floor for each kind of job.</p>
-      <p>Click a block, or press "Show code", and its code opens in a glass tray at the bottom, with the lines numbered and the file's place in the corner.</p>
+      <h3>The map</h3>
+      <p>The Map tab draws your project by its parts. A project with a web app and its own server is drawn as two areas, one for each, with a bridge for every request the web app sends to the server, like <code>GET /users</code>. A command-line tool is drawn as a row of signs, one for each command. Each block is a function or a file. Other projects are drawn as a building with one floor for each kind of job.</p>
+      <p>Click a block, or press "Show code", and its code opens in a panel at the bottom, with the lines numbered and the file's place in the corner.</p>
     </td>
-    <td width="60%"><img src="docs/app-code.png" alt="The picture of the open-source project full-stack-fastapi-template: blue blocks for the web app and brown blocks for the server, joined by bridges labeled with requests such as GET /users. The EditUser block is chosen, and its code fills a tray at the bottom of the window" /></td>
+    <td width="60%"><img src="docs/app-code.png" alt="The map of the open-source project full-stack-fastapi-template: blue blocks for the web app and brown blocks for the server, joined by bridges labeled with requests such as GET /users. The EditUser block is chosen, and its code fills a panel at the bottom of the window" /></td>
   </tr>
   <tr>
     <td width="40%" valign="top">
       <h3>See what happens</h3>
-      <p>Press "See what happens", or click a bridge or a sign, and the picture follows that request or command one function at a time: from the click in the web app, across the bridge, to the code on the server that answers it. The sentence at the top says what happens at each step, and the tray shows its code. Back and Next, or the arrow keys, move between the steps.</p>
+      <p>Press "See what happens", or click a bridge or a sign, and the map follows that request or command one function at a time: from the click in the web app, across the bridge, to the code on the server that answers it. The sentence at the top says what happens at each step, and the panel shows its code. Back and Next, or the arrow keys, move between the steps.</p>
     </td>
-    <td width="60%"><img src="docs/app-walk.png" alt="A walk through a small sample web app from und's tests, at its third step. The sentence at the top says: createScan hands the request to postJson, which sends it. Numbered blocks show the steps so far, the POST /scans bridge is lit, and the tray at the bottom shows the code of postJson with Back and Next buttons" /></td>
+    <td width="60%"><img src="docs/app-walk.png" alt="A walk through a small sample web app from und's tests, at its third step. The sentence at the top says: createScan hands the request to postJson, which sends it. Numbered blocks show the steps so far, the POST /scans bridge is lit, and the panel at the bottom shows the code of postJson with Back and Next buttons" /></td>
   </tr>
   <tr>
     <td width="40%" valign="top">
       <h3>What it does, in your agent's words</h3>
-      <p>Choose "Tell me what this project does", or press "What it does" on the picture, and und offers to have your coding agent explain the project. Before it starts, it names the agent and about how many tokens the agent will use. The picture can then show the project by its features, as strips, islands or a building. Press "How it works" to walk through one feature.</p>
-      <p>You can make it yours: rename a feature, hide it and show it again, or move a function to another feature. Your changes stay when the agent explains the project again.</p>
+      <p>Choose "Explain this project", or press "What it does" on the map, and und offers to have your coding agent explain the project. Before it starts, it names the agent and about how many tokens (rough word-chunks an AI bills by) the agent will use. The map can then show the project by its features, as strips (rows of features), islands (one island per feature) or a building (one floor per feature). Press "How it works" to walk through one feature.</p>
+      <p>You can change what the agent wrote: rename a feature, hide it and show it again, or move a function to another feature. Your changes stay when the agent explains the project again.</p>
     </td>
-    <td width="60%"><img src="docs/app-features.png" alt="The picture by feature of a small sample project from und's tests, drawn from a stored answer. Three strips are named uploading a video, looking at past scans, and keeping scans on the server. A red note says that SCANS only lives in memory, so every scan is gone when the server restarts" /></td>
+    <td width="60%"><img src="docs/app-features.png" alt="The map by feature of a small sample project from und's tests, drawn from a stored answer. Three strips are named uploading a video, looking at past scans, and keeping scans on the server. A red note says that SCANS only lives in memory, so every scan is gone when the server restarts" /></td>
   </tr>
   <tr>
     <td width="40%" valign="top">
       <h3>The first screen of a project</h3>
-      <p>When a project opens, the app asks what you came for: "Tell me what this project does", "What changed while I was away?" or "I want to change something". For the last one, you type what you want in your own words, and und shows the code whose names match. "Just show me the map" skips the question.</p>
+      <p>When a project opens, the app asks what you came for: "Explain this project", "Show what changed" or "Change something". For the last one, you type what you want in your own words, and und shows the code whose names match. "Just the map" skips the question.</p>
     </td>
-    <td width="60%"><img src="docs/app-start.png" alt="The first screen of a project, titled what did you come for, with three small pictures of the project and a button under each: Tell me what this project does, What changed while I was away, and I want to change something. Under the middle one it says 1 file changed since your last commit" /></td>
+    <td width="60%"><img src="docs/app-start.png" alt="The first screen of a project, titled what did you come for, with three small maps of the project and a button under each: Explain this project, Show what changed, and Change something. Under the middle one it says 1 file changed since your last commit" /></td>
   </tr>
 </table>
 
 The app has three more tabs:
 
-- **Story** is a guided tour in six short stops. It shows what the project is, its main pieces and where each piece starts, and it ends with a few lines you can say out loud.
-- **Quiz** asks questions about your own project, such as "which of these files uses this function?". Every answer is a link the scan found in the code, never a guess.
-- **Changes** lists the files changed since a commit, the files that use the changed code, and the tests to run. The same list is on the command line: `und diff my-project --since HEAD~1`.
+- **Story** is a guided tour in six short steps. It shows what the project is, its main pieces and where each piece starts, and it ends with a few lines you can say out loud.
+- **Quiz** asks questions about your own project, such as "which of these files uses this function?". Every answer is a link the scan found in the code.
+- **Changes** lists the files changed since a commit, the files that use the changed code, and the tests to run. The same list is on the command line: `und changes my-project --since HEAD~1`.
 
 ## Speed and size
 
-und is a rewrite of [Understand-Anything](https://github.com/Egonex-AI/Understand-Anything). That project asks AI agents to read every file. und reads the code itself.
+und is a rewrite of [Understand-Anything](https://github.com/Egonex-AI/Understand-Anything). That project asks AI agents to read every file. und reads the code with a parser.
 
 Measured on this repository (383 files, 284 of them code) on an Apple Silicon Mac, with a release build of version 0.2.1:
 
@@ -204,11 +204,13 @@ Run these in a terminal, with the path of your project in place of `my-project`.
 |---|---|
 | `und scan my-project` | Reads the project and builds the map. When you run it again, it reads only the files that changed |
 | `und serve my-project` | Scans the project and opens the map in your browser |
-| `und rehearse my-project` | Asks 5 questions in the terminal |
-| `und diff my-project --since HEAD~1` | Lists what changed since the commit before the last one |
+| `und quiz my-project` | Asks 5 questions in the terminal (`und rehearse` works too) |
+| `und changes my-project --since HEAD~1` | Lists what changed since the commit before the last one (`und diff` works too) |
 | `und tour my-project` | Prints the tour |
 | `und explain my-project` | Shows what und has stored, which agent would run, and what it would cost. `--run` lets that agent explain the project |
 | `und explain my-project --update` | Asks your coding agent again only about the features whose files changed |
+| `und enrich-plan my-project` | Shows which files still need descriptions and prints work lists for an AI |
+| `und enrich-apply my-project` | Stores descriptions that an AI wrote |
 | `und export my-project --format html` | Writes `und-map.html`, one page that works without internet |
 | `und export my-project --format svg` | Writes `und-map.svg`, a picture for your README |
 | `und export my-project --format mermaid` | Prints a diagram that GitHub draws inside a README |
@@ -223,6 +225,8 @@ und saves its data in a folder named `.und` inside your project. You can delete 
 ## Desktop app
 
 The map in its own window, written in Rust with [GPUI](https://www.gpui.rs/), a Rust toolkit for app windows. It has four tabs: Map, Story, Quiz and Changes. [What it does](#what-it-does) shows them.
+
+If you downloaded the app above, you do not need this section. To build the desktop app from source instead:
 
 1. On Linux, install the window libraries first (macOS and Windows need nothing extra):
    ```sh
@@ -249,7 +253,7 @@ At the start of a task an agent knows no names yet. For that there is the `pack`
 und pack "fix the login redirect" --path my-project
 ```
 
-**What it saves, measured.** We ran 12 lookup tasks on two projects (135 and 1,605 code files) with and without und, 72 agent runs in all. Every answer was right in every setup. With und's tools the agent used about the same number of tokens on average (21,996 against 21,464) and slightly fewer tool calls. und cost 2,500 to 3,000 extra tokens on a task that one search answers, and halved the tokens on the task that needed many searches. So und does not make simple lookups cheaper; it helps when a question takes several steps through the code. [The full results and their limits](docs/measure-pack-against-search.md).
+**What it costs and saves, measured.** We ran 12 lookup tasks on two projects (135 and 1,605 code files) with and without und, 72 agent runs in all. Every answer was right in every setup. With und's tools the agent used about the same number of tokens on average (21,996 against 21,464) and slightly fewer tool calls. und cost 2,500 to 3,000 extra tokens on a task that one search answers, and halved the tokens on the task that needed many searches. So und does not make simple lookups cheaper; it helps when a question takes several steps through the code. [The full results and their limits](docs/measure-pack-against-search.md).
 
 **Tell the agent where to start.** You often know better than any ranking where the work begins. Pin that file or folder, and `und pack` lists it first, with the reason "you pinned it", and moves up what it links to.
 
@@ -259,10 +263,10 @@ und pin list --path my-project
 und pin remove src/auth/login.ts --path my-project
 ```
 
-In the desktop app, click "Pin for my agent", or press P. The button shows next to a file's code, and next to what "I want to change something" found. A pinned block on the Stack says "start here".
+In the desktop app, click "Pin for my agent", or press P. The button shows next to a file's code, and next to what "Change something" found. A pinned block on the map says "pinned for your agent".
 
 > [!NOTE]
-> A pin is a hint, not a lock. It changes what und hands to the agent. The agent can still read any other file with its own tools. Pins are the file `.und/pins.json` inside your project.
+> A pin is only a hint. It changes what und hands to the agent. The agent can still read any other file with its own tools. Pins are the file `.und/pins.json` inside your project.
 
 | Agent | What to do |
 |---|---|
@@ -276,7 +280,7 @@ An agent only uses a tool it knows exists. To tell your agent, run `und agents-n
 
 ### Claude Code plugin
 
-The `plugin/` folder is a [Claude Code](https://claude.com/claude-code) plugin. It adds skills that let Claude answer questions from the map instead of re-reading your files, and write the optional descriptions. A comment at the top of a file is used as its description for free. Claude writes one only for files that have no such comment, and `und enrich-plan` shows the cost before anything is spent. For this repository that is 1 AI call of about 367 tokens, for 2 files.
+The `plugin/` folder is a [Claude Code](https://claude.com/claude-code) plugin. It adds skills that let Claude answer questions from the map instead of re-reading your files, and write the optional descriptions. A comment at the top of a file is used as its description for free. Claude writes one only for files that have no such comment, and `und enrich-plan` shows the cost before anything is spent. For this repository that is 1 AI call of about 367 tokens (pieces of text an AI counts in, about 4 letters each), for 2 files.
 
 **Add the file list to each prompt (off by default).** An agent often does not call a tool it could call. With the plugin's setting "Add und's file list to each prompt" on, every prompt you send gets the `und pack` list for its words, and the agent sees it together with your prompt.
 
@@ -332,12 +336,12 @@ Your line is not run by a shell, so special characters like `|` and `;` do nothi
 
 **From inside the agent's session.** Ask the agent to explain the project, and it can do that through und in its own session. The tool `explain_task` gives it a task with the project's functions and requests. The agent answers with the features of the project, and hands the answer to `explain_answer`. und checks every function and request in the answer against the code, stores what is right, and tells the agent what it dropped and why. Then the agent asks for one task per feature and walks through that feature's code. These tools write only the features, the walk through each one, and a note of each run in `.und/graph.db`. They never change a file of your project or your own edits. und counts the tokens of each task and answer itself, because the agent does not report them.
 
-**Make it yours.** The agent's names and groups are a first guess. You can change them, and your changes stay when the agent answers again, even when its new answer has the same features.
+**Change what the agent wrote.** The agent's names and groups are a first guess. You can change them, and your changes stay when the agent answers again, even when its new answer has the same features.
 
 ```sh
 und explain my-project --rename looking-at-past-scans "browse scans"   # your own name for a feature
 und explain my-project --rename looking-at-past-scans ""               # the agent's name again
-und explain my-project --hide uploading-a-video                        # leave a feature out of the picture
+und explain my-project --hide uploading-a-video                        # leave a feature out of the map
 und explain my-project --show uploading-a-video                        # bring it back
 und explain my-project --move "src/client.ts#getJson" --to uploading-a-video
 und explain my-project --look islands                                  # strips, islands or building
@@ -349,12 +353,10 @@ Each feature has a key. und makes it from the agent's name for the feature, in l
 - **Names.** A name you gave wins over the agent's name for that feature. An empty name gives the agent's name back.
 - **Hidden features.** A hidden feature stays stored. It is not drawn, and `--show` brings it back.
 - **Moved functions.** A moved function stands in the feature you chose, and no longer in the others.
-- **The look.** `strips`, `islands` or `building` is how the picture arranges the features.
+- **The look.** `strips` (rows of features), `islands` (one island per feature) or `building` (one floor per feature) is how the map arranges the features.
 - **The words.** `plain` is for someone new to programming, `programmer` for a programmer who is new to this project. They are what the agent is asked to write in the next time. Features already stored keep the words they were written in.
 
 The agent's tools in und never change your edits. The links between files never change, whatever the agent or you do: they stay the exact map, read from the code.
-
-Without any of this, und shows the exact map, read from the code.
 
 ## See what your agent did
 
@@ -401,15 +403,9 @@ und screenshot remove 2                           # take one away
 
 An agent that uses `und mcp` can do the same with the `add_screenshot` tool.
 
-und keeps a clean copy of each image in your settings folder, in `screens`. On a Mac that is `~/Library/Application Support/und`, on Linux `~/.config/und`, and on Windows `%APPDATA%\und`. The copy is never in your project, and it never leaves your computer. A map that came with a project from someone else brings no screenshots.
+und keeps a re-encoded PNG copy of each image (with hidden metadata such as photo location stripped) in your settings folder, in `screens`. On a Mac that is `~/Library/Application Support/und`, on Linux `~/.config/und`, and on Windows `%APPDATA%\und`. The copy is never in your project, and it never leaves your computer. A map that came with a project from someone else brings no screenshots.
 
-und deletes the screenshots of an old map only when it can prove that map is gone. und remembers every project folder where it showed a map's screenshots. Those are the folders where you or an agent ran `und screenshot list` or `und screenshot add`, on the command line or through `und mcp`. The screenshots are deleted only when `und scan --fresh` replaced the map in every one of those folders, at least 30 days ago, and each of those folders still holds the new map.
-
-In every other case the screenshots stay. That includes a folder that was moved or deleted, a drive that is not plugged in, and a project whose `.und` folder was deleted.
-
-The check runs at most once a day, after an `und scan` of any project. Each run deletes at most 500 files and prints one line for each map it cleaned up.
-
-There is one case where screenshots are lost. Say you copy a project together with its `.und` folder and never open the copy in und. The copy then shares the map with the original, but und does not know about it. If you run `und scan --fresh` on the original, the copy's screenshots are deleted 30 days later.
+Old screenshots are cleaned up automatically at most once a day after `und scan`, only when `und scan --fresh` replaced the old map in every project folder that used it at least 30 days ago. Moved, deleted, or unplugged project folders keep their screenshots. (If you copy a project with its `.und` folder and never open the copy in und, running `und scan --fresh` on the original will remove those shared screenshots 30 days later.)
 
 ## How the code is laid out
 

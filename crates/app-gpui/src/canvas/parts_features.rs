@@ -50,9 +50,9 @@ pub struct SaidWarning {
 }
 
 impl SaidWarning {
-    /// "src/api.ts:24".
+    /// "line 24 of src/api.ts".
     pub fn said(&self) -> String {
-        format!("{}:{}", self.path, self.line)
+        format!("line {} of {}", self.line, self.path)
     }
 }
 
@@ -621,7 +621,7 @@ pub fn top_line_pieces(
     let agent = mode.agent;
     match (mode.progress, mode.words) {
         (Progress::Lights(_), _) => vec![Piece::plain(
-            "a lit feature is one you explained in your own words",
+            "a lit feature is one you walked and explained in your own words",
             colors.text,
             size,
         )
@@ -693,6 +693,7 @@ pub fn warning_pieces(
     pieces.push(
         Piece::plain(&warning.said(), colors.accent, place_size)
             .mono()
+            .whole()
             .on_new_row(),
     );
     pieces
@@ -1612,10 +1613,10 @@ mod tests {
         let line = texts(&frame, |what| what == Thing::TopLine).join(" ");
         assert!(line.starts_with("scan-videos lets you"), "{line}");
         assert_eq!(texts(&frame, |what| what == Thing::Mark).join(" "), "");
-        // With no way to walk, the keys for the exact picture and make it yours.
+        // With no way to walk, the keys for the exact map and make it yours.
         assert_eq!(
             texts(&frame, |what| matches!(what, Thing::KeyWords(_))),
-            ["Exact picture", "Make it yours"]
+            ["Exact map", "Make it yours"]
         );
     }
 
@@ -1625,7 +1626,10 @@ mod tests {
         let frame = shown(picture);
         assert!(drawn(&frame, Thing::Stub(0)));
         let note = texts(&frame, |what| what == Thing::Note(NoteKind::Said(0)));
-        assert_eq!(note.last().map(String::as_str), Some("src/api.ts:21"));
+        assert!(
+            note.join(" ").ends_with("line 21 of src/api.ts"),
+            "{note:?}"
+        );
         assert!(note.contains(&"listScans".to_string()), "{note:?}");
         // The code name is in the code font.
         let mono = frame.ops.iter().any(|op| {
@@ -2047,7 +2051,7 @@ mod tests {
                     what: Thing::Note(NoteKind::Said(_)),
                     ..
                 } => {
-                    if *mono && text.contains(':') {
+                    if *mono && text.starts_with("line ") {
                         place += 1;
                         assert_eq!(color.opacity(1.0), colors.accent, "{text}");
                     } else {

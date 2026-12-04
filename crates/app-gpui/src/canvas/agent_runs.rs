@@ -39,7 +39,8 @@ pub const TO_AGENT: &str = "your code, as text";
 pub const FROM_AGENT: &str = "its answer";
 pub const CHECKS: &str = "und checks every line of it against the map";
 pub const NOT_READ_ONLY: &str = "und can't stop this program from changing your files";
-pub const SPENDS_NOTHING: &str = "und shows the exact picture and spends nothing";
+pub const SPENDS_NOTHING: &str =
+    "und shows the exact map, read from the code, and spends no tokens";
 
 /// The size of every word of the picture: the quiet size of the screen.
 pub const WORDS_SIZE: f32 = 16.0;
