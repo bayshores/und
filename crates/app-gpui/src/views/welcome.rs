@@ -27,8 +27,8 @@ use und_core::{scan, scan_until_stopped, ScanOptions, ScanProgress, ScanStopped}
 
 use crate::agent::{self, AgentDid, AgentMark, AgentTrail};
 use crate::anim::{
-    ease_out_anim, CameraTween, CAMERA_GLIDE_MS, PAGE_TRANSITION_MS, POPOVER_TRANSITION_MS,
-    SHEET_TRANSITION_MS,
+    ease_out_anim, CameraTween, CAMERA_GLIDE_MS, PAGE_TRANSITION_MS, POPOVER_CLOSE_MS,
+    POPOVER_TRANSITION_MS, SHEET_TRANSITION_MS,
 };
 use crate::assets::{FONT_MONO_FAMILY, FONT_UI_FAMILY, UND_WORDMARK};
 use crate::canvas::overview::StoryState;
@@ -490,13 +490,19 @@ impl ShellWindow {
         if !self.themes_open || self.themes_closing {
             return;
         }
+        if platform::reduce_motion_enabled() {
+            self.themes_open = false;
+            self.themes_closing = false;
+            cx.notify();
+            return;
+        }
         self.themes_closing = true;
         self.themes_close_gen = self.themes_close_gen.wrapping_add(1);
         let gen = self.themes_close_gen;
         cx.notify();
         cx.spawn(async move |this, cx| {
             cx.background_executor()
-                .timer(Duration::from_millis(145))
+                .timer(Duration::from_millis(POPOVER_CLOSE_MS))
                 .await;
             let _ = this.update(cx, |view, cx| {
                 if view.themes_closing && view.themes_close_gen == gen {
@@ -534,13 +540,19 @@ impl ShellWindow {
         if !self.projects_open || self.projects_closing {
             return;
         }
+        if platform::reduce_motion_enabled() {
+            self.projects_open = false;
+            self.projects_closing = false;
+            cx.notify();
+            return;
+        }
         self.projects_closing = true;
         self.projects_close_gen = self.projects_close_gen.wrapping_add(1);
         let gen = self.projects_close_gen;
         cx.notify();
         cx.spawn(async move |this, cx| {
             cx.background_executor()
-                .timer(Duration::from_millis(145))
+                .timer(Duration::from_millis(POPOVER_CLOSE_MS))
                 .await;
             let _ = this.update(cx, |view, cx| {
                 if view.projects_closing && view.projects_close_gen == gen {
@@ -576,6 +588,15 @@ impl ShellWindow {
         if !is_open || self.search_closing {
             return;
         }
+        if platform::reduce_motion_enabled() {
+            if let Some(proj) = self.project.as_mut() {
+                proj.search_open = false;
+            }
+            self.search_closing = false;
+            window.focus(&self.root_focus);
+            cx.notify();
+            return;
+        }
         self.search_closing = true;
         self.search_close_gen = self.search_close_gen.wrapping_add(1);
         let gen = self.search_close_gen;
@@ -583,7 +604,7 @@ impl ShellWindow {
         cx.notify();
         cx.spawn(async move |this, cx| {
             cx.background_executor()
-                .timer(Duration::from_millis(145))
+                .timer(Duration::from_millis(POPOVER_CLOSE_MS))
                 .await;
             let _ = this.update(cx, |view, cx| {
                 if view.search_closing && view.search_close_gen == gen {
@@ -4596,7 +4617,11 @@ impl Render for ShellWindow {
                             .child(div().flex().flex_col().gap(px(6.0)).children(recent_rows))
                             .with_animation(
                                 anim_id,
-                                ease_out_anim(if closing { 140 } else { POPOVER_TRANSITION_MS }),
+                                ease_out_anim(if closing {
+                                    POPOVER_CLOSE_MS
+                                } else {
+                                    POPOVER_TRANSITION_MS
+                                }),
                                 move |el, t| {
                                     let p = if closing { 1.0 - t } else { t };
                                     el.opacity(p).top(px(44.0 + 8.0 * p))
@@ -4637,7 +4662,11 @@ impl Render for ShellWindow {
                             .child(self.themes_popover.clone())
                             .with_animation(
                                 anim_id,
-                                ease_out_anim(if closing { 140 } else { POPOVER_TRANSITION_MS }),
+                                ease_out_anim(if closing {
+                                    POPOVER_CLOSE_MS
+                                } else {
+                                    POPOVER_TRANSITION_MS
+                                }),
                                 move |el, t| {
                                     let p = if closing { 1.0 - t } else { t };
                                     el.opacity(p).top(px(44.0 + 8.0 * p))
@@ -5145,6 +5174,8 @@ fn stack_element(
 
     let (on_back, on_look_back, on_legend) = (weak.clone(), weak.clone(), weak.clone());
     let legend_open = stack.legend_open(f32::from(window.viewport_size().width));
+    marks.block_beats = stack.block_beats(reduce_motion);
+    marks.reduce_motion = reduce_motion;
     let (on_press, on_move, on_release, on_scroll) =
         (weak.clone(), weak.clone(), weak.clone(), weak);
     render_stack_canvas(StackCanvasProps {
@@ -5181,7 +5212,10 @@ fn stack_element(
                 });
             }),
             on_press: Rc::new(move |position, _window, cx| {
-                let _ = on_press.update(cx, |this, _| this.stack.press(position));
+                let _ = on_press.update(cx, |this, cx| {
+                    this.stack.press(position);
+                    cx.notify();
+                });
             }),
             on_move: Rc::new(move |position, pressed, _window, cx| {
                 let _ = on_move.update(cx, |this, cx| {

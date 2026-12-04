@@ -74,8 +74,8 @@ const NOT_CHOSEN_DIM: f32 = 0.3;
 const CARET_HEIGHT: f32 = 18.0;
 const CARET_GAP: f32 = 2.0;
 const CARET_BLINKS: f32 = 1.1;
-/// The time a picture takes to light when its way is chosen.
-const CHOOSE_LEN: f32 = 0.2;
+/// The time a picture takes to light when its way is chosen (from `anim`).
+const CHOOSE_LEN: f32 = crate::anim::CHOOSE_LEN;
 
 /// The question arrives first, word by word.
 pub(crate) const QUESTION_WORDS: WordTiming = WordTiming {
@@ -643,8 +643,8 @@ fn small_picture(
 /// others, in between for a moment after the choice changed.
 fn lit_share(input: &WaysInput, column: usize) -> f32 {
     let k = match input.was {
-        Some((_, since)) if !input.reduce_motion => span(since, 0.0, CHOOSE_LEN),
-        _ => 1.0,
+        Some((_, since)) => crate::anim::transition_share(since, CHOOSE_LEN, input.reduce_motion),
+        None => 1.0,
     };
     if column == input.chosen {
         match input.was {
@@ -916,7 +916,11 @@ pub fn build_ways_in(input: &WaysInput, measure: &dyn Measure) -> WaysFrame {
         if rm {
             1.0
         } else {
-            crate::anim::ease_out_cubic(span(t, KEYS_START + KEY_STEP * index as f32 + 0.08, 0.26))
+            crate::anim::ease_out_cubic(span(
+                t,
+                KEYS_START + KEY_STEP * index as f32 + crate::anim::POINT_IN_MS / 1000.0,
+                crate::anim::SINK_OUT_MS / 1000.0,
+            ))
         }
     };
     for (column, &left) in layout.columns.iter().enumerate() {

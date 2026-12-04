@@ -325,23 +325,26 @@ pub fn render_parts_canvas(props: PartsCanvasProps) -> AnyElement {
                         reduce_motion,
                         &WindowMeasure { window },
                     );
-                    // The old look fades under the new one as it builds.
-                    if let Some((old, since)) = fading.as_ref().filter(|_| !reduce_motion) {
-                        let (scene, words) = mode.scene(old);
-                        let before = build_frame(
-                            &FrameInput {
-                                scene,
-                                words,
-                                t: 30.0,
-                                pointer: None,
-                                press: None,
-                                mode: mode.with(old, room.0, reduce_motion),
-                                ..input
-                            },
-                            &WindowMeasure { window },
-                        );
-                        let ops = crate::canvas::parts_looks::fading(before.ops, *since);
-                        paint_ops(&ops, origin, window, cx);
+                    // The old look fades under the new one when no smooth
+                    // matching-node transition is already gliding its items.
+                    if mode.transition.is_none() {
+                        if let Some((old, since)) = fading.as_ref().filter(|_| !reduce_motion) {
+                            let (scene, words) = mode.scene(old);
+                            let before = build_frame(
+                                &FrameInput {
+                                    scene,
+                                    words,
+                                    t: 30.0,
+                                    pointer: None,
+                                    press: None,
+                                    mode: mode.with(old, room.0, reduce_motion),
+                                    ..input
+                                },
+                                &WindowMeasure { window },
+                            );
+                            let ops = crate::canvas::parts_looks::fading(before.ops, *since);
+                            paint_ops(&ops, origin, window, cx);
+                        }
                     }
                     paint_ops(&frame.ops, origin, window, cx);
                     let mut memo = memo.borrow_mut();

@@ -89,7 +89,10 @@ impl ShellWindow {
             painted_at: self.parts.painted_at.clone(),
             actions: PartsActions {
                 on_press: Rc::new(move |position, _window, cx| {
-                    let _ = on_press.update(cx, |this, _| this.parts.press_at(position));
+                    let _ = on_press.update(cx, |this, cx| {
+                        this.parts.press_at(position);
+                        cx.notify();
+                    });
                 }),
                 on_move: Rc::new(move |position, pressed, _window, cx| {
                     let _ = on_move.update(cx, |this, cx| {
@@ -175,7 +178,15 @@ impl ShellWindow {
                         if self.parts.start_walk(feature) {
                             sound::play(Moment::View);
                             cx.notify();
+                        } else {
+                            self.parts.item_cannot(Target::Feature(g));
+                            sound::play(Moment::Cannot);
+                            cx.notify();
                         }
+                    } else {
+                        self.parts.item_cannot(Target::Feature(g));
+                        sound::play(Moment::Cannot);
+                        cx.notify();
                     }
                 }
                 _ => {}
@@ -184,10 +195,19 @@ impl ShellWindow {
         }
         if self.parts.click_feature(target) {
             // A click on a feature's name does the main thing at once:
-            // "how it works", as Enter would on the chosen name. A click
-            // on a block of it chooses the block, and its buttons show.
-            if matches!(target, Some(Target::Feature(_))) {
-                self.press_action(ActionKey::WalkThis, cx);
+            // "how it works", as Enter would on the chosen name. A feature
+            // with no walk answers with a shake/dim and the "cannot" sound
+            // instead of a silent dead click. A click on a block of it
+            // chooses the block, and its buttons show.
+            if let Some(Target::Feature(g)) = target {
+                if self.parts.ground_has_walk(g) {
+                    self.press_action(ActionKey::WalkThis, cx);
+                } else {
+                    self.parts.item_cannot(Target::Feature(g));
+                    self.parts.button_cannot(ActionKey::WalkThis);
+                    sound::play(Moment::Cannot);
+                    cx.notify();
+                }
             } else {
                 sound::play(Moment::Select);
                 cx.notify();
@@ -211,6 +231,10 @@ impl ShellWindow {
             Some(Target::Bridge(bridge)) => {
                 if self.parts.start_following(bridge) {
                     sound::play(Moment::View);
+                    cx.notify();
+                } else {
+                    self.parts.item_cannot(Target::Bridge(bridge));
+                    sound::play(Moment::Cannot);
                     cx.notify();
                 }
             }
@@ -563,6 +587,12 @@ impl ShellWindow {
                     if self.parts.start_walk(feature) {
                         sound::play(Moment::View);
                         cx.notify();
+                    } else {
+                        if let Some(g) = self.parts.feature_ground(feature) {
+                            self.parts.item_cannot(Target::Feature(g));
+                        }
+                        sound::play(Moment::Cannot);
+                        cx.notify();
                     }
                 }
                 FeatureKey::Nothing => {}
@@ -806,11 +836,20 @@ impl ShellWindow {
         let rm = platform::reduce_motion_enabled();
         match change {
             EditChange::Walk(key) => {
-                self.parts.key_down(ActionKey::WalkThis);
                 if let Some(feature) = self.parts.feature_place(&key) {
                     if self.parts.start_walk(feature) {
+                        self.parts.key_down(ActionKey::WalkThis);
                         sound::play(Moment::View);
+                    } else {
+                        self.parts.button_cannot(ActionKey::WalkThis);
+                        if let Some(g) = self.parts.feature_ground(feature) {
+                            self.parts.item_cannot(Target::Feature(g));
+                        }
+                        sound::play(Moment::Cannot);
                     }
+                } else {
+                    self.parts.button_cannot(ActionKey::WalkThis);
+                    sound::play(Moment::Cannot);
                 }
             }
             EditChange::Rename { key, name } => {
