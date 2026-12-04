@@ -176,7 +176,7 @@ fn the_copy_and_paste_way_stores_features_and_a_way() {
     let way = fs::read_to_string(answers().join(format!("way-{}.json", KEYS[0]))).unwrap();
     let said = ok(und(&[project, "--answer", "--feature", KEYS[0]], &way));
     assert!(
-        said.starts_with(&format!("Stored the way through {}: 3 stops", KEYS[0])),
+        said.starts_with(&format!("Stored the walk-through for {}: 3 steps", KEYS[0])),
         "{said}"
     );
 
@@ -184,7 +184,7 @@ fn the_copy_and_paste_way_stores_features_and_a_way() {
     let features = value["features"].as_array().unwrap();
     assert_eq!(features.len(), 3);
     assert_eq!(features[0]["stops"], 3);
-    assert_eq!(features[0]["agent"], "your AI");
+    assert_eq!(features[0]["agent"], "an AI you pasted in");
 
     // A refused answer is an error with its reason.
     let refused = und(&[project, "--answer"], "this is not an answer");
@@ -209,7 +209,7 @@ fn a_run_stores_features_and_ways_with_one_line_per_feature() {
         assert_eq!(said.matches(&line).count(), 1, "{said}");
     }
     assert!(
-        said.contains("Stored 3 features, 3 with their way."),
+        said.contains("Stored 3 features, 3 with a walk-through."),
         "{said}"
     );
 
@@ -881,7 +881,7 @@ fn a_run_works_on_typescript_and_rust_projects_without_a_server() {
             assert_eq!(said.matches(&line).count(), 1, "{said}");
         }
         assert!(
-            said.contains("Stored 3 features, 3 with their way."),
+            said.contains("Stored 3 features, 3 with a walk-through."),
             "{said}"
         );
 
@@ -953,7 +953,7 @@ fn a_run_works_on_typescript_and_rust_projects_without_a_server() {
             assert_eq!(said.matches(&line).count(), 1, "{said}");
         }
         assert!(
-            said.contains("Stored 3 features, 3 with their way."),
+            said.contains("Stored 3 features, 3 with a walk-through."),
             "{said}"
         );
 

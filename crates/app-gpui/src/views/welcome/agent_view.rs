@@ -64,7 +64,7 @@ pub(crate) fn agent_said(cx: &App) -> String {
     let settings = &cx.global::<ThemeStore>().settings;
     match &settings.agent {
         AgentChoice::Off => "no agent".to_string(),
-        AgentChoice::Command(_) => "other command".to_string(),
+        AgentChoice::Command(_) => "another program".to_string(),
         AgentChoice::Known(id) => {
             agents::known(id).map_or(id.clone(), |agent| agent.name.to_string())
         }

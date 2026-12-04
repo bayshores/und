@@ -6165,7 +6165,8 @@ fn lights_on_dims_after_code_change_and_keeps_sentence_out_of_agent_tasks(cx: &m
     assert!(
         dims.iter()
             .any(|d| d.words == "changed since you understood it"
-                && d.place.starts_with("src/main.tsx:")),
+                && d.place.starts_with("line ")
+                && d.place.ends_with(" of src/main.tsx")),
         "expected dim entry for mutated start(), got {dims:?}"
     );
     let requests = heard.take_requests();

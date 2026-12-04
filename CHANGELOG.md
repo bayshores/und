@@ -99,21 +99,20 @@ The Map tab now draws a project as a picture that you can follow step by
 step. Your own coding agent can now explain what the project is for. The
 buttons are new, too.
 
-**A new picture of a project (Map tab)**
+**A new map of a project (Map tab)**
 
-- A project with a web app and its own server is drawn as two grounds, one
-  for each, with a bridge for every request the web app sends to the server.
+- A project with a web app and its own server is drawn as two areas, one for
+  each, with a bridge for every request the web app sends to the server.
   Each bridge says the method and the path, like `POST /scans`.
-- Click a bridge, and the picture shows what happens: it follows that
+- Click a bridge, and the map shows what happens: it follows that
   request one function at a time, from the click to the server. The code of
   each step sits in a panel at the bottom, with the Back and Next
   buttons. The arrow keys work too.
-- Click a block, or press "Show code" on a chosen block, and its code grows
-  out of the block into the same panel, with the lines numbered and the
-  file's place in the corner. The block is lit and tied to the panel. Long
-  code scrolls inside the panel. Press Esc or click empty space, and it flows
-  back into the block.
-- A command-line tool is drawn as a row of white signs, one for each command
+- Click a block, or press "Show code" on a chosen block, and its code opens
+  in the same panel at the bottom, with the lines numbered and the file's
+  place in the corner. Long code scrolls inside the panel. Press Esc or
+  click empty space to close it.
+- A command-line tool is drawn as a row of signs, one for each command
   you can type. Click a sign to follow that command into the library code it
   uses, in plain words.
 - A project with no server is drawn as areas, one for each feature, once your
@@ -165,18 +164,16 @@ buttons are new, too.
   to change something. For the last one, you type what you want in your own
   words.
 - The app uses the B612 and JetBrains Mono fonts and plain lowercase
-  sentences.
+  sentences outside buttons.
 
 **Buttons and feel**
 
 - Every action is a button. A button is round with a small drawing in it, or
   a capsule with a few words. The key that does the same shows above it when
   you point at it.
-- The buttons look like glass. They show the picture under them a little
-  larger, light up toward your pointer, and float a few pixels against the
-  picture as the pointer moves. When you press one it squashes a little and
-  springs back. With "motion" set to "less" in the themes panel (or when your
-  computer asks for less motion), nothing moves.
+- The buttons have a frosted glass look and respond to your pointer. With
+  "motion" set to "less" in the settings panel (Cmd or Ctrl and comma, or
+  when your computer asks for less motion), nothing moves.
 - Point at a feature's name and its Rename and Hide buttons appear together.
 - The app has short, deep, dry sounds for pressing a button, taking a step,
   blocks landing, and the start, answer, end and failure of an agent's run.
@@ -214,8 +211,9 @@ buttons are new, too.
   starting fresh yet.
 - und never writes through a link (a shortcut to another file): not the files
   in `.und`, not the agent note and not an export.
-- A screenshot you add is read safely, and the agent trail does not record a
-  path whose text names a network place.
+- und checks a screenshot's file format, size and pixel limits before
+  decoding it, saves a re-encoded PNG copy without hidden metadata, and the
+  agent trail skips paths that look like network locations.
 - A running agent, and everything it started, is stopped when und stops:
   when you press Ctrl-C on the command line, when the app quits, and when a
   window closes (that window's agent). Even if und is killed or crashes, the
@@ -233,7 +231,8 @@ buttons are new, too.
 
 **Fixed**
 
-- A line of the Story that showed a timing, and two flaws of the flat map.
+- Removed a stray timing line from the Story tab and fixed two layout flaws
+  in the flat map.
 - The picture keeps your zoom when a name would leave the window, and a click
   on a block of the picture by feature picks the block that is drawn.
 - The command line says in plain words when a map was made by someone else.

@@ -34,7 +34,7 @@ use anyhow::{Context, Result};
 /// The sentence und says once after it sealed an older map of the person
 /// and deleted the words `und enrich` had written into it, or the trail,
 /// pins and marks next to it.
-pub const DROPPED_WORDS: &str = "this map was made by an older und. und kept the map and deleted what it could not check. that is the summaries, lessons and tour, your pins, the files you marked as understood and the agent trail. `und enrich-plan` writes the summaries, lessons and tour again";
+pub const DROPPED_WORDS: &str = "this map was made by an older und. und kept the map and deleted what it could not check. that is the summaries, lessons and tour, your pins, the files you marked as understood and the agent trail. `und enrich-plan` prints a work list for an AI, and `und enrich-apply` stores the descriptions again";
 /// The sentence und says about the person's own map that was made for
 /// the project in `folder`, another folder than this one: a `.und` folder
 /// copied from one project into another (`Store::made_for_folder`).

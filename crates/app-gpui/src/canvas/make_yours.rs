@@ -35,9 +35,16 @@ use crate::canvas::parts_frame::{
 };
 use crate::theme::SpendRule;
 
-pub const HEADLINE: &str = "make it yours, it stays when the AI updates";
+pub const HEADLINE: &str =
+    "change how the map is grouped and worded. your changes stay when the agent explains it again";
 /// The words of the three looks, under their keys.
 pub const LOOK_WORDS: [&str; 3] = ["Strips", "Islands", "Building"];
+/// Plain-English hints under each look button so beginners know what each shows.
+pub const LOOK_HINTS: [&str; 3] = [
+    "rows of features",
+    "one island per feature",
+    "one floor per feature",
+];
 pub const LOOKS: [Arrangement; 3] = [
     Arrangement::Strips,
     Arrangement::Islands,
@@ -64,7 +71,7 @@ const PICTURE_TO_KEY: f32 = 52.0;
 /// The words of a look start this far right of its key.
 const WORDS_AFTER_KEY: f32 = 14.0;
 /// From the middle of the look keys to the top of the sentence.
-const KEY_TO_SENTENCE: f32 = 50.0;
+const KEY_TO_SENTENCE: f32 = 64.0;
 const SENTENCE_SIZE: f32 = 18.0;
 const SENTENCE_HEIGHT: f32 = 30.0;
 /// The gap between the lines of text under the pictures.
@@ -564,6 +571,7 @@ pub enum Part {
     Picture(usize),
     LookKey(usize),
     LookWords(usize),
+    LookHint(usize),
     /// The sentence of the changeable words; `Word(n)` marks the text,
     /// underline and lit box of word `n`.
     Sentence,
@@ -794,9 +802,10 @@ pub struct Layout {
 }
 
 impl Layout {
-    /// The places for a screen of `room` whose lines under the keys take
-    /// `lines` pixels.
-    fn of(room: (f32, f32), lines: f32) -> Self {
+    /// The places for a screen of `room` whose headline takes
+    /// `headline_height` pixels and whose lines under the keys take `lines`
+    /// pixels.
+    fn of(room: (f32, f32), headline_height: f32, lines: f32) -> Self {
         let (width, height) = room;
         let column_width = ((width - 2.0 * LEFT - 2.0 * COLUMN_GAP) / 3.0).max(1.0);
         let columns = [0.0, 1.0, 2.0].map(|k| LEFT + k * (column_width + COLUMN_GAP));
@@ -807,7 +816,7 @@ impl Layout {
         let lines_top = lines_bottom - lines;
         let key_y = lines_top - KEY_TO_SENTENCE;
         let picture_bottom = key_y - PICTURE_TO_KEY;
-        let picture_top = TITLE_TOP + TITLE_HEIGHT + TITLE_TO_PICTURES;
+        let picture_top = TITLE_TOP + headline_height + TITLE_TO_PICTURES;
         Self {
             columns,
             column_width,
@@ -1230,16 +1239,17 @@ pub fn build_make_yours(input: &MakeYoursInput, measure: &dyn Measure) -> MakeYo
     if let Some(hidden) = &hidden {
         lines += rows(hidden) + LINE_GAP;
     }
-    let layout = Layout::of(input.size, lines);
+    let headline = [Piece::plain(HEADLINE, colors.text, TITLE_SIZE).bold()];
+    let laid_headline = lay_out(&headline, text_width, TITLE_HEIGHT, measure);
+    let headline_height = laid_headline.size().1.max(TITLE_HEIGHT);
+    let layout = Layout::of(input.size, headline_height, lines);
 
     // The headline, word by word.
-    let headline = [Piece::plain(HEADLINE, colors.text, TITLE_SIZE).bold()];
-    let laid = lay_out(&headline, text_width, TITLE_HEIGHT, measure);
     let count = HEADLINE.split_whitespace().count();
     let word = std::cell::Cell::new(0);
     text_ops(
         &mut ops,
-        &laid,
+        &laid_headline,
         &headline,
         point(LEFT, TITLE_TOP),
         |_| {
@@ -1319,6 +1329,21 @@ pub fn build_make_yours(input: &MakeYoursInput, measure: &dyn Measure) -> MakeYo
         tag(&ops, &mut parts, Part::LookKey(column));
         ops.extend(words);
         tag(&ops, &mut parts, Part::LookWords(column));
+        ops.push(DrawOp::Text {
+            text: LOOK_HINTS[column].to_string(),
+            at: point(
+                layout.columns[column],
+                layout.key_y + BUTTON_HEIGHT / 2.0 + 8.0,
+            ),
+            size: TOKENS_SIZE,
+            line_height: TOKENS_HEIGHT,
+            color: colors.text_quiet.opacity(arrival.0),
+            weight: FontWeight::NORMAL,
+            mono: false,
+            halo: None,
+            what: Thing::TopLine,
+        });
+        tag(&ops, &mut parts, Part::LookHint(column));
         if arrival.0 > 0.0 {
             hits.push(MakeYoursHit {
                 target: MakeYoursTarget::Look(column),
@@ -2108,9 +2133,10 @@ mod tests {
             assert_eq!(words[c].1.y, words[0].1.y);
             // The words are on their button, in its middle.
             assert!(words[c].1.x > look_keys[c].1.x);
+            assert_eq!(said(&frame, |p| p == Part::LookHint(c)), LOOK_HINTS[c]);
         }
         // Each key and its words sit under their own picture.
-        let columns = Layout::of(ROOM, 0.0).columns;
+        let columns = Layout::of(ROOM, TITLE_HEIGHT, 0.0).columns;
         for (key, column) in look_keys.iter().zip(columns) {
             assert!(key.1.x >= column && key.1.x < column + 60.0);
         }
