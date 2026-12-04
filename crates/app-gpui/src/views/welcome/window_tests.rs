@@ -1307,15 +1307,17 @@ fn choose_the_agent_with_the_keyboard(less_motion: bool, cx: &mut TestAppContext
     assert_eq!(agent_settings(cx).0, AgentChoice::Known(second.clone()));
     cx.simulate_keystrokes("7");
     assert_eq!(agent_settings(cx).0, AgentChoice::Known(second));
-    // N: no agent.
-    cx.simulate_keystrokes("n");
-    assert_eq!(agent_settings(cx).0, AgentChoice::Off);
-    // Q, W and G change when und may spend tokens.
+    // Q, W and G change when und may spend tokens while an agent is chosen.
     cx.simulate_keystrokes("w");
     assert_eq!(agent_settings(cx).1, SpendRule::AskEveryTime);
     cx.simulate_keystrokes("g");
     assert_eq!(agent_settings(cx).1, SpendRule::GoAhead);
     cx.simulate_keystrokes("q");
+    assert_eq!(agent_settings(cx).1, SpendRule::AskOncePerProject);
+    // N: no agent. While "No agent" is chosen, spend rules are disabled.
+    cx.simulate_keystrokes("n");
+    assert_eq!(agent_settings(cx).0, AgentChoice::Off);
+    cx.simulate_keystrokes("w");
     assert_eq!(agent_settings(cx).1, SpendRule::AskOncePerProject);
     // O opens the typed line: keys are letters now, not choices.
     cx.simulate_keystrokes("o");
@@ -1387,10 +1389,10 @@ fn with_no_agent_found_the_number_keys_do_nothing(cx: &mut TestAppContext) {
     assert_eq!(agent_settings(cx).0, AgentChoice::Auto);
     assert_eq!(
         cx.update(|_, cx| agent_view::agent_said(cx)),
-        "no agent found"
+        "No agent found"
     );
     cx.simulate_keystrokes("n");
-    assert_eq!(cx.update(|_, cx| agent_view::agent_said(cx)), "no agent");
+    assert_eq!(cx.update(|_, cx| agent_view::agent_said(cx)), "No agent");
     cx.simulate_keystrokes("escape");
     assert!(!agent_screen_shows(&window, cx));
 }
@@ -8541,4 +8543,450 @@ fn story_back_button_stays_left_of_next_and_steady_across_all_stops(cx: &mut Tes
     });
     assert_eq!(step_after_back, total_steps - 2);
     drop(window);
+}
+
+/// Keys inside the Find modal stay in the modal: Enter selects the file without
+/// launching the external editor or starting a request walk, jumping from the
+/// first screen dismisses it, Esc closes the opened code sheet over the parts
+/// picture, and typing in Find does not leak into feature renaming (#517).
+#[gpui::test]
+fn find_keys_stay_in_modal_and_esc_closes_jumped_code_sheet(cx: &mut TestAppContext) {
+    let _config = TestConfigFolder::new();
+
+    // Building map: `/` then Enter picks the file without launching the editor.
+    let building = SampleProject::new("find-bubble-building");
+    let (window, cx) = open_window(&building, true, cx);
+    step(cx);
+    cx.simulate_keystrokes("escape");
+    wait_for(&window, cx, "ways_in closes", |w| w.ways_in.is_none());
+    cx.simulate_keystrokes("/");
+    step(cx);
+    assert!(window.read_with(cx, |w, _| w.project.as_ref().unwrap().search_open));
+    cx.simulate_keystrokes("enter");
+    step(cx);
+    window.read_with(cx, |w, _| {
+        let proj = w.project.as_ref().unwrap();
+        assert!(!proj.search_open, "Find closed");
+        assert!(
+            proj.selected_file_id.is_some(),
+            "the matched file is selected"
+        );
+        assert_eq!(
+            proj.notice_message, None,
+            "Enter in Find must not bubble and launch the editor"
+        );
+    });
+
+    // Web app + server on `ways_in`: `/` then Enter dismisses `ways_in`, opens
+    // the code sheet, and does NOT bubble Enter into Way 1 walk.
+    let web = SampleProject::web_app_and_server("find-bubble-web");
+    window.update(cx, |w, cx| w.start_scan(web.path().to_path_buf(), cx));
+    wait_for(&window, cx, "web project opens", |w| {
+        w.project
+            .as_ref()
+            .is_some_and(|p| p.root == web.path().canonicalize().unwrap())
+    });
+    step(cx);
+    assert!(asks(&window, cx));
+    cx.simulate_keystrokes("/");
+    step(cx);
+    cx.simulate_keystrokes("enter");
+    step(cx);
+    window.read_with(cx, |w, _| {
+        assert!(w.ways_in.is_none(), "jumping to a file dismisses ways_in");
+        assert!(
+            w.parts.follow.is_none(),
+            "Enter in Find must not bubble into ways_in or parts walk"
+        );
+        assert!(w.project.as_ref().unwrap().selected_file_id.is_some());
+        assert!(w.parts_code_sheet);
+    });
+
+    // Esc closes the code sheet opened over the parts picture.
+    cx.simulate_keystrokes("escape");
+    step(cx);
+    window.read_with(cx, |w, _| {
+        assert_eq!(w.project.as_ref().unwrap().selected_file_id, None);
+        assert!(!w.parts_code_sheet);
+    });
+
+    // Clicking a result from `ways_in` also dismisses `ways_in`.
+    window.update(cx, |w, cx| {
+        w.ways_in = Some(ways_view::WaysIn::new());
+        cx.notify();
+    });
+    step(cx);
+    cx.simulate_keystrokes("/");
+    step(cx);
+    window.update_in(cx, |w, window, cx| {
+        let first_id = {
+            let p = w.project.as_mut().unwrap();
+            p.search_results.get(&p.index, &p.search_query)[0]
+                .file_id
+                .clone()
+        };
+        w.jump_to_file(first_id, window, cx);
+    });
+    step(cx);
+    assert!(
+        !asks(&window, cx),
+        "clicking a Find result dismisses ways_in"
+    );
+    cx.simulate_keystrokes("escape");
+    step(cx);
+    assert_eq!(
+        window.read_with(cx, |w, _| w
+            .project
+            .as_ref()
+            .unwrap()
+            .selected_file_id
+            .clone()),
+        None,
+        "Esc closes the code sheet"
+    );
+
+    // On parts picture directly: `/` then Enter does not start a request walk.
+    cx.simulate_keystrokes("/");
+    step(cx);
+    cx.simulate_keystrokes("enter");
+    step(cx);
+    assert!(
+        window.read_with(cx, |w, _| w.parts.follow.is_none()),
+        "Enter in Find on parts does not start following a request"
+    );
+
+    // Typing in Find while renaming a feature does not leak into the rename buffer.
+    let explained = SampleProject::explained_webapp("find-rename-guard");
+    window.update(cx, |w, cx| w.start_scan(explained.path().to_path_buf(), cx));
+    wait_for(&window, cx, "explained opens", |w| {
+        w.project
+            .as_ref()
+            .is_some_and(|p| p.root == explained.path().canonicalize().unwrap())
+    });
+    cx.simulate_keystrokes("1");
+    wait_for(&window, cx, "by_feature shows", |w| {
+        w.parts.shows_by_feature()
+    });
+    cx.simulate_keystrokes("tab");
+    step(cx);
+    cx.simulate_keystrokes("r");
+    step(cx);
+    let before = window.read_with(cx, |w, _| w.parts.edit.typing.clone());
+    assert!(before.is_some());
+    cx.simulate_keystrokes("secondary-k");
+    step(cx);
+    cx.simulate_keystrokes("xyz");
+    step(cx);
+    assert_eq!(
+        window.read_with(cx, |w, _| w.parts.edit.typing.clone()),
+        before,
+        "typing in Find must not alter the feature rename text behind it"
+    );
+    assert_eq!(
+        window.read_with(cx, |w, _| w.project.as_ref().unwrap().search_query.clone()),
+        "xyz"
+    );
+}
+
+/// Keys typed while the Projects popover is open do not act on the map or
+/// switch tabs behind it; Esc still closes the popover (#517).
+#[gpui::test]
+fn keys_typed_over_the_projects_popover_go_nowhere(cx: &mut TestAppContext) {
+    let _config = TestConfigFolder::new();
+    let project = SampleProject::web_app_and_server("projects-popover-keys");
+    let (window, cx) = open_window(&project, true, cx);
+    step(cx);
+    cx.simulate_keystrokes("escape");
+    wait_for(&window, cx, "parts shows", |w| {
+        w.shows_parts() && w.ways_in.is_none()
+    });
+
+    window.update(cx, |w, cx| w.toggle_projects(cx));
+    step(cx);
+    assert!(window.read_with(cx, |w, _| w.projects_open));
+    let turn_before = window.read_with(cx, |w, _| w.parts.camera.turn);
+
+    for key in ["r", "b", "q", "right", "enter", "/"] {
+        cx.simulate_keystrokes(key);
+        step(cx);
+    }
+    window.read_with(cx, |w, _| {
+        assert!(w.projects_open, "popover stays open");
+        assert_eq!(w.parts.camera.turn, turn_before, "map did not rotate");
+        assert!(w.shows_parts(), "map did not switch to building");
+        assert_eq!(w.project.as_ref().unwrap().active_tab, ActiveTab::Map);
+        assert!(!w.project.as_ref().unwrap().search_open);
+        assert!(w.parts.follow.is_none());
+    });
+
+    cx.simulate_keystrokes("escape");
+    wait_for(&window, cx, "Esc closes projects popover", |w| {
+        !w.projects_open
+    });
+}
+
+/// Switching tabs, returning to Start screen, starting a scan, or jumping to a
+/// file from Find all close the Choose Agent screen instead of leaving it
+/// stuck over the window (#521).
+#[gpui::test]
+fn agent_screen_closes_on_navigation(cx: &mut TestAppContext) {
+    let _config = TestConfigFolder::new();
+    let project = SampleProject::web_app_and_server("agent-nav");
+    let other = SampleProject::new("agent-nav-other");
+    let (window, cx) = open_window(&project, true, cx);
+    step(cx);
+
+    // Tab switch closes agent_screen.
+    cx.simulate_keystrokes("secondary-shift-a");
+    step(cx);
+    assert!(agent_screen_shows(&window, cx));
+    cx.simulate_keystrokes("secondary-2");
+    step(cx);
+    assert!(
+        !agent_screen_shows(&window, cx),
+        "Cmd+2 closes agent_screen"
+    );
+    assert_eq!(tab(&window, cx), ActiveTab::Story);
+
+    // Jump to file closes agent_screen.
+    cx.simulate_keystrokes("secondary-shift-a");
+    step(cx);
+    assert!(agent_screen_shows(&window, cx));
+    window.update_in(cx, |w, window, cx| {
+        w.jump_to_file("src/main.tsx".to_string(), window, cx);
+    });
+    step(cx);
+    assert!(
+        !agent_screen_shows(&window, cx),
+        "jump_to_file closes agent_screen"
+    );
+
+    // Starting a scan for another project closes agent_screen.
+    cx.simulate_keystrokes("secondary-shift-a");
+    step(cx);
+    assert!(agent_screen_shows(&window, cx));
+    window.update(cx, |w, cx| w.start_scan(other.path().to_path_buf(), cx));
+    wait_for(&window, cx, "other project opens", |w| {
+        w.project
+            .as_ref()
+            .is_some_and(|p| p.root == other.path().canonicalize().unwrap())
+    });
+    assert!(
+        !agent_screen_shows(&window, cx),
+        "start_scan closes agent_screen"
+    );
+
+    // Returning to Start screen closes agent_screen.
+    cx.simulate_keystrokes("secondary-shift-a");
+    step(cx);
+    assert!(agent_screen_shows(&window, cx));
+    window.update(cx, |w, cx| w.return_to_welcome(cx));
+    step(cx);
+    assert!(
+        !agent_screen_shows(&window, cx),
+        "return_to_welcome closes agent_screen"
+    );
+    assert!(window.read_with(cx, |w, _| w.project.is_none()));
+}
+
+/// A mouse-only user can save an "Other command" by clicking the inline
+/// "Use command" button or by clicking "Done" (which keeps the screen open with
+/// an error if the typed command is refused instead of silently discarding it)
+/// (#521).
+#[gpui::test]
+fn other_command_is_confirmable_by_click_or_done(cx: &mut TestAppContext) {
+    use crate::canvas::agent_pick::AgentKey;
+    use crate::theme::AgentChoice;
+
+    let _config = TestConfigFolder::new();
+    let (window, cx) = open_agent_screen(two_agents(), true, cx);
+    let button_center =
+        |window: &Entity<ShellWindow>, cx: &mut VisualTestContext, key: AgentKey| {
+            window.read_with(cx, |w, _| {
+                let memo = w.agent_screen.as_ref().unwrap().memo.borrow();
+                let origin = memo.origin.unwrap();
+                let hit = memo
+                    .hits
+                    .iter()
+                    .find(|h| h.key == key)
+                    .unwrap_or_else(|| panic!("no hit for {key:?}"));
+                gpui::point(
+                    gpui::px(origin.x + hit.area.origin.x + hit.area.size.width / 2.0),
+                    gpui::px(origin.y + hit.area.origin.y + hit.area.size.height / 2.0),
+                )
+            })
+        };
+
+    // Open Other command, type a valid path, click inline "Use command".
+    cx.simulate_keystrokes("o");
+    step(cx);
+    cx.simulate_keystrokes("/ b i n / s h");
+    step(cx);
+    let keep_pt = button_center(&window, cx, AgentKey::KeepCommand);
+    cx.simulate_click(keep_pt, Modifiers::none());
+    step(cx);
+    assert_eq!(
+        agent_settings(cx).0,
+        AgentChoice::Command(vec!["/bin/sh".into()]),
+        "clicking Use command saves the command"
+    );
+    assert!(
+        window.read_with(cx, |w, _| w.agent_screen.as_ref().unwrap().line.is_none()),
+        "the typed line closes after saving"
+    );
+
+    // Open Other command again, type an invalid relative path, click Done:
+    // screen stays open and shows the refusal instead of discarding silently.
+    cx.simulate_keystrokes("o");
+    step(cx);
+    for _ in 0.."/bin/sh".len() {
+        cx.simulate_keystrokes("backspace");
+    }
+    cx.simulate_keystrokes("n o t / f o u n d / c m d");
+    step(cx);
+    let done_pt = button_center(&window, cx, AgentKey::Done);
+    cx.simulate_click(done_pt, Modifiers::none());
+    step(cx);
+    assert!(
+        agent_screen_shows(&window, cx),
+        "Done keeps screen open when typed command is refused"
+    );
+    assert!(
+        window.read_with(cx, |w, _| w
+            .agent_screen
+            .as_ref()
+            .unwrap()
+            .line
+            .as_ref()
+            .unwrap()
+            .refused
+            .is_some()),
+        "refusal sentence is shown"
+    );
+
+    // Fix it to a valid command and click Done: saves and closes.
+    for _ in 0.."not/found/cmd".len() {
+        cx.simulate_keystrokes("backspace");
+    }
+    cx.simulate_keystrokes("/ b i n / s h space - c");
+    step(cx);
+    let done_pt = button_center(&window, cx, AgentKey::Done);
+    cx.simulate_click(done_pt, Modifiers::none());
+    step(cx);
+    assert!(
+        !agent_screen_shows(&window, cx),
+        "Done closes screen once the typed command is saved"
+    );
+    assert_eq!(
+        agent_settings(cx).0,
+        AgentChoice::Command(vec!["/bin/sh".into(), "-c".into()]),
+        "Done saved the typed command"
+    );
+}
+
+/// The error strip over an open project has a clickable Dismiss button, and
+/// dismissing it (by click, Esc, or returning to Welcome) clears `broken_map`
+/// so no orphaned "Make a new map" button leaks onto the Welcome screen (#522).
+#[gpui::test]
+fn error_strip_dismiss_and_esc_clear_broken_map(cx: &mut TestAppContext) {
+    let _config = TestConfigFolder::new();
+    let good = SampleProject::new("strip-good");
+    let broken = SampleProject::new("strip-broken");
+    let db = und_core::store::Store::default_path(broken.path());
+    std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+    std::fs::write(&db, b"not a sqlite file").unwrap();
+
+    let (window, cx) = open_window(&good, true, cx);
+    step(cx);
+
+    let trigger_broken = |window: &Entity<ShellWindow>, cx: &mut VisualTestContext| {
+        window.update(cx, |w, cx| w.start_scan(broken.path().to_path_buf(), cx));
+        wait_for(window, cx, "broken map error shows", |w| {
+            w.error_message.is_some() && w.broken_map.is_some()
+        });
+        step(cx);
+    };
+
+    // 1. Clicking the Dismiss button clears both error_message and broken_map.
+    trigger_broken(&window, cx);
+    let dismiss_bounds = cx
+        .debug_bounds("dismiss-scan-error-btn")
+        .expect("Dismiss button is drawn on scan-error-over-project");
+    let center = gpui::point(
+        dismiss_bounds.origin.x + dismiss_bounds.size.width * 0.5,
+        dismiss_bounds.origin.y + dismiss_bounds.size.height * 0.5,
+    );
+    cx.simulate_click(center, Modifiers::none());
+    step(cx);
+    window.read_with(cx, |w, _| {
+        assert_eq!(w.error_message, None, "Dismiss clears error_message");
+        assert_eq!(w.broken_map, None, "Dismiss clears broken_map");
+    });
+
+    // 2. Pressing Esc also clears broken_map.
+    trigger_broken(&window, cx);
+    cx.simulate_keystrokes("escape");
+    step(cx);
+    window.read_with(cx, |w, _| {
+        assert_eq!(w.error_message, None, "Esc clears error_message");
+        assert_eq!(w.broken_map, None, "Esc clears broken_map");
+    });
+
+    // 3. Returning to Welcome also clears broken_map.
+    trigger_broken(&window, cx);
+    window.update(cx, |w, cx| w.return_to_welcome(cx));
+    step(cx);
+    window.read_with(cx, |w, _| {
+        assert!(w.project.is_none());
+        assert_eq!(w.broken_map, None, "Welcome has no orphaned broken_map");
+    });
+}
+
+/// Esc closes the Changes tab commit picker, clean-tree headings match
+/// non-HEAD comparisons, and sound/agent labels use sentence case (#522).
+#[gpui::test]
+fn changes_commit_picker_esc_and_sentence_case_labels(cx: &mut TestAppContext) {
+    let _config = TestConfigFolder::new();
+    let project = SampleProject::with_a_change("changes-picker-esc");
+    let (window, cx) = open_window(&project, true, cx);
+
+    cx.simulate_keystrokes("secondary-4");
+    wait_for(&window, cx, "changes loaded", |w| {
+        w.project.as_ref().unwrap().changes.impact.is_some()
+    });
+    window.update(cx, |w, cx| {
+        w.project.as_mut().unwrap().changes.commit_picker_open = true;
+        cx.notify();
+    });
+    step(cx);
+    cx.simulate_keystrokes("escape");
+    step(cx);
+    assert!(
+        !window.read_with(cx, |w, _| w
+            .project
+            .as_ref()
+            .unwrap()
+            .changes
+            .commit_picker_open),
+        "Esc closes the commit picker"
+    );
+
+    // Clean-tree heading matches the comparison base.
+    assert_eq!(
+        crate::views::changes::clean_tree_title("HEAD"),
+        "nothing changed since your last commit"
+    );
+    assert_eq!(
+        crate::views::changes::clean_tree_title("HEAD~1"),
+        "nothing changed since the commit before"
+    );
+    assert_eq!(
+        crate::views::changes::clean_tree_title("abc1234"),
+        "nothing changed since abc1234"
+    );
+
+    // Sound loudness words use sentence case.
+    assert_eq!(crate::sound::Loudness::Quiet.word(), "Quiet");
+    assert_eq!(crate::sound::Loudness::Medium.word(), "Medium");
+    assert_eq!(crate::sound::Loudness::Loud.word(), "Loud");
 }

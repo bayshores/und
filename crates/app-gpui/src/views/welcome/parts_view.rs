@@ -148,6 +148,12 @@ impl ShellWindow {
         let PartsClick::Target(target) = self.parts.release(position) else {
             return;
         };
+        if self.parts.explain.is_some() {
+            if let Some(Target::Key(key)) = target {
+                self.click_action(key, cx);
+            }
+            return;
+        }
         if self.parts.candidate_picker.is_some() {
             match target {
                 Some(Target::Key(key)) => self.press_action(key, cx),
@@ -188,6 +194,18 @@ impl ShellWindow {
                         self.parts.item_cannot(Target::Feature(g));
                         sound::play(Moment::Cannot);
                         cx.notify();
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+        if self.parts.edit.carrying() {
+            match target {
+                Some(Target::Key(key)) => self.click_action(key, cx),
+                Some(Target::Feature(g)) => {
+                    if let Answer::Change(change) = self.parts.carry_to_ground(g) {
+                        self.edit_change(change, cx);
                     }
                 }
                 _ => {}
@@ -247,6 +265,13 @@ impl ShellWindow {
                 cx.notify();
             }
             Some(Target::Key(key)) => self.click_action(key, cx),
+            // A click on empty canvas while renaming cancels typing cleanly.
+            None if self.parts.edit.typing() => {
+                if self.parts.edit_key(EditKey::Esc) != Answer::Pass {
+                    sound::play(Moment::Select);
+                    cx.notify();
+                }
+            }
             // A click on empty canvas: deselects a selected screenshot, or
             // flows a block's code back into it.
             // A click on the tray itself is on the code being read.
@@ -874,11 +899,25 @@ impl ShellWindow {
                     }
                 } else {
                     // It sinks first; once it is down the others close up.
+                    let Some(origin_root) = self.project.as_ref().map(|proj| proj.root.clone())
+                    else {
+                        return;
+                    };
+                    let generation = self.parts.generation();
                     sound::play(Moment::Press);
                     self.parts.begin_hiding(&key);
                     cx.spawn(async move |this, cx| {
                         cx.background_executor().timer(HIDE_LEN).await;
                         let _ = this.update(cx, |view, cx| {
+                            let same_project = view
+                                .project
+                                .as_ref()
+                                .is_some_and(|proj| proj.root == origin_root)
+                                && view.parts.generation() == generation
+                                && view.parts.is_hiding();
+                            if !same_project {
+                                return;
+                            }
                             match view.write_feature(|store| store.hide_feature(&key, true)) {
                                 Ok(()) => {
                                     view.parts.hid = Some((key, name));
@@ -1140,13 +1179,16 @@ impl ShellWindow {
             cx.notify();
             return;
         }
+        let hover_feature = matches!(key, ActionKey::Rename | ActionKey::Hide)
+            .then_some(self.parts.hover_feature)
+            .flatten();
         self.parts.clear_press();
         if matches!(key, ActionKey::Next | ActionKey::Back) {
-            self.run_action(key, cx);
+            self.run_action(key, hover_feature, cx);
             return;
         }
         sound::play(key.sound());
-        sound::already_heard(|| self.run_action(key, cx));
+        sound::already_heard(|| self.run_action(key, hover_feature, cx));
         cx.notify();
     }
 
@@ -1162,10 +1204,13 @@ impl ShellWindow {
             return;
         }
         let fresh = self.parts.key_down(key);
+        let hover_feature = matches!(key, ActionKey::Rename | ActionKey::Hide)
+            .then_some(self.parts.hover_feature)
+            .flatten();
         // A step along the way runs at once, also while the key is held:
         // the step has motion of its own.
         if matches!(key, ActionKey::Next | ActionKey::Back) {
-            self.run_action(key, cx);
+            self.run_action(key, hover_feature, cx);
             return;
         }
         if !fresh {
@@ -1174,19 +1219,27 @@ impl ShellWindow {
         sound::play(key.sound());
         cx.notify();
         if platform::reduce_motion_enabled() {
-            sound::already_heard(|| self.run_action(key, cx));
+            sound::already_heard(|| self.run_action(key, hover_feature, cx));
             return;
         }
+        let origin_root = self.project.as_ref().map(|proj| proj.root.clone());
+        let generation = self.parts.generation();
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(PRESS_DOWN).await;
             let _ = this.update(cx, |view, cx| {
-                sound::already_heard(|| view.run_action(key, cx));
+                let same_project = origin_root.as_ref().is_some_and(|root| {
+                    view.project.as_ref().is_some_and(|proj| &proj.root == root)
+                }) && view.parts.generation() == generation;
+                if !same_project {
+                    return;
+                }
+                sound::already_heard(|| view.run_action(key, hover_feature, cx));
             });
         })
         .detach();
     }
 
-    fn run_action(&mut self, key: ActionKey, cx: &mut Context<Self>) {
+    fn run_action(&mut self, key: ActionKey, hover_feature: Option<usize>, cx: &mut Context<Self>) {
         let Some(root) = self.project.as_ref().map(|proj| proj.root.clone()) else {
             return;
         };
@@ -1244,6 +1297,13 @@ impl ShellWindow {
             | ActionKey::Move
             | ActionKey::PutHere
             | ActionKey::PutBack => {
+                if matches!(key, ActionKey::Rename | ActionKey::Hide)
+                    && self.parts.edit.selected.is_none()
+                {
+                    if let Some(g) = hover_feature.or(self.parts.hover_feature) {
+                        self.parts.select_feature_ground(g);
+                    }
+                }
                 let key = match key {
                     ActionKey::Rename => EditKey::Char('r'),
                     ActionKey::Hide => EditKey::Char('h'),
@@ -1403,5 +1463,630 @@ impl ShellWindow {
         }
         cx.notify();
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+    use std::time::Duration;
+
+    use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext};
+
+    use super::*;
+    use crate::config::TestConfigFolder;
+    use crate::theme::AppSettings;
+
+    struct ExplainedFixture {
+        root: PathBuf,
+    }
+
+    impl ExplainedFixture {
+        fn new(name: &str) -> Self {
+            let root = std::env::temp_dir()
+                .join(format!("und-parts-view-test-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            let repository = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+            crate::canvas::parts::sample::copy_folder(&repository.join("fixtures/webapp"), &root);
+            let report = und_core::scan(&und_core::ScanOptions {
+                root: root.clone(),
+                db_path: None,
+                force: true,
+            })
+            .expect("the fixture scans");
+            let mut store = und_core::store::Store::open(&report.db_path).unwrap();
+            let answer =
+                std::fs::read_to_string(repository.join("crates/core/tests/explain/good.json"))
+                    .unwrap();
+            und_core::explain::apply_features(&mut store, &answer, "Claude Code")
+                .expect("the answer is stored");
+            Self { root }
+        }
+
+        fn path(&self) -> &Path {
+            &self.root
+        }
+    }
+
+    impl Drop for ExplainedFixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn step(cx: &mut VisualTestContext) {
+        cx.update(|window, _| window.refresh());
+        cx.executor().advance_clock(Duration::from_millis(40));
+        crate::clock::advance(Duration::from_millis(40));
+        cx.run_until_parked();
+    }
+
+    fn wait_for(
+        window: &Entity<ShellWindow>,
+        cx: &mut VisualTestContext,
+        what: &str,
+        done: impl Fn(&ShellWindow) -> bool,
+    ) {
+        for _ in 0..400 {
+            if window.read_with(cx, |window, _| done(window)) {
+                return;
+            }
+            step(cx);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("never happened: {what}");
+    }
+
+    fn open_by_feature<'a>(
+        project: &ExplainedFixture,
+        less_motion: bool,
+        cx: &'a mut TestAppContext,
+    ) -> (Entity<ShellWindow>, &'a mut VisualTestContext) {
+        cx.update(|cx| {
+            let _ = crate::assets::load_bundled_fonts(cx);
+            let settings = AppSettings {
+                less_motion,
+                ..AppSettings::default()
+            };
+            cx.set_global(ThemeStore::new(settings, ThemeMode::Dark, false));
+            crate::register_menus(cx);
+        });
+        let path = project.path().to_path_buf();
+        let (window, cx) = cx.add_window_view(|window, cx| {
+            ShellWindow::new(Some(path), false, LaunchOverrides::default(), window, cx)
+        });
+        wait_for(&window, cx, "the project opens", |window| {
+            window.project.is_some()
+        });
+        step(cx);
+        cx.simulate_keystrokes("1");
+        wait_for(&window, cx, "the picture by feature shows", |window| {
+            window.parts.shows_by_feature()
+                && window
+                    .parts
+                    .memo
+                    .borrow()
+                    .hits
+                    .iter()
+                    .any(|hit| matches!(hit.target, Target::Feature(_)))
+        });
+        (window, cx)
+    }
+
+    fn hit_center(
+        window: &Entity<ShellWindow>,
+        cx: &mut VisualTestContext,
+        what: &str,
+        matches_target: impl Fn(Target) -> bool,
+    ) -> Point<Pixels> {
+        wait_for(window, cx, what, |window| {
+            window
+                .parts
+                .memo
+                .borrow()
+                .hits
+                .iter()
+                .any(|hit| matches_target(hit.target))
+        });
+        window.read_with(cx, |window, _| {
+            let memo = window.parts.memo.borrow();
+            let origin = memo.origin.expect("the picture was painted");
+            let hit = memo
+                .hits
+                .iter()
+                .find(|hit| matches_target(hit.target))
+                .unwrap_or_else(|| panic!("target not found: {what}"));
+            gpui::point(
+                gpui::px(origin.x + hit.area.origin.x + hit.area.size.width / 2.0),
+                gpui::px(origin.y + hit.area.origin.y + hit.area.size.height / 2.0),
+            )
+        })
+    }
+
+    fn block_point(
+        window: &Entity<ShellWindow>,
+        cx: &mut VisualTestContext,
+        ground: usize,
+    ) -> Point<Pixels> {
+        window.read_with(cx, |window, _| {
+            let memo = window.parts.memo.borrow();
+            let origin = memo.origin.expect("the picture was painted");
+            let room = memo.room.expect("the picture has a size");
+            drop(memo);
+            for y in (40..room.1 as i32 - 40).step_by(8) {
+                for x in (40..room.0 as i32 - 40).step_by(8) {
+                    let pt =
+                        gpui::point(gpui::px(origin.x + x as f32), gpui::px(origin.y + y as f32));
+                    if let Some(Target::Block(block)) = window.parts.target_at(pt) {
+                        if block.ground == ground {
+                            return pt;
+                        }
+                    }
+                }
+            }
+            panic!("no block found on ground {ground}");
+        })
+    }
+
+    fn empty_canvas_point(
+        window: &Entity<ShellWindow>,
+        cx: &mut VisualTestContext,
+    ) -> Point<Pixels> {
+        window.read_with(cx, |window, _| {
+            let memo = window.parts.memo.borrow();
+            let origin = memo.origin.expect("the picture was painted");
+            let room = memo.room.expect("the picture has a size");
+            drop(memo);
+            for y in (20..room.1 as i32 - 20).step_by(12) {
+                for x in (20..room.0 as i32 - 20).step_by(12) {
+                    let pt =
+                        gpui::point(gpui::px(origin.x + x as f32), gpui::px(origin.y + y as f32));
+                    if window.parts.target_at(pt).is_none() && !window.parts.over_tray(pt) {
+                        return pt;
+                    }
+                }
+            }
+            panic!("no empty canvas point found");
+        })
+    }
+
+    #[gpui::test]
+    fn hovering_feature_and_clicking_rename_starts_renaming(cx: &mut TestAppContext) {
+        let _config = TestConfigFolder::new();
+        let project = ExplainedFixture::new("hover-rename");
+        let (window, cx) = open_by_feature(&project, true, cx);
+
+        assert_eq!(
+            window.read_with(cx, |w, _| w.parts.edit.selected.clone()),
+            None
+        );
+        let feature_pt = hit_center(&window, cx, "feature 0 name", |t| t == Target::Feature(0));
+        cx.simulate_mouse_move(feature_pt, None, Modifiers::none());
+        step(cx);
+
+        let rename_pt = hit_center(&window, cx, "hover Rename button", |t| {
+            t == Target::Key(ActionKey::Rename)
+        });
+        cx.simulate_mouse_move(rename_pt, None, Modifiers::none());
+        step(cx);
+        cx.simulate_click(rename_pt, Modifiers::none());
+        step(cx);
+
+        let edit = window.read_with(cx, |w, _| w.parts.edit.clone());
+        assert!(
+            edit.typing(),
+            "clicking hovered Rename should enter rename typing mode, got {edit:?}"
+        );
+        assert!(edit.selected.is_some());
+    }
+
+    #[gpui::test]
+    fn hovering_feature_and_clicking_hide_hides_it(cx: &mut TestAppContext) {
+        let _config = TestConfigFolder::new();
+        let project = ExplainedFixture::new("hover-hide");
+        let (window, cx) = open_by_feature(&project, true, cx);
+
+        let feature_pt = hit_center(&window, cx, "feature 0 name", |t| t == Target::Feature(0));
+        cx.simulate_mouse_move(feature_pt, None, Modifiers::none());
+        step(cx);
+
+        let hide_pt = hit_center(&window, cx, "hover Hide button", |t| {
+            t == Target::Key(ActionKey::Hide)
+        });
+        cx.simulate_mouse_move(hide_pt, None, Modifiers::none());
+        step(cx);
+        cx.simulate_click(hide_pt, Modifiers::none());
+        step(cx);
+
+        let hid = window.read_with(cx, |w, _| w.parts.hid.clone());
+        assert!(
+            hid.is_some(),
+            "clicking hovered Hide should hide the hovered feature"
+        );
+    }
+
+    #[gpui::test]
+    fn clicking_another_feature_while_carrying_moves_the_lifted_block_there(
+        cx: &mut TestAppContext,
+    ) {
+        let _config = TestConfigFolder::new();
+        let project = ExplainedFixture::new("mouse-carry");
+        let (window, cx) = open_by_feature(&project, true, cx);
+
+        // Select a block on ground 0 with a mouse click.
+        let blk_pt = block_point(&window, cx, 0);
+        cx.simulate_click(blk_pt, Modifiers::none());
+        step(cx);
+        let picked = window.read_with(cx, |w, _| w.parts.edit.clone());
+        let from = picked.selected.clone().expect("feature 0 selected");
+        let block_id = picked.block.clone().expect("block selected");
+
+        // Click Move to lift the block.
+        let move_pt = hit_center(&window, cx, "Move button", |t| {
+            t == Target::Key(ActionKey::Move)
+        });
+        cx.simulate_click(move_pt, Modifiers::none());
+        step(cx);
+        assert!(window.read_with(cx, |w, _| w.parts.edit.carrying()));
+
+        // While carrying, another feature answers clicks, while the current
+        // feature and blocks do not.
+        let (other_answers, same_answers, block_answers) = window.read_with(cx, |w, _| {
+            let any_block = BlockRef {
+                ground: 0,
+                slab: 0,
+                block: 0,
+            };
+            (
+                w.parts.click_answers(Target::Feature(1)),
+                w.parts.click_answers(Target::Feature(0)),
+                w.parts.click_answers(Target::Block(any_block)),
+            )
+        });
+        assert!(
+            other_answers,
+            "another feature should answer clicks while carrying"
+        );
+        assert!(
+            !same_answers,
+            "the feature already hovered over should be inert"
+        );
+        assert!(
+            !block_answers,
+            "blocks should not answer clicks while carrying"
+        );
+
+        // Click feature 1's name: the carried block should move to hover over feature 1.
+        let target_key = window.read_with(cx, |w, _| {
+            let f = w.parts.features().unwrap();
+            let feat = f.scene.grounds[1].feature.unwrap();
+            f.said.explained.features[feat].key.clone()
+        });
+        assert_ne!(target_key, from);
+        let other_feature_pt =
+            hit_center(&window, cx, "feature 1 name", |t| t == Target::Feature(1));
+        cx.simulate_click(other_feature_pt, Modifiers::none());
+        step(cx);
+
+        let carrying_now = window.read_with(cx, |w, _| w.parts.edit.clone());
+        assert!(
+            carrying_now.carrying(),
+            "clicking another feature should keep carrying over it, not drop back"
+        );
+        assert_eq!(
+            carrying_now.carry.as_deref(),
+            Some(target_key.as_str()),
+            "carried block should hover over the clicked feature"
+        );
+
+        // Now click Put it here to commit the move cleanly with mouse only.
+        let put_pt = hit_center(&window, cx, "Put it here button", |t| {
+            t == Target::Key(ActionKey::PutHere)
+        });
+        cx.simulate_click(put_pt, Modifiers::none());
+        wait_for(&window, cx, "block landed on target feature", |w| {
+            !w.parts.edit.carrying()
+        });
+        let moved = window.read_with(cx, |w, _| {
+            let f = w.parts.features().unwrap();
+            let shown = crate::canvas::parts_edit::shown(&f.scene, &f.said);
+            shown
+                .iter()
+                .find(|s| s.key == target_key)
+                .is_some_and(|s| s.blocks.contains(&block_id))
+        });
+        assert!(moved, "block should now belong to the clicked feature");
+    }
+
+    #[gpui::test]
+    fn clicking_empty_canvas_while_renaming_cancels_typing(cx: &mut TestAppContext) {
+        let _config = TestConfigFolder::new();
+        let project = ExplainedFixture::new("canvas-cancel-rename");
+        let (window, cx) = open_by_feature(&project, true, cx);
+
+        cx.simulate_keystrokes("tab r");
+        step(cx);
+        let before = window.read_with(cx, |w, _| w.parts.edit.clone());
+        assert!(before.typing());
+        let selected_key = before.selected.clone();
+
+        let empty = empty_canvas_point(&window, cx);
+        cx.simulate_click(empty, Modifiers::none());
+        step(cx);
+
+        let after = window.read_with(cx, |w, _| w.parts.edit.clone());
+        assert!(
+            !after.typing(),
+            "clicking empty canvas should cancel rename typing"
+        );
+        assert_eq!(after.selected, selected_key);
+    }
+}
+
+#[cfg(test)]
+mod isolation_tests {
+    use std::path::{Path, PathBuf};
+    use std::time::Duration;
+
+    use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext};
+
+    use super::*;
+    use crate::config::TestConfigFolder;
+    use crate::theme::{AgentChoice, AppSettings, SpendRule};
+
+    struct ExplainedFixture {
+        root: PathBuf,
+    }
+
+    impl ExplainedFixture {
+        fn explained(name: &str) -> Self {
+            let root = std::env::temp_dir().join(format!(
+                "und-parts-state-test-{name}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&root);
+            let repository = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+            crate::canvas::parts::sample::copy_folder(&repository.join("fixtures/webapp"), &root);
+            let report = und_core::scan(&und_core::ScanOptions {
+                root: root.clone(),
+                db_path: None,
+                force: true,
+            })
+            .expect("the fixture scans");
+            let mut store = und_core::store::Store::open(&report.db_path).unwrap();
+            let answer =
+                std::fs::read_to_string(repository.join("crates/core/tests/explain/good.json"))
+                    .unwrap();
+            und_core::explain::apply_features(&mut store, &answer, "Claude Code")
+                .expect("the answer is stored");
+            Self { root }
+        }
+
+        fn unexplained(name: &str) -> Self {
+            let root = std::env::temp_dir().join(format!(
+                "und-parts-state-test-{name}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&root);
+            crate::canvas::parts::sample::write(&root);
+            Self { root }
+        }
+
+        fn path(&self) -> &Path {
+            &self.root
+        }
+    }
+
+    impl Drop for ExplainedFixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn step(cx: &mut VisualTestContext) {
+        cx.update(|window, _| window.refresh());
+        cx.executor().advance_clock(Duration::from_millis(40));
+        crate::clock::advance(Duration::from_millis(40));
+        cx.run_until_parked();
+    }
+
+    fn wait_for(
+        window: &Entity<ShellWindow>,
+        cx: &mut VisualTestContext,
+        what: &str,
+        done: impl Fn(&ShellWindow) -> bool,
+    ) {
+        for _ in 0..400 {
+            if window.read_with(cx, |window, _| done(window)) {
+                return;
+            }
+            step(cx);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("never happened: {what}");
+    }
+
+    fn open_window<'a>(
+        project: &ExplainedFixture,
+        less_motion: bool,
+        cx: &'a mut TestAppContext,
+    ) -> (Entity<ShellWindow>, &'a mut VisualTestContext) {
+        cx.update(|cx| {
+            let _ = crate::assets::load_bundled_fonts(cx);
+            let settings = AppSettings {
+                less_motion,
+                ..AppSettings::default()
+            };
+            cx.set_global(ThemeStore::new(settings, ThemeMode::Dark, false));
+            crate::register_menus(cx);
+        });
+        let path = project.path().to_path_buf();
+        let (window, cx) = cx.add_window_view(|window, cx| {
+            ShellWindow::new(Some(path), false, LaunchOverrides::default(), window, cx)
+        });
+        wait_for(&window, cx, "the project opens", |window| {
+            window.project.is_some()
+        });
+        (window, cx)
+    }
+
+    fn find_target_point(
+        window: &Entity<ShellWindow>,
+        cx: &mut VisualTestContext,
+        what: &str,
+        matches_target: impl Fn(Target) -> bool,
+    ) -> Point<Pixels> {
+        window.read_with(cx, |window, _| {
+            let memo = window.parts.memo.borrow();
+            let origin = memo.origin.expect("the picture was painted");
+            let room = memo.room.expect("the picture has a size");
+            drop(memo);
+            for y in (20..room.1 as i32 - 20).step_by(6) {
+                for x in (20..room.0 as i32 - 20).step_by(6) {
+                    let pt =
+                        gpui::point(gpui::px(origin.x + x as f32), gpui::px(origin.y + y as f32));
+                    if window.parts.target_at(pt).is_some_and(&matches_target) {
+                        return pt;
+                    }
+                }
+            }
+            panic!("target not found: {what}");
+        })
+    }
+
+    #[gpui::test]
+    fn switching_projects_before_hide_timer_cancels_hide_without_mutating_new_project(
+        cx: &mut TestAppContext,
+    ) {
+        let _config = TestConfigFolder::new();
+        let project_a = ExplainedFixture::explained("hide-timer-a");
+        let project_b = ExplainedFixture::explained("hide-timer-b");
+        let (window, cx) = open_window(&project_a, false, cx);
+
+        // If the host has OS-level Reduce Motion enabled, Hide runs synchronously
+        // without spawning the 450 ms timer; guard only if normal motion is active.
+        if crate::platform::reduce_motion_enabled() {
+            return;
+        }
+
+        step(cx);
+        cx.simulate_keystrokes("1");
+        wait_for(&window, cx, "project A shows by_feature", |w| {
+            w.parts.shows_by_feature()
+        });
+
+        // Select the first feature and press H to start the 450 ms hide timer.
+        cx.simulate_keystrokes("tab h");
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+
+        // Immediately switch to project B BEFORE HIDE_LEN (450 ms) elapses on
+        // the fake executor clock.
+        let path_b = project_b.path().to_path_buf();
+        let canon_b = path_b.canonicalize().unwrap();
+        window.update(cx, |view, cx| view.start_scan(path_b, cx));
+        for _ in 0..400 {
+            if window.read_with(cx, |w, _| {
+                w.project.as_ref().is_some_and(|p| p.root == canon_b)
+            }) {
+                break;
+            }
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            window.read_with(cx, |w, _| {
+                w.project.as_ref().is_some_and(|p| p.root == canon_b)
+            }),
+            "project B opened before HIDE_LEN elapsed"
+        );
+
+        // Now advance past HIDE_LEN so the old timer fires.
+        cx.executor()
+            .advance_clock(HIDE_LEN + Duration::from_millis(200));
+        crate::clock::advance(HIDE_LEN + Duration::from_millis(200));
+        cx.run_until_parked();
+        cx.update(|window, _| window.refresh());
+
+        let store_b =
+            und_core::store::Store::open(&und_core::store::Store::default_path(project_b.path()))
+                .unwrap();
+        let explained_b = store_b.explained().unwrap().unwrap();
+        assert!(
+            explained_b.hidden.is_empty(),
+            "Project B must not have any feature hidden by Project A's pending hide timer, got {:?}",
+            explained_b.hidden
+        );
+        assert_eq!(
+            window.read_with(cx, |w, _| w.parts.hid.clone()),
+            None,
+            "Project B must not receive Project A's hid state"
+        );
+    }
+
+    #[gpui::test]
+    fn clicking_blocks_or_bridges_while_explain_is_active_is_ignored(cx: &mut TestAppContext) {
+        let _config = TestConfigFolder::new();
+        let project = ExplainedFixture::unexplained("explain-blocks-clicks");
+        let (window, cx) = open_window(&project, true, cx);
+        cx.update(|_, cx| {
+            cx.set_global(agent_view::FoundAgents(Some(Vec::new())));
+            let store = cx.global_mut::<ThemeStore>();
+            store.set_agent(AgentChoice::Command(vec!["/bin/echo".to_string()]));
+            store.set_spend(SpendRule::AskEveryTime);
+        });
+        step(cx);
+        cx.simulate_keystrokes("1");
+        wait_for(&window, cx, "Explain offer shows", |w| {
+            w.parts.explain.is_some()
+                && w.parts.memo.borrow().view.is_some()
+                && w.parts.memo.borrow().origin.is_some()
+        });
+
+        let (block_answers, bridge_answers, key_answers) = window.read_with(cx, |w, _| {
+            let block = BlockRef {
+                ground: 0,
+                slab: 0,
+                block: 0,
+            };
+            (
+                w.parts.click_answers(Target::Block(block)),
+                w.parts.click_answers(Target::Bridge(0)),
+                w.parts.click_answers(Target::Key(ActionKey::Explain)),
+            )
+        });
+        assert!(
+            !block_answers,
+            "blocks should not answer clicks while explain is active"
+        );
+        assert!(
+            !bridge_answers,
+            "bridges should not answer clicks while explain is active"
+        );
+        assert!(
+            key_answers,
+            "explain bar buttons should still answer clicks"
+        );
+
+        let blk_pt = find_target_point(&window, cx, "any block", |t| matches!(t, Target::Block(_)));
+        cx.simulate_click(blk_pt, Modifiers::none());
+        step(cx);
+        assert_eq!(
+            window.read_with(cx, |w, _| w.parts.block_code_at()),
+            None,
+            "clicking a block while explain is active must not open block_code"
+        );
+
+        let bridge_pt = find_target_point(&window, cx, "any bridge", |t| {
+            matches!(t, Target::Bridge(_))
+        });
+        cx.simulate_click(bridge_pt, Modifiers::none());
+        step(cx);
+        assert!(
+            window.read_with(cx, |w, _| w.parts.follow.is_none()),
+            "clicking a bridge while explain is active must not start following"
+        );
+        assert!(window.read_with(cx, |w, _| w.parts.explain.is_some()));
     }
 }

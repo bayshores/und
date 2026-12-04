@@ -438,6 +438,29 @@ fn carry_key(
     }
 }
 
+/// Carries the lifted block directly over feature `to` (a click on its
+/// name). Returns `Answer::Change(EditChange::Carry { .. })` when `to` is
+/// another shown feature than the one it already hovers over, `Answer::Took`
+/// when it already hovers over `to`, or `Answer::Pass` when nothing is
+/// carried or `to` is not shown.
+pub fn carry_to(edit: &mut FeatureEdit, shown: &[Shown], to: &str) -> Answer {
+    edit.refused = None;
+    let (Some(id), Some(over)) = (edit.block.clone(), edit.carry.as_deref()) else {
+        return Answer::Pass;
+    };
+    if !shown.iter().any(|s| s.key == to) {
+        return Answer::Pass;
+    }
+    if over == to {
+        return Answer::Took;
+    }
+    edit.carry = Some(to.to_string());
+    Answer::Change(EditChange::Carry {
+        function: id,
+        to: to.to_string(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -723,6 +746,29 @@ mod tests {
         };
         edit.keep_to(&shown);
         assert_eq!(edit, FeatureEdit::default());
+    }
+
+    #[test]
+    fn carry_to_moves_the_lifted_block_to_the_clicked_feature() {
+        let (shown, mut edit) = on_block();
+        key(&mut edit, &shown, EditKey::Right);
+        // Not carrying yet: passes.
+        assert_eq!(carry_to(&mut edit, &shown, "delete"), Answer::Pass);
+        key(&mut edit, &shown, EditKey::Space);
+        // Already hovering over browse: stays without a new Carry change.
+        assert_eq!(carry_to(&mut edit, &shown, "browse"), Answer::Took);
+        // Carrying directly to delete skips upload cleanly.
+        assert_eq!(
+            carry_to(&mut edit, &shown, "delete"),
+            Answer::Change(EditChange::Carry {
+                function: "a.ts#browseOne".to_string(),
+                to: "delete".to_string(),
+            })
+        );
+        assert_eq!(edit.carry.as_deref(), Some("delete"));
+        // Unknown feature passes and leaves carry unchanged.
+        assert_eq!(carry_to(&mut edit, &shown, "missing"), Answer::Pass);
+        assert_eq!(edit.carry.as_deref(), Some("delete"));
     }
 }
 
@@ -2187,10 +2233,14 @@ mod frames {
             .map(|(key, _)| key)
             .filter(|key| !matches!(key, ActionKey::Exact))
             .collect();
-        assert_eq!(beside, [ActionKey::KeepName]);
+        assert_eq!(beside, [ActionKey::KeepName, ActionKey::PutBack]);
         assert_eq!(
             text_of(&frame, Thing::KeyWords(ActionKey::KeepName))[0].0,
             "Keep this name"
+        );
+        assert_eq!(
+            text_of(&frame, Thing::KeyWords(ActionKey::PutBack))[0].0,
+            "Cancel"
         );
     }
 

@@ -1374,6 +1374,9 @@ pub struct PartsState {
     /// Plain sentence shown in warning color next to the row when a screenshot
     /// was refused (#275, #285).
     pub screen_warning: Option<String>,
+    /// Bumped each time `open` loads a project, so delayed timers from an
+    /// earlier project or session cancel cleanly.
+    generation: u64,
 }
 
 impl Default for PartsState {
@@ -1441,7 +1444,19 @@ impl PartsState {
             pending_screen: None,
             candidate_picker: None,
             screen_warning: None,
+            generation: 0,
         }
+    }
+
+    /// Monotonic counter bumped on every `open` call, used to guard delayed
+    /// timers against firing in a different project or session.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// `true` while a feature hide sink animation is in progress.
+    pub fn is_hiding(&self) -> bool {
+        self.hiding.is_some()
     }
 
     /// Keeps the subscription that redraws when the window becomes active
@@ -1453,16 +1468,21 @@ impl PartsState {
     /// A project was opened: its picture, or `None` when it keeps the
     /// building. The picture builds again the next time it shows.
     pub fn open(&mut self, root: &Path, picture: Option<PartsPicture>) {
+        self.generation = self.generation.wrapping_add(1);
         self.picture = picture.map(|picture| (root.to_path_buf(), Rc::new(picture)));
-        self.tray_left = None;
         self.shown_since.set(None);
         self.old_look = None;
         self.view_transition = None;
         self.camera = FIRST_CAMERA;
         self.glide = None;
         self.drag = None;
+        self.pressed_on = None;
         self.pointer = None;
         self.pointed = None;
+        self.hover_feature = None;
+        self.hover_out.set(None);
+        *self.morph_state.borrow_mut() = MorphState::default();
+        self.glass_moves.set(false);
         self.press = None;
         self.buttons = ButtonTracker::new();
         self.items = ItemTracker::new();
@@ -1474,11 +1494,13 @@ impl PartsState {
         self.walk_left = None;
         self.tray_left = None;
         self.block_code = None;
+        self.tray_grab = None;
         self.reframe = None;
         self.by_feature = self.by_feature_only().then_some(true);
         self.explain = None;
         self.edit = Default::default();
         self.hiding = None;
+        self.hid = None;
         self.closing = None;
         self.carry_base = None;
         self.lifted = None;
@@ -2602,6 +2624,22 @@ impl PartsState {
         self.follow = None;
         self.selected = None;
         self.pointed = None;
+        self.block_code = None;
+        self.tray_grab = None;
+        if let Some(base) = self.carry_base.take() {
+            if let Some((root, _)) = self.picture.take() {
+                self.picture = Some((root, base));
+            }
+        }
+        self.edit = Default::default();
+        self.hiding = None;
+        self.closing = None;
+        self.lifted = None;
+        self.landed = None;
+        self.carry_pictures.clear();
+        self.hover_feature = None;
+        self.hover_out.set(None);
+        *self.morph_state.borrow_mut() = MorphState::default();
         self.walk_explain = WalkExplain::default();
         self.pending_screen = None;
         self.candidate_picker = None;
@@ -2816,6 +2854,49 @@ impl PartsState {
             ActionKey::Back => self.step(-1),
             _ => false,
         }
+    }
+
+    /// The key of the feature drawn on ground `g`, on the picture by feature.
+    fn feature_key_of_ground(&self, g: usize) -> Option<String> {
+        let features = self.features()?;
+        let f = features.scene.grounds.get(g)?.feature?;
+        Some(features.said.explained.features.get(f)?.key.clone())
+    }
+
+    /// Selects feature ground `g` on the picture by feature. Used when
+    /// clicking a hovered feature's `Rename` or `Hide` button while no
+    /// feature is selected yet.
+    pub fn select_feature_ground(&mut self, g: usize) -> bool {
+        if !self.shows_by_feature() || self.follow.is_some() {
+            return false;
+        }
+        let Some(picture) = self.picture.as_ref().map(|(_, picture)| picture.clone()) else {
+            return false;
+        };
+        let Some(features) = picture.features.as_ref() else {
+            return false;
+        };
+        self.edit
+            .select_ground(&features.scene, &features.said.explained, g)
+    }
+
+    /// While a block is carried, moves it to hover over the feature of
+    /// ground `g` (a click on that feature's name).
+    pub fn carry_to_ground(&mut self, g: usize) -> crate::canvas::parts_edit::Answer {
+        use crate::canvas::parts_edit::Answer;
+        if !self.shows_by_feature() || self.follow.is_some() || !self.edit.carrying() {
+            return Answer::Pass;
+        }
+        let Some(to) = self.feature_key_of_ground(g) else {
+            return Answer::Pass;
+        };
+        let shown = self.shown_features();
+        let before = self.edit.clone();
+        let answer = crate::canvas::parts_edit::carry_to(&mut self.edit, &shown, &to);
+        if before.carry != self.edit.carry {
+            crate::sound::play(crate::sound::Moment::Carry);
+        }
+        answer
     }
 
     /// A click on the picture by feature: a feature's name, or a block on
@@ -3253,6 +3334,9 @@ impl PartsState {
         self.selected = None;
         self.pointed = None;
         self.edit = Default::default();
+        self.block_code = None;
+        self.tray_left = None;
+        self.tray_grab = None;
         self.lights_on = false;
         self.lights_since = None;
         self.walk_explain = WalkExplain::default();
@@ -3722,6 +3806,9 @@ impl PartsState {
     /// found one is chosen); a bridge follows its request. A word only
     /// lights the thing it names.
     pub fn click_answers(&self, target: Target) -> bool {
+        if self.explain.is_some() {
+            return matches!(target, Target::Key(_));
+        }
         if self.candidate_picker.is_some() {
             return matches!(target, Target::Key(_) | Target::ScreenCandidate(_));
         }
@@ -3735,6 +3822,15 @@ impl PartsState {
         let by_feature = self.shows_by_feature() && self.follow.is_none();
         if self.shows_lights() {
             return matches!(target, Target::Key(_) | Target::Feature(_));
+        }
+        if by_feature && self.edit.carrying() {
+            return match target {
+                Target::Key(_) => true,
+                Target::Feature(g) => self
+                    .feature_key_of_ground(g)
+                    .is_some_and(|key| self.edit.carry.as_deref() != Some(key.as_str())),
+                _ => false,
+            };
         }
         match target {
             Target::Key(_) | Target::Screen(_) => true,
@@ -5672,6 +5768,94 @@ mod feature_screens {
                 }
             }
         }
+    }
+
+    #[test]
+    fn open_resets_hid_hover_feature_pressed_on_and_tray_grab() {
+        let (root_a, pic_a) = sample::explained("open-reset-a", |_| {});
+        let (root_b, pic_b) = sample::explained("open-reset-b", |_| {});
+        let mut state = PartsState::new();
+        state.open(&root_a, Some(pic_a));
+        state.hid = Some((
+            "uploading-a-video".to_string(),
+            "uploading a video".to_string(),
+        ));
+        state.hover_feature = Some(0);
+        state.pressed_on = Some(Target::Feature(0));
+        state.tray_grab = Some(12.0);
+        state.hover_out.set(Some(100.0));
+        state.morph_state.borrow_mut().feature = Some(0);
+
+        state.open(&root_b, Some(pic_b));
+        assert_eq!(state.hid, None, "hid must reset across projects");
+        assert_eq!(
+            state.hover_feature, None,
+            "hover_feature must reset across projects"
+        );
+        assert_eq!(
+            state.pressed_on, None,
+            "pressed_on must reset across projects"
+        );
+        assert_eq!(
+            state.tray_grab, None,
+            "tray_grab must reset across projects"
+        );
+        assert_eq!(state.hover_out.get(), None);
+        assert_eq!(state.morph_state.borrow().feature, None);
+    }
+
+    #[test]
+    fn switch_exact_closes_block_code_and_clears_edit_and_carry_state() {
+        use crate::canvas::parts_edit::{EditKey, FeatureEdit};
+        let (root, pic) = sample::explained("switch-exact-clear", |_| {});
+        let mut state = PartsState::new();
+        state.open(&root, Some(pic));
+        assert!(state.show_by_feature());
+        assert!(state.switch_exact());
+        assert_eq!(state.by_feature, Some(false));
+
+        // Open a block's code on the exact scene, then switch back to by_feature.
+        let code = crate::canvas::parts_tray::BlockCode::of(
+            BlockRef {
+                ground: 0,
+                slab: 0,
+                block: 0,
+            },
+            "src/api.ts",
+            "export function uploadVideo() {}\n",
+            Some(1),
+            Some(1),
+        );
+        state.open_block_code(code);
+        assert!(state.block_code_at().is_some());
+        assert!(state.switch_exact());
+        assert_eq!(state.by_feature, Some(true));
+        assert_eq!(
+            state.block_code_at(),
+            None,
+            "switch_exact must close block_code so a stale BlockRef is not left open"
+        );
+        assert!(state.block_code.is_none());
+
+        // Start carrying a block on by_feature, then switch to exact.
+        state.edit_key(EditKey::Tab);
+        state.edit_key(EditKey::Right);
+        state.edit_key(EditKey::Space);
+        assert!(state.edit.carrying());
+        assert!(state.carry_base().is_some());
+        let original = state.carry_base().unwrap();
+        let preview = Rc::new((*original).clone());
+        state.carry_shows(preview, false);
+        assert!(state.switch_exact());
+        assert_eq!(
+            state.edit,
+            FeatureEdit::default(),
+            "switch_exact must clear active edit/carry state"
+        );
+        assert!(state.carry_base().is_none());
+        assert!(state.carry_pictures.is_empty());
+        assert!(state.hiding.is_none());
+        assert!(Rc::ptr_eq(&state.picture(&root).unwrap(), &original));
     }
 }
 
