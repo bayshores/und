@@ -105,7 +105,7 @@ impl StorySheet {
                     cb(window, cx);
                 }
             }))
-            .child("Just show me the map");
+            .child("Just the map");
 
         if is_first_step {
             jump_btn = jump_btn

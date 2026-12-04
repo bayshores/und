@@ -6,7 +6,9 @@
 //! An update job (`Job::update`) asks again only about features whose
 //! files changed, with the update task, one call per feature, through the
 //! same workers. It first removes the features whose code is gone, with
-//! no agent call. A recipe job (`Job::recipe`) is one call: the person's
+//! no agent call. A continue job (`Job::continue_ways`) skips task A and
+//! runs task B only for stored features that have no way yet, after a run
+//! stopped early. A recipe job (`Job::recipe`) is one call: the person's
 //! words turned into a recipe (`recipe_task`). A lesson job (`Job::lesson`) is
 //! one call: a walk-through of one source file (`lesson_task`). Only one job
 //! runs on a project at a time (`RunLock`), and none on a map someone else made.
@@ -27,6 +29,7 @@ use std::time::Duration;
 use anyhow::Result;
 
 use super::lock::RunLock;
+use super::task::{Estimate, STOPS_ASSUMED, STOP_ANSWER_TOKENS};
 use super::{
     apply_features_in_run, apply_said_recipe_in_run, apply_update_in_run, apply_way_in_run,
     features_task, gone_features, lesson_task, map_looks_different, recipe_task, update_task,
@@ -97,7 +100,7 @@ pub struct JobReport {
     pub run: i64,
     /// The keys of the stored features, in the order of the picture,
     /// without the ones the person hid (they get no task B). In an update
-    /// job: the features asked about.
+    /// or continue job: the features asked about.
     pub features: Vec<String>,
     /// The features that got their way (in an update job: their update).
     pub ways: Vec<String>,
@@ -131,6 +134,8 @@ pub struct JobReport {
 pub enum Kind {
     /// Task A, then task B for each feature.
     Explain,
+    /// Task B only for stored shown features that have no way yet.
+    ContinueWays,
     /// The update task for each of these features that is shown and out
     /// of date, or, with `all`, shown (after a change of words).
     Update { keys: Vec<String>, all: bool },
@@ -214,6 +219,22 @@ impl Job {
             recipe_timeout: RECIPE_TIMEOUT,
             lesson_timeout: LESSON_TIMEOUT,
             way_timeouts: HashMap::new(),
+        }
+    }
+
+    /// A job that runs task B only for the shown features that have no
+    /// stored way yet, in the order of the picture, skipping task A and
+    /// every feature that already has a way. `estimate` is
+    /// `explain::continue_estimate` for them.
+    pub fn continue_ways(
+        root: &Path,
+        db: Option<&Path>,
+        agent: AgentCommand,
+        estimate: usize,
+    ) -> Job {
+        Job {
+            kind: Kind::ContinueWays,
+            ..Job::new(root, db, agent, estimate)
         }
     }
 
@@ -329,8 +350,10 @@ impl Job {
         }
         // Answers about a map that is not the one the features were
         // written for would be about the wrong code: no run, no agent.
-        if matches!(self.kind, Kind::Update { .. } | Kind::Recipe { .. })
-            && map_looks_different(&store)?
+        if matches!(
+            self.kind,
+            Kind::ContinueWays | Kind::Update { .. } | Kind::Recipe { .. }
+        ) && map_looks_different(&store)?
         {
             return end_before(MAP_LOOKS_DIFFERENT.to_string(), &mut on_event);
         }
@@ -398,6 +421,9 @@ impl Job {
                     return Ok(outcome);
                 }
                 self.find_ways(store, cancel, report, on_event)?;
+            }
+            Kind::ContinueWays => {
+                self.continue_missing_ways(store, cancel, report, on_event)?;
             }
             Kind::Update { keys, all } => {
                 self.update_features(store, keys, *all, cancel, report, on_event)?;
@@ -568,6 +594,23 @@ impl Job {
             tasks.push_back((key.clone(), way_task(&index, store, &self.root, key)?));
         }
         self.ask_each(store, cancel, report, on_event, tasks, Answer::Way)
+    }
+
+    /// Task B only for the shown features that have no stored way yet, in
+    /// the order of the picture. Task A is skipped and features that already
+    /// have a way are left untouched.
+    fn continue_missing_ways(
+        &self,
+        store: &mut Store,
+        cancel: &AtomicBool,
+        report: &mut JobReport,
+        on_event: &mut impl FnMut(JobEvent),
+    ) -> Result<()> {
+        report.features = missing_ways(store)?;
+        if report.features.is_empty() {
+            return Ok(());
+        }
+        self.find_ways(store, cancel, report, on_event)
     }
 
     /// The update: remove the features whose code is gone, then the
@@ -807,4 +850,59 @@ impl Job {
             .collect();
         Ok(Some(format!("{CHANGED_FILES} ({})", files.join(", "))))
     }
+}
+
+/// The keys of the shown features that have no stored way yet, in the order
+/// of the picture. Hidden features and features whose code is gone from the
+/// map are left out.
+pub fn missing_ways(store: &Store) -> Result<Vec<String>> {
+    Ok(store
+        .features()?
+        .into_iter()
+        .filter(|f| !f.hidden && !f.gone && f.body.way.is_empty())
+        .map(|f| f.key)
+        .collect())
+}
+
+/// The keys of the shown features that are still missing a way after the
+/// last agent run stopped early (`RunOutcome::Stopped`), in the order of
+/// the picture. Empty when the last run did not stop early, when no
+/// features are stored, or when every shown feature already has a way.
+pub fn stopped_missing_ways(store: &Store) -> Result<Vec<String>> {
+    if store.last_explain_outcome()? != Some(RunOutcome::Stopped) {
+        return Ok(Vec::new());
+    }
+    missing_ways(store)
+}
+
+/// What finishing the missing ways (`missing_ways`) costs, about: each
+/// remaining feature's task B text, 70 tokens per stop for 8 stops per
+/// answer, and `agent_overhead` per call, rounded to the nearest 100.
+/// Task A's parts are zero. Hidden features, features whose code is gone,
+/// and features that already have a way are not counted.
+pub fn continue_estimate(
+    index: &GraphIndex,
+    store: &Store,
+    root: &Path,
+    agent_overhead: usize,
+) -> Result<Estimate> {
+    let mut texts = Vec::new();
+    for key in missing_ways(store)? {
+        texts.push(way_task(index, store, root, &key)?.input_tokens);
+    }
+    let calls = texts.len();
+    let tasks_b: usize = texts.iter().sum();
+    let answers = STOP_ANSWER_TOKENS * STOPS_ASSUMED * calls;
+    let agent = agent_overhead * calls;
+    let sum = tasks_b + answers + agent;
+    Ok(Estimate {
+        task_a: 0,
+        tasks_b,
+        features: calls,
+        assumed: false,
+        answers,
+        agent,
+        calls,
+        total: (sum + 50) / 100 * 100,
+    })
 }

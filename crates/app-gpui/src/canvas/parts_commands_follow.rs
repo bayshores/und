@@ -1236,7 +1236,7 @@ fn clicking_distinct_commands_in_und_opens_each_commands_own_code() {
         "und mcp should show its own match arm:\n{mcp_text}"
     );
 
-    let (diff_code, _, _) = open_command_frame(&picture, &index, &root, "und diff", &measure);
+    let (diff_code, _, _) = open_command_frame(&picture, &index, &root, "und changes", &measure);
     let diff_text: String = diff_code
         .code
         .iter()
@@ -1245,7 +1245,7 @@ fn clicking_distinct_commands_in_und_opens_each_commands_own_code() {
         .join("\n");
     assert!(
         diff_text.contains("fn run_diff") && !diff_text.contains("Command::Scan"),
-        "und diff should show run_diff:\n{diff_text}"
+        "und changes should show run_diff:\n{diff_text}"
     );
 
     // Inline arms inside a secondary dispatcher (`run_trail`) on later pages

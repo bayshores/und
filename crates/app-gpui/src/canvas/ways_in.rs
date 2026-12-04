@@ -36,14 +36,16 @@ use crate::theme::ThemeMode;
 
 /// The words of the three ways in.
 pub const CHOICES: [&str; 3] = [
-    "Tell me what this project does",
-    "What changed while I was away?",
-    "I want to change something",
+    "Explain this project",
+    "Show what changed",
+    "Change something",
 ];
 /// The words of the two buttons of the bottom row.
 pub const GO_WORDS: &str = "Go";
-pub const MAP_WORDS: &str = "Just show me the map";
+pub const MAP_WORDS: &str = "Just the map";
 pub const QUESTION: &str = "what did you come for?";
+/// Said under way 3 before its line takes typing.
+pub const TYPE_PROMPT: &str = "type what you want to change";
 /// Said under the typed words when no name in the code matches them.
 pub const NOTHING_FOUND: &str = "nothing in the code is named like that";
 
@@ -74,8 +76,8 @@ const NOT_CHOSEN_DIM: f32 = 0.3;
 const CARET_HEIGHT: f32 = 18.0;
 const CARET_GAP: f32 = 2.0;
 const CARET_BLINKS: f32 = 1.1;
-/// The time a picture takes to light when its way is chosen.
-const CHOOSE_LEN: f32 = 0.2;
+/// The time a picture takes to light when its way is chosen (from `anim`).
+const CHOOSE_LEN: f32 = crate::anim::CHOOSE_LEN;
 
 /// The question arrives first, word by word.
 pub(crate) const QUESTION_WORDS: WordTiming = WordTiming {
@@ -128,6 +130,10 @@ pub enum Part {
     Picture(usize),
     /// The caret of the line of way 3.
     Caret,
+    /// The quiet prompt under way 3 before typing starts.
+    Prompt,
+    /// The underline under way 3's typing line.
+    TypingRule,
     /// "nothing in the code is named like that"
     NothingFound,
     Key(WayKey),
@@ -219,6 +225,10 @@ pub struct WaysInput<'a> {
     pub buttons: &'a [(WayKey, ButtonBeat)],
     /// What was typed into the line of way 3.
     pub typed: &'a str,
+    /// Way 3's typing line currently takes keyboard input.
+    pub typing: bool,
+    /// The pointer is over way 3's typing line.
+    pub typing_hovered: bool,
     /// Something was typed and nothing in the code matches it.
     pub nothing_found: bool,
 }
@@ -235,6 +245,8 @@ pub struct WaysFrame {
     /// The whole of each column (its picture, its button and its line): a
     /// click there chooses the way as its button does.
     pub zones: Vec<WayHit>,
+    /// The clickable area of way 3's typing line, once its button has arrived.
+    pub typing_area: Option<Bounds<f32>>,
 }
 
 /// The places of the screen, from its size alone.
@@ -463,6 +475,22 @@ pub(crate) fn moved(op: DrawOp, by: Pt) -> DrawOp {
             drawing: Box::new(drawing.moved(at(point(0.0, 0.0)))),
             what,
         },
+        DrawOp::Image {
+            bounds,
+            radius,
+            alpha,
+            image,
+            what,
+        } => DrawOp::Image {
+            bounds: Bounds {
+                origin: at(bounds.origin),
+                size: bounds.size,
+            },
+            radius,
+            alpha,
+            image,
+            what,
+        },
     }
 }
 
@@ -627,8 +655,8 @@ fn small_picture(
 /// others, in between for a moment after the choice changed.
 fn lit_share(input: &WaysInput, column: usize) -> f32 {
     let k = match input.was {
-        Some((_, since)) if !input.reduce_motion => span(since, 0.0, CHOOSE_LEN),
-        _ => 1.0,
+        Some((_, since)) => crate::anim::transition_share(since, CHOOSE_LEN, input.reduce_motion),
+        None => 1.0,
     };
     if column == input.chosen {
         match input.was {
@@ -706,9 +734,10 @@ fn key_button(
     width
 }
 
-/// The line of way 3: what was typed, with the caret after it, and the
-/// sentence when nothing matches. Only its end shows when it is longer
-/// than the column, as in a field that scrolls.
+/// The line of way 3: a quiet prompt before typing starts, then what was
+/// typed with the caret and an accent rule while focused, and the sentence
+/// when nothing matches. Only its end shows when it is longer than the
+/// column, as in a field that scrolls.
 fn typed_line(
     ops: &mut Vec<DrawOp>,
     parts: &mut Vec<Part>,
@@ -719,15 +748,52 @@ fn typed_line(
     measure: &dyn Measure,
 ) {
     let colors = input.colors;
-    let typing = input.chosen == 2;
-    if input.typed.is_empty() && !typing {
+    let top = at.y - LINE_HEIGHT / 2.0;
+    let rule_y = at.y + LINE_HEIGHT / 2.0 + 2.0;
+    if !input.typing && input.typed.is_empty() {
+        if alpha > 0.0 {
+            let prompt_color = if input.typing_hovered {
+                colors.text
+            } else if input.chosen == 2 {
+                mix(colors.text_quiet, colors.text, 0.45)
+            } else {
+                colors.text_quiet
+            };
+            ops.push(DrawOp::Text {
+                text: TYPE_PROMPT.to_string(),
+                at: point(at.x, top),
+                size: LINE_SIZE,
+                line_height: LINE_HEIGHT,
+                color: prompt_color.opacity(alpha),
+                weight: FontWeight::NORMAL,
+                mono: false,
+                halo: None,
+                what: Thing::TopLine,
+            });
+            parts.resize(ops.len(), Part::Prompt);
+            if input.typing_hovered || input.chosen == 2 {
+                let rule_color = if input.typing_hovered {
+                    colors.text_quiet
+                } else {
+                    colors.note_line
+                };
+                ops.push(DrawOp::Line {
+                    from: point(at.x, rule_y),
+                    to: point(at.x + room, rule_y),
+                    width: 1.0,
+                    color: rule_color.opacity(alpha),
+                    what: Thing::TopLine,
+                });
+                parts.resize(ops.len(), Part::TypingRule);
+            }
+        }
         return;
     }
     let on = caret_on(input.t, input.reduce_motion);
     let (text, caret) = typing_ops(
         ops,
         input.typed,
-        typing && on,
+        input.typing && on,
         at,
         room,
         colors.text.opacity(alpha),
@@ -741,11 +807,20 @@ fn typed_line(
     if caret {
         parts.resize(ops.len(), Part::Caret);
     }
-    let top = at.y - LINE_HEIGHT / 2.0;
+    if input.typing && alpha > 0.0 {
+        ops.push(DrawOp::Line {
+            from: point(at.x, rule_y),
+            to: point(at.x + room, rule_y),
+            width: 1.5,
+            color: colors.accent.opacity(0.65 * alpha),
+            what: Thing::TopLine,
+        });
+        parts.resize(ops.len(), Part::TypingRule);
+    }
     if input.nothing_found {
         ops.push(DrawOp::Text {
             text: NOTHING_FOUND.to_string(),
-            at: point(at.x, top + LINE_HEIGHT + 6.0),
+            at: point(at.x, top + LINE_HEIGHT + 8.0),
             size: LINE_SIZE,
             line_height: LINE_HEIGHT,
             color: colors.text.opacity(alpha),
@@ -830,6 +905,7 @@ pub fn build_ways_in(input: &WaysInput, measure: &dyn Measure) -> WaysFrame {
     let mut parts: Vec<Part> = Vec::new();
     let mut hits: Vec<WayHit> = Vec::new();
     let mut zones: Vec<WayHit> = Vec::new();
+    let mut typing_area: Option<Bounds<f32>> = None;
     let tag = |ops: &Vec<DrawOp>, parts: &mut Vec<Part>, part: Part| {
         parts.resize(ops.len(), part);
     };
@@ -900,7 +976,11 @@ pub fn build_ways_in(input: &WaysInput, measure: &dyn Measure) -> WaysFrame {
         if rm {
             1.0
         } else {
-            crate::anim::ease_out_cubic(span(t, KEYS_START + KEY_STEP * index as f32 + 0.08, 0.26))
+            crate::anim::ease_out_cubic(span(
+                t,
+                KEYS_START + KEY_STEP * index as f32 + crate::anim::POINT_IN_MS / 1000.0,
+                crate::anim::SINK_OUT_MS / 1000.0,
+            ))
         }
     };
     for (column, &left) in layout.columns.iter().enumerate() {
@@ -961,6 +1041,12 @@ pub fn build_ways_in(input: &WaysInput, measure: &dyn Measure) -> WaysFrame {
                 key,
                 area: hit_box(left, layout.key_y, width),
             });
+            if column == 2 {
+                typing_area = Some(Bounds {
+                    origin: point(left, layout.line_y - LINE_HEIGHT / 2.0 - 4.0),
+                    size: size(layout.column_width, LINE_HEIGHT + 8.0),
+                });
+            }
         }
         zones.push(WayHit {
             key,
@@ -1011,6 +1097,7 @@ pub fn build_ways_in(input: &WaysInput, measure: &dyn Measure) -> WaysFrame {
         parts,
         hits,
         zones,
+        typing_area,
     }
 }
 
@@ -1078,6 +1165,8 @@ mod tests {
             press: None,
             buttons: &[],
             typed: "",
+            typing: false,
+            typing_hovered: false,
             nothing_found: false,
         }
     }
@@ -1210,10 +1299,7 @@ mod tests {
             "way 3 has no line yet"
         );
         assert_eq!(said(&frame, Part::RowWords(WayKey::Go)), "Go");
-        assert_eq!(
-            said(&frame, Part::RowWords(WayKey::Map)),
-            "Just show me the map"
-        );
+        assert_eq!(said(&frame, Part::RowWords(WayKey::Map)), "Just the map");
 
         // Nothing changed: the normal color. More than one: "files".
         let mut quiet = input(&setup, 6.0);
@@ -1636,6 +1722,7 @@ mod tests {
             now.chosen = 2;
             now.was = Some((0, 5.0));
             now.typed = typed;
+            now.typing = true;
             now.nothing_found = nothing;
             let frame = build_ways_in(&now, &measure);
             let svg = to_svg(&frame.ops, ROOM.0, ROOM.1, setup.colors.canvas, &fonts);
@@ -1790,6 +1877,8 @@ mod tests {
                     press: (t >= enter_at).then_some((WayKey::Go, t - enter_at)),
                     buttons: &[],
                     typed,
+                    typing: t >= typing_from,
+                    typing_hovered: false,
                     nothing_found,
                 };
                 let frame = build_ways_in(&input, &measure);
@@ -1837,15 +1926,47 @@ mod tests {
             let parts: Vec<Part> = frame.parts.clone();
             (frame, parts)
         };
-        // Way 1 chosen and nothing typed: no line, no caret.
+        // Way 1 chosen and not typing: quiet prompt, no caret, no typed text.
         let mut now = input(&setup, 30.0);
         now.reduce_motion = true;
-        let (_, parts) = line(&now);
+        let (frame, parts) = line(&now);
         assert!(!parts.contains(&Part::Caret));
         assert!(!parts.contains(&Part::Line(2)));
-        // Way 3 chosen: the caret waits at the start of the line.
+        assert_eq!(said(&frame, Part::Prompt), TYPE_PROMPT);
+        let typing_area = frame
+            .typing_area
+            .expect("way 3's typing line is clickable once arrived");
+        let way3_hit = frame
+            .hits
+            .iter()
+            .find(|hit| hit.key == WayKey::Choice(2))
+            .unwrap();
+        assert!(
+            typing_area.origin.y >= way3_hit.area.origin.y + way3_hit.area.size.height,
+            "the typing line sits below way 3's button without overlapping it"
+        );
+        // Way 3 selected without focusing typing: still no caret, prompt shows.
         now.chosen = 2;
         let (frame, parts) = line(&now);
+        assert!(
+            !parts.contains(&Part::Caret),
+            "selecting way 3 does not focus typing"
+        );
+        assert_eq!(said(&frame, Part::Prompt), TYPE_PROMPT);
+        assert!(parts.contains(&Part::TypingRule));
+        // Hovering the prompt lights its words up.
+        let unhovered_prompt = texts(&frame, Part::Prompt)[0].4;
+        now.typing_hovered = true;
+        let (hovered_frame, _) = line(&now);
+        let hovered_prompt = texts(&hovered_frame, Part::Prompt)[0].4;
+        assert_eq!(hovered_prompt, setup.colors.text);
+        assert!(hovered_prompt.l > unhovered_prompt.l);
+        now.typing_hovered = false;
+        // Way 3 focused for typing: prompt hides, caret waits at the start of the line.
+        now.typing = true;
+        let (frame, parts) = line(&now);
+        assert!(!parts.contains(&Part::Prompt));
+        assert!(parts.contains(&Part::TypingRule));
         let caret = parts.iter().position(|part| *part == Part::Caret).unwrap();
         let DrawOp::Rect { bounds, .. } = &frame.ops[caret] else {
             panic!("the caret is a bar");

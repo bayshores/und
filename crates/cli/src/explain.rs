@@ -46,7 +46,7 @@ pub struct Options {
 }
 
 /// The name stored with an answer that was pasted by hand.
-const PASTED_BY: &str = "your AI";
+const PASTED_BY: &str = "an AI you pasted in";
 
 pub fn run(options: Options) -> Result<()> {
     if options.agents {
@@ -60,6 +60,7 @@ pub fn run(options: Options) -> Result<()> {
     })?
     .db_path;
     let store = Store::open(&db_path)?;
+    crate::answers::note_cached_map(&store);
     if !store.is_mine() {
         return Err(store.refusal());
     }
@@ -356,7 +357,7 @@ fn print_features(all: &[Feature]) {
         println!("\n  {}", shown(&feature.name));
         println!("    {}", shown(&feature.about));
         if feature.body.way.is_empty() {
-            println!("    It has no way through its code yet.");
+            println!("    It has no walk-through of its code yet.");
         }
         if feature.is_stale() {
             println!(
@@ -476,7 +477,7 @@ fn run_job(
         bail!("{}. Nothing was stored", shown(error));
     }
     println!(
-        "Stored {} features, {} with their way. {} used about {} tokens{}.",
+        "Stored {} features, {} with a walk-through. {} used about {} tokens{}.",
         report.features.len(),
         report.ways.len(),
         name,
@@ -490,7 +491,7 @@ fn run_job(
     if !report.failed.is_empty() {
         let keys: Vec<String> = report.failed.iter().map(|(key, _)| key.clone()).collect();
         println!(
-            "No way for {}. `und explain --run` again asks for all of them.",
+            "No walk-through for {}. `und explain --run` again asks for all of them.",
             spoken_list(&keys)
         );
     }
