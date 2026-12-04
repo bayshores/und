@@ -218,6 +218,8 @@ fn cached_territory_scene(
     if let Some(hit) = TERRITORY_SCENE_CACHE.with(|cache| cache.borrow().get(&key).cloned()) {
         return hit;
     }
+    #[cfg(test)]
+    crate::perf_counters::record_build_territory();
     let built = build_territory(index, active_view_id, focus_id).map(Rc::new);
     TERRITORY_SCENE_CACHE.with(|cache| {
         let mut map = cache.borrow_mut();
@@ -609,6 +611,8 @@ fn paint_dot_grid(
                     point(vp_bounds.origin.x + px(x), vp_bounds.origin.y + px(y)),
                     size(px(tile_w), px(tile_w)),
                 );
+                #[cfg(test)]
+                crate::perf_counters::record_quad();
                 let _ = window.paint_image(
                     target,
                     Corners::default(),

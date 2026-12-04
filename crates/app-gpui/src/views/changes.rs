@@ -251,6 +251,16 @@ impl ChangesListCache {
     fn entries(&self) -> Rc<Vec<ChangesListEntry>> {
         Rc::clone(&self.entries)
     }
+
+    #[cfg(test)]
+    pub(crate) fn entry_count(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn list_state_for_test(&self) -> ListState {
+        self.list_state.clone()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -709,6 +719,8 @@ fn render_changes_list(
     let theme_owned = theme.clone();
 
     let virtual_list = list(cache.list_state(), move |ix, _window, _cx| {
+        #[cfg(test)]
+        crate::perf_counters::record_list_row();
         let Some(entry) = entries.get(ix) else {
             return div().into_any_element();
         };
@@ -1501,7 +1513,7 @@ pub fn suggested_test_command(project_root: &Path, test_path: &str) -> String {
 /// Reads `[package].name` from a `Cargo.toml` file, returning `None` if the
 /// file cannot be read or does not declare a valid package name.
 fn cargo_package_name(manifest_path: &Path) -> Option<String> {
-    let contents = std::fs::read_to_string(manifest_path).ok()?;
+    let contents = std::fs::read_to_string(manifest_path).ok()?; // perf-allow: lazy on_click lookup, never called during render
     parse_cargo_package_name(&contents)
 }
 

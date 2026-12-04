@@ -433,3 +433,209 @@ fn qa_writes_saved_progress_pictures() {
         write_svg(&format!("b3-stopped-early-{w}"), &stopped_early.ops, room);
     }
 }
+
+/// Gate 4 — Opt-in multi-repo wall-clock and draw-op benchmark (issue #606).
+///
+/// Scans `und` (`crates/`) and every project in `fixtures/` (plus any extra
+/// `UND_QA_PROJECTS=name=path,...` entries) and prints a summary table with
+/// frame latency `p50` / `p95` (ms), total `DrawOp` count, `StyledLine` count,
+/// and per-frame `Measure::width` calls for both whole-picture and code-tray
+/// frames at 1424x838.
+///
+/// Run with:
+/// ```text
+/// cargo test -p und-app-gpui perf_report -- --ignored --nocapture
+/// ```
+#[test]
+#[ignore]
+fn perf_report() {
+    use std::cell::Cell;
+
+    use gpui::FontWeight;
+
+    use crate::canvas::parts_frame::{DrawOp, Measure};
+
+    struct CountingFontMeasure<'a> {
+        inner: &'a FontMeasure,
+        calls: Cell<usize>,
+    }
+
+    impl CountingFontMeasure<'_> {
+        fn reset(&self) {
+            self.calls.set(0);
+        }
+
+        fn calls(&self) -> usize {
+            self.calls.get()
+        }
+    }
+
+    impl Measure for CountingFontMeasure<'_> {
+        fn width(&self, text: &str, size: f32, weight: FontWeight, mono: bool) -> f32 {
+            self.calls.set(self.calls.get() + 1);
+            self.inner.width(text, size, weight, mono)
+        }
+    }
+
+    struct TempDirGuard(PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn percentile(sorted: &[f64], pct: f64) -> f64 {
+        if sorted.is_empty() {
+            return 0.0;
+        }
+        let idx = ((sorted.len() - 1) as f64 * pct).round() as usize;
+        sorted[idx.min(sorted.len() - 1)]
+    }
+
+    let tmp_root = std::env::temp_dir().join(format!("und-perf-report-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_root);
+    std::fs::create_dir_all(&tmp_root).unwrap();
+    let _cleanup = TempDirGuard(tmp_root.clone());
+
+    let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut projects: Vec<(String, PathBuf)> = vec![("und".to_string(), repo.join("crates"))];
+    let mut fixtures: Vec<PathBuf> = std::fs::read_dir(repo.join("fixtures"))
+        .map(|dir| {
+            dir.filter_map(Result::ok)
+                .map(|entry| entry.path())
+                .filter(|path| path.is_dir())
+                .collect()
+        })
+        .unwrap_or_default();
+    fixtures.sort();
+    for path in fixtures {
+        let name = path.file_name().unwrap().to_string_lossy().to_string();
+        projects.push((name, path));
+    }
+    for item in std::env::var("UND_QA_PROJECTS")
+        .unwrap_or_default()
+        .split(',')
+        .filter(|item| !item.is_empty())
+    {
+        let (name, root) = item
+            .split_once('=')
+            .expect("UND_QA_PROJECTS: name=path,...");
+        projects.push((name.to_string(), PathBuf::from(root)));
+    }
+
+    let fonts = fonts_folder();
+    let base_measure = FontMeasure::new(&fonts);
+    let measure = CountingFontMeasure {
+        inner: &base_measure,
+        calls: Cell::new(0),
+    };
+    let theme = ThemeTokens::static_noir();
+    let colors = PartsColors::of(&theme);
+    let room = (1424.0, 838.0);
+    let rounds = 25usize;
+
+    println!();
+    println!(
+        "{:<22} {:<11} {:>8} {:>8} {:>8} {:>10} {:>10}",
+        "Project", "Mode", "p50 ms", "p95 ms", "ops", "StyledLine", "Measure()"
+    );
+    println!("{}", "-".repeat(83));
+
+    for (name, root) in &projects {
+        let dir = tmp_root.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let Ok(report) = scan(&ScanOptions {
+            root: root.clone(),
+            db_path: Some(dir.join("graph.db")),
+            force: true,
+        }) else {
+            println!("{:<22} {:<11} (scan skipped)", name, "-");
+            continue;
+        };
+        let store = Store::open(&report.db_path).unwrap();
+        let index = GraphIndex::new(store.load_graph().unwrap());
+        let Some(picture) = PartsPicture::from_store(&index, &store, name, root) else {
+            println!(
+                "{:<22} {:<11} (building-only: {} nodes)",
+                name,
+                "-",
+                index.nodes().len()
+            );
+            continue;
+        };
+
+        let mut state = PartsState::new();
+        state.open(root, Some(picture.clone()));
+
+        let mut scenarios: Vec<(&'static str, ModeNow)> = vec![("whole", state.mode_now())];
+        if let Some(code) = biggest_block(&picture, &index, root) {
+            let mut tray_mode = state.mode_now();
+            tray_mode.block_code = Some((std::rc::Rc::new(code), 0, 30.0, false));
+            scenarios.push(("code-tray", tray_mode));
+        }
+
+        for (label, mode) in scenarios {
+            let (scene, words) = mode.scene(&picture);
+            // Warm one frame so one-time syntax/steady caches settle before measuring.
+            let _ = build_frame(
+                &FrameInput {
+                    scene,
+                    words,
+                    camera: FIRST_CAMERA,
+                    colors: &colors,
+                    size: room,
+                    t: 30.0,
+                    reduce_motion: false,
+                    pointer: None,
+                    press: None,
+                    follow: [None; 3],
+                    mode: mode.with(&picture, room.0, false),
+                },
+                &measure,
+            );
+
+            let mut times_ms = Vec::with_capacity(rounds);
+            let mut last_ops = 0usize;
+            let mut last_styled = 0usize;
+            let mut last_measures = 0usize;
+
+            for _ in 0..rounds {
+                measure.reset();
+                let started = Instant::now();
+                let frame = build_frame(
+                    &FrameInput {
+                        scene,
+                        words,
+                        camera: FIRST_CAMERA,
+                        colors: &colors,
+                        size: room,
+                        t: 30.0,
+                        reduce_motion: false,
+                        pointer: None,
+                        press: None,
+                        follow: [None; 3],
+                        mode: mode.with(&picture, room.0, false),
+                    },
+                    &measure,
+                );
+                times_ms.push(started.elapsed().as_secs_f64() * 1000.0);
+                last_ops = frame.ops.len();
+                last_styled = frame
+                    .ops
+                    .iter()
+                    .filter(|op| matches!(op, DrawOp::StyledLine { .. }))
+                    .count();
+                last_measures = measure.calls();
+            }
+
+            times_ms.sort_by(|a, b| a.total_cmp(b));
+            let p50 = percentile(&times_ms, 0.50);
+            let p95 = percentile(&times_ms, 0.95);
+            println!(
+                "{:<22} {:<11} {:>8.2} {:>8.2} {:>8} {:>10} {:>10}",
+                name, label, p50, p95, last_ops, last_styled, last_measures
+            );
+        }
+    }
+    println!();
+}

@@ -164,6 +164,8 @@ fn shape_plain_cached(
     }
     let shared: SharedString = text.to_string().into();
     let len = shared.len();
+    #[cfg(test)]
+    crate::perf_counters::record_shape_line();
     let shaped = Rc::new(window.text_system().shape_line(
         shared,
         px(font_size),
@@ -217,6 +219,8 @@ fn shape_styled_cached(
         .iter()
         .map(|&(len, color)| text_run(len, weight, mono, color))
         .collect();
+    #[cfg(test)]
+    crate::perf_counters::record_shape_line();
     let shaped = Rc::new(
         window
             .text_system()
@@ -259,6 +263,8 @@ impl Measure for WindowMeasure<'_> {
         let shared: SharedString = text.to_string().into();
         let len = shared.len();
         let run = text_run(len, weight, mono, Hsla::default());
+        #[cfg(test)]
+        crate::perf_counters::record_shape_line();
         let w = f32::from(
             self.window
                 .text_system()

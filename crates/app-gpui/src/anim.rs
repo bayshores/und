@@ -8,7 +8,7 @@
 
 use std::time::{Duration, Instant};
 
-use gpui::{ease_out_quint, Animation, Context, Window};
+use gpui::{ease_out_quint, Animation, Context, WeakEntity, Window};
 
 use crate::state::ActiveTab;
 
@@ -18,12 +18,21 @@ use crate::state::ActiveTab;
 pub fn request_next_frame<V: 'static>(
     window: &mut Window,
     cx: &mut Context<V>,
+    reason: &'static str,
+) {
+    request_next_frame_weak(window, cx.entity().downgrade(), reason);
+}
+
+/// Same central frame-request choke-point for callers that only hold a
+/// `WeakEntity<V>` and `&mut Window`.
+pub fn request_next_frame_weak<V: 'static>(
+    window: &mut Window,
+    handle: WeakEntity<V>,
     _reason: &'static str,
 ) {
     #[cfg(test)]
     crate::perf_counters::record_next_frame();
 
-    let handle = cx.entity().downgrade();
     window.on_next_frame(move |_, cx| {
         let _ = handle.update(cx, |_, cx| cx.notify());
     });

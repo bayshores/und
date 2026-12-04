@@ -202,7 +202,7 @@ impl CachedDiffProof {
                 .map(|l| l.text.as_str())
                 .collect::<Vec<_>>()
                 .join("\n");
-            let highlighted = highlight_source(&file.path, &joined);
+            let highlighted = highlight_source(&file.path, &joined); // perf-allow: cached once on diff selection/reload in CachedDiffProof::build
             let min_indent = highlighted
                 .lines
                 .iter()
@@ -894,7 +894,8 @@ fn load_file_gloss_map(
     let Some(file_idx) = index.node_index(file_path) else {
         return map;
     };
-    let Ok(source) = fs::read_to_string(project_root.join(file_path)) else {
+    let source = fs::read_to_string(project_root.join(file_path)); // perf-allow: cached in CachedDiffProof::build
+    let Ok(source) = source else {
         return map;
     };
     for gloss in line_glosses(index, file_idx, &source) {

@@ -256,6 +256,8 @@ pub fn render_outline_sheet(
     let on_pick_row = Rc::clone(&on_pick);
 
     let virtual_list = list(cache.list_state(), move |ix, _window, _cx| {
+        #[cfg(test)]
+        crate::perf_counters::record_list_row();
         let Some(entry) = entries.get(ix) else {
             return div().into_any_element();
         };

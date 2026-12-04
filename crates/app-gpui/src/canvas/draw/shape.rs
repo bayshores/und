@@ -285,6 +285,8 @@ pub fn paint_triangles_at(
     for [a, b, c] in triangles {
         path.push_triangle((to_px(*a), to_px(*b), to_px(*c)), inside);
     }
+    #[cfg(test)]
+    crate::perf_counters::record_path();
     window.paint_path(path, color);
 }
 
@@ -346,6 +348,8 @@ pub fn fill_ellipse_at(
         path.push_triangle((p0, prev, next), inside);
         prev = next;
     }
+    #[cfg(test)]
+    crate::perf_counters::record_path();
     window.paint_path(path, color);
 }
 

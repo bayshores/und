@@ -373,7 +373,7 @@ fn colored(
         .map(|(_, text)| text.as_str())
         .collect::<Vec<_>>()
         .join("\n");
-    let doc = highlight_source(path, &source);
+    let doc = highlight_source(path, &source); // perf-allow: runs only on bounded highlight cache miss
     let indent = code
         .iter()
         .filter(|(_, text)| !text.trim().is_empty())

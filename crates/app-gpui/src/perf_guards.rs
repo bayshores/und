@@ -12,6 +12,8 @@
 //!    or tree-sitter parsing (`highlight_source`, `Parser::new`) in render or
 //!    paint paths.
 //! 4. `cx.notify()` or `window.refresh()` called inside `paint` / `prepaint`.
+//! 5. Unvirtualized `.overflow_y_scroll()` containers outside a small bounded
+//!    allowlist.
 //!
 //! Narrow documented opt-outs can use `// perf-allow: <reason>` on the line.
 
@@ -24,24 +26,20 @@ const TEST_ONLY_FILES: &[&str] = &[
     "perf_guards.rs",
     "canvas/parts_commands_follow.rs",
     "canvas/parts_svg.rs",
+    "canvas/perf_budgets.rs",
     "canvas/qa_frames.rs",
     "updates/tests.rs",
+    "views/welcome/perf_window_tests.rs",
     "views/welcome/window_tests.rs",
 ];
 
-/// Files temporarily allowlisted for direct `on_next_frame` while sibling PRs
-/// are in flight.
-/// Track 4 (#606): remove each entry once its owning PR lands on `main`.
+/// Files still allowlisted for direct `on_next_frame`.
 const ALLOW_DIRECT_NEXT_FRAME: &[&str] = &[
-    "views/welcome.rs",            // Owned by #605
-    "views/welcome/agent_view.rs", // Owned by concurrent agent-logo / settings work (block 8d199c)
+    "views/welcome/agent_view.rs", // tracked separately while settings/sheets UX overhaul lands
 ];
 
-/// Files temporarily allowlisted for `.repeat()` animations.
-/// Track 4 (#606): remove once #605 lands on `main`.
-const ALLOW_REPEAT_ANIMATION: &[&str] = &[
-    "views/search_modal.rs", // Owned by #605 (replaced with stepped 550ms caret timer)
-];
+/// Files allowlisted for `.repeat()` animations (empty: all infinite `.repeat()` loops removed).
+const ALLOW_REPEAT_ANIMATION: &[&str] = &[];
 
 /// Render/paint modules whose helper functions run directly on the UI frame
 /// path, so sync disk I/O and tree-sitter parsing are forbidden anywhere in
@@ -72,14 +70,24 @@ const RENDER_AND_PAINT_MODULES: &[&str] = &[
     "views/welcome/ways_view.rs",
 ];
 
-/// Files temporarily allowlisted for sync I/O / tree-sitter parsing in render
-/// or paint paths while sibling PRs are in flight.
-/// Track 4 (#606): remove each entry once its owning PR lands on `main`.
+/// Files still allowlisted for sync I/O / tree-sitter parsing in render or
+/// paint paths.
 const ALLOW_SYNC_IO_OR_PARSE: &[&str] = &[
-    "canvas/parts_tray.rs", // Owned by #604 (caching highlighted CodeLines)
-    "views/changes.rs",     // Owned by #605 (moving Cargo.toml read off render)
-    "views/diff_sheet.rs",  // Owned by #605 (adding CachedDiffProof)
-    "views/quiz_sheet.rs",  // Owned by concurrent quiz/settings work (block 8d199c)
+    "views/quiz_sheet.rs", // tracked separately while settings/sheets UX overhaul lands
+];
+
+/// Files allowlisted for `.overflow_y_scroll()` because their content is
+/// strictly small/capped or tracked separately during the UX overhaul.
+/// Any new unbounded list must use GPUI `list()` or `uniform_list()`.
+const ALLOW_OVERFLOW_Y_SCROLL: &[&str] = &[
+    "canvas/territory.rs",     // responsive narrow-width stacked fallback
+    "views/catchup_sheet.rs",  // single catch-up card
+    "views/code_sheet.rs",     // bounded code preview sheet
+    "views/diff_sheet.rs",     // hard-capped at MAX_VISIBLE_LINES (60)
+    "views/quiz_sheet.rs",     // tracked separately while settings/sheets UX overhaul lands
+    "views/search_modal.rs",   // hard-capped search result list
+    "views/story_sheet.rs",    // tracked separately while settings/sheets UX overhaul lands
+    "views/themes_popover.rs", // tracked separately while settings/sheets UX overhaul lands
 ];
 
 const SYNC_IO_AND_PARSE_PATTERNS: &[&str] = &[
@@ -352,6 +360,26 @@ fn scan_notify_or_refresh_in_paint(file: &str, source: &str) -> Vec<String> {
     violations
 }
 
+fn scan_overflow_y_scroll(file: &str, source: &str) -> Vec<String> {
+    if ALLOW_OVERFLOW_Y_SCROLL.contains(&file) {
+        return Vec::new();
+    }
+    let mut violations = Vec::new();
+    for (idx, line) in production_code(source).lines().enumerate() {
+        if has_perf_allow(line) {
+            continue;
+        }
+        let clean = sanitize_line(line);
+        if clean.contains(".overflow_y_scroll(") {
+            violations.push(format!(
+                "{file}:{}: unbounded .overflow_y_scroll() is forbidden (use GPUI list()/uniform_list() or document a strict cap)",
+                idx + 1
+            ));
+        }
+    }
+    violations
+}
+
 #[test]
 fn single_frame_choke_point() {
     let root = src_root();
@@ -421,6 +449,23 @@ fn no_notify_or_refresh_in_paint_or_prepaint() {
 }
 
 #[test]
+fn no_unvirtualized_scroll_lists() {
+    let root = src_root();
+    let mut files = Vec::new();
+    collect_rust_files(&root, &root, &mut files);
+    let mut violations = Vec::new();
+    for (rel, path) in files {
+        let text = fs::read_to_string(&path).expect("read source file");
+        violations.extend(scan_overflow_y_scroll(&rel, &text));
+    }
+    assert!(
+        violations.is_empty(),
+        "unvirtualized .overflow_y_scroll() outside bounded allowlist:\n{}",
+        violations.join("\n")
+    );
+}
+
+#[test]
 fn guards_catch_regressions_and_honor_opt_outs() {
     assert_eq!(
         scan_direct_frame_ticks("views/example.rs", "window.on_next_frame(|_, _| {});").len(),
@@ -471,6 +516,16 @@ fn guards_catch_regressions_and_honor_opt_outs() {
     assert!(scan_notify_or_refresh_in_paint(
         "views/example.rs",
         "fn on_click() {\n    cx.notify();\n}\n"
+    )
+    .is_empty());
+
+    assert_eq!(
+        scan_overflow_y_scroll("views/example.rs", "div().overflow_y_scroll()").len(),
+        1
+    );
+    assert!(scan_overflow_y_scroll(
+        "views/example.rs",
+        "div().overflow_y_scroll() // perf-allow: max 5 items"
     )
     .is_empty());
 }

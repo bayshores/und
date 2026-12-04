@@ -2217,10 +2217,7 @@ impl ShellWindow {
             let ((zoom, pan_x, pan_y), active) = tween.sample(now);
             self.visual_camera = CameraState { zoom, pan_x, pan_y };
             if active {
-                let handle = cx.entity().downgrade();
-                window.on_next_frame(move |_, cx| {
-                    let _ = handle.update(cx, |_, cx| cx.notify());
-                });
+                crate::anim::request_next_frame(window, cx, "territory_camera_tween");
             } else {
                 self.camera_tween = None;
             }
@@ -4605,6 +4602,9 @@ impl ShellWindow {
 
 impl Render for ShellWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(test)]
+        crate::perf_counters::record_root_render();
+
         // The first window drawn: an update that waits hears that this app runs.
         crate::updates::center::window_drawn(cx);
         // The picture that gets painted below says again where it is. A
@@ -5729,10 +5729,7 @@ fn stack_element(
     // A sign of the agent that gets weaker is drawn again and again.
     let sign_fades = agent_did.iter().any(|mark| mark.fading);
     if stack.keeps_moving(reduce_motion) || sign_fades {
-        let handle = weak.clone();
-        window.on_next_frame(move |_, cx| {
-            let _ = handle.update(cx, |_, cx| cx.notify());
-        });
+        crate::anim::request_next_frame_weak(window, weak.clone(), "stack_animation");
     }
 
     let (on_back, on_look_back, on_legend) = (weak.clone(), weak.clone(), weak.clone());
@@ -6102,6 +6099,8 @@ mod parts_view;
 mod screens_view;
 mod ways_view;
 
+#[cfg(test)]
+mod perf_window_tests;
 #[cfg(test)]
 mod window_tests;
 
