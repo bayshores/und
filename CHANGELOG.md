@@ -2,6 +2,53 @@
 
 All notable changes to und are listed here. The newest is at the top.
 
+## 0.2.3 (2026-12-04)
+
+This version brings a unified Liquid Glass desktop interface, bespoke 3D polish
+across every workspace tab, a live coding-agent status pill in the top bar, an
+in-app CLI installer inside Settings, and major performance improvements that
+eliminate idle redraws and speed up pan and zoom.
+
+**Liquid Glass desktop UI and bespoke 3D views**
+
+- Unified Liquid Glass styling across Settings, sidebars, Search, and the top
+  toolbar, validated by a 52-screenshot headless visual QA pass that fixed
+  spacing, alignment, clipping, and overlap across views.
+- Extended bespoke 3D map visuals across all workspace tabs, with smoother mouse
+  3D Move mode, `20°–76°` camera tilt limits, anti-overlap labels and notes, and
+  a calmer hover credit.
+- Replaced the old Themes modal with a 3-section Settings overlay covering
+  Appearance, Command Line Tool, and Updates.
+- Added a metallic-shine Agent Logo status indicator in the top bar for Claude
+  Code, Codex, and Antigravity with live MCP session tracking and hover-reveal
+  status.
+
+**Saved progress, Story, Quiz, and cleaner scans**
+
+- Saved explain progress now shows up right on the Ways In, Welcome, and map
+  screens so you can see where your explanations stand at a glance.
+- Fixed Story Step 6 layout and file-pill jump focus so clicking a file pill
+  brings the right code into view cleanly.
+- Improved Quiz with distinct answer roles, full-width code proof, inline retry,
+  and map sync.
+- Scans and the Changes tab now ignore `CACHEDIR.TAG` and `target-*` build
+  folders automatically.
+
+**Performance and responsiveness**
+
+- Eliminated idle 60–120 Hz redraw loops so the desktop app uses zero idle
+  redraws when nothing is changing.
+- Cached per-frame I/O and sheet proofs, offloaded background saves, virtualized
+  Outline and Changes lists, and optimized canvas pan and zoom hot paths.
+- Added headless performance gates to keep frame times and idle behavior fast.
+
+**CLI manager and faster releases**
+
+- Added a built-in CLI installer and manager inside Settings and bundled the
+  `und` CLI binary inside desktop installers.
+- Sped up macOS release builds by compiling Apple Silicon and Intel targets in
+  parallel.
+
 ## 0.2.2 (2026-12-04)
 
 This version finishes the guided desktop app experience, adds file and change
