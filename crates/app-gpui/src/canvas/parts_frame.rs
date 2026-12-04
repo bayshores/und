@@ -204,6 +204,11 @@ pub enum Thing {
     /// The white sign of a command-line tool's command, by slab of the
     /// tool's ground.
     Sign(usize),
+    /// A screenshot standing on its post in the picture (board B7), by
+    /// `und_core::screens::Screen::id`.
+    Screen(i64),
+    /// "screenshots stay on your computer", at the bottom right (board B7).
+    ScreensLocal,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -633,6 +638,16 @@ pub enum DrawOp {
         drawing: Box<ButtonDrawing>,
         what: Thing,
     },
+    /// A decoded screenshot image standing in the picture (board B7):
+    /// window-free in the frame, painted by GPUI with a cached `RenderImage`,
+    /// and embedded as a PNG data URI in SVG checks.
+    Image {
+        bounds: Bounds<f32>,
+        radius: f32,
+        alpha: f32,
+        image: crate::canvas::screens::ScreenImage,
+        what: Thing,
+    },
 }
 
 impl DrawOp {
@@ -644,7 +659,8 @@ impl DrawOp {
             | DrawOp::Ellipse { what, .. }
             | DrawOp::Rect { what, .. }
             | DrawOp::Text { what, .. }
-            | DrawOp::Button { what, .. } => *what,
+            | DrawOp::Button { what, .. }
+            | DrawOp::Image { what, .. } => *what,
         }
     }
 }
@@ -670,6 +686,8 @@ pub enum Target {
     Feature(usize),
     Word(Names),
     Key(ActionKey),
+    /// A screenshot standing in the picture (board B7), by screen id.
+    Screen(i64),
 }
 
 /// A place the pointer can point at. Words of one run share a `group`.
@@ -1357,6 +1375,8 @@ pub struct PartsMode<'a> {
     pub lights_since: Option<f32>,
     /// At the last stop of a feature's walk: the inline typed explanation.
     pub walk_explain: Option<WalkExplainView<'a>>,
+    /// Screenshots standing in the picture (board B7).
+    pub screens: &'a [crate::canvas::screens::LoadedScreen],
 }
 
 /// The selected feature as the frame draws it.
@@ -1581,7 +1601,7 @@ impl Laid {
     }
 
     /// Moves each row right so that all rows end at the widest one.
-    fn align_right(&mut self) {
+    pub(crate) fn align_right(&mut self) {
         for word in &mut self.words {
             word.x += self.width - self.row_widths[word.row];
         }
@@ -2281,7 +2301,7 @@ fn hull_of(mut points: Vec<Pt>) -> Vec<Pt> {
     hull
 }
 
-fn bounds_of(points: &[Pt]) -> Bounds<f32> {
+pub(crate) fn bounds_of(points: &[Pt]) -> Bounds<f32> {
     let (mut low, mut high) = (point(f32::MAX, f32::MAX), point(f32::MIN, f32::MIN));
     for p in points {
         low = point(low.x.min(p.x), low.y.min(p.y));
@@ -2339,7 +2359,7 @@ fn covered_area(hull: &[Pt], rect: &Bounds<f32>) -> f32 {
 
 /// How long a stretch of the line from `from` to `to` runs inside the
 /// convex `hull`, in pixels.
-fn length_inside(hull: &[Pt], from: Pt, to: Pt) -> f32 {
+pub(crate) fn length_inside(hull: &[Pt], from: Pt, to: Pt) -> f32 {
     if hull.len() < 3 {
         return 0.0;
     }
@@ -3811,11 +3831,27 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         Some(RunRow::Failed { error }) if following.is_none() => Some(error),
         _ => None,
     };
+    let screens_allowed = !bare
+        && following.is_none()
+        && found.is_none()
+        && failed.is_none()
+        && mode.run.is_none()
+        && commands.is_none()
+        && lights.is_none()
+        && explained.is_none_or(|ex| ex.progress == Progress::Shown);
+    let active_screens = if screens_allowed && !mode.screens.is_empty() {
+        crate::canvas::screens::active_screens(scene, mode.screens)
+    } else {
+        Vec::new()
+    };
     let line_pieces = match &following {
         _ if bare => Vec::new(),
         // A failed run says why, in the agent's red.
         None if failed.is_some() => {
             vec![Piece::plain(failed.unwrap(), colors.claim, LINE_SIZE).bold()]
+        }
+        None if !active_screens.is_empty() => {
+            vec![Piece::plain(crate::canvas::screens::HEADLINE, colors.text, LINE_SIZE).bold()]
         }
         None if explained.is_some() => {
             features::top_line_pieces(&explained.unwrap(), &words.project, colors, LINE_SIZE)
@@ -4188,9 +4224,17 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
     // grounds' names do.
     let name_sides = (NAME_EDGE, fit_width.unwrap_or(room.0) - NAME_EDGE);
 
-    // A headline of two lines and the mark push the picture down.
-    let picture_top = (explained.is_some() || commands.is_some() || following.is_some())
-        .then(|| (line_origin.y + line_h + 28.0).max(PICTURE_TOP));
+    // A headline of two lines and the mark push the picture down. When
+    // screenshots stand in the picture, reserve clean sky above the scene
+    // so screenshots above top blocks stay clear of the headline.
+    let picture_top = if !active_screens.is_empty() {
+        Some(
+            (line_origin.y + line_h + crate::canvas::screens::SKY_HEADROOM).max(PICTURE_TOP + 64.0),
+        )
+    } else {
+        (explained.is_some() || commands.is_some() || following.is_some())
+            .then(|| (line_origin.y + line_h + 28.0).max(PICTURE_TOP))
+    };
     // While a way is followed the picture stands above the tray: its room
     // ends higher by as much as the tray needs more than the key row did,
     // gliding there as following begins and back after "done".
@@ -4563,7 +4607,17 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 }
                 kinds
             }
-            (None, None) => NoteKind::ALL.to_vec(),
+            (None, None) => {
+                let mut all = NoteKind::ALL.to_vec();
+                // If a screenshot already explains the start block, leave out
+                // the duplicate "it starts here" note ("nothing shown twice").
+                if let Some(start) = &words.start {
+                    if active_screens.iter().any(|(_, at)| *at == start.block) {
+                        all.retain(|k| *k != NoteKind::Start);
+                    }
+                }
+                all
+            }
         };
         let on_block = |at: BlockRef| note_dot(view, &scene.block(at).area);
         // On board B6 a dot stands on the ground of its feature, where no
@@ -4804,7 +4858,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
     // What the pointer is on: a key, a word, then a block or a bridge.
     let pointed_hit =
         pointer.and_then(|at| hits.iter().find(|hit| contains(&hit.area, at)).copied());
-    let pointed = pointed_hit
+    let mut pointed = pointed_hit
         .map(|hit| hit.target)
         .or_else(|| {
             // A bridge's tag, where it rests: its hit comes later, and
@@ -5895,6 +5949,30 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         });
     }
 
+    // Screenshots standing on thin posts above their blocks (board B7).
+    if !active_screens.is_empty() {
+        if let Some(screen_hit) = crate::canvas::screens::emit_screens(
+            &mut ops,
+            &mut hits,
+            &crate::canvas::screens::ScreenEmit {
+                scene,
+                view: &view,
+                colors,
+                room,
+                line_bounds,
+                row_bounds,
+                t,
+                reduce_motion: rm,
+                pointer,
+                pointed,
+                active: &active_screens,
+            },
+            measure,
+        ) {
+            pointed = Some(screen_hit);
+        }
+    }
+
     // The top line: word by word, then the accent sweeps over the name.
     let groups = line.words.iter().map(|word| word.group).max().unwrap_or(1);
     let first_group = line.words.first().map_or(1, |word| word.group);
@@ -6167,7 +6245,10 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
             for op in &ops {
                 let kind = match op {
                     _ if mine(op.what()) || matches!(op.what(), Thing::Light(_)) => continue,
-                    DrawOp::Text { .. } | DrawOp::Rect { .. } | DrawOp::Button { .. } => 0,
+                    DrawOp::Text { .. }
+                    | DrawOp::Rect { .. }
+                    | DrawOp::Button { .. }
+                    | DrawOp::Image { .. } => 0,
                     _ if is_edge(op.what()) => 2,
                     _ => 1,
                 };
@@ -6346,7 +6427,10 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
             for op in ops.iter().chain(&shadow) {
                 let kind = match op {
                     _ if matches!(op.what(), Thing::Light(_)) => continue,
-                    DrawOp::Text { .. } | DrawOp::Rect { .. } | DrawOp::Button { .. } => 0,
+                    DrawOp::Text { .. }
+                    | DrawOp::Rect { .. }
+                    | DrawOp::Button { .. }
+                    | DrawOp::Image { .. } => 0,
                     _ if is_edge(op.what()) => 2,
                     _ => 1,
                 };
@@ -7446,6 +7530,22 @@ fn shift_op(op: DrawOp, by: Pt) -> DrawOp {
             drawing: Box::new(drawing.moved(at(point(0.0, 0.0)))),
             what,
         },
+        DrawOp::Image {
+            bounds,
+            radius,
+            alpha,
+            image,
+            what,
+        } => DrawOp::Image {
+            bounds: Bounds {
+                origin: at(bounds.origin),
+                size: bounds.size,
+            },
+            radius,
+            alpha,
+            image,
+            what,
+        },
     }
 }
 
@@ -7535,6 +7635,19 @@ fn fade_op(op: DrawOp, share: f32) -> DrawOp {
             halo,
             what,
         },
+        DrawOp::Image {
+            bounds,
+            radius,
+            alpha,
+            image,
+            what,
+        } => DrawOp::Image {
+            bounds,
+            radius,
+            alpha: alpha * share,
+            image,
+            what,
+        },
         other => other,
     }
 }
@@ -7557,7 +7670,7 @@ pub(crate) fn op_bounds(op: &DrawOp, measure: &dyn Measure) -> Option<Bounds<f32
     match op {
         DrawOp::Polygon { points, .. } | DrawOp::Ring { points, .. } => around(points),
         DrawOp::Line { from, to, .. } => around(&[*from, *to]),
-        DrawOp::Rect { bounds, .. } => Some(*bounds),
+        DrawOp::Rect { bounds, .. } | DrawOp::Image { bounds, .. } => Some(*bounds),
         DrawOp::Text {
             text,
             at,
@@ -8914,6 +9027,7 @@ mod tests {
                 has_lit: false,
                 lights_since: None,
                 walk_explain: None,
+                screens: &[],
             },
         };
         build_frame(&input, &CharMeasure)
