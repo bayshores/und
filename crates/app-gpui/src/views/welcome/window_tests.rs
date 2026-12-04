@@ -10891,3 +10891,131 @@ fn bespoke_3d_parts_renders_across_all_tabs_for_webapp_and_plain_library(cx: &mu
         );
     }
 }
+
+#[gpui::test]
+fn track1_toolbar_overlay_switches_and_quiz_invariants(cx: &mut TestAppContext) {
+    let _config = TestConfigFolder::new();
+    let project = SampleProject::web_app_and_server("track1-ui-invariants");
+    let (window, cx) = open_window(&project, true, cx);
+    cx.simulate_keystrokes("escape");
+    wait_for(&window, cx, "ways-in dismissed", |w| w.ways_in.is_none());
+    step(cx);
+
+    // 1. Top-left brand mark and project title must not overlap or collapse.
+    let mark = cx
+        .debug_bounds("toolbar-brand-mark")
+        .expect("toolbar-brand-mark bounds");
+    let text = cx
+        .debug_bounds("toolbar-brand-text")
+        .expect("toolbar-brand-text bounds");
+    let tabs = cx
+        .debug_bounds("toolbar-tabs-capsule")
+        .expect("toolbar-tabs-capsule bounds");
+    let mark_right = f32::from(mark.origin.x) + f32::from(mark.size.width);
+    let text_left = f32::from(text.origin.x);
+    let text_width = f32::from(text.size.width);
+    let text_right = text_left + text_width;
+    let tabs_left = f32::from(tabs.origin.x);
+    assert!(
+        mark_right + 8.0 <= text_left,
+        "brand mark ({mark:?}) collides with project title ({text:?})"
+    );
+    assert!(
+        text_width >= 40.0,
+        "project title collapsed to {text_width:.1}px ({text:?})"
+    );
+    assert!(
+        text_right <= tabs_left,
+        "project title ({text:?}) collides with tabs capsule ({tabs:?})"
+    );
+
+    // 2. Unified 1-click toolbar overlay switching & active toggle.
+    let search_btn = cx
+        .debug_bounds("toolbar-find-btn")
+        .expect("toolbar-find-btn")
+        .center();
+    let projects_btn = cx
+        .debug_bounds("toolbar-projects-btn")
+        .expect("toolbar-projects-btn")
+        .center();
+    let settings_btn = cx
+        .debug_bounds("titlebar-settings-btn")
+        .expect("titlebar-settings-btn")
+        .center();
+
+    // Open Find, switch directly to Projects in 1 click, then Settings in 1 click, then toggle Settings closed.
+    cx.simulate_click(search_btn, Modifiers::none());
+    step(cx);
+    assert!(window.read_with(cx, |w, _| {
+        w.project.as_ref().is_some_and(|p| p.search_open) && !w.search_closing
+    }));
+
+    cx.simulate_click(projects_btn, Modifiers::none());
+    step(cx);
+    assert!(window.read_with(cx, |w, _| w.projects_open && !w.projects_closing));
+    assert!(window.read_with(cx, |w, _| {
+        !w.project.as_ref().is_some_and(|p| p.search_open) || w.search_closing
+    }));
+
+    cx.simulate_click(settings_btn, Modifiers::none());
+    step(cx);
+    assert!(window.read_with(cx, |w, _| w.themes_open && !w.themes_closing));
+    assert!(window.read_with(cx, |w, _| !w.projects_open || w.projects_closing));
+
+    // 3. Settings unified Liquid Glass gliding indicators render cleanly.
+    for sel in [
+        "settings-nav-indicator",
+        "settings-switch-track-mode-indicator",
+        "settings-switch-track-motion-indicator",
+    ] {
+        let bounds = cx
+            .debug_bounds(sel)
+            .unwrap_or_else(|| panic!("missing {sel}"));
+        assert!(
+            f32::from(bounds.size.width) > 20.0 && f32::from(bounds.size.height) > 16.0,
+            "{sel} has invalid bounds: {bounds:?}"
+        );
+    }
+
+    // Clicking active Settings trigger toggles it closed.
+    cx.simulate_click(settings_btn, Modifiers::none());
+    step(cx);
+    assert!(window.read_with(cx, |w, _| !w.themes_open || w.themes_closing));
+
+    // 4. Quiz tab renders every choice badge cleanly and keeps 3D markers synced 1-to-1.
+    cx.simulate_keystrokes("secondary-3");
+    step(cx);
+    let choice_count = window.read_with(cx, |w, _| {
+        w.project
+            .as_ref()
+            .and_then(|p| p.quiz.current_question())
+            .map_or(0, |q| q.choices.len())
+    });
+    assert!(
+        choice_count >= 2,
+        "expected quiz choices, got {choice_count}"
+    );
+    let sels = [
+        "quiz-choice-letter-0",
+        "quiz-choice-letter-1",
+        "quiz-choice-letter-2",
+        "quiz-choice-letter-3",
+    ];
+    for sel in &sels[..choice_count.min(4)] {
+        let bounds = cx
+            .debug_bounds(sel)
+            .unwrap_or_else(|| panic!("missing {sel}"));
+        assert!(
+            f32::from(bounds.size.width) >= 24.0 && f32::from(bounds.size.height) >= 24.0,
+            "{sel} has invalid bounds: {bounds:?}"
+        );
+    }
+    let focus_choices = window.read_with(cx, |w, _| match w.parts.tab_focus.as_deref() {
+        Some(crate::canvas::parts::TabFocus::Quiz(q)) => q.choices.len(),
+        _ => 0,
+    });
+    assert_eq!(
+        focus_choices, choice_count,
+        "3D Quiz markers must stay synced 1-to-1 with sheet choices"
+    );
+}

@@ -79,8 +79,7 @@ mod macos {
     use std::time::{Duration, Instant};
 
     use gpui::{
-        point, px, size, App, AppContext, Application, BorrowAppContext, Bounds, TitlebarOptions,
-        WindowBounds, WindowOptions,
+        point, px, size, App, AppContext, Application, BorrowAppContext, Bounds, WindowBounds,
     };
     use objc2::encode::{Encode, Encoding, RefEncode};
     use objc2::ffi::{self, objc_retain};
@@ -589,35 +588,26 @@ mod macos {
                 };
 
                 let first_size = sizes[0];
+                let mut opts = crate::platform::window_options(
+                    "und",
+                    size(px(first_size.0), px(first_size.1)),
+                    size(px(760.0), px(540.0)),
+                    crate::platform::GlassSupport::Opaque,
+                    cx,
+                );
+                opts.window_bounds = Some(WindowBounds::Windowed(Bounds::new(
+                    point(px(0.0), px(0.0)),
+                    size(px(first_size.0), px(first_size.1)),
+                )));
+                opts.show = false;
+                opts.focus = false;
+                opts.is_movable = false;
                 let handle = cx
-                    .open_window(
-                        WindowOptions {
-                            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                                point(px(0.0), px(0.0)),
-                                size(px(first_size.0), px(first_size.1)),
-                            ))),
-                            titlebar: Some(TitlebarOptions {
-                                appears_transparent: true,
-                                traffic_light_position: Some(point(px(14.0), px(18.0))),
-                                ..Default::default()
-                            }),
-                            show: false,
-                            focus: false,
-                            is_movable: false,
-                            ..Default::default()
-                        },
-                        |window, cx| {
-                            cx.new(|cx| {
-                                ShellWindow::new(
-                                    None,
-                                    false,
-                                    LaunchOverrides::default(),
-                                    window,
-                                    cx,
-                                )
-                            })
-                        },
-                    )
+                    .open_window(opts, |window, cx| {
+                        cx.new(|cx| {
+                            ShellWindow::new(None, false, LaunchOverrides::default(), window, cx)
+                        })
+                    })
                     .expect("failed to open offscreen ShellWindow");
 
                 let sizes_vec: Vec<(f32, f32, &'static str)> = sizes.to_vec();

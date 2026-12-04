@@ -155,8 +155,10 @@ impl ShellWindow {
                         }
                     });
                 }),
-                on_release: Rc::new(move |position, _window, cx| {
-                    let _ = on_release.update(cx, |this, cx| this.parts_released(position, cx));
+                on_release: Rc::new(move |position, window, cx| {
+                    let _ = on_release.update(cx, |this, cx| {
+                        this.parts_released(position, window, cx);
+                    });
                 }),
                 on_scroll: Rc::new(move |dx, dy, zooms, _window, cx| {
                     let _ = on_scroll.update(cx, |this, cx| {
@@ -200,7 +202,12 @@ impl ShellWindow {
     /// as a click on the building does, on a bridge or its tag it shows
     /// what happens (follows its request), on a feature's name it shows
     /// how it works, on a button it presses it.
-    fn parts_released(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+    fn parts_released(
+        &mut self,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let PartsClick::Target(target) = self.parts.release(position) else {
             return;
         };
@@ -326,6 +333,21 @@ impl ShellWindow {
         if self.parts.edit.carrying() {
             match target {
                 Some(Target::Key(key)) => self.click_action(key, cx),
+                Some(Target::WalkExplainInput) => {
+                    window.focus(&self.root_focus);
+                    sound::play(Moment::Select);
+                    cx.notify();
+                }
+                Some(Target::WalkWarningPill) => {
+                    self.parts.walk_warning_expanded = !self.parts.walk_warning_expanded;
+                    sound::play(Moment::Select);
+                    cx.notify();
+                }
+                Some(Target::TrayOpenFile) => {
+                    if let Some((rel_path, line)) = self.parts.active_tray_file() {
+                        self.open_project_file(&rel_path, line, cx);
+                    }
+                }
                 Some(Target::Feature(g)) => {
                     if let Answer::Change(change) = self.parts.carry_to_ground(g) {
                         self.edit_change(change, cx);
@@ -399,6 +421,21 @@ impl ShellWindow {
                 cx.notify();
             }
             Some(Target::Key(key)) => self.click_action(key, cx),
+            Some(Target::WalkExplainInput) => {
+                window.focus(&self.root_focus);
+                sound::play(Moment::Select);
+                cx.notify();
+            }
+            Some(Target::WalkWarningPill) => {
+                self.parts.walk_warning_expanded = !self.parts.walk_warning_expanded;
+                sound::play(Moment::Select);
+                cx.notify();
+            }
+            Some(Target::TrayOpenFile) => {
+                if let Some((rel_path, line)) = self.parts.active_tray_file() {
+                    self.open_project_file(&rel_path, line, cx);
+                }
+            }
             // A click on empty canvas while renaming cancels typing cleanly.
             None if self.parts.edit.typing() => {
                 if self.parts.edit_key(EditKey::Esc) != Answer::Pass {

@@ -30,8 +30,8 @@ use crate::views::agent_logo::{
     resolve_agent_snapshot, AgentBadgeState, AgentBrand, AgentSnapshot, AgentStatusInputs,
 };
 use crate::views::glass::{
-    glass_panel, glass_surface_layer, glass_switch_pill, glass_switch_track, setting_row,
-    GlassSurfaceTone, POPOVER_RADIUS,
+    animated_glass_switch, glass_panel, glass_pill_ink, glass_pill_surface, setting_row,
+    AnimatedSwitchOption, GlassPillStyle, GlassSurfaceTone, SwitchGlideState, POPOVER_RADIUS,
 };
 use crate::views::welcome::agent_view;
 
@@ -100,6 +100,8 @@ pub struct SettingsPopover {
     mouse_at: Option<gpui::Point<gpui::Pixels>>,
     /// Brief "Copied" confirmation on the command line tool's Copy button.
     pub(super) cli_copied: bool,
+    /// Per-switch gliding indicator state across all 7 Settings segmented switches.
+    pub(super) switch_glides: SwitchGlideState,
 }
 
 /// One interactive choice of the Settings overlay. Both mouse clicks and
@@ -187,6 +189,7 @@ impl SettingsPopover {
             cursor: None,
             mouse_at: None,
             cli_copied: false,
+            switch_glides: SwitchGlideState::default(),
         }
     }
 
@@ -648,37 +651,45 @@ impl SettingsPopover {
         .detach();
     }
 
-    /// One pill inside a Liquid Glass segmented switch.
-    pub(super) fn pill(
-        id: &str,
-        label: &str,
-        selected: bool,
+    /// Reusable animated Liquid Glass segmented switch synced with this popover's glide state.
+    pub(super) fn animated_switch(
+        &mut self,
+        track_debug_name: &'static str,
+        options: Vec<AnimatedSwitchOption>,
+        selected: Option<usize>,
+        pad_x: f32,
         theme: &ThemeTokens,
-    ) -> gpui::Stateful<gpui::Div> {
-        glass_switch_pill(
-            id.to_string(),
-            label.to_string(),
+        window: &Window,
+    ) -> gpui::Div {
+        let (prev_selected, change_gen) = self.switch_glides.sync(track_debug_name, selected);
+        animated_glass_switch(
+            track_debug_name,
+            options,
             selected,
-            false,
+            prev_selected,
+            change_gen,
+            pad_x,
             theme.popover_bg,
             theme,
+            window,
         )
     }
 
-    /// Single-line hairline row: lowercase label on the left, Liquid Glass switch track on the right.
-    pub(super) fn switch_row(
+    /// Single-line hairline row: lowercase label on the left, animated Liquid Glass switch on the right.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn animated_switch_row(
+        &mut self,
         debug_name: &'static str,
         track_debug_name: &'static str,
         label: String,
-        pills: Vec<gpui::Stateful<gpui::Div>>,
+        options: Vec<AnimatedSwitchOption>,
+        selected: Option<usize>,
         theme: &ThemeTokens,
+        window: &Window,
     ) -> gpui::Div {
-        setting_row(
-            debug_name,
-            label,
-            glass_switch_track(Some(track_debug_name), pills, theme),
-            theme,
-        )
+        let control =
+            self.animated_switch(track_debug_name, options, selected, 10.0, theme, window);
+        setting_row(debug_name, label, control, theme)
     }
 
     fn render_nav_rail(&self, theme: &ThemeTokens, cx: &mut Context<Self>) -> gpui::Div {
@@ -688,23 +699,25 @@ impl SettingsPopover {
             SharedString::from(format!("settings-nav-pill-{}", self.section_change_gen));
 
         let gliding_pill = div()
+            .debug_selector(|| "settings-nav-indicator".to_string())
             .absolute()
             .left(px(10.0))
             .right(px(10.0))
             .top(px(to_y))
             .h(px(NAV_ITEM_HEIGHT))
             .overflow_hidden()
-            .rounded(px(9.0))
-            .bg(rgba(theme.control_active_bg))
-            .child(glass_surface_layer(
-                9.0,
-                theme.mode,
-                GlassSurfaceTone::ToolbarCapsule,
+            .rounded_full()
+            .child(glass_pill_surface(
+                theme.popover_bg,
+                GlassPillStyle::Chosen,
+                theme,
+                false,
             ))
             .with_animation(pill_anim_id, ease_out_anim(TAB_PILL_MS), move |el, t| {
                 el.top(px(lerp(from_y, to_y, t)))
             });
 
+        let active_nav_ink = glass_pill_ink(theme.popover_bg, GlassPillStyle::Chosen, theme);
         let nav_items = SettingsSection::ALL.into_iter().map(|section| {
             let selected = section == self.section;
             let id_str = section.id();
@@ -713,8 +726,8 @@ impl SettingsPopover {
                 .debug_selector(move || id_str.to_string())
                 .w_full()
                 .h(px(NAV_ITEM_HEIGHT))
-                .px(px(10.0))
-                .rounded(px(9.0))
+                .px(px(12.0))
+                .rounded_full()
                 .cursor_pointer()
                 .flex()
                 .items_center()
@@ -726,9 +739,9 @@ impl SettingsPopover {
                     FontWeight::NORMAL
                 })
                 .text_color(if selected {
-                    rgb(theme.text_primary)
+                    active_nav_ink
                 } else {
-                    rgb(theme.text_secondary)
+                    rgb(theme.text_secondary).into()
                 })
                 .when(!selected, |el| {
                     el.hover(|s| {
@@ -736,6 +749,7 @@ impl SettingsPopover {
                             .text_color(rgb(theme.text_primary))
                     })
                 })
+                .active(|s| s.opacity(0.86))
                 .shadow(self.ring(&Pick::Section(section), theme))
                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                     this.pick(Pick::Section(section), window, cx);
@@ -777,9 +791,9 @@ impl Render for SettingsPopover {
         let theme = cx.global::<ThemeStore>().active.clone();
 
         let content = match self.section {
-            SettingsSection::Themes => themes::render_themes_section(self, &theme, cx),
+            SettingsSection::Themes => themes::render_themes_section(self, &theme, window, cx),
             SettingsSection::Agents => agents::render_agents_section(self, &theme, window, cx),
-            SettingsSection::General => general::render_general_section(self, &theme, cx),
+            SettingsSection::General => general::render_general_section(self, &theme, window, cx),
         };
 
         glass_panel(

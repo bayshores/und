@@ -712,12 +712,15 @@ impl ShellWindow {
         agent_view::refresh_agents_for_project(project_root, cx);
         self.themes_open = true;
         self.themes_closing = false;
+        self.themes_close_gen = self.themes_close_gen.wrapping_add(1);
         self.themes_open_gen = self.themes_open_gen.wrapping_add(1);
         self.projects_open = false;
         self.projects_closing = false;
+        self.projects_close_gen = self.projects_close_gen.wrapping_add(1);
         if let Some(proj) = self.project.as_mut() {
             proj.search_open = false;
             self.search_closing = false;
+            self.search_close_gen = self.search_close_gen.wrapping_add(1);
         }
         cx.notify();
     }
@@ -770,12 +773,15 @@ impl ShellWindow {
         sound::play(Moment::Press);
         self.projects_open = true;
         self.projects_closing = false;
+        self.projects_close_gen = self.projects_close_gen.wrapping_add(1);
         self.projects_open_gen = self.projects_open_gen.wrapping_add(1);
         self.themes_open = false;
         self.themes_closing = false;
+        self.themes_close_gen = self.themes_close_gen.wrapping_add(1);
         if let Some(proj) = self.project.as_mut() {
             proj.search_open = false;
             self.search_closing = false;
+            self.search_close_gen = self.search_close_gen.wrapping_add(1);
         }
         cx.notify();
     }
@@ -815,15 +821,26 @@ impl ShellWindow {
         self.search_caret_pending = false;
     }
 
+    pub fn toggle_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.project.as_ref().is_some_and(|p| p.search_open) && !self.search_closing {
+            self.close_search(window, cx);
+            return;
+        }
+        self.open_search(window, cx);
+    }
+
     pub fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(proj) = self.project.as_mut() else {
             return;
         };
         self.themes_open = false;
         self.themes_closing = false;
+        self.themes_close_gen = self.themes_close_gen.wrapping_add(1);
         self.projects_open = false;
         self.projects_closing = false;
+        self.projects_close_gen = self.projects_close_gen.wrapping_add(1);
         self.search_closing = false;
+        self.search_close_gen = self.search_close_gen.wrapping_add(1);
         self.search_open_gen = self.search_open_gen.wrapping_add(1);
         sound::play(Moment::View);
         proj.search_open = true;
@@ -4543,7 +4560,8 @@ impl ShellWindow {
                 .file
                 .as_deref()
                 .and_then(|file| focus_target_for_file(scene, words, &proj.index, file))
-                .or_else(|| focus_target_for_file(scene, words, &proj.index, &choice.id));
+                .or_else(|| focus_target_for_file(scene, words, &proj.index, &choice.id))
+                .or_else(|| (!scene.grounds.is_empty()).then_some(FocusTarget::Ground(0)));
             let Some(target) = target else {
                 continue;
             };
@@ -5383,9 +5401,10 @@ impl Render for ShellWindow {
                 tab_change_gen: self.tab_change_gen,
                 can_go_back: can_back,
                 can_go_forward: can_fwd,
-                themes_open: self.themes_open,
+                themes_open: self.themes_open && !self.themes_closing,
+                projects_open: self.projects_open && !self.projects_closing,
                 agent_settings_open,
-                search_open,
+                search_open: search_open && !self.search_closing,
                 compact_width,
                 window_width,
                 agent_snapshot: &agent_snapshot,
@@ -5449,7 +5468,7 @@ impl Render for ShellWindow {
                 }),
                 on_open_search: Box::new(move |window, cx| {
                     let _ = weak_find.update(cx, |this, cx| {
-                        this.open_search(window, cx);
+                        this.toggle_search(window, cx);
                     });
                 }),
                 on_open_projects: Box::new(move |_window, cx| {
@@ -5797,14 +5816,19 @@ impl Render for ShellWindow {
                 div()
                     .id("projects-popover-backdrop")
                     .absolute()
-                    .inset_0()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            this.close_projects(cx);
-                        }),
-                    )
-                    .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                    .top(px(52.0))
+                    .left_0()
+                    .right_0()
+                    .bottom_0()
+                    .when(!closing, |el| {
+                        el.on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.close_projects(cx);
+                            }),
+                        )
+                        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                    })
                     .child(
                         glass_panel(
                             &theme,
@@ -5815,7 +5839,7 @@ impl Render for ShellWindow {
                         .id("projects-popover-card")
                         .debug_selector(|| "projects-popover-card".to_string())
                         .absolute()
-                        .top(px(52.0))
+                        .top(px(0.0))
                         .right(px(96.0))
                         .w(px(330.0))
                         .p(px(14.0))
@@ -5883,7 +5907,7 @@ impl Render for ShellWindow {
                             }),
                             move |el, t| {
                                 let p = if closing { 1.0 - t } else { t };
-                                el.opacity(p).top(px(44.0 + 8.0 * p))
+                                el.opacity(p).top(px(-8.0 + 8.0 * p))
                             },
                         ),
                     ),
@@ -5913,13 +5937,15 @@ impl Render for ShellWindow {
                     .left_0()
                     .right_0()
                     .bottom_0()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            this.close_themes(cx);
-                        }),
-                    )
-                    .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                    .when(!closing, |el| {
+                        el.on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.close_themes(cx);
+                            }),
+                        )
+                        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                    })
                     .child(
                         div()
                             .absolute()

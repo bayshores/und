@@ -720,7 +720,7 @@ pub struct BridgeLight {
     pub strength: f32,
 }
 
-/// The light travelling along bridge `index`. Each bridge starts 450 ms after
+/// The light traveling along bridge `index`. Each bridge starts 450 ms after
 /// the one before it. A trip takes 1.4 s (sine ease-in-out) and then the light
 /// is gone for 1 s: `None` during the pause and before the idle start. With
 /// `reduce_motion` it is always `None`.

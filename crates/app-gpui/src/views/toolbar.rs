@@ -55,6 +55,7 @@ pub struct ToolbarProps<'a> {
     pub can_go_back: bool,
     pub can_go_forward: bool,
     pub themes_open: bool,
+    pub projects_open: bool,
     pub agent_settings_open: bool,
     pub search_open: bool,
     pub compact_width: bool,
@@ -134,7 +135,9 @@ pub fn render_toolbar(
         }
 
         div()
+            .debug_selector(|| "toolbar-history".to_string())
             .relative()
+            .flex_shrink_0()
             .overflow_hidden()
             .h(px(PILL_HEIGHT_TOOLBAR))
             .px(px(3.0))
@@ -168,15 +171,20 @@ pub fn render_toolbar(
                 .folder_subtitle
                 .map(|sub| truncate_with_ellipsis(sub, max_sub_chars));
             div()
+                .flex_1()
                 .min_w_0()
+                .overflow_hidden()
                 .h_full()
+                .pr(px(8.0))
                 .flex()
                 .items_center()
-                .gap(px(9.0))
+                .gap(px(12.0))
                 .window_control_area(WindowControlArea::Drag)
                 .child(und_mark(theme))
                 .child(
                     div()
+                        .debug_selector(|| "toolbar-brand-text".to_string())
+                        .flex_1()
                         .min_w_0()
                         .max_w(brand_max_w)
                         .overflow_hidden()
@@ -185,10 +193,9 @@ pub fn render_toolbar(
                         .justify_center()
                         .child(
                             div()
-                                .max_w(brand_max_w)
+                                .min_w_0()
                                 .overflow_hidden()
                                 .whitespace_nowrap()
-                                .text_ellipsis()
                                 .font_family(FONT_UI_FAMILY)
                                 .text_size(px(13.0))
                                 .font_weight(FontWeight::BOLD)
@@ -198,10 +205,9 @@ pub fn render_toolbar(
                         )
                         .children(display_sub.map(|sub| {
                             div()
-                                .max_w(brand_max_w)
+                                .min_w_0()
                                 .overflow_hidden()
                                 .whitespace_nowrap()
-                                .text_ellipsis()
                                 .font_family(FONT_MONO_FAMILY)
                                 .text_size(px(11.0))
                                 .line_height(px(14.0))
@@ -211,6 +217,8 @@ pub fn render_toolbar(
                 )
         }
         None => div()
+            .flex_1()
+            .min_w_0()
             .h_full()
             .flex()
             .items_center()
@@ -370,6 +378,16 @@ pub fn render_toolbar(
     });
 
     let projects_btn = has_project.then(|| {
+        let projects_style = if props.projects_open {
+            GlassPillStyle::ToolbarActive
+        } else {
+            GlassPillStyle::ToolbarSubtle
+        };
+        let projects_ink = if props.projects_open {
+            glass_pill_ink(theme.window_bg_opaque, projects_style, theme)
+        } else {
+            rgb(theme.text_secondary).into()
+        };
         div()
             .id("toolbar-projects-btn")
             .debug_selector(|| "toolbar-projects-btn".to_string())
@@ -384,15 +402,19 @@ pub fn render_toolbar(
             .justify_center()
             .font_family(FONT_UI_FAMILY)
             .text_size(px(12.5))
-            .font_weight(FontWeight::NORMAL)
-            .text_color(rgb(theme.text_secondary))
+            .font_weight(if props.projects_open {
+                FontWeight::BOLD
+            } else {
+                FontWeight::NORMAL
+            })
+            .text_color(projects_ink)
             .hover(|s| s.text_color(rgb(theme.text_primary)))
             .active(|s| s.opacity(0.78))
             .on_hover(|_, window, _| window.refresh())
             .on_click(move |_: &ClickEvent, window, cx| on_open_projects(window, cx))
             .child(glass_pill_surface(
                 theme.window_bg_opaque,
-                GlassPillStyle::ToolbarSubtle,
+                projects_style,
                 theme,
                 true,
             ))
@@ -513,14 +535,7 @@ pub fn render_toolbar(
                 .flex()
                 .items_center()
                 .children(history_capsule)
-                .child(brand_block)
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(8.0))
-                        .h_full()
-                        .window_control_area(WindowControlArea::Drag),
-                ),
+                .child(brand_block),
         )
         .child(
             div()
@@ -748,19 +763,24 @@ fn render_chevron(pointing_left: bool, color: u32) -> AnyElement {
 /// div. Sizes come from the outline in und-mark.svg.
 fn und_mark(theme: &ThemeTokens) -> gpui::Div {
     div()
+        .debug_selector(|| "toolbar-brand-mark".to_string())
+        .w(px(25.0))
+        .h(px(18.0))
+        .flex_shrink_0()
         .flex()
         .items_end()
         .gap(px(3.9))
-        .flex_shrink_0()
         .child(
             svg()
                 .path(UND_MARK)
+                .flex_shrink_0()
                 .w(px(10.5))
                 .h(px(12.6))
                 .text_color(rgb(theme.text_primary)),
         )
         .child(
             div()
+                .flex_shrink_0()
                 .w(px(10.6))
                 .h(px(17.7))
                 .rounded(px(0.5))

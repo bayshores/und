@@ -49,7 +49,12 @@ const EDGE_WIDTH: f32 = 3.0;
 /// Lines before and after the step's line.
 const AROUND: u32 = 2;
 /// A line longer than this is cut with an ellipsis.
-const MOST_CHARS: usize = 80;
+const MOST_CHARS: usize = 240;
+/// Clickable action on the top-left of the code tray header.
+const OPEN_FILE_LABEL: &str = "Open file";
+const OPEN_FILE_SIZE: f32 = 12.5;
+const OPEN_FILE_GAP: f32 = 14.0;
+const WRAP_HANG_PX: f32 = 14.0;
 /// The lines other than the step's are drawn at this share.
 const OTHER_LINES: f32 = 0.55;
 /// The tray is never less than this many rows tall, so it does not jump
@@ -510,6 +515,144 @@ fn fit_runs(
     out
 }
 
+/// Soft-wraps syntax-colored code runs across up to `max_rows` visual rows
+/// inside `[x0, max_x]`, indenting continuation rows at `wrap_x`. Splits at
+/// whitespace or punctuation boundaries when possible, falling back to
+/// `fit_runs` only on the last allowed row if text still exceeds the width.
+fn wrap_runs(
+    runs: &[(String, SyntaxToken)],
+    x0: f32,
+    wrap_x: f32,
+    max_x: f32,
+    max_rows: usize,
+    weight: FontWeight,
+    measure: &dyn Measure,
+) -> Vec<(f32, Vec<(String, SyntaxToken)>)> {
+    if max_rows <= 1 || runs.is_empty() {
+        return vec![(x0, fit_runs(runs, x0, max_x, weight, measure))];
+    }
+    let first_avail = (max_x - x0).max(0.0);
+    if first_avail <= 0.0 {
+        return Vec::new();
+    }
+    let full_text: String = runs.iter().map(|(text, _)| text.as_str()).collect();
+    if measure.width(&full_text, CODE_SIZE, weight, true) <= first_avail + 0.01 {
+        return vec![(x0, runs.to_vec())];
+    }
+
+    // Flatten into (char, token) so we can find clean word/punctuation breaks
+    // without losing syntax highlighting spans.
+    let chars: Vec<(char, SyntaxToken)> = runs
+        .iter()
+        .flat_map(|(text, token)| text.chars().map(move |ch| (ch, *token)))
+        .collect();
+    let mut rows: Vec<(f32, Vec<(String, SyntaxToken)>)> = Vec::new();
+    let mut cursor = 0usize;
+    let mut row_idx = 0usize;
+
+    while cursor < chars.len() && row_idx < max_rows {
+        let start_x = if row_idx == 0 { x0 } else { wrap_x.min(max_x) };
+        let avail = (max_x - start_x).max(0.0);
+        if avail <= 0.0 {
+            break;
+        }
+        // Trim leading whitespace on wrapped continuation rows.
+        if row_idx > 0 {
+            while cursor < chars.len() && chars[cursor].0 == ' ' {
+                cursor += 1;
+            }
+            if cursor >= chars.len() {
+                break;
+            }
+        }
+        let is_last = row_idx + 1 >= max_rows;
+        if is_last {
+            let mut rem: Vec<(String, SyntaxToken)> = Vec::new();
+            for &(ch, tok) in &chars[cursor..] {
+                if let Some((last_text, last_tok)) = rem.last_mut() {
+                    if *last_tok == tok {
+                        last_text.push(ch);
+                        continue;
+                    }
+                }
+                rem.push((ch.to_string(), tok));
+            }
+            rows.push((start_x, fit_runs(&rem, start_x, max_x, weight, measure)));
+            break;
+        }
+
+        // Measure how many characters fit on this row.
+        let mut line_str = String::new();
+        let mut fit_end = cursor;
+        let mut last_break: Option<usize> = None;
+        for (offset, &(ch, _)) in chars[cursor..].iter().enumerate() {
+            line_str.push(ch);
+            if measure.width(&line_str, CODE_SIZE, weight, true) > avail + 0.01 {
+                break;
+            }
+            fit_end = cursor + offset + 1;
+            if matches!(
+                ch,
+                ' ' | ',' | '(' | ')' | '[' | ']' | '{' | '}' | '.' | '/' | ':' | ';' | '='
+            ) {
+                last_break = Some(fit_end);
+            }
+        }
+        if fit_end == cursor {
+            // Even one char didn't fit; emit at least one char so we make progress.
+            fit_end = (cursor + 1).min(chars.len());
+        } else if fit_end < chars.len() {
+            // Prefer breaking at a delimiter if it keeps at least half the row filled.
+            if let Some(brk) = last_break {
+                if brk > cursor && (brk - cursor) * 2 >= (fit_end - cursor) {
+                    fit_end = brk;
+                }
+            }
+        }
+
+        let mut row_runs: Vec<(String, SyntaxToken)> = Vec::new();
+        for &(ch, tok) in &chars[cursor..fit_end] {
+            if let Some((last_text, last_tok)) = row_runs.last_mut() {
+                if *last_tok == tok {
+                    last_text.push(ch);
+                    continue;
+                }
+            }
+            row_runs.push((ch.to_string(), tok));
+        }
+        rows.push((start_x, row_runs));
+        cursor = fit_end;
+        row_idx += 1;
+    }
+
+    rows
+}
+
+/// Clickable bounds of the `"Open file"` action in the top-left of the code
+/// tray header, or `None` when the tray has no file path or is too narrow.
+pub fn open_file_bounds(
+    r: Bounds<f32>,
+    buttons: f32,
+    content: &TrayContent,
+    measure: &dyn Measure,
+) -> Option<Bounds<f32>> {
+    if content.place.is_empty() {
+        return None;
+    }
+    let well = places(r, buttons).well;
+    let open_w = measure.width(OPEN_FILE_LABEL, OPEN_FILE_SIZE, FontWeight::MEDIUM, false);
+    if well.size.width < 2.0 * WELL_PAD + open_w + OPEN_FILE_GAP + 80.0 {
+        return None;
+    }
+    Some(Bounds {
+        origin: point(
+            well.origin.x + WELL_PAD + 4.0,
+            well.origin.y + WELL_PAD - 4.0,
+        ),
+        size: size(open_w, PLACE_ROW),
+    })
+}
+
 /// Clips a right-aligned header path on the left with `"…"` when it would
 /// exceed `max_width`, keeping the filename and line range visible (#529).
 fn fit_place(place: &str, max_width: f32, measure: &dyn Measure) -> String {
@@ -552,13 +695,29 @@ pub fn content(
     let s = &way.stops[stop];
     let lines = code_lines(&s.path, &s.code, s.line);
     let place = format!("{}:{}", s.path, s.line);
+    let open_w = measure.width(OPEN_FILE_LABEL, OPEN_FILE_SIZE, FontWeight::MEDIUM, false);
     let place_w = measure.width(&place, PLACE_SIZE, FontWeight::NORMAL, true);
     let code_w = lines
         .iter()
         .map(|l| measure.width(&l.text(), CODE_SIZE, FontWeight::BOLD, true))
-        .fold(0.0, f32::max);
+        .fold(0.0, f32::max)
+        .min(760.0);
+    let extra_wrap_rows: usize = lines
+        .iter()
+        .map(|l| {
+            let chars = l.text().chars().count();
+            if chars > 150 {
+                2
+            } else if chars > 86 {
+                1
+            } else {
+                0
+            }
+        })
+        .sum::<usize>()
+        .min(3);
     let well_w = (2.0 * WELL_PAD + number_width(measure) + 14.0 + code_w)
-        .max(2.0 * WELL_PAD + place_w)
+        .max(2.0 * WELL_PAD + open_w + 4.0 + OPEN_FILE_GAP + place_w)
         + 8.0;
     TrayContent {
         side: s.side.map_or(colors.accent, |side| colors.part_color(side)),
@@ -566,7 +725,7 @@ pub fn content(
         height: 2.0 * PAD
             + 2.0 * WELL_PAD
             + PLACE_ROW
-            + lines.len().max(LEAST_ROWS) as f32 * CODE_ROW,
+            + (lines.len() + extra_wrap_rows).max(LEAST_ROWS) as f32 * CODE_ROW,
         lines,
         place,
         numbers: false,
@@ -647,11 +806,12 @@ pub fn stop_content(
     } else {
         s.path.clone()
     };
+    let open_w = measure.width(OPEN_FILE_LABEL, OPEN_FILE_SIZE, FontWeight::MEDIUM, false);
     let place_w = measure.width(&place, PLACE_SIZE, FontWeight::NORMAL, true);
     let code_w = max_code_width(&cached.width_probes, FontWeight::NORMAL, measure);
     let scrolls = total > rows;
     let well_w = (2.0 * WELL_PAD + number_width(measure) + 14.0 + code_w)
-        .max(2.0 * WELL_PAD + place_w)
+        .max(2.0 * WELL_PAD + open_w + 4.0 + OPEN_FILE_GAP + place_w)
         + 8.0
         + if scrolls { BAR_ROOM } else { 0.0 };
     TrayContent {
@@ -769,11 +929,12 @@ pub fn block_content(
         (Some((first, _)), _) => format!("{}:{first}", code.path),
         _ => code.path.clone(),
     };
+    let open_w = measure.width(OPEN_FILE_LABEL, OPEN_FILE_SIZE, FontWeight::MEDIUM, false);
     let place_w = measure.width(&place, PLACE_SIZE, FontWeight::NORMAL, true);
     let code_w = max_code_width(&cached.width_probes, FontWeight::NORMAL, measure);
     let scrolls = all.len() > rows;
     let well_w = (2.0 * WELL_PAD + number_width(measure) + 14.0 + code_w)
-        .max(2.0 * WELL_PAD + place_w)
+        .max(2.0 * WELL_PAD + open_w + 4.0 + OPEN_FILE_GAP + place_w)
         + 8.0
         + if scrolls { BAR_ROOM } else { 0.0 };
     TrayContent {
@@ -1012,15 +1173,18 @@ pub fn steady_size(
     let code_w = if scan.widest_line.is_empty() {
         0.0
     } else {
-        measure.width(&scan.widest_line, CODE_SIZE, code_weight, true)
+        measure
+            .width(&scan.widest_line, CODE_SIZE, code_weight, true)
+            .min(760.0)
     };
+    let open_w = measure.width(OPEN_FILE_LABEL, OPEN_FILE_SIZE, FontWeight::MEDIUM, false);
     let place_w = if scan.widest_place.is_empty() {
         0.0
     } else {
         measure.width(&scan.widest_place, PLACE_SIZE, FontWeight::NORMAL, true)
     };
     let well_w = (2.0 * WELL_PAD + number_width(measure) + 14.0 + code_w)
-        .max(2.0 * WELL_PAD + place_w)
+        .max(2.0 * WELL_PAD + open_w + 4.0 + OPEN_FILE_GAP + place_w)
         + 8.0
         + if any_scrolls { BAR_ROOM } else { 0.0 };
     let width = (2.0 * PAD + buttons + COLUMN_GAP + well_w).max(current.width);
@@ -1094,7 +1258,22 @@ pub fn inside_ops(
         border: None,
         what: Thing::PanelBand,
     });
-    let max_place_w = (well.size.width - 2.0 * WELL_PAD).max(0.0);
+    let open_box = open_file_bounds(r, buttons, content, measure);
+    if let Some(ob) = open_box {
+        ops.push(DrawOp::Text {
+            text: OPEN_FILE_LABEL.to_string(),
+            at: ob.origin,
+            size: OPEN_FILE_SIZE,
+            line_height: PLACE_ROW,
+            color: a(colors.text_quiet),
+            weight: FontWeight::MEDIUM,
+            mono: false,
+            halo: None,
+            what: Thing::TrayOpenFile,
+        });
+    }
+    let open_reserved = open_box.map_or(0.0, |ob| ob.size.width + 4.0 + OPEN_FILE_GAP);
+    let max_place_w = (well.size.width - 2.0 * WELL_PAD - open_reserved).max(0.0);
     let place = fit_place(&content.place, max_place_w, measure);
     if !place.is_empty() {
         let place_w = measure.width(&place, PLACE_SIZE, FontWeight::NORMAL, true);
@@ -1115,6 +1294,7 @@ pub fn inside_ops(
     }
     let numbers = number_width(measure);
     let x0 = well.origin.x + WELL_PAD + numbers + 14.0;
+    let wrap_x = x0 + WRAP_HANG_PX;
     let right_pad = if content.scroll.is_some() {
         WELL_PAD + BAR_ROOM
     } else {
@@ -1124,6 +1304,8 @@ pub fn inside_ops(
     let show_numbers =
         well.origin.x + WELL_PAD + numbers <= well.origin.x + well.size.width - WELL_PAD;
     let top = well.origin.y + WELL_PAD + PLACE_ROW;
+    let max_bottom = well.origin.y + well.size.height - WELL_PAD;
+    let well_rows = ((max_bottom - top) / CODE_ROW).floor().max(1.0) as usize;
     let band_width = (well.size.width
         - 8.0
         - if content.scroll.is_some() {
@@ -1132,8 +1314,36 @@ pub fn inside_ops(
             0.0
         })
     .max(0.0);
+    let mut cur_row = 0usize;
     for (n, line) in content.lines.iter().enumerate() {
-        let y = top + n as f32 * CODE_ROW;
+        if cur_row >= well_rows {
+            break;
+        }
+        let y = top + cur_row as f32 * CODE_ROW;
+        let remaining_lines = content.lines.len().saturating_sub(n + 1);
+        let spare_rows = well_rows.saturating_sub(cur_row + remaining_lines).max(1);
+        let max_wrap_rows = if line.lit {
+            spare_rows.min(3)
+        } else {
+            spare_rows.min(2)
+        };
+        let weight = if line.lit {
+            FontWeight::BOLD
+        } else {
+            FontWeight::NORMAL
+        };
+        let wrapped = wrap_runs(
+            &line.runs,
+            x0,
+            wrap_x,
+            max_x,
+            max_wrap_rows,
+            weight,
+            measure,
+        );
+        let row_span = wrapped.len().max(1);
+        let span_h = row_span as f32 * CODE_ROW;
+
         if let Some(fill) = match line.kind {
             Some(DiffLineKind::Added) => Some(colors.diff_added),
             Some(DiffLineKind::Deleted) => Some(colors.diff_deleted),
@@ -1142,7 +1352,7 @@ pub fn inside_ops(
             ops.push(DrawOp::Rect {
                 bounds: Bounds {
                     origin: point(well.origin.x + 4.0, y),
-                    size: size(band_width, CODE_ROW),
+                    size: size(band_width, span_h),
                 },
                 radius: 4.0,
                 fill: a(fill),
@@ -1169,7 +1379,7 @@ pub fn inside_ops(
             ops.push(DrawOp::Rect {
                 bounds: Bounds {
                     origin: point(well.origin.x + 4.0, y),
-                    size: size((well.size.width - 8.0).max(0.0), CODE_ROW),
+                    size: size((well.size.width - 8.0).max(0.0), span_h),
                 },
                 radius: 4.0,
                 fill: a(colors.accent.opacity(0.12)),
@@ -1192,48 +1402,46 @@ pub fn inside_ops(
                 });
             }
         }
-        let weight = if line.lit {
-            FontWeight::BOLD
-        } else {
-            FontWeight::NORMAL
-        };
-        let runs = fit_runs(&line.runs, x0, max_x, weight, measure);
-        let mut row_text = String::new();
-        let mut styled_runs: Vec<(usize, Hsla)> = Vec::with_capacity(runs.len());
-        for (text, token) in &runs {
-            if text.is_empty() {
-                continue;
-            }
-            let base = match token {
-                SyntaxToken::Plain if line.lit => colors.white,
-                _ => code.of_token(*token),
-            };
-            let color = a(if line.lit || content.part {
-                base
-            } else {
-                base.opacity(OTHER_LINES)
-            });
-            row_text.push_str(text);
-            if let Some((last_len, last_color)) = styled_runs.last_mut() {
-                if *last_color == color {
-                    *last_len += text.len();
+        for (sub_idx, (row_x, runs)) in wrapped.iter().enumerate() {
+            let row_y = y + sub_idx as f32 * CODE_ROW;
+            let mut row_text = String::new();
+            let mut styled_runs: Vec<(usize, Hsla)> = Vec::with_capacity(runs.len());
+            for (text, token) in runs {
+                if text.is_empty() {
                     continue;
                 }
+                let base = match token {
+                    SyntaxToken::Plain if line.lit => colors.white,
+                    _ => code.of_token(*token),
+                };
+                let color = a(if line.lit || content.part {
+                    base
+                } else {
+                    base.opacity(OTHER_LINES)
+                });
+                row_text.push_str(text);
+                if let Some((last_len, last_color)) = styled_runs.last_mut() {
+                    if *last_color == color {
+                        *last_len += text.len();
+                        continue;
+                    }
+                }
+                styled_runs.push((text.len(), color));
             }
-            styled_runs.push((text.len(), color));
+            if !row_text.is_empty() {
+                ops.push(DrawOp::StyledLine {
+                    text: row_text,
+                    runs: styled_runs,
+                    at: point(*row_x, row_y),
+                    size: CODE_SIZE,
+                    line_height: CODE_ROW,
+                    weight,
+                    mono: true,
+                    what: Thing::PanelCode,
+                });
+            }
         }
-        if !row_text.is_empty() {
-            ops.push(DrawOp::StyledLine {
-                text: row_text,
-                runs: styled_runs,
-                at: point(x0, y),
-                size: CODE_SIZE,
-                line_height: CODE_ROW,
-                weight,
-                mono: true,
-                what: Thing::PanelCode,
-            });
-        }
+        cur_row += row_span;
     }
     if let Some(view) = content.scroll {
         let rows = content.lines.len().max(LEAST_ROWS);

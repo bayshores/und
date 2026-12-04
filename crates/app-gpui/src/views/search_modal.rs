@@ -27,6 +27,7 @@ use crate::theme::{ThemeMode, ThemeTokens};
 use crate::views::glass::{
     glass_panel, glass_pill, GlassPillStyle, GlassSurfaceTone, PILL_HEIGHT_SWITCH, POPOVER_RADIUS,
 };
+use crate::views::quiz_sheet::{disambiguate_choice_roles_from_parts, middle_truncate_path};
 
 /// One ranked search match returned by `search_project_files`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -510,6 +511,19 @@ pub fn render_search_modal(props: SearchModalProps<'_>, actions: SearchModalActi
             .child(message)
             .into_any_element()]
     } else {
+        let role_entries: Vec<(String, String, String)> = props
+            .matches
+            .iter()
+            .map(|item| {
+                (
+                    item.plain_role.clone(),
+                    item.relative_path.clone(),
+                    item.relative_path.clone(),
+                )
+            })
+            .collect();
+        let display_roles = disambiguate_choice_roles_from_parts(&role_entries);
+
         props
             .matches
             .iter()
@@ -519,6 +533,11 @@ pub fn render_search_modal(props: SearchModalProps<'_>, actions: SearchModalActi
                 let file_id = item.file_id.clone();
                 let on_select = Rc::clone(&actions.on_select_file);
                 let icon = icon_path_for_file(&item.relative_path);
+                let display_role = display_roles
+                    .get(idx)
+                    .cloned()
+                    .unwrap_or_else(|| item.plain_role.clone());
+                let display_path = middle_truncate_path(&item.relative_path, 44);
                 // Why this file matched when its name did not, or else the
                 // part of the project it is in.
                 let aside = item
@@ -528,6 +547,7 @@ pub fn render_search_modal(props: SearchModalProps<'_>, actions: SearchModalActi
 
                 div()
                     .id(SharedString::from(format!("search-result-{idx}")))
+                    .debug_selector(move || format!("search-result-{idx}"))
                     .w_full()
                     .h(px(40.0))
                     .rounded(px(9.0))
@@ -565,7 +585,7 @@ pub fn render_search_modal(props: SearchModalProps<'_>, actions: SearchModalActi
                             .text_size(px(13.5))
                             .font_weight(FontWeight::NORMAL)
                             .text_color(rgb(theme.text_primary))
-                            .child(item.plain_role.clone()),
+                            .child(display_role),
                     )
                     .child(
                         div()
@@ -575,7 +595,7 @@ pub fn render_search_modal(props: SearchModalProps<'_>, actions: SearchModalActi
                             .font_family(FONT_MONO_FAMILY)
                             .text_size(px(11.5))
                             .text_color(rgb(theme.text_muted))
-                            .child(item.relative_path.clone()),
+                            .child(display_path),
                     )
                     .child(
                         div()
@@ -646,16 +666,21 @@ pub fn render_search_modal(props: SearchModalProps<'_>, actions: SearchModalActi
     div()
         .id("search-modal-backdrop")
         .absolute()
-        .inset_0()
+        .top(px(52.0))
+        .left_0()
+        .right_0()
+        .bottom_0()
         .bg(backdrop)
         .flex()
         .items_start()
         .justify_center()
-        .pt(px(96.0))
-        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-            on_close_backdrop(window, cx);
+        .pt(px(44.0))
+        .when(!closing, |el| {
+            el.on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                on_close_backdrop(window, cx);
+            })
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
         })
-        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
         .child(
             glass_panel(
                 theme,

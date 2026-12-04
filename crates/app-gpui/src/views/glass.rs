@@ -7,19 +7,23 @@
 //! Settings, sidebars, Search, and the top toolbar matches the app's glass
 //! walk tray and glass buttons — with zero idle animation loops.
 
+use std::collections::HashMap;
+
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    canvas, div, hsla, point, px, rgb, rgba, AnyElement, BoxShadow, Div, FontWeight, Hsla,
-    InteractiveElement, IntoElement, ParentElement, SharedString, Stateful,
-    StatefulInteractiveElement, Styled,
+    canvas, div, hsla, point, px, rgb, rgba, AnimationExt, AnyElement, BoxShadow, ClickEvent, Div,
+    FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement, SharedString, Stateful,
+    StatefulInteractiveElement, Styled, Window,
 };
 
 use crate::anim::button::ButtonBeat;
+use crate::anim::{ease_out_anim, lerp, TAB_PILL_MS};
 use crate::assets::FONT_UI_FAMILY;
 use crate::canvas::draw::button::{
     button_drawing_with_height, paint_button, pill_ink_for, ButtonColors, ButtonLight, ButtonSpec,
 };
-use crate::canvas::parts_frame::color;
+use crate::canvas::parts_frame::{color, Measure};
+use crate::canvas::parts_paint::WindowMeasure;
 use crate::canvas::parts_tray::paint_glass_surface_rim;
 use crate::platform;
 use crate::theme::{ThemeMode, ThemeTokens};
@@ -203,7 +207,13 @@ pub fn glass_pill_surface(
             if w < 2.0 || h < 2.0 {
                 return;
             }
-            let pointed = reactive_hover && can && bounds.contains(&window.mouse_position());
+            let mouse = window.mouse_position();
+            let pointed = reactive_hover && can && bounds.contains(&mouse);
+            let light = if pointed && !reduce_motion {
+                cursor_button_light(bounds, mouse)
+            } else {
+                ButtonLight::REST
+            };
             // Inset by 0.5px vertically/horizontally so the 1px specular rim stays
             // razor-sharp inside `.overflow_hidden()`.
             let inner_w = (w - 1.0).max(2.0);
@@ -222,7 +232,7 @@ pub fn glass_pill_surface(
                 reduce_motion,
                 opacity: 1.0,
                 drop_px: 0.0,
-                light: ButtonLight::REST,
+                light,
                 stretch: 0.0,
             };
             let drawing = button_drawing_with_height(&spec, inner_h, rim_scale, &colors);
@@ -383,101 +393,245 @@ pub fn glass_pill(
         el = el
             .cursor_pointer()
             .on_hover(|_, window, _| window.refresh())
-            .active(|s| s.opacity(0.8));
+            .active(|s| s.opacity(0.86));
     }
     el
 }
 
-/// One choice inside a `glass_switch_track`: selected choices render as frosted
-/// Liquid Glass pills with directional specular rim; unselected choices stay
-/// clean inside the recessed glass track and brighten on hover.
-pub fn glass_switch_pill(
-    id: impl Into<SharedString>,
-    label: impl Into<SharedString>,
-    selected: bool,
-    locked: bool,
+/// Computes cursor-reactive directional Liquid Glass lighting from the pointer's
+/// position relative to a pill's bounds (matching canvas `ButtonLight`).
+pub(crate) fn cursor_button_light(
+    bounds: gpui::Bounds<gpui::Pixels>,
+    mouse: gpui::Point<gpui::Pixels>,
+) -> ButtonLight {
+    let cx = f32::from(bounds.origin.x) + f32::from(bounds.size.width) * 0.5;
+    let cy = f32::from(bounds.origin.y) + f32::from(bounds.size.height) * 0.5;
+    let dx = f32::from(mouse.x) - cx;
+    let dy = f32::from(mouse.y) - cy;
+    let len = dx.hypot(dy);
+    if len < 1.0 {
+        return ButtonLight {
+            dir: ButtonLight::REST.dir,
+            boost: 1.2,
+        };
+    }
+    let rx = ButtonLight::REST.dir.0 * 0.45 + (dx / len) * 0.55;
+    let ry = ButtonLight::REST.dir.1 * 0.45 + (dy / len) * 0.55;
+    let rlen = rx.hypot(ry).max(1e-4);
+    ButtonLight {
+        dir: (rx / rlen, ry / rlen),
+        boost: 1.24,
+    }
+}
+
+/// Tracks previous and current selected index for any number of animated
+/// segmented switches inside a view, incrementing `change_gen` only when the
+/// selection actually changes so idle switches consume zero animation frames.
+#[derive(Debug, Default, Clone)]
+pub struct SwitchGlideState {
+    slots: HashMap<&'static str, SwitchGlideSlot>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SwitchGlideSlot {
+    prev: Option<usize>,
+    current: Option<usize>,
+    change_gen: u64,
+}
+
+impl SwitchGlideState {
+    /// Synchronizes `key` with its latest `active` index and returns
+    /// `(prev_index, change_gen)` for [`animated_glass_switch`].
+    pub fn sync(&mut self, key: &'static str, active: Option<usize>) -> (Option<usize>, u64) {
+        match self.slots.get_mut(key) {
+            Some(slot) => {
+                if slot.current != active {
+                    slot.prev = slot.current;
+                    slot.current = active;
+                    slot.change_gen = slot.change_gen.wrapping_add(1);
+                }
+                (slot.prev, slot.change_gen)
+            }
+            None => {
+                self.slots.insert(
+                    key,
+                    SwitchGlideSlot {
+                        prev: active,
+                        current: active,
+                        change_gen: 0,
+                    },
+                );
+                (active, 0)
+            }
+        }
+    }
+}
+
+/// Click handler for one segment inside an [`animated_glass_switch`].
+pub type SwitchClickHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut gpui::App)>;
+
+/// One segment inside an [`animated_glass_switch`].
+pub struct AnimatedSwitchOption {
+    pub id: SharedString,
+    pub label: SharedString,
+    pub locked: bool,
+    pub debug_selector: Option<&'static str>,
+    pub focus_ring: Vec<BoxShadow>,
+    pub on_click: Option<SwitchClickHandler>,
+}
+
+/// Reusable Liquid Glass segmented switch with a single gliding `GlassPillStyle::Chosen`
+/// indicator animated via `ease_out_anim(TAB_PILL_MS)` (snapping cleanly under
+/// `Motion: Less` and consuming zero idle frames at rest).
+#[allow(clippy::too_many_arguments)]
+pub fn animated_glass_switch(
+    track_debug_name: &'static str,
+    options: Vec<AnimatedSwitchOption>,
+    selected: Option<usize>,
+    prev_selected: Option<usize>,
+    change_gen: u64,
+    pad_x: f32,
     surface_hex: u32,
     theme: &ThemeTokens,
-) -> Stateful<Div> {
-    let mut el = div()
-        .id(id.into())
-        .relative()
-        .overflow_hidden()
-        .flex_shrink_0()
-        .h(px(PILL_HEIGHT_SWITCH))
-        .px(px(10.0))
-        .rounded_full()
-        .flex()
-        .items_center()
-        .justify_center()
-        .font_family(FONT_UI_FAMILY)
-        .text_size(px(12.0))
-        .font_weight(if selected {
-            FontWeight::BOLD
-        } else {
-            FontWeight::NORMAL
-        });
+    window: &Window,
+) -> Div {
+    const TRACK_PAD: f32 = 3.0;
+    const TRACK_GAP: f32 = 2.0;
 
-    if selected {
-        let ink = glass_pill_ink(surface_hex, GlassPillStyle::Chosen, theme);
-        el = el
-            .text_color(ink)
+    let measure = WindowMeasure { window };
+    let widths: Vec<f32> = options
+        .iter()
+        .map(|opt| {
+            let text_w = measure.width(&opt.label, 12.0, FontWeight::BOLD, false);
+            (text_w + 2.0 * pad_x).ceil().max(32.0)
+        })
+        .collect();
+
+    let left_of = |index: usize| -> f32 {
+        TRACK_PAD + widths.iter().take(index).sum::<f32>() + index as f32 * TRACK_GAP
+    };
+
+    let all_locked = !options.is_empty() && options.iter().all(|o| o.locked);
+    let gliding_indicator = selected.filter(|&idx| idx < widths.len()).map(|to_idx| {
+        let from_idx = prev_selected
+            .filter(|&p| p < widths.len())
+            .unwrap_or(to_idx);
+        let from_x = left_of(from_idx);
+        let from_w = widths[from_idx];
+        let to_x = left_of(to_idx);
+        let to_w = widths[to_idx];
+        let indicator_selector = format!("{track_debug_name}-indicator");
+        let pill = div()
+            .debug_selector(move || indicator_selector.clone())
+            .absolute()
+            .top(px(TRACK_PAD))
+            .left(px(to_x))
+            .w(px(to_w))
+            .h(px(PILL_HEIGHT_SWITCH))
+            .overflow_hidden()
+            .rounded_full()
+            .when(all_locked, |el| el.opacity(0.45))
             .child(glass_pill_surface(
                 surface_hex,
                 GlassPillStyle::Chosen,
                 theme,
-                !locked,
-            ))
-            .child(div().relative().whitespace_nowrap().child(label.into()));
-    } else {
-        el = el
-            .text_color(rgb(theme.text_muted))
-            .when(!locked, |el| {
-                el.hover(|s| {
+                !all_locked,
+            ));
+        if change_gen > 0 && from_idx != to_idx {
+            let anim_id = SharedString::from(format!("{track_debug_name}-glide-{change_gen}"));
+            pill.with_animation(anim_id, ease_out_anim(TAB_PILL_MS), move |el, t| {
+                el.left(px(lerp(from_x, to_x, t)))
+                    .w(px(lerp(from_w, to_w, t)))
+            })
+            .into_any_element()
+        } else {
+            pill.into_any_element()
+        }
+    });
+
+    let chosen_ink = glass_pill_ink(surface_hex, GlassPillStyle::Chosen, theme);
+    let pills: Vec<Stateful<Div>> = options
+        .into_iter()
+        .enumerate()
+        .map(|(idx, opt)| {
+            let is_selected = selected == Some(idx);
+            let seg_w = widths[idx];
+            let mut el = div()
+                .id(opt.id)
+                .relative()
+                .overflow_hidden()
+                .flex_shrink_0()
+                .w(px(seg_w))
+                .h(px(PILL_HEIGHT_SWITCH))
+                .rounded_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .font_family(FONT_UI_FAMILY)
+                .text_size(px(12.0))
+                .font_weight(if is_selected {
+                    FontWeight::BOLD
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(if is_selected {
+                    chosen_ink
+                } else {
+                    rgb(theme.text_muted).into()
+                })
+                .shadow(opt.focus_ring)
+                .child(div().relative().whitespace_nowrap().child(opt.label));
+
+            if let Some(sel) = opt.debug_selector {
+                el = el.debug_selector(move || sel.to_string());
+            }
+
+            if !is_selected && !opt.locked {
+                el = el.hover(|s| {
                     s.bg(rgba(theme.control_hover_bg))
                         .text_color(rgb(theme.text_primary))
-                })
-            })
-            .child(div().relative().whitespace_nowrap().child(label.into()));
-    }
+                });
+            }
 
-    if locked {
-        el = el.cursor_default().opacity(0.45);
-    } else {
-        el = el.cursor_pointer().active(|s| s.opacity(0.8));
-        if selected {
-            el = el.on_hover(|_, window, _| window.refresh());
-        }
-    }
-    el
-}
+            if opt.locked {
+                el = el.cursor_default().opacity(0.45);
+            } else {
+                el = el.cursor_pointer().active(|s| s.opacity(0.86));
+                if is_selected {
+                    el = el.on_hover(|_, window, _| window.refresh());
+                }
+                if let Some(cb) = opt.on_click {
+                    el = el.on_click(move |ev: &ClickEvent, window, cx| cb(ev, window, cx));
+                }
+            }
+            el
+        })
+        .collect();
 
-/// Recessed Liquid Glass capsule track holding a row of segmented switch pills.
-pub fn glass_switch_track(
-    debug_name: Option<&'static str>,
-    pills: Vec<Stateful<Div>>,
-    theme: &ThemeTokens,
-) -> Div {
-    let mut track = div()
+    div()
+        .debug_selector(move || track_debug_name.to_string())
         .relative()
         .flex_shrink_0()
         .overflow_hidden()
-        .p(px(3.0))
+        .p(px(TRACK_PAD))
         .rounded_full()
         .bg(rgba(theme.control_bg))
         .flex()
         .items_center()
-        .gap(px(2.0))
         .child(glass_surface_layer(
             999.0,
             theme.mode,
             GlassSurfaceTone::SwitchTrack,
         ))
-        .children(pills);
-    if let Some(name) = debug_name {
-        track = track.debug_selector(move || name.to_string());
-    }
-    track
+        .children(gliding_indicator)
+        .child(
+            div()
+                .relative()
+                .flex()
+                .items_center()
+                .gap(px(TRACK_GAP))
+                .children(pills),
+        )
 }
 
 /// Canonical single-line Settings row: guaranteed `flex_shrink_0()`, uniform

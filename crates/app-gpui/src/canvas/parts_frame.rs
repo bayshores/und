@@ -39,8 +39,8 @@ use crate::canvas::parts_buttons::{
 use crate::canvas::parts_commands::CommandWords;
 use crate::canvas::parts_features::{self as features, ExplainedMode, Progress};
 use crate::canvas::parts_follow::{
-    faces_for, flag_ops, name_color, walk_explain_height, walk_explain_ops, Following, Look,
-    StopOn, WalkExplainView, Way, WALK_EXPLAIN_GAP,
+    faces_for, flag_ops, name_color, walk_explain_box_bounds, walk_explain_height,
+    walk_explain_ops, Following, Look, StopOn, WalkExplainView, Way, WALK_EXPLAIN_GAP,
 };
 use crate::canvas::parts_found::FoundState;
 use crate::canvas::parts_looks as looks;
@@ -187,6 +187,7 @@ pub enum Thing {
     /// The code tray of a followed way: the file's place, the code and
     /// the bar behind the lit line.
     PanelPlace,
+    TrayOpenFile,
     PanelCode,
     PanelBand,
     /// The glass tray of a walked step's code (`parts_tray`).
@@ -220,6 +221,8 @@ pub enum Thing {
     Refused,
     /// The inline typed line at the last stop of a feature's walk.
     WalkExplain,
+    /// Compact clickable warning/note pill for a walk stop.
+    WalkWarningPill,
     /// The paragraph the person can say out loud (board C2).
     Said,
     /// The gold edge of a block whose function went dim (board C2).
@@ -781,6 +784,12 @@ pub enum Target {
     ScreenCandidate(usize),
     /// A clickable A/B/C/D choice badge on the Quiz / Catch-Up 3D picture.
     QuizChoice(usize),
+    /// The framed Step 11 input box for typing a feature explanation.
+    WalkExplainInput,
+    /// Clickable warning/note pill in a walkthrough header.
+    WalkWarningPill,
+    /// Clickable `"Open file"` action in the code tray header.
+    TrayOpenFile,
 }
 
 /// A place the pointer can point at. Words of one run share a `group`.
@@ -803,6 +812,8 @@ pub struct NoteOut {
     pub goal: Pt,
     /// The rectangle of the sentence.
     pub bounds: Bounds<f32>,
+    /// Whether the sentence was placed to the left of its leader line.
+    pub on_left: bool,
 }
 
 /// How the scene lands on screen in this frame.
@@ -1535,6 +1546,12 @@ pub struct PartsMode<'a> {
     pub general: bool,
     /// Non-Map workspace tab focus state (Story, Quiz, Changes, Catch-Up).
     pub tab_focus: Option<&'a crate::canvas::parts::TabFocus>,
+    /// True when the walkthrough step's warning/note pill is expanded.
+    pub walk_warning_expanded: bool,
+    /// Previous `on_left` side per note slot (`NoteKind::index`) for side hysteresis.
+    pub note_sides: [Option<bool>; 3],
+    /// True while the user is actively orbiting/dragging the 3D scene.
+    pub orbiting: bool,
 }
 
 /// The selected feature as the frame draws it.
@@ -2890,12 +2907,22 @@ fn choose_note_place(
     taken: &[Bounds<f32>],
     busy: &[Busy],
     cluster: Option<Bounds<f32>>,
-    (was, stay): (Option<Pt>, f32),
+    (was, stay, prev_on_left, orbiting): (Option<Pt>, f32, Option<bool>, bool),
     strict: bool,
 ) -> (Pt, bool) {
     let (width, height) = laid;
     let (preferred_left, offset) = preferred;
+    let is_warning = cluster.is_some();
     let score = |text_at: Pt, on_left: bool| -> Option<f32> {
+        // Freeze callout side during active 3D orbit so labels never snap
+        // across blocks while rotating the scene.
+        if orbiting {
+            if let Some(prev) = prev_on_left {
+                if on_left != prev {
+                    return None;
+                }
+            }
+        }
         let origin = note_origin(text_at, on_left, width);
         let mine = Bounds {
             origin,
@@ -2915,21 +2942,29 @@ fn choose_note_place(
         };
         let mut cost = 0.0;
         if let Some(cluster_rect) = cluster {
-            if overlaps(&padded, &cluster_rect, 6.0) {
-                let x0 = padded.origin.x.max(cluster_rect.origin.x - 6.0);
-                let y0 = padded.origin.y.max(cluster_rect.origin.y - 6.0);
+            if overlaps(&padded, &cluster_rect, 10.0) {
+                let x0 = padded.origin.x.max(cluster_rect.origin.x - 10.0);
+                let y0 = padded.origin.y.max(cluster_rect.origin.y - 10.0);
                 let x1 = (padded.origin.x + padded.size.width)
-                    .min(cluster_rect.origin.x + cluster_rect.size.width + 6.0);
+                    .min(cluster_rect.origin.x + cluster_rect.size.width + 10.0);
                 let y1 = (padded.origin.y + padded.size.height)
-                    .min(cluster_rect.origin.y + cluster_rect.size.height + 6.0);
+                    .min(cluster_rect.origin.y + cluster_rect.size.height + 10.0);
                 let overlap_area = (x1 - x0).max(0.0) * (y1 - y0).max(0.0);
-                cost += overlap_area * 4.0;
+                cost += overlap_area * 6.0;
             }
         }
         for shape in busy {
             if overlaps(&padded, &shape.bounds, 0.0) {
                 let area = covered_area(&shape.hull, &padded);
-                cost += if shape.hard { area } else { area * 0.15 };
+                cost += if shape.hard {
+                    if is_warning {
+                        area * 12.0
+                    } else {
+                        area
+                    }
+                } else {
+                    area * 0.15
+                };
             }
             // The line should not run across other blocks and bridges
             // either; it starts on its own thing. So for each line of a
@@ -2940,8 +2975,9 @@ fn choose_note_place(
                 }
             }
             // On board B6 the line from its own dot never runs across a
-            // block, a bridge, a tag or a name, where any place is free.
-            if strict
+            // block, a bridge, a tag or a name, where any place is free;
+            // warning notes also avoid running their leader over names.
+            if (strict || (is_warning && shape.line_cost >= 200.0))
                 && shape.no_line
                 && !ring_contains(&shape.hull, anchor)
                 && length_inside(&shape.hull, anchor, text_at) > 0.5
@@ -2961,6 +2997,9 @@ fn choose_note_place(
         cost += 0.6 * (text_at.x - wanted.x).hypot(text_at.y - wanted.y);
         if let Some(was) = was {
             cost += stay * (text_at.x - was.x).hypot(text_at.y - was.y);
+        }
+        if !orbiting && prev_on_left.is_some_and(|prev| prev != on_left) {
+            cost += 90.0;
         }
         Some(cost)
     };
@@ -2988,7 +3027,7 @@ fn choose_note_place(
     // For warning notes, also probe clean spots directly outside the projected
     // block cluster hull (left, right, above, below) so red text sits on open canvas.
     if let Some(c) = cluster {
-        let gap = 24.0;
+        let gap = 32.0;
         let left_edge = c.origin.x - gap;
         let right_edge = c.origin.x + c.size.width + gap;
         let top_edge = c.origin.y - gap - height / 2.0;
@@ -4120,6 +4159,18 @@ fn tray_now<'a>(
             + BUTTON_GAP
             + ButtonPlan::plain(ActionKey::Done, measure).width;
         buttons.max(done_row)
+    } else if matches!(
+        way.source,
+        crate::canvas::parts_follow::WaySource::Feature(_)
+    ) {
+        let last_row = ButtonPlan::plain(ActionKey::Back, measure).width
+            + BUTTON_GAP
+            + ButtonPlan::plain(ActionKey::Next, measure).width
+            + BUTTON_GAP
+            + ButtonPlan::plain(ActionKey::KeepSaid, measure).width
+            + BUTTON_GAP
+            + ButtonPlan::plain(ActionKey::GotIt, measure).width;
+        buttons.max(last_row)
     } else {
         buttons
     };
@@ -4663,15 +4714,67 @@ fn build_frame_inner(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 && mode.run.is_none()
         })
         .map(|_| features::just_saved_pieces(colors));
-    // Under an agent's sentence for a step: its notes.
+    // Under an agent's sentence for a step: collapse per-step warnings/notes
+    // into a compact clickable pill so they never push the walkthrough layout
+    // down on every step; clicking expands the full warning/note lines.
+    let walk_warning_pill: Option<(String, bool, Bounds<f32>)> =
+        following.as_ref().and_then(|following| {
+            let stop = following.way.stops.get(following.stop)?;
+            if stop.notes.is_empty() {
+                return None;
+            }
+            let warn_count = stop
+                .notes
+                .iter()
+                .filter(|n| n.kind == und_core::explain::NoteKind::Warning)
+                .count();
+            let has_warning = warn_count > 0;
+            let total = stop.notes.len();
+            let label = if mode.walk_warning_expanded {
+                if has_warning {
+                    "Hide warning".to_string()
+                } else {
+                    "Hide note".to_string()
+                }
+            } else if has_warning {
+                if warn_count == 1 {
+                    "1 warning".to_string()
+                } else {
+                    format!("{warn_count} warnings")
+                }
+            } else if total == 1 {
+                "1 note".to_string()
+            } else {
+                format!("{total} notes")
+            };
+            let pill_h = 24.0_f32;
+            let text_w = measure.width(&label, 12.0, FontWeight::MEDIUM, false);
+            let pill_w = text_w + 22.0;
+            let pill_y = line_origin.y + line_h + 6.0;
+            let bounds = Bounds {
+                origin: point(LEFT, pill_y),
+                size: size(pill_w, pill_h),
+            };
+            Some((label, has_warning, bounds))
+        });
+    if let Some((_, _, pill_bounds)) = &walk_warning_pill {
+        line_w = line_w.max(pill_bounds.size.width);
+        line_h += 6.0 + pill_bounds.size.height;
+        hits.push(Hit {
+            target: Target::WalkWarningPill,
+            area: *pill_bounds,
+            group: 0,
+        });
+    }
     let said_mark = following.as_ref().and_then(|following| {
         let stop = following.way.stops.get(following.stop)?;
         let changed = mode
             .walk_changed
             .map(|said| Piece::plain(said, colors.text_quiet, NOTE_SIZE));
+        let expanded_notes = mode.walk_warning_expanded.then_some(stop.notes.as_slice());
         let pieces: Vec<Piece> = changed
             .into_iter()
-            .chain(stop.notes.iter().map(|note| {
+            .chain(expanded_notes.into_iter().flatten().map(|note| {
                 let color = match note.kind {
                     und_core::explain::NoteKind::Warning => colors.claim,
                     und_core::explain::NoteKind::Fact => colors.text_quiet,
@@ -4764,12 +4867,18 @@ fn build_frame_inner(input: &FrameInput, measure: &dyn Measure) -> Frame {
     if let Some((_, laid, _)) = &left_out {
         line_h += 4.0 + laid.size().1;
     }
-    // At the last stop of a feature's walk: the inline typed line.
+    // At the last stop of a feature's walk: the framed clickable input box.
     let walk_explain = mode
         .walk_explain
         .filter(|_| walking && following.as_ref().is_some_and(|f| f.at_last()) && !bare)
         .map(|explain| {
             let origin = point(LEFT, line_origin.y + line_h + WALK_EXPLAIN_GAP);
+            let box_bounds = walk_explain_box_bounds(origin, LINE_WIDTH.min(room.0 - 2.0 * LEFT));
+            hits.push(Hit {
+                target: Target::WalkExplainInput,
+                area: box_bounds,
+                group: 0,
+            });
             line_h += WALK_EXPLAIN_GAP + walk_explain_height(explain);
             (explain, origin)
         });
@@ -5040,6 +5149,19 @@ fn build_frame_inner(input: &FrameInput, measure: &dyn Measure) -> Frame {
     }
     for place in &key_places {
         hits.push(place.plan.hit(place.left, row_y));
+    }
+    if let Some(tray) = &tray {
+        if !tray.leaving && tray.code > 0.5 {
+            if let Some(open_box) =
+                parts_tray::open_file_bounds(tray.drawn, tray.buttons, &tray.content, measure)
+            {
+                hits.push(Hit {
+                    target: Target::TrayOpenFile,
+                    area: open_box,
+                    group: 0,
+                });
+            }
+        }
     }
     // Plain warning sentence next to the action row when a screenshot was refused (#275, #285).
     let screen_warning_plan = mode
@@ -5791,6 +5913,7 @@ fn build_frame_inner(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 } else {
                     &taken
                 };
+            let prev_on_left = mode.note_sides[kind.index()];
             let (goal, on_left) = choose_note_place(
                 (anchor, &more),
                 &drawn_lines,
@@ -5800,15 +5923,19 @@ fn build_frame_inner(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 taken_for_note,
                 &busy,
                 is_warning_note.then_some(block_cluster).flatten(),
-                // While a block is carried, a note stays where it is
-                // unless its place is taken.
+                // While orbiting or carrying a block, keep notes anchored on
+                // their current side so callouts never snap across blocks.
                 (
                     was,
                     if mode.edit.is_some_and(|edit| edit.block.is_some()) {
                         3.0
+                    } else if mode.orbiting {
+                        2.2
                     } else {
                         0.3
                     },
+                    prev_on_left,
+                    mode.orbiting,
                 ),
                 matches!(kind, NoteKind::Changed(_) | NoteKind::Unchanged),
             );
@@ -5848,8 +5975,15 @@ fn build_frame_inner(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 drawn_lines.push((from, goal));
             }
             // The sentence follows its place with a spring
-            // (`PartsMemo::take`), inside the window.
-            let text_at = was.map_or(goal, |was| keep_inside(was, on_left, (w, h), room));
+            // (`PartsMemo::take`), inside the window. If the side just flipped,
+            // do not pair the old `was` with the opposite `on_left` (which
+            // would jump horizontally by `width`).
+            let side_flipped = prev_on_left.is_some_and(|prev| prev != on_left);
+            let text_at = if side_flipped {
+                goal
+            } else {
+                was.map_or(goal, |was| keep_inside(was, on_left, (w, h), room))
+            };
             plans.push(NotePlan {
                 kind,
                 anchor,
@@ -7299,6 +7433,37 @@ fn build_frame_inner(input: &FrameInput, measure: &dyn Measure) -> Frame {
         }
     }
 
+    // Compact clickable warning/note pill for a walk stop.
+    if let Some((label, has_warning, pill_bounds)) = &walk_warning_pill {
+        let hovered = pointed == Some(Target::WalkWarningPill);
+        let accent = if *has_warning {
+            colors.claim
+        } else {
+            colors.text_quiet
+        };
+        ops.push(DrawOp::Rect {
+            bounds: *pill_bounds,
+            radius: pill_bounds.size.height / 2.0,
+            fill: accent.opacity(if hovered { 0.22 } else { 0.14 }),
+            border: Some(accent.opacity(if hovered { 0.72 } else { 0.45 })),
+            what: Thing::WalkWarningPill,
+        });
+        ops.push(DrawOp::Text {
+            text: label.clone(),
+            at: point(
+                pill_bounds.origin.x + 11.0,
+                pill_bounds.origin.y + (pill_bounds.size.height - 16.0) / 2.0,
+            ),
+            size: 12.0,
+            line_height: 16.0,
+            color: accent,
+            weight: FontWeight::MEDIUM,
+            mono: false,
+            halo: None,
+            what: Thing::WalkWarningPill,
+        });
+    }
+
     // The mark under the agent's words.
     if let Some((pieces, laid, origin)) = &mark {
         let alpha = if rm {
@@ -7458,6 +7623,7 @@ fn build_frame_inner(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 origin,
                 size: size(w, h),
             },
+            on_left: plan.on_left,
         });
     }
 
@@ -7599,13 +7765,14 @@ fn build_frame_inner(input: &FrameInput, measure: &dyn Measure) -> Frame {
         Thing::TopLine,
     );
 
-    // At the last stop of a feature's walk: the inline typed line.
+    // At the last stop of a feature's walk: the framed clickable input box.
     if let Some((explain, origin)) = walk_explain {
         walk_explain_ops(
             &mut ops,
             explain,
             origin,
             LINE_WIDTH.min(room.0 - 2.0 * LEFT),
+            pointed == Some(Target::WalkExplainInput),
             colors,
             t,
             rm,
@@ -7783,12 +7950,23 @@ fn build_frame_inner(input: &FrameInput, measure: &dyn Measure) -> Frame {
         None => 1.0,
     };
 
+    // Visually dim `Keep` while the Step 11 input is still empty, while
+    // keeping `frame.cannot` open so clicking it still triggers inline refusal.
+    let mut visual_cannot = cannot.clone();
+    if mode
+        .walk_explain
+        .is_some_and(|we| we.typing.trim().is_empty())
+        && keys.contains(&ActionKey::KeepSaid)
+        && !visual_cannot.contains(&ActionKey::KeepSaid)
+    {
+        visual_cannot.push(ActionKey::KeepSaid);
+    }
     // The key row. Inside the walk tray, keep the glass light reactive to
     // the pointer while anchoring the buttons to the tray (no parallax drift).
     let buttons_now = ButtonsNow {
         colors: &colors.buttons,
         beats: mode.buttons,
-        cannot: &cannot,
+        cannot: &visual_cannot,
         press,
         reduce_motion: rm,
         glass: if following.is_some() {
@@ -11833,6 +12011,9 @@ mod tests {
                 just_saved: false,
                 general: false,
                 tab_focus: None,
+                walk_warning_expanded: false,
+                note_sides: [None; 3],
+                orbiting: false,
             },
         };
         build_frame(&input, &CharMeasure)

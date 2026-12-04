@@ -16,7 +16,7 @@ use crate::assets::FONT_UI_FAMILY;
 use crate::theme::{AgentChoice, SpendRule, ThemeStore, ThemeTokens};
 use crate::views::agent_logo::{render_agent_logo_static, AgentBadgeState, AgentOverviewRow};
 use crate::views::glass::{
-    glass_card, glass_pill, glass_switch_pill, setting_row, GlassPillStyle, CARD_RADIUS,
+    glass_card, glass_pill, setting_row, AnimatedSwitchOption, GlassPillStyle, CARD_RADIUS,
     PILL_HEIGHT_SWITCH, SETTING_ROW_PX,
 };
 use crate::views::welcome::agent_view;
@@ -24,7 +24,7 @@ use crate::views::welcome::agent_view;
 use super::{Pick, SettingsPopover};
 
 pub(super) fn render_agents_section(
-    popover: &SettingsPopover,
+    popover: &mut SettingsPopover,
     theme: &ThemeTokens,
     window: &mut Window,
     cx: &mut Context<SettingsPopover>,
@@ -96,23 +96,33 @@ pub(super) fn render_agents_section(
         .children(agent_rows);
 
     // Spend limit row.
-    let spend_pills: Vec<_> = [
+    let spend_choices = [
         ("spend-once", "Ask once", SpendRule::AskOncePerProject),
         ("spend-every", "Every time", SpendRule::AskEveryTime),
         ("spend-go", "Go ahead", SpendRule::GoAhead),
-    ]
-    .into_iter()
-    .map(|(id, label, rule)| {
-        let selected = !agent_is_off && settings.spend == rule;
-        glass_switch_pill(id, label, selected, agent_is_off, theme.popover_bg, theme)
-            .shadow(popover.ring(&Pick::Spend(rule), theme))
-            .when(!agent_is_off, |el| {
-                el.on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+    ];
+    let spend_selected = (!agent_is_off)
+        .then(|| {
+            spend_choices
+                .iter()
+                .position(|(_, _, rule)| settings.spend == *rule)
+        })
+        .flatten();
+    let spend_options: Vec<AnimatedSwitchOption> = spend_choices
+        .into_iter()
+        .map(|(id, label, rule)| AnimatedSwitchOption {
+            id: SharedString::from(id),
+            label: SharedString::from(label),
+            locked: agent_is_off,
+            debug_selector: None,
+            focus_ring: popover.ring(&Pick::Spend(rule), theme),
+            on_click: (!agent_is_off).then(|| {
+                Box::new(cx.listener(move |this, _: &ClickEvent, window, cx| {
                     this.pick(Pick::Spend(rule), window, cx);
-                }))
-            })
-    })
-    .collect();
+                })) as Box<dyn Fn(&ClickEvent, &mut Window, &mut gpui::App)>
+            }),
+        })
+        .collect();
 
     // Custom command + Turn AI off controls as two unambiguous standalone
     // Liquid Glass action pills (avoiding an empty 0-of-2 segmented track
@@ -192,12 +202,14 @@ pub(super) fn render_agents_section(
                     .child(note.clone()),
             )
         })
-        .child(SettingsPopover::switch_row(
+        .child(popover.animated_switch_row(
             "settings-row-spend",
             "settings-switch-track-spend",
             "spend limit".to_string(),
-            spend_pills,
+            spend_options,
+            spend_selected,
             theme,
+            window,
         ))
         .child(setting_row(
             "settings-row-agent",

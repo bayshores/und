@@ -2013,7 +2013,7 @@ mod tests {
             } else if (7.5..enter_at).contains(&t) {
                 let (bridge, web, block) = *targets.get_or_insert_with(|| {
                     let memo = state.memo.borrow();
-                    let centre = |target: Target| {
+                    let center = |target: Target| {
                         memo.hits
                             .iter()
                             .find(|hit| hit.target == target)
@@ -2024,9 +2024,9 @@ mod tests {
                                 )
                             })
                     };
-                    let bridge = centre(Target::Word(Names::Bridges)).expect("a word for bridges");
+                    let bridge = center(Target::Word(Names::Bridges)).expect("a word for bridges");
                     let web =
-                        centre(Target::Word(Names::Ground(0))).expect("a word for the web app");
+                        center(Target::Word(Names::Ground(0))).expect("a word for the web app");
                     drop(memo);
                     // A block: the nearest point to the middle that is one.
                     let mut block = None;
@@ -2360,17 +2360,17 @@ mod tests {
             /// clicked), then a moment more.
             fn until(&mut self, state: &mut PartsState, root: &Path, key: ActionKey) {
                 for _ in 0..600 {
-                    if self.centre(state, key).is_some() {
+                    if self.center(state, key).is_some() {
                         break;
                     }
                     self.frame(state, root);
                 }
-                assert!(self.centre(state, key).is_some(), "{key:?} never arrived");
+                assert!(self.center(state, key).is_some(), "{key:?} never arrived");
                 self.hold(state, root, 0.7);
             }
 
             /// The middle of the target in the last frame.
-            fn centre_of(&self, state: &PartsState, target: Target) -> Option<Pt> {
+            fn center_of(&self, state: &PartsState, target: Target) -> Option<Pt> {
                 let memo = state.memo.borrow();
                 let hit = memo.hits.iter().find(|hit| hit.target == target)?;
                 Some(point(
@@ -2406,7 +2406,7 @@ mod tests {
             }
 
             /// The middle of the button of `key` in the last frame.
-            fn centre(&self, state: &PartsState, key: ActionKey) -> Option<Pt> {
+            fn center(&self, state: &PartsState, key: ActionKey) -> Option<Pt> {
                 let memo = state.memo.borrow();
                 let hit = memo
                     .hits
@@ -2496,8 +2496,8 @@ mod tests {
             let mut state = PartsState::new();
             state.open(root, Some(picture));
             let main = |reel: &Reel, state: &PartsState| {
-                reel.centre(state, ActionKey::Main)
-                    .or_else(|| reel.centre(state, ActionKey::FollowCommand))
+                reel.center(state, ActionKey::Main)
+                    .or_else(|| reel.center(state, ActionKey::FollowCommand))
                     .expect("a main button")
             };
             reel.pointer = None;
@@ -2509,7 +2509,7 @@ mod tests {
             };
             reel.until(&mut state, root, first);
             if let Some(other) = other {
-                let at = reel.centre(&state, other).expect("the other button");
+                let at = reel.center(&state, other).expect("the other button");
                 reel.glide(&mut state, root, at, 0.7);
                 reel.hold(&mut state, root, 0.9);
             }
@@ -2525,13 +2525,13 @@ mod tests {
             reel.click(&mut state, root, 0.3);
             reel.hold(&mut state, root, 1.8);
             // The walk.
-            let at = reel.centre(&state, ActionKey::Back).expect("back");
+            let at = reel.center(&state, ActionKey::Back).expect("back");
             reel.glide(&mut state, root, at, 0.6);
             reel.hold(&mut state, root, 0.5);
             reel.click(&mut state, root, 0.2);
             reel.hold(&mut state, root, 0.9);
             for key in [ActionKey::Next, ActionKey::Next, ActionKey::Back] {
-                let at = reel.centre(&state, key).expect("a step button");
+                let at = reel.center(&state, key).expect("a step button");
                 reel.glide(&mut state, root, at, 0.5);
                 reel.hold(&mut state, root, 0.4);
                 reel.click(&mut state, root, 0.2);
@@ -2549,7 +2549,7 @@ mod tests {
                 state.selected = Some(target);
                 reel.until(&mut state, root, ActionKey::Open);
                 let at = reel
-                    .centre(&state, ActionKey::Open)
+                    .center(&state, ActionKey::Open)
                     .expect("its code button");
                 reel.glide(&mut state, root, at, 0.7);
                 reel.hold(&mut state, root, 1.0);
@@ -2560,7 +2560,7 @@ mod tests {
                 state.selected = Some(Target::Bridge(1));
                 reel.until(&mut state, root, ActionKey::FollowThis);
                 let at = reel
-                    .centre(&state, ActionKey::FollowThis)
+                    .center(&state, ActionKey::FollowThis)
                     .expect("its follow button");
                 reel.glide(&mut state, root, at, 0.7);
                 reel.hold(&mut state, root, 1.0);
@@ -2578,14 +2578,14 @@ mod tests {
             reel.pointer = None;
             reel.until(&mut state, root, ActionKey::Walk);
             let name = (0..8)
-                .find_map(|g| reel.centre_of(&state, Target::Feature(g)))
+                .find_map(|g| reel.center_of(&state, Target::Feature(g)))
                 .expect("a feature's name");
             reel.glide(&mut state, root, name, 0.8);
             reel.hold(&mut state, root, 0.5);
             reel.click(&mut state, root, 0.15);
             reel.hold(&mut state, root, 1.0);
             for key in [ActionKey::WalkThis, ActionKey::Rename, ActionKey::Hide] {
-                let at = reel.centre(&state, key).expect("a button beside the name");
+                let at = reel.center(&state, key).expect("a button beside the name");
                 reel.glide(&mut state, root, at, 0.6);
                 reel.hold(&mut state, root, 0.9);
             }
@@ -2597,7 +2597,7 @@ mod tests {
             reel.hold(&mut state, root, 0.4);
             state.click_feature(Some(target));
             reel.hold(&mut state, root, 1.2);
-            if let Some(at) = reel.centre(&state, ActionKey::Move) {
+            if let Some(at) = reel.center(&state, ActionKey::Move) {
                 reel.glide(&mut state, root, at, 0.6);
                 reel.hold(&mut state, root, 1.2);
             }
@@ -2627,18 +2627,18 @@ mod tests {
                 reel.glide(&mut state, &root, point(x, y), secs);
             }
             let name = (0..8)
-                .find_map(|g| reel.centre_of(&state, Target::Feature(g)))
+                .find_map(|g| reel.center_of(&state, Target::Feature(g)))
                 .expect("a feature's name");
             reel.glide(&mut state, &root, name, 0.9);
             reel.hold(&mut state, &root, 1.5);
             let rename = reel
-                .centre(&state, ActionKey::Rename)
+                .center(&state, ActionKey::Rename)
                 .expect("rename beside the name");
             reel.glide(&mut state, &root, rename, 0.6);
             reel.hold(&mut state, &root, 0.8);
             reel.glide(&mut state, &root, point(160.0, 640.0), 0.8);
             reel.hold(&mut state, &root, 0.9);
-            let walk = reel.centre(&state, ActionKey::Walk).expect("how it works");
+            let walk = reel.center(&state, ActionKey::Walk).expect("how it works");
             reel.glide(&mut state, &root, walk, 0.8);
             reel.hold(&mut state, &root, 0.6);
             reel.click(&mut state, &root, 0.5);
@@ -2721,13 +2721,13 @@ mod tests {
             reel.click(&mut state, &root, 0.15);
             reel.hold(&mut state, &root, 2.2);
             // The walk: back cannot be pressed at the first stop.
-            let at = reel.centre(&state, ActionKey::Back).expect("back");
+            let at = reel.center(&state, ActionKey::Back).expect("back");
             reel.glide(&mut state, &root, at, 0.8);
             reel.hold(&mut state, &root, 0.6);
             reel.click(&mut state, &root, 0.2);
             reel.hold(&mut state, &root, 1.0);
             for key in [ActionKey::Next, ActionKey::Next, ActionKey::Back] {
-                let at = reel.centre(&state, key).expect("a step button");
+                let at = reel.center(&state, key).expect("a step button");
                 reel.glide(&mut state, &root, at, 0.7);
                 reel.hold(&mut state, &root, 0.5);
                 reel.click(&mut state, &root, 0.2);
@@ -2749,7 +2749,7 @@ mod tests {
                 reel.glide(&mut state, &root, point(x, y), secs);
             }
             let name = (0..8)
-                .find_map(|g| reel.centre_of(&state, Target::Feature(g)))
+                .find_map(|g| reel.center_of(&state, Target::Feature(g)))
                 .expect("a feature's name");
             for _ in 0..2 {
                 // Onto the name: the drop grows into two buttons; on to
@@ -2757,7 +2757,7 @@ mod tests {
                 reel.glide(&mut state, &root, name, 0.9);
                 reel.hold(&mut state, &root, 1.4);
                 for key in [ActionKey::Rename, ActionKey::Hide] {
-                    let at = reel.centre(&state, key).expect("a button beside the name");
+                    let at = reel.center(&state, key).expect("a button beside the name");
                     reel.glide(&mut state, &root, at, 0.7);
                     reel.hold(&mut state, &root, 0.9);
                     reel.glide(&mut state, &root, name, 0.5);
@@ -2765,7 +2765,7 @@ mod tests {
                 reel.glide(&mut state, &root, point(200.0, 620.0), 0.9);
                 reel.hold(&mut state, &root, 1.2);
             }
-            let walk = reel.centre(&state, ActionKey::Walk).expect("how it works");
+            let walk = reel.center(&state, ActionKey::Walk).expect("how it works");
             reel.glide(&mut state, &root, walk, 0.8);
             reel.hold(&mut state, &root, 0.6);
             reel.click(&mut state, &root, 0.5);

@@ -14,6 +14,7 @@ use crate::canvas::parts_frame::{color, DrawOp, Measure, Thing};
 use crate::canvas::parts_paint::{paint_ops, WindowMeasure};
 use crate::platform;
 use crate::theme::ThemeTokens;
+use crate::views::glass::cursor_button_light;
 
 /// Room above and below the glass for its soft shadow.
 const SHADOW_ROOM: f32 = 6.0;
@@ -43,7 +44,13 @@ pub fn glass_button(
     let glass = canvas(
         |_, _, _| (),
         move |bounds, _, window, cx| {
-            let pointed = bounds.contains(&window.mouse_position());
+            let mouse = window.mouse_position();
+            let pointed = bounds.contains(&mouse);
+            let light = if pointed && !reduce_motion {
+                cursor_button_light(bounds, mouse)
+            } else {
+                ButtonLight::REST
+            };
             let ops = glass_ops(
                 &GlassSpec {
                     words,
@@ -53,6 +60,7 @@ pub fn glass_button(
                     main,
                     pointed,
                     reduce_motion,
+                    light,
                 },
                 &colors,
                 &WindowMeasure { window },
@@ -88,6 +96,7 @@ struct GlassSpec {
     /// The pointer is on the button: it lights, and its key shows.
     pointed: bool,
     reduce_motion: bool,
+    light: ButtonLight,
 }
 
 /// The drawing commands of one glass button, from its top left corner.
@@ -110,7 +119,7 @@ fn glass_ops(spec: &GlassSpec, colors: &ButtonColors, measure: &dyn Measure) -> 
         words_what: Thing::TopLine,
         hint_what: Thing::TopLine,
         lens_what: Thing::TopLine,
-        light: ButtonLight::REST,
+        light: spec.light,
         stretch: 0.0,
     };
     let mut ops = Vec::new();
@@ -155,6 +164,7 @@ mod tests {
                 main: true,
                 pointed,
                 reduce_motion: true,
+                light: ButtonLight::REST,
             },
             &colors,
             &CharMeasure,

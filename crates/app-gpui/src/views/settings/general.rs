@@ -6,7 +6,7 @@
 use gpui::prelude::FluentBuilder;
 use gpui::{
     div, px, rgb, rgba, AnyElement, ClickEvent, Context, InteractiveElement, IntoElement,
-    ParentElement, StatefulInteractiveElement, Styled,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled, Window,
 };
 
 use crate::assets::{FONT_MONO_FAMILY, FONT_UI_FAMILY};
@@ -15,94 +15,114 @@ use crate::sound::Loudness;
 use crate::theme::{EditorPreference, ThemeStore, ThemeTokens};
 use crate::updates::center::{Phase, UpdateCenter};
 use crate::views::glass::{
-    glass_pill, glass_switch_track, setting_row, stacked_setting_row, GlassPillStyle,
+    glass_pill, setting_row, stacked_setting_row, AnimatedSwitchOption, GlassPillStyle,
     PILL_HEIGHT_SWITCH, SETTING_ROW_MIN_H, SETTING_ROW_PX, SETTING_ROW_PY,
 };
 
 use super::{Pick, SettingsPopover};
 
 pub(super) fn render_general_section(
-    popover: &SettingsPopover,
+    popover: &mut SettingsPopover,
     theme: &ThemeTokens,
+    window: &Window,
     cx: &mut Context<SettingsPopover>,
 ) -> AnyElement {
     div()
         .flex()
         .flex_col()
         .pt(px(4.0))
-        .child(render_sound_switch(popover, theme, cx))
-        .child(render_editor_row(popover, theme, cx))
+        .child(render_sound_switch(popover, theme, window, cx))
+        .child(render_editor_row(popover, theme, window, cx))
         .child(render_cli_tool(popover, theme, cx))
-        .child(render_updates(popover, theme, cx))
+        .child(render_updates(popover, theme, window, cx))
         .into_any_element()
 }
 
 fn render_sound_switch(
-    popover: &SettingsPopover,
+    popover: &mut SettingsPopover,
     theme: &ThemeTokens,
+    window: &Window,
     cx: &mut Context<SettingsPopover>,
 ) -> AnyElement {
     let settings = &cx.global::<ThemeStore>().settings;
     let now = settings.sounds.then_some(settings.sound_loudness);
-    let choices = std::iter::once(None).chain(Loudness::ALL.map(Some));
-    let buttons = choices
+    let choices: Vec<Option<Loudness>> = std::iter::once(None)
+        .chain(Loudness::ALL.map(Some))
+        .collect();
+    let selected = choices.iter().position(|c| *c == now);
+    let options = choices
+        .into_iter()
         .map(|choice| {
             let label = choice.map_or("Off", Loudness::word);
-            let selected = now == choice;
-            SettingsPopover::pill(&format!("sounds-{label}"), label, selected, theme)
-                .shadow(popover.ring(&Pick::Sound(choice), theme))
-                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                    this.pick(Pick::Sound(choice), window, cx);
-                }))
-        })
-        .collect();
-
-    SettingsPopover::switch_row(
-        "settings-row-sounds",
-        "settings-switch-track-sounds",
-        "sounds".to_string(),
-        buttons,
-        theme,
-    )
-    .border_t_0()
-    .into_any_element()
-}
-
-fn render_editor_row(
-    popover: &SettingsPopover,
-    theme: &ThemeTokens,
-    cx: &mut Context<SettingsPopover>,
-) -> AnyElement {
-    let editor_pref = cx.global::<ThemeStore>().settings.editor;
-    let last_idx = EditorPreference::ALL.len().saturating_sub(1);
-    let buttons = EditorPreference::ALL
-        .into_iter()
-        .enumerate()
-        .map(|(idx, pref)| {
-            let selected = pref == editor_pref;
-            let label = pref.label();
-            let pill =
-                SettingsPopover::pill(&format!("editor-pref-{label}"), label, selected, theme)
-                    .px(px(8.0))
-                    .shadow(popover.ring(&Pick::Editor(pref), theme))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        this.pick(Pick::Editor(pref), window, cx);
-                    }));
-            if idx == last_idx {
-                pill.debug_selector(|| "settings-editor-last-pill".to_string())
-            } else {
-                pill
+            AnimatedSwitchOption {
+                id: SharedString::from(format!("sounds-{label}")),
+                label: SharedString::from(label),
+                locked: false,
+                debug_selector: None,
+                focus_ring: popover.ring(&Pick::Sound(choice), theme),
+                on_click: Some(Box::new(cx.listener(
+                    move |this, _: &ClickEvent, window, cx| {
+                        this.pick(Pick::Sound(choice), window, cx);
+                    },
+                ))),
             }
         })
         .collect();
 
-    stacked_setting_row(
-        "settings-row-editor",
-        "open code in",
-        glass_switch_track(Some("settings-switch-track-editor"), buttons, theme),
+    popover
+        .animated_switch_row(
+            "settings-row-sounds",
+            "settings-switch-track-sounds",
+            "sounds".to_string(),
+            options,
+            selected,
+            theme,
+            window,
+        )
+        .border_t_0()
+        .into_any_element()
+}
+
+fn render_editor_row(
+    popover: &mut SettingsPopover,
+    theme: &ThemeTokens,
+    window: &Window,
+    cx: &mut Context<SettingsPopover>,
+) -> AnyElement {
+    let editor_pref = cx.global::<ThemeStore>().settings.editor;
+    let last_idx = EditorPreference::ALL.len().saturating_sub(1);
+    let selected = EditorPreference::ALL
+        .iter()
+        .position(|pref| *pref == editor_pref);
+    let options = EditorPreference::ALL
+        .into_iter()
+        .enumerate()
+        .map(|(idx, pref)| {
+            let label = pref.label();
+            AnimatedSwitchOption {
+                id: SharedString::from(format!("editor-pref-{label}")),
+                label: SharedString::from(label),
+                locked: false,
+                debug_selector: (idx == last_idx).then_some("settings-editor-last-pill"),
+                focus_ring: popover.ring(&Pick::Editor(pref), theme),
+                on_click: Some(Box::new(cx.listener(
+                    move |this, _: &ClickEvent, window, cx| {
+                        this.pick(Pick::Editor(pref), window, cx);
+                    },
+                ))),
+            }
+        })
+        .collect();
+
+    let track = popover.animated_switch(
+        "settings-switch-track-editor",
+        options,
+        selected,
+        8.0,
         theme,
-    )
-    .into_any_element()
+        window,
+    );
+    stacked_setting_row("settings-row-editor", "open code in", track, theme).into_any_element()
 }
 
 /// "command line tool": preserves PR #601's `CliToolCenter` actions, status
@@ -293,8 +313,9 @@ pub(super) fn updates_status_sentence(phase: &Phase, have: &str) -> String {
 }
 
 fn render_updates(
-    popover: &SettingsPopover,
+    popover: &mut SettingsPopover,
     theme: &ThemeTokens,
+    window: &Window,
     cx: &mut Context<SettingsPopover>,
 ) -> AnyElement {
     let Some(center) = cx.try_global::<UpdateCenter>() else {
@@ -348,32 +369,47 @@ fn render_updates(
     if by_itself {
         modes.push(("updates-auto-install", "Auto"));
     }
-    let automatic: Vec<_> = modes
+    let auto_selected = Some(usize::from(mode));
+    let automatic: Vec<AnimatedSwitchOption> = modes
         .into_iter()
         .enumerate()
         .map(|(n, (id, label))| {
             let n = n as u8;
-            SettingsPopover::pill(id, label, mode == n, theme)
-                .shadow(popover.ring(&Pick::Auto(n), theme))
-                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                    this.pick(Pick::Auto(n), window, cx);
-                }))
+            AnimatedSwitchOption {
+                id: SharedString::from(id),
+                label: SharedString::from(label),
+                locked: false,
+                debug_selector: None,
+                focus_ring: popover.ring(&Pick::Auto(n), theme),
+                on_click: Some(Box::new(cx.listener(
+                    move |this, _: &ClickEvent, window, cx| {
+                        this.pick(Pick::Auto(n), window, cx);
+                    },
+                ))),
+            }
         })
         .collect();
 
-    let pre_pills: Vec<_> = [
+    let pre_choices = [
         ("updates-pre-skip", "Skip", false),
         ("updates-pre-include", "Include", true),
-    ]
-    .into_iter()
-    .map(|(id, label, on)| {
-        SettingsPopover::pill(id, label, prereleases == on, theme)
-            .shadow(popover.ring(&Pick::Prereleases(on), theme))
-            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                this.pick(Pick::Prereleases(on), window, cx);
-            }))
-    })
-    .collect();
+    ];
+    let pre_selected = pre_choices.iter().position(|(_, _, on)| prereleases == *on);
+    let pre_options: Vec<AnimatedSwitchOption> = pre_choices
+        .into_iter()
+        .map(|(id, label, on)| AnimatedSwitchOption {
+            id: SharedString::from(id),
+            label: SharedString::from(label),
+            locked: false,
+            debug_selector: None,
+            focus_ring: popover.ring(&Pick::Prereleases(on), theme),
+            on_click: Some(Box::new(cx.listener(
+                move |this, _: &ClickEvent, window, cx| {
+                    this.pick(Pick::Prereleases(on), window, cx);
+                },
+            ))),
+        })
+        .collect();
 
     div()
         .flex_shrink_0()
@@ -420,19 +456,23 @@ fn render_updates(
                     ),
             )
         })
-        .child(SettingsPopover::switch_row(
+        .child(popover.animated_switch_row(
             "settings-row-auto-updates",
             "settings-switch-track-auto-updates",
             "automatic updates".to_string(),
             automatic,
+            auto_selected,
             theme,
+            window,
         ))
-        .child(SettingsPopover::switch_row(
+        .child(popover.animated_switch_row(
             "settings-row-prereleases",
             "settings-switch-track-prereleases",
             "pre-releases".to_string(),
-            pre_pills,
+            pre_options,
+            pre_selected,
             theme,
+            window,
         ))
         .into_any_element()
 }

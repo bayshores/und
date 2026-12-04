@@ -583,6 +583,7 @@ fn render_choices_body_without(
 
             div()
                 .id(SharedString::from(format!("quiz-choice-btn-{idx}")))
+                .debug_selector(move || format!("quiz-choice-btn-{idx}"))
                 .relative()
                 .overflow_hidden()
                 .w_full()
@@ -592,7 +593,7 @@ fn render_choices_body_without(
                 .py(px(11.0))
                 .cursor_pointer()
                 .hover(|s| s.bg(rgb(theme.surface_elevated)))
-                .active(|s| s.opacity(0.8))
+                .active(|s| s.opacity(0.86))
                 .on_click(move |_: &ClickEvent, window, cx| cb(idx, window, cx))
                 .flex()
                 .items_center()
@@ -604,28 +605,41 @@ fn render_choices_body_without(
                 ))
                 .child(
                     glass_card(theme, theme.surface_elevated, 7.0)
+                        .debug_selector(move || format!("quiz-choice-letter-{idx}"))
                         .w(px(26.0))
                         .h(px(26.0))
                         .flex_shrink_0()
                         .flex()
                         .items_center()
                         .justify_center()
-                        .font_family(FONT_MONO_FAMILY)
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(rgb(theme.text_primary))
-                        .child(letter),
+                        .child(
+                            div()
+                                .relative()
+                                .font_family(FONT_UI_FAMILY)
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(theme.text_primary))
+                                .child(letter),
+                        ),
                 )
                 .children(icon.map(|path| {
-                    svg()
-                        .path(path)
-                        .w(px(15.0))
-                        .h(px(15.0))
+                    div()
+                        .relative()
                         .flex_shrink_0()
-                        .text_color(rgb(icon_tint(path, theme)))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            svg()
+                                .path(path)
+                                .w(px(15.0))
+                                .h(px(15.0))
+                                .text_color(rgb(icon_tint(path, theme))),
+                        )
                 }))
                 .child(
                     div()
+                        .relative()
                         .min_w_0()
                         .flex_1()
                         .flex()

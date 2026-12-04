@@ -5,18 +5,21 @@
 use gpui::prelude::FluentBuilder;
 use gpui::{
     div, px, rgb, rgba, AnyElement, ClickEvent, Context, FontWeight, InteractiveElement,
-    IntoElement, ParentElement, SharedString, StatefulInteractiveElement, Styled,
+    IntoElement, ParentElement, SharedString, StatefulInteractiveElement, Styled, Window,
 };
 
 use crate::assets::{FONT_MONO_FAMILY, FONT_UI_FAMILY};
 use crate::theme::{ThemeId, ThemeMode, ThemeStore, ThemeTokens};
-use crate::views::glass::{glass_switch_pill, glass_switch_track, SETTING_ROW_PX};
+use crate::views::glass::{
+    glass_surface_layer, AnimatedSwitchOption, GlassSurfaceTone, SETTING_ROW_PX,
+};
 
 use super::{Pick, SettingsPopover, SWATCHES_PER_ROW};
 
 pub(super) fn render_themes_section(
-    popover: &SettingsPopover,
+    popover: &mut SettingsPopover,
     theme: &ThemeTokens,
+    window: &Window,
     cx: &mut Context<SettingsPopover>,
 ) -> AnyElement {
     let store = cx.global::<ThemeStore>();
@@ -75,7 +78,13 @@ pub(super) fn render_themes_section(
                         .text_color(rgb(theme.text_primary))
                         .child("appearance"),
                 )
-                .child(render_mode_switch(popover, theme, follows_system, cx)),
+                .child(render_mode_switch(
+                    popover,
+                    theme,
+                    follows_system,
+                    window,
+                    cx,
+                )),
         )
         .child(
             div()
@@ -101,14 +110,15 @@ pub(super) fn render_themes_section(
                 })
                 .child(msg.clone())
         }))
-        .child(render_motion_switch(popover, theme, cx))
+        .child(render_motion_switch(popover, theme, window, cx))
         .into_any_element()
 }
 
 fn render_mode_switch(
-    popover: &SettingsPopover,
+    popover: &mut SettingsPopover,
     theme: &ThemeTokens,
     follows_system: bool,
+    window: &Window,
     cx: &mut Context<SettingsPopover>,
 ) -> AnyElement {
     let choices: [(&'static str, Option<ThemeMode>); 3] = [
@@ -116,21 +126,35 @@ fn render_mode_switch(
         ("Dark", Some(ThemeMode::Dark)),
         ("System", None),
     ];
-    let buttons = choices
+    let selected = choices.iter().position(|(_, mode)| match mode {
+        None => follows_system,
+        Some(mode) => !follows_system && theme.mode == *mode,
+    });
+    let options = choices
         .into_iter()
-        .map(|(label, mode)| {
-            let selected = match mode {
-                None => follows_system,
-                Some(mode) => !follows_system && theme.mode == mode,
-            };
-            SettingsPopover::pill(&format!("theme-mode-{label}"), label, selected, theme)
-                .shadow(popover.ring(&Pick::Mode(mode), theme))
-                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+        .map(|(label, mode)| AnimatedSwitchOption {
+            id: SharedString::from(format!("theme-mode-{label}")),
+            label: SharedString::from(label),
+            locked: false,
+            debug_selector: None,
+            focus_ring: popover.ring(&Pick::Mode(mode), theme),
+            on_click: Some(Box::new(cx.listener(
+                move |this, _: &ClickEvent, window, cx| {
                     this.pick(Pick::Mode(mode), window, cx);
-                }))
+                },
+            ))),
         })
         .collect();
-    glass_switch_track(Some("settings-switch-track-mode"), buttons, theme).into_any_element()
+    popover
+        .animated_switch(
+            "settings-switch-track-mode",
+            options,
+            selected,
+            10.0,
+            theme,
+            window,
+        )
+        .into_any_element()
 }
 
 fn render_swatch(
@@ -203,17 +227,22 @@ fn render_swatch(
                 .justify_center()
                 .child(
                     div()
+                        .relative()
+                        .overflow_hidden()
                         .w(px(118.0))
                         .h(px(68.0))
                         .rounded(px(10.0))
                         .bg(rgb(swatch.swatch_bg))
-                        .border_1()
-                        .border_color(rgba(active_theme.border_subtle))
                         .px(px(8.0))
                         .py(px(8.0))
                         .flex()
                         .flex_col()
                         .justify_between()
+                        .child(glass_surface_layer(
+                            10.0,
+                            swatch.mode,
+                            GlassSurfaceTone::Card,
+                        ))
                         .child(
                             div()
                                 .flex()
@@ -296,16 +325,22 @@ fn render_import_tile(
         .child(
             div().w(px(126.0)).h(px(76.0)).p(px(4.0)).child(
                 div()
+                    .relative()
+                    .overflow_hidden()
                     .size_full()
                     .rounded(px(10.0))
-                    .border_1()
-                    .border_color(rgba(theme.border_strong))
+                    .bg(rgba(theme.control_bg))
                     .flex()
                     .flex_col()
                     .items_center()
                     .justify_center()
                     .gap(px(2.0))
                     .group_hover("import-tile", |s| s.bg(rgba(theme.control_hover_bg)))
+                    .child(glass_surface_layer(
+                        10.0,
+                        theme.mode,
+                        GlassSurfaceTone::Card,
+                    ))
                     .child(
                         div()
                             .font_family(FONT_UI_FAMILY)
@@ -336,31 +371,33 @@ fn render_import_tile(
 }
 
 fn render_motion_switch(
-    popover: &SettingsPopover,
+    popover: &mut SettingsPopover,
     theme: &ThemeTokens,
+    window: &Window,
     cx: &mut Context<SettingsPopover>,
 ) -> AnyElement {
     let by_system = crate::platform::system_reduce_motion();
     let less = by_system || cx.global::<ThemeStore>().settings.less_motion;
-    let buttons = [("Full", false), ("Less", true)]
+    let choices = [("Full", false), ("Less", true)];
+    let selected = choices
+        .iter()
+        .position(|(_, wants_less)| less == *wants_less);
+    let options = choices
         .into_iter()
         .map(|(label, wants_less)| {
-            let selected = less == wants_less;
             let locked = by_system && !wants_less;
-            glass_switch_pill(
-                format!("motion-{label}"),
-                label,
-                selected,
+            AnimatedSwitchOption {
+                id: SharedString::from(format!("motion-{label}")),
+                label: SharedString::from(label),
                 locked,
-                theme.popover_bg,
-                theme,
-            )
-            .shadow(popover.ring(&Pick::Motion(wants_less), theme))
-            .when(!locked, |el| {
-                el.on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                    this.pick(Pick::Motion(wants_less), window, cx);
-                }))
-            })
+                debug_selector: None,
+                focus_ring: popover.ring(&Pick::Motion(wants_less), theme),
+                on_click: (!locked).then(|| {
+                    Box::new(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.pick(Pick::Motion(wants_less), window, cx);
+                    })) as Box<dyn Fn(&ClickEvent, &mut Window, &mut gpui::App)>
+                }),
+            }
         })
         .collect();
 
@@ -370,12 +407,15 @@ fn render_motion_switch(
         "motion".to_string()
     };
 
-    SettingsPopover::switch_row(
-        "settings-row-motion",
-        "settings-switch-track-motion",
-        label,
-        buttons,
-        theme,
-    )
-    .into_any_element()
+    popover
+        .animated_switch_row(
+            "settings-row-motion",
+            "settings-switch-track-motion",
+            label,
+            options,
+            selected,
+            theme,
+            window,
+        )
+        .into_any_element()
 }

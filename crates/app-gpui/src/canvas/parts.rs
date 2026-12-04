@@ -860,6 +860,12 @@ pub struct ModeNow {
     pub just_saved: bool,
     /// Non-Map workspace tab focus state (Story, Quiz, Changes, Catch-Up).
     pub tab_focus: Option<Rc<TabFocus>>,
+    /// True when the active walkthrough stop's warning/note pill is expanded.
+    pub walk_warning_expanded: bool,
+    /// Previous `on_left` side per note slot (`NoteKind::index`) for side hysteresis.
+    pub note_sides: [Option<bool>; 3],
+    /// True while the user is actively orbiting/dragging the 3D scene.
+    pub orbiting: bool,
 }
 
 /// How high a selected block stands, as a share of a lifted one's
@@ -1128,6 +1134,9 @@ impl ModeNow {
             just_saved: !picture.foreign && self.just_saved,
             general: picture.general,
             tab_focus: self.tab_focus.as_deref(),
+            walk_warning_expanded: self.walk_warning_expanded,
+            note_sides: self.note_sides,
+            orbiting: self.orbiting,
         }
     }
 
@@ -1477,6 +1486,7 @@ pub struct PartsMemo {
     /// Where in the window the picture was painted.
     pub origin: Option<Pt>,
     follow: [Option<Follow>; 3],
+    note_sides: [Option<bool>; 3],
     last_paint: Option<Instant>,
     /// The notes still move toward their dots.
     pub following: bool,
@@ -1537,6 +1547,7 @@ impl PartsMemo {
         self.room = Some(room);
         let mut following = false;
         let mut follow = [None; 3];
+        let mut note_sides = [None; 3];
         for note in &notes {
             let slot = note.kind.index();
             let goal = note.goal;
@@ -1548,8 +1559,10 @@ impl PartsMemo {
             spring.y.step(goal.y, dt, SPRING_NOTE_FOLLOW, reduce_motion);
             following |= !spring.x.is_settled(goal.x, 0.05) || !spring.y.is_settled(goal.y, 0.05);
             follow[slot] = Some(spring);
+            note_sides[slot] = Some(note.on_left);
         }
         self.follow = follow;
+        self.note_sides = note_sides;
         self.following = following;
         self.view = view;
         self.hits = hits;
@@ -1747,6 +1760,8 @@ pub struct PartsState {
     pub lights: Option<Rc<LightsCache>>,
     /// The person's own words typed at the last stop of a feature's walk.
     pub walk_explain: WalkExplain,
+    /// True when the active walkthrough stop's warning/note pill is expanded.
+    pub walk_warning_expanded: bool,
     /// Point-at-code state while adding a screenshot (#285).
     pub pending_screen: Option<crate::canvas::screens::PendingScreen>,
     /// Project screenshot candidate picker (#286).
@@ -1834,6 +1849,7 @@ impl PartsState {
             lights_since: None,
             lights: None,
             walk_explain: WalkExplain::default(),
+            walk_warning_expanded: false,
             pending_screen: None,
             candidate_picker: None,
             screen_warning: None,
@@ -2959,6 +2975,24 @@ impl PartsState {
             self.pointed = None;
         }
         self.walk_explain = WalkExplain::default();
+        self.walk_warning_expanded = false;
+    }
+
+    /// Returns the active code tray's `(relative_path, line)` when a walk step
+    /// or block code tray is open, for the `"Open file"` tray header action.
+    pub fn active_tray_file(&self) -> Option<(String, u32)> {
+        if let (Some(way), Some(follow)) = (self.way(), self.follow) {
+            if let Some(stop) = way.stops.get(follow.stop) {
+                return Some((stop.path.clone(), stop.line.max(1)));
+            }
+        }
+        if let Some((code, _, _, closing)) = &self.block_code {
+            if !*closing {
+                let line = code.code.first().map_or(1, |(n, _)| (*n).max(1));
+                return Some((code.path.clone(), line));
+            }
+        }
+        None
     }
 
     // -----------------------------------------------------------------
@@ -3606,6 +3640,7 @@ impl PartsState {
             follow.changed = None;
         }
         self.walk_explain.refused = None;
+        self.walk_warning_expanded = false;
         true
     }
 
@@ -4095,6 +4130,7 @@ impl PartsState {
         self.lesson = None;
         self.change = None;
         self.walk_explain = WalkExplain::default();
+        self.walk_warning_expanded = false;
         if matches!(follow.way, WayAt::Lesson | WayAt::Change) {
             self.tray_left = None;
         } else {
@@ -4546,7 +4582,7 @@ impl PartsState {
     pub fn mode_now(&self) -> ModeNow {
         // The light first: it says whether anything still moves.
         let glass = self.glass_now();
-        // The feature the pointer is on, or travelling to the buttons of.
+        // The feature the pointer is on, or traveling to the buttons of.
         let on = self.hover_active();
         let (hover_feature, hover_morph) = self.morph_now(on);
         let has_tab_focus = self.tab_focus.is_some();
@@ -4679,6 +4715,9 @@ impl PartsState {
             can_continue: !has_tab_focus && self.can_continue(),
             just_saved: !has_tab_focus && self.just_saved,
             tab_focus: self.tab_focus.clone(),
+            walk_warning_expanded: self.walk_warning_expanded,
+            note_sides: self.memo.borrow().note_sides,
+            orbiting: self.drag.is_some(),
             tray: if has_tab_focus {
                 (None, None)
             } else {
@@ -5037,7 +5076,12 @@ impl PartsState {
             };
         }
         match target {
-            Target::Key(_) | Target::Screen(_) | Target::QuizChoice(_) => true,
+            Target::Key(_)
+            | Target::Screen(_)
+            | Target::QuizChoice(_)
+            | Target::WalkExplainInput
+            | Target::WalkWarningPill
+            | Target::TrayOpenFile => true,
             Target::Word(_) | Target::ScreenCandidate(_) => false,
             Target::Feature(_) => by_feature,
             Target::Bridge(bridge) => self
@@ -6447,7 +6491,29 @@ mod feature_screens {
             )),
             "the stop's line is lit"
         );
-        let warning = ops.iter().find_map(|op| match op {
+        // Per-step warnings collapse into a compact clickable pill by default
+        // so they never push the walkthrough layout down on every step.
+        let pill = ops.iter().find_map(|op| match op {
+            DrawOp::Text {
+                text,
+                color,
+                what: Thing::WalkWarningPill,
+                ..
+            } if text.contains("warning") => Some(color),
+            _ => None,
+        });
+        assert_eq!(pill, Some(&colors.claim));
+        assert!(
+            server_stop
+                .hits
+                .iter()
+                .any(|h| h.target == Target::WalkWarningPill),
+            "warning pill has a clickable hit target"
+        );
+        // Expanding the pill reveals the full warning sentence in `colors.claim`.
+        state.walk_warning_expanded = true;
+        let expanded = self::frame(&state, picture);
+        let warning = expanded.ops.iter().find_map(|op| match op {
             DrawOp::Text {
                 text,
                 color,
