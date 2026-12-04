@@ -207,6 +207,9 @@ impl ThemesPopover {
             Pick::Import => self.prompt_import_theme(cx),
             Pick::Editor(pref) => self.select_editor(pref, cx),
             Pick::Motion(less) => {
+                if crate::platform::system_reduce_motion() && !less {
+                    return;
+                }
                 sound::play(Moment::Select);
                 cx.update_global::<ThemeStore, _>(|store, _| {
                     store.set_less_motion(less);
@@ -554,6 +557,7 @@ impl ThemesPopover {
             .into_iter()
             .map(|(label, wants_less)| {
                 let selected = less == wants_less;
+                let locked = by_system && !wants_less;
                 div()
                     .id(SharedString::from(format!("motion-{label}")))
                     .h(px(26.0))
@@ -561,7 +565,8 @@ impl ThemesPopover {
                     .rounded_full()
                     .flex()
                     .items_center()
-                    .cursor_pointer()
+                    .when(!locked, |el| el.cursor_pointer())
+                    .when(locked, |el| el.opacity(0.45))
                     .font_family(FONT_UI_FAMILY)
                     .text_size(px(12.5))
                     .font_weight(FontWeight::NORMAL)
@@ -571,18 +576,21 @@ impl ThemesPopover {
                         rgb(theme.text_muted)
                     })
                     .when(selected, |el| el.bg(rgba(theme.control_active_bg)))
-                    .when(!selected, |el| {
+                    .when(!selected && !locked, |el| {
                         el.hover(|s| s.text_color(rgb(theme.text_secondary)))
                     })
                     .shadow(self.ring(&Pick::Motion(wants_less), theme))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        this.pick(Pick::Motion(wants_less), window, cx);
-                    }))
+                    .when(!locked, |el| {
+                        el.on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            this.pick(Pick::Motion(wants_less), window, cx);
+                        }))
+                    })
                     .child(label)
             });
         div()
             .px(px(18.0))
-            .h(px(48.0))
+            .min_h(px(48.0))
+            .py(px(8.0))
             .border_t_1()
             .border_color(rgba(theme.border_subtle))
             .flex()
@@ -591,6 +599,8 @@ impl ThemesPopover {
             .gap(px(8.0))
             .child(
                 div()
+                    .min_w_0()
+                    .flex_1()
                     .font_family(FONT_UI_FAMILY)
                     .text_size(px(13.0))
                     .text_color(rgb(theme.text_secondary))
@@ -602,6 +612,7 @@ impl ThemesPopover {
             )
             .child(
                 div()
+                    .flex_shrink_0()
                     .p(px(3.0))
                     .rounded_full()
                     .bg(rgba(theme.control_bg))
@@ -863,7 +874,7 @@ impl ThemesPopover {
         let now = settings.sounds.then_some(settings.sound_loudness);
         let choices = std::iter::once(None).chain(Loudness::ALL.map(Some));
         let buttons = choices.map(|choice| {
-            let label = choice.map_or("off", Loudness::word);
+            let label = choice.map_or("Off", Loudness::word);
             let selected = now == choice;
             div()
                 .id(SharedString::from(format!("sounds-{label}")))
