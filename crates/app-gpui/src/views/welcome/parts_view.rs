@@ -38,6 +38,9 @@ impl ShellWindow {
         let found = agent_view::found_agents(cx).unwrap_or(&[]);
         self.parts.can_offer =
             crate::theme::chosen_agent(&cx.global::<ThemeStore>().settings, found).is_some();
+        if self.parts.take_entered_by_feature() {
+            self.maybe_auto_update(cx);
+        }
         let picture = self.parts.picture(&self.project.as_ref()?.root)?;
         let reduce_motion = platform::reduce_motion_enabled();
         let begins = !self.parts.has_begun();
@@ -259,6 +262,10 @@ impl ShellWindow {
                 self.edit_change(change, cx);
                 return true;
             }
+        }
+        if self.parts.active_out_of_date().is_some() {
+            self.press_action(ActionKey::Later, cx);
+            return true;
         }
         if self.parts.selected.take().is_some() {
             sound::play(Moment::Select);
@@ -562,7 +569,7 @@ impl ShellWindow {
                     Ok(()) => {
                         sound::play(Moment::Press);
                         self.parts.edit.renamed();
-                        self.show_features_again(false);
+                        self.show_features_again(false, cx);
                     }
                     Err(sentence) => {
                         sound::play(Moment::Error);
@@ -582,7 +589,7 @@ impl ShellWindow {
                         Ok(()) => {
                             sound::play(Moment::Press);
                             self.parts.hid = Some((key, name));
-                            self.show_features_again(false);
+                            self.show_features_again(false, cx);
                         }
                         Err(sentence) => {
                             sound::play(Moment::Error);
@@ -599,7 +606,7 @@ impl ShellWindow {
                             match view.write_feature(|store| store.hide_feature(&key, true)) {
                                 Ok(()) => {
                                     view.parts.hid = Some((key, name));
-                                    view.show_features_again(true);
+                                    view.show_features_again(true, cx);
                                 }
                                 // The store said no: it rises back, and
                                 // says why.
@@ -629,9 +636,10 @@ impl ShellWindow {
                 match self.write_feature(|store| store.move_function(&function, &to)) {
                     Ok(()) => {
                         sound::play(Moment::Land);
-                        let picture = self.features_from_store();
+                        let (picture, out) = self.features_from_store(cx);
                         if let Some(root) = self.project.as_ref().map(|proj| proj.root.clone()) {
                             self.parts.moved(&root, picture);
+                            self.parts.set_out_of_date(out, false);
                         }
                     }
                     Err(sentence) => {
@@ -712,7 +720,7 @@ impl ShellWindow {
                     selected: Some(key),
                     ..FeatureEdit::default()
                 };
-                self.show_features_again(false);
+                self.show_features_again(false, cx);
             }
             Err(sentence) => {
                 sound::play(Moment::Error);
@@ -723,21 +731,48 @@ impl ShellWindow {
     }
 
     /// The picture by feature as the map now says, at once.
-    fn show_features_again(&mut self, closes: bool) {
+    pub(super) fn show_features_again(&mut self, closes: bool, cx: &Context<Self>) {
         let Some(root) = self.project.as_ref().map(|proj| proj.root.clone()) else {
             return;
         };
-        let picture = self.features_from_store();
+        let (picture, out) = self.features_from_store(cx);
         self.parts.features_changed(&root, picture, closes);
+        self.parts.set_out_of_date(out, false);
     }
 
-    /// The picture of the open project as its map says now.
-    fn features_from_store(&self) -> Option<PartsPicture> {
-        let proj = self.project.as_ref()?;
+    /// The picture of the open project as its map says now, with its
+    /// out-of-date summary (board B6).
+    fn features_from_store(
+        &self,
+        cx: &Context<Self>,
+    ) -> (
+        Option<PartsPicture>,
+        Option<crate::canvas::parts_features::OutOfDate>,
+    ) {
+        let Some(proj) = self.project.as_ref() else {
+            return (None, None);
+        };
         let root = &proj.root;
-        let store =
-            und_core::store::Store::open(&und_core::store::Store::default_path(root)).ok()?;
-        PartsPicture::from_store(&proj.index, &store, &folder_display_name(root), root)
+        let Ok(store) = und_core::store::Store::open(&und_core::store::Store::default_path(root))
+        else {
+            return (None, None);
+        };
+        let picture =
+            PartsPicture::from_store(&proj.index, &store, &folder_display_name(root), root);
+        let overhead = self.agent_overhead(cx);
+        let out = picture
+            .as_ref()
+            .and_then(|p| p.features.as_ref())
+            .and_then(|f| {
+                crate::canvas::parts_explain::out_of_date_from_store(
+                    &proj.index,
+                    &store,
+                    root,
+                    &f.said.explained,
+                    overhead,
+                )
+            });
+        (picture, out)
     }
 
     /// A button is pressed, by its key or by a click: it goes down at once,
@@ -782,9 +817,16 @@ impl ShellWindow {
             return;
         };
         match key {
-            // Board B6 is drawn, but not shown yet: its keys come with the
-            // update itself (#242).
-            ActionKey::Update | ActionKey::Later => {}
+            // Board B6: update out-of-date features, or hide B6 until
+            // another file changes (#242).
+            ActionKey::Update => {
+                self.start_update(cx);
+            }
+            ActionKey::Later => {
+                if self.parts.dismiss_out_of_date() {
+                    cx.notify();
+                }
+            }
             // Board C2 is drawn, but not shown yet: its keys come with #282.
             ActionKey::LightUp | ActionKey::CopySaid => {}
             // The keys next to a selected feature's name.
@@ -855,6 +897,9 @@ impl ShellWindow {
             }
             ActionKey::Walk | ActionKey::Exact | ActionKey::ByFeature | ActionKey::GotIt => {
                 if self.parts.run_feature_action(key) {
+                    if self.parts.take_entered_by_feature() {
+                        self.maybe_auto_update(cx);
+                    }
                     cx.notify();
                 }
             }

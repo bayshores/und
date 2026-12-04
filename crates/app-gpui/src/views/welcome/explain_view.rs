@@ -8,7 +8,9 @@ use gpui::{HighlightStyle, StyledText};
 
 use super::*;
 use crate::canvas::parts::FeatureKey;
-use crate::canvas::parts_explain::{agent_id, start_for, Ended, ExplainRun, Start, Step};
+use crate::canvas::parts_explain::{
+    agent_id, should_auto_update, start_for, update_estimate_for, Ended, ExplainRun, Start, Step,
+};
 use crate::canvas::parts_frame::{with_commas, ActionKey};
 use crate::sound::{self, Moment};
 use crate::theme::SpendRule;
@@ -51,6 +53,78 @@ impl ShellWindow {
         true
     }
 
+    /// Starts updating the out-of-date features shown on board B6
+    /// (`Job::update`). `false` when nothing is out of date, a run is
+    /// already going, or the map is foreign.
+    pub(super) fn start_update(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(proj) = self.project.as_ref() else {
+            return false;
+        };
+        if self.parts.explain.is_some() {
+            return false;
+        }
+        let root = proj.root.clone();
+        if proj.foreign
+            || self
+                .parts
+                .picture(&root)
+                .is_some_and(|picture| picture.foreign)
+        {
+            return false;
+        }
+        let Some(out) = self.parts.active_out_of_date().cloned() else {
+            return false;
+        };
+        let keys: Vec<String> = out.features.iter().map(|(key, _)| key.clone()).collect();
+        let found = agent_view::found_agents(cx).unwrap_or(&[]).to_vec();
+        let agent = crate::theme::chosen_agent(&cx.global::<ThemeStore>().settings, &found);
+        let Some(agent) = agent else {
+            // Only gone features (no stale feature to ask about): remove
+            // them from B6 directly with zero agent calls.
+            if keys.is_empty() && !out.gone.is_empty() {
+                self.parts.acknowledge_gone(out.gone);
+                self.show_features_again(false, cx);
+                cx.notify();
+                return true;
+            }
+            self.open_agent_screen(cx);
+            return false;
+        };
+        let estimate = if keys.is_empty() {
+            0
+        } else {
+            update_estimate_for(&root, None, Some(&agent), &keys) as usize
+        };
+        self.parts
+            .begin_explain(ExplainRun::update(&root, None, agent, keys, estimate));
+        self.start_explain(cx);
+        true
+    }
+
+    /// Under `SpendRule::GoAhead`, starts an update automatically when the
+    /// person opens the picture by feature and no file was saved in the
+    /// last 60 seconds.
+    pub(super) fn maybe_auto_update(&mut self, cx: &mut Context<Self>) {
+        let Some(out) = self.parts.active_out_of_date() else {
+            return;
+        };
+        if self.parts.explain.is_some() {
+            return;
+        }
+        let spend = cx.global::<ThemeStore>().settings.spend;
+        let now_ms = self.auto_update_now_ms();
+        if !should_auto_update(spend, now_ms, self.last_save_ms) {
+            return;
+        }
+        let has_stale = !out.features.is_empty();
+        let found = agent_view::found_agents(cx).unwrap_or(&[]);
+        let has_agent =
+            crate::theme::chosen_agent(&cx.global::<ThemeStore>().settings, found).is_some();
+        if !has_stale || has_agent {
+            self.start_update(cx);
+        }
+    }
+
     /// While the offer or a failed run shows, the agent chosen on the
     /// agent screen: the offer names the new one when the person comes
     /// back, and "try again" does not run the agent that failed.
@@ -63,8 +137,14 @@ impl ShellWindow {
         else {
             return;
         };
+        let is_update = run.is_update();
         let found = agent_view::found_agents(cx).unwrap_or(&[]);
         match crate::theme::chosen_agent(&cx.global::<ThemeStore>().settings, found) {
+            Some(agent) if is_update => {
+                if !run.same_agent(&agent) {
+                    self.parts.end_explain();
+                }
+            }
             Some(agent) => run.change_agent(agent),
             // "no agent" now: no offer, no failed run, nothing spent.
             None => {

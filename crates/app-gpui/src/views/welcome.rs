@@ -33,6 +33,8 @@ use crate::anim::{
 use crate::assets::{FONT_MONO_FAMILY, FONT_UI_FAMILY, UND_WORDMARK};
 use crate::canvas::overview::StoryState;
 use crate::canvas::parts::{PartsPicture, PartsState};
+use crate::canvas::parts_explain::{agent_overhead, out_of_date_from_store};
+use crate::canvas::parts_features::OutOfDate;
 use crate::canvas::stack::{
     render_stack_canvas, render_view_switch, FlagSign, StackActions, StackCamera, StackCanvasProps,
     StackClick, StackFlag, StackMarks, StackSettings, StackState,
@@ -104,6 +106,8 @@ struct ScannedBundle {
     from_folder: Option<String>,
     /// The new picture of the project, when it has a web app and a server.
     parts: Option<PartsPicture>,
+    /// What changed since an agent explained the project (board B6).
+    out_of_date: Option<OutOfDate>,
 }
 
 /// The project read again while it is open.
@@ -119,6 +123,7 @@ enum MapReload {
         foreign: bool,
         from_folder: Option<String>,
         parts: Option<Box<PartsPicture>>,
+        out_of_date: Option<OutOfDate>,
     },
 }
 
@@ -223,6 +228,10 @@ pub struct ShellWindow {
     /// When the last save was heard of. `UND_WATCH_LOG=1` prints how
     /// long the map and the list took to follow it.
     last_save_ms: Option<i64>,
+    /// Injected wall clock (Unix ms) for testing `should_auto_update` with
+    /// zero `sleep()`.
+    #[cfg(test)]
+    test_now_ms: Option<i64>,
     /// The map's file as it was when the map was last read, and what
     /// stands for the files in it. See `reload_map`.
     map_stamp: Option<u128>,
@@ -346,6 +355,8 @@ impl ShellWindow {
             agent_wake: None,
             changes_gen: 0,
             last_save_ms: None,
+            #[cfg(test)]
+            test_now_ms: None,
             map_stamp: None,
             map_print: String::new(),
             map_reloading: false,
@@ -820,6 +831,7 @@ impl ShellWindow {
         let bg_folder = folder.clone();
 
         let working = crate::updates::busy();
+        let overhead = self.agent_overhead(cx);
         #[cfg(test)]
         let (hold, executor) = (
             Arc::clone(&self.hold_scans),
@@ -855,9 +867,22 @@ impl ShellWindow {
             let canonical_root = bg_folder.canonicalize().unwrap_or(bg_folder);
             let name = folder_display_name(&canonical_root);
             let parts = PartsPicture::from_store(&index, &store, &name, &canonical_root);
+            let out_of_date = parts
+                .as_ref()
+                .and_then(|p| p.features.as_ref())
+                .and_then(|f| {
+                    out_of_date_from_store(
+                        &index,
+                        &store,
+                        &canonical_root,
+                        &f.said.explained,
+                        overhead,
+                    )
+                });
             Ok::<ScannedBundle, anyhow::Error>(ScannedBundle {
                 name,
                 parts,
+                out_of_date,
                 root: canonical_root,
                 index,
                 overview,
@@ -927,6 +952,7 @@ impl ShellWindow {
                         view.catch_up = None;
                         view.folder_gone = false;
                         view.foreign_fresh_asked = false;
+                        view.last_save_ms = None;
                         view.map_stamp = agent::map_stamp(&bundle.root);
                         view.map_print = bundle.files_print.clone();
                         view.map_reloading = false;
@@ -937,6 +963,7 @@ impl ShellWindow {
                         // asked for a tab.
                         let asked_tab = overrides.initial_tab.is_some();
                         view.parts.open(&bundle.root, bundle.parts);
+                        view.parts.set_out_of_date(bundle.out_of_date, false);
                         let mut state = ProjectState::new(
                             bundle.root,
                             bundle.name,
@@ -1199,6 +1226,23 @@ impl ShellWindow {
         }
     }
 
+    /// Token overhead of the currently chosen agent, for `update_estimate`.
+    pub(super) fn agent_overhead(&self, cx: &Context<Self>) -> usize {
+        let found = agent_view::found_agents(cx).unwrap_or(&[]);
+        let chosen = crate::theme::chosen_agent(&cx.global::<ThemeStore>().settings, found);
+        agent_overhead(chosen.as_ref())
+    }
+
+    /// Wall clock in Unix milliseconds for `should_auto_update` (injectable
+    /// in tests).
+    pub(super) fn auto_update_now_ms(&self) -> i64 {
+        #[cfg(test)]
+        if let Some(now) = self.test_now_ms {
+            return now;
+        }
+        agent::now_ms()
+    }
+
     /// Reads the project again while it is open, so that a file the
     /// agent made gets a block and an edited file its new size and
     /// links. With `scan_first` the files are scanned (only changed
@@ -1220,6 +1264,7 @@ impl ShellWindow {
         self.map_reloading = true;
         let known_print = self.map_print.clone();
         let bg_root = root.clone();
+        let overhead = self.agent_overhead(cx);
         // No update starts while the map is scanned again.
         let working = scan_first.then(crate::updates::busy);
         let task = cx.background_executor().spawn(async move {
@@ -1246,8 +1291,22 @@ impl ShellWindow {
                 let (node_count, edge_count) = (graph.nodes.len(), graph.edges.len());
                 let index = Arc::new(GraphIndex::new(graph));
                 let name = folder_display_name(&bg_root);
+                let parts = PartsPicture::from_store(&index, &store, &name, &bg_root);
+                let out_of_date = parts
+                    .as_ref()
+                    .and_then(|p| p.features.as_ref())
+                    .and_then(|f| {
+                        out_of_date_from_store(
+                            &index,
+                            &store,
+                            &bg_root,
+                            &f.said.explained,
+                            overhead,
+                        )
+                    });
                 Ok(MapReload::Changed {
-                    parts: PartsPicture::from_store(&index, &store, &name, &bg_root).map(Box::new),
+                    parts: parts.map(Box::new),
+                    out_of_date,
                     overview: Box::new(index.overview()),
                     index,
                     node_count,
@@ -1279,6 +1338,7 @@ impl ShellWindow {
                     foreign,
                     from_folder,
                     parts,
+                    out_of_date,
                 }) = reload
                 else {
                     // The map is as it was, but a saved file that is
@@ -1294,6 +1354,7 @@ impl ShellWindow {
                 }
                 view.map_print = files_print;
                 view.parts.read_again(&root, parts.map(|parts| *parts));
+                view.parts.set_out_of_date(out_of_date, true);
                 if let Some(proj) = view.project.as_mut() {
                     // A selected file that is gone is selected no more.
                     let gone = proj
@@ -1548,6 +1609,7 @@ impl ShellWindow {
         self.error_message = None;
         self.folder_gone = false;
         self.foreign_fresh_asked = false;
+        self.last_save_ms = None;
         self.welcome_selected = None;
         self.load_welcome_stack(cx);
         cx.notify();

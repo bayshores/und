@@ -6,7 +6,7 @@
 //! it out; any other project keeps the building (`stack.rs`).
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -23,8 +23,10 @@ use crate::anim::{ease_out_cubic, lerp, CAMERA_GLIDE_MS};
 use crate::canvas::draw::shape::Pt;
 use crate::canvas::parts_buttons::Glass;
 use crate::canvas::parts_commands::{parts_words, program_name, CommandWords};
-use crate::canvas::parts_explain::{Ended, ExplainRun, Polled, RunNow, Step};
-use crate::canvas::parts_features::{ExplainedMode, FeatureWords, Progress};
+use crate::canvas::parts_explain::{
+    agent_overhead, out_of_date_from_store, Ended, ExplainRun, Polled, RunNow, Step,
+};
+use crate::canvas::parts_features::{ExplainedMode, FeatureWords, OutOfDate, Progress};
 use crate::canvas::parts_follow::{
     command_ways, glide_width, walks_of, ways_of, Following, StopOn, Way, WayStop,
 };
@@ -519,10 +521,9 @@ impl ModeNow {
             .filter(|_| self.by_feature == Some(true));
         // While the agent works: the exact picture, dim, until its
         // features are stored, then the picture by feature filling in.
-        let working = self
-            .run
-            .as_ref()
-            .and_then(|run| Some((run, run.progress()?)));
+        let active_run = self.run.as_ref().filter(|run| run.out_of_date.is_none());
+        let out_of_date = self.run.as_ref().and_then(|run| run.out_of_date.as_ref());
+        let working = active_run.and_then(|run| Some((run, run.progress()?)));
         let explained = match (working, features) {
             (Some((run, progress)), Some(features)) if run.features_known => Some(ExplainedMode {
                 agent: &run.agent_name,
@@ -537,7 +538,10 @@ impl ModeNow {
             (None, features) => features.map(|features| ExplainedMode {
                 agent: &features.said.explained.agent,
                 words: Some(&features.said),
-                progress: Progress::Shown,
+                progress: match out_of_date {
+                    Some(out) if active_run.is_none() => Progress::OutOfDate(out),
+                    _ => Progress::Shown,
+                },
             }),
         };
         PartsMode {
@@ -559,9 +563,9 @@ impl ModeNow {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |since| since.as_millis() as i64),
             explained,
-            run: self.run.as_ref().map(RunNow::row),
+            run: self.run.as_ref().and_then(RunNow::row),
             walk: features
-                .filter(|_| self.run.is_none())
+                .filter(|_| active_run.is_none() && out_of_date.is_none())
                 .and_then(|features| {
                     Some(
                         features.said.explained.features[features.lead()?]
@@ -581,6 +585,7 @@ impl ModeNow {
                 .filter(|(_, _, share)| *share > 0.0)
                 .and_then(|(at, stop, share)| Some((picture.way(at)?, stop, share))),
             edit: features
+                .filter(|_| out_of_date.is_none())
                 .zip(self.edit.as_ref())
                 .and_then(|(features, edit)| {
                     let explained = &features.said.explained;
@@ -931,6 +936,16 @@ pub enum PartsClick {
     Target(Option<Target>),
 }
 
+/// The stale paths and gone feature markers represented by `out`, kept in
+/// `PartsState::dismissed_stale` when the person presses `Esc` "Later".
+fn stale_markers(out: &OutOfDate) -> BTreeSet<String> {
+    out.features
+        .iter()
+        .flat_map(|(_, paths)| paths.iter().cloned())
+        .chain(out.gone.iter().map(|key| format!("gone:{key}")))
+        .collect()
+}
+
 /// The state of the picture between frames.
 pub struct PartsState {
     picture: Option<(PathBuf, Rc<PartsPicture>)>,
@@ -1047,6 +1062,20 @@ pub struct PartsState {
     /// "Start fresh" was pressed once on a map someone else made: the row
     /// asks for a yes before the map is moved aside.
     pub fresh_asked: bool,
+    /// What changed in the code since the agent explained the project
+    /// (board B6). Computed from `Explained` on load, reload, edit and
+    /// after a run; never shown during a run or on the exact picture.
+    pub out_of_date: Option<OutOfDate>,
+    /// The set of stale paths (and gone markers) the person dismissed with
+    /// `Esc` "Later", kept for this session until another file changes.
+    pub dismissed_stale: Option<BTreeSet<String>>,
+    /// Keys of gone features already handled by an update run
+    /// (`JobEvent::Gone`), so B6 does not reappear for them while they
+    /// stay absent from the map.
+    acknowledged_gone: BTreeSet<String>,
+    /// `true` right after entering the picture by feature, until checked
+    /// for auto-update under `SpendRule::GoAhead`.
+    entered_by_feature: bool,
 }
 
 /// How long a block takes to rise when it is lifted, and to land.
@@ -1109,6 +1138,10 @@ impl PartsState {
             landed: None,
             carry_pictures: Vec::new(),
             fresh_asked: false,
+            out_of_date: None,
+            dismissed_stale: None,
+            acknowledged_gone: BTreeSet::new(),
+            entered_by_feature: false,
         }
     }
 
@@ -1151,6 +1184,11 @@ impl PartsState {
         self.landed = None;
         self.carry_pictures.clear();
         self.fresh_asked = false;
+        self.dismissed_stale = None;
+        self.acknowledged_gone.clear();
+        self.entered_by_feature = self.by_feature == Some(true);
+        let out = self.picture_out_of_date();
+        self.apply_out_of_date(out, false);
         self.memo.borrow_mut().reset();
     }
 
@@ -1173,6 +1211,8 @@ impl PartsState {
         let old = self.picture.take();
         if old.as_ref().is_none_or(|(built_for, _)| built_for != root) {
             self.hid = None;
+            self.dismissed_stale = None;
+            self.acknowledged_gone.clear();
         }
         self.picture = picture.map(|picture| (root.to_path_buf(), Rc::new(picture)));
         // A saved file often leaves the followed request and the chosen
@@ -1257,6 +1297,8 @@ impl PartsState {
             self.block_code = None;
         }
         self.keep_edit();
+        let out = self.picture_out_of_date();
+        self.apply_out_of_date(out, true);
     }
 
     /// The person renamed or hid a feature: the picture by feature as it
@@ -1270,6 +1312,8 @@ impl PartsState {
         self.closing = old.filter(|_| closes).map(|old| (old, crate::clock::now()));
         self.pointed = None;
         self.keep_edit();
+        let out = self.picture_out_of_date();
+        self.apply_out_of_date(out, false);
     }
 
     /// Drops a selection whose feature no longer shows.
@@ -1313,7 +1357,11 @@ impl PartsState {
         key: crate::canvas::parts_edit::EditKey,
     ) -> crate::canvas::parts_edit::Answer {
         use crate::canvas::parts_edit::Answer;
-        if !self.shows_by_feature() || self.follow.is_some() || self.found.is_some() {
+        if !self.shows_by_feature()
+            || self.follow.is_some()
+            || self.found.is_some()
+            || self.active_out_of_date().is_some()
+        {
             return Answer::Pass;
         }
         let shown = self.shown_features();
@@ -1409,6 +1457,8 @@ impl PartsState {
         self.pointed = None;
         self.land();
         self.keep_edit();
+        let out = self.picture_out_of_date();
+        self.apply_out_of_date(out, false);
     }
 
     /// Feature `key` begins to sink; the view hides it in the store once
@@ -1704,13 +1754,112 @@ impl PartsState {
         if !explained {
             return false;
         }
+        let was_by_feature = self.by_feature == Some(true);
         self.follow = None;
         self.tour = false;
         self.found = None;
         self.selected = None;
         self.pointed = None;
         self.by_feature = Some(true);
+        if !was_by_feature {
+            self.entered_by_feature = true;
+        }
         true
+    }
+
+    /// Consumes the "just entered the picture by feature" flag, so
+    /// auto-update under `SpendRule::GoAhead` checks once per entry.
+    pub fn take_entered_by_feature(&mut self) -> bool {
+        std::mem::take(&mut self.entered_by_feature)
+    }
+
+    /// Computes board B6's out-of-date summary from the loaded picture
+    /// (with estimate 0 until `set_out_of_date` supplies the store's
+    /// `update_estimate`).
+    fn picture_out_of_date(&self) -> Option<OutOfDate> {
+        let features = self.features()?;
+        let estimate = self.out_of_date.as_ref().map_or(0, |o| o.estimate);
+        OutOfDate::of(&features.said.explained, estimate)
+    }
+
+    /// Updates `out_of_date` from a freshly computed value (e.g. with
+    /// `update_estimate` from `start_scan` or `reload_map`). When
+    /// `files_changed` is `true`, any earlier `Esc` "Later" dismissal is
+    /// cleared so B6 shows again on the next file change.
+    pub fn set_out_of_date(&mut self, out: Option<OutOfDate>, files_changed: bool) {
+        self.apply_out_of_date(out, files_changed);
+    }
+
+    fn apply_out_of_date(&mut self, out: Option<OutOfDate>, files_changed: bool) {
+        let current_gone: BTreeSet<&str> = out
+            .as_ref()
+            .map(|o| o.gone.iter().map(String::as_str).collect())
+            .unwrap_or_default();
+        self.acknowledged_gone
+            .retain(|key| current_gone.contains(key.as_str()));
+        let out = out.and_then(|mut o| {
+            o.gone.retain(|key| !self.acknowledged_gone.contains(key));
+            if o.features.is_empty() && o.gone.is_empty() {
+                None
+            } else {
+                Some(o)
+            }
+        });
+        match &out {
+            None => self.dismissed_stale = None,
+            Some(_) if files_changed => self.dismissed_stale = None,
+            Some(o) => {
+                if let Some(dismissed) = &self.dismissed_stale {
+                    if !stale_markers(o).is_subset(dismissed) {
+                        self.dismissed_stale = None;
+                    }
+                }
+            }
+        }
+        self.out_of_date = out;
+        if self.active_out_of_date().is_some() && !self.edit.typing() && !self.edit.carrying() {
+            self.edit = Default::default();
+        }
+    }
+
+    /// Board B6's out-of-date info when B6 should currently show: only on
+    /// the picture by feature, never during a run, never on the exact
+    /// picture, never while walking/searching/typing/carrying, and never
+    /// when dismissed with `Esc` "Later" for this stale set.
+    pub fn active_out_of_date(&self) -> Option<&OutOfDate> {
+        if !self.shows_by_feature()
+            || self.explain.is_some()
+            || self.follow.is_some()
+            || self.found.is_some()
+            || self.edit.typing()
+            || self.edit.carrying()
+        {
+            return None;
+        }
+        let out = self.out_of_date.as_ref()?;
+        if let Some(dismissed) = &self.dismissed_stale {
+            if stale_markers(out).is_subset(dismissed) {
+                return None;
+            }
+        }
+        Some(out)
+    }
+
+    /// `Esc` "Later" on board B6: hides B6 until another file changes.
+    pub fn dismiss_out_of_date(&mut self) -> bool {
+        let Some(out) = self.active_out_of_date() else {
+            return false;
+        };
+        self.dismissed_stale = Some(stale_markers(out));
+        true
+    }
+
+    /// Records gone features handled without asking an agent, so B6 does
+    /// not reappear for them while they remain absent from the map.
+    pub fn acknowledge_gone(&mut self, gone: Vec<String>) {
+        self.acknowledged_gone.extend(gone);
+        let out = self.out_of_date.clone();
+        self.apply_out_of_date(out, false);
     }
 
     /// `true` when the loaded picture has only feature areas (no exact
@@ -1744,6 +1893,9 @@ impl PartsState {
         self.selected = None;
         self.pointed = None;
         self.by_feature = Some(!by_feature);
+        if !by_feature {
+            self.entered_by_feature = true;
+        }
         true
     }
 
@@ -1790,26 +1942,43 @@ impl PartsState {
             });
         }
         match self.by_feature {
-            Some(true) if self.follow.is_none() && self.found.is_none() => Some(match key {
-                "enter" => FeatureKey::Press(ActionKey::Walk),
-                "e" if self
-                    .picture
-                    .as_ref()
-                    .is_some_and(|(_, picture)| picture.has_exact()) =>
-                {
-                    FeatureKey::Press(ActionKey::Exact)
+            Some(true) if self.follow.is_none() && self.found.is_none() => {
+                if self.active_out_of_date().is_some() {
+                    return Some(match key {
+                        "enter" => FeatureKey::Press(ActionKey::Update),
+                        "escape" => FeatureKey::Press(ActionKey::Later),
+                        "e" if self
+                            .picture
+                            .as_ref()
+                            .is_some_and(|(_, picture)| picture.has_exact()) =>
+                        {
+                            FeatureKey::Press(ActionKey::Exact)
+                        }
+                        "r" | "q" | "b" => return None,
+                        _ => FeatureKey::Nothing,
+                    });
                 }
-                "u" if self.hid.is_some() => FeatureKey::Press(ActionKey::ShowAgain),
-                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" => {
-                    let number = key.parse::<usize>().unwrap_or(1);
-                    match self.features().and_then(|f| f.feature_at(number)) {
-                        Some(feature) => FeatureKey::Walk(feature),
-                        None => FeatureKey::Nothing,
+                Some(match key {
+                    "enter" => FeatureKey::Press(ActionKey::Walk),
+                    "e" if self
+                        .picture
+                        .as_ref()
+                        .is_some_and(|(_, picture)| picture.has_exact()) =>
+                    {
+                        FeatureKey::Press(ActionKey::Exact)
                     }
-                }
-                "r" | "q" | "b" => return None,
-                _ => FeatureKey::Nothing,
-            }),
+                    "u" if self.hid.is_some() => FeatureKey::Press(ActionKey::ShowAgain),
+                    "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" => {
+                        let number = key.parse::<usize>().unwrap_or(1);
+                        match self.features().and_then(|f| f.feature_at(number)) {
+                            Some(feature) => FeatureKey::Walk(feature),
+                            None => FeatureKey::Nothing,
+                        }
+                    }
+                    "r" | "q" | "b" => return None,
+                    _ => FeatureKey::Nothing,
+                })
+            }
             Some(false) if key == "e" && self.follow.is_none() && self.found.is_none() => {
                 Some(FeatureKey::Press(ActionKey::ByFeature))
             }
@@ -1853,7 +2022,8 @@ impl PartsState {
     /// A click on the picture by feature: a feature's name, or a block on
     /// its ground, selects that feature. `false` when it was not for it.
     pub fn click_feature(&mut self, target: Option<Target>) -> bool {
-        if !self.shows_by_feature() || self.follow.is_some() {
+        if !self.shows_by_feature() || self.follow.is_some() || self.active_out_of_date().is_some()
+        {
             return false;
         }
         // While a block is carried, a click selects nothing; its buttons
@@ -2226,14 +2396,16 @@ impl PartsState {
     }
 
     /// Way 1 offers the agent, or starts it (`run.step`), on the exact
-    /// picture.
+    /// picture; an update run keeps the picture by feature on screen.
     pub fn begin_explain(&mut self, run: ExplainRun) {
+        let is_update = run.is_update();
         self.follow = None;
         self.tour = false;
         self.found = None;
         self.selected = None;
         self.pointed = None;
-        self.by_feature = None;
+        self.edit = Default::default();
+        self.by_feature = is_update.then_some(true);
         self.explain = Some(run);
     }
 
@@ -2260,13 +2432,28 @@ impl PartsState {
         let polled = run.poll();
         let root = run.root.clone();
         let db = run.db.clone();
+        let is_update = run.is_update();
+        let overhead = agent_overhead(Some(&run.agent));
+        if !polled.gone.is_empty() {
+            self.acknowledged_gone.extend(polled.gone.iter().cloned());
+        }
         if polled.stored || polled.ended == Some(Ended::Features) {
             let db = db.unwrap_or_else(|| Store::default_path(&root));
             if let Ok(store) = Store::open(&db) {
                 if let Some(picture) = PartsPicture::from_store(index, &store, project, &root) {
+                    let out = picture.features.as_ref().and_then(|features| {
+                        out_of_date_from_store(
+                            index,
+                            &store,
+                            &root,
+                            &features.said.explained,
+                            overhead,
+                        )
+                    });
                     let had = self.picture.is_some();
                     let has = picture.features.is_some();
                     self.picture = Some((root.clone(), Rc::new(picture)));
+                    self.apply_out_of_date(out, false);
                     if !had {
                         self.shown_since.set(None);
                         self.building.remove(&root);
@@ -2282,12 +2469,20 @@ impl PartsState {
             Some(Ended::Features) => {
                 self.explain = None;
                 if self.follow.is_none() {
+                    let was_by_feature = self.shows_by_feature();
                     self.show_by_feature();
+                    if was_by_feature || is_update {
+                        self.entered_by_feature = false;
+                    }
                 }
             }
             Some(Ended::Stopped) => {
                 self.explain = None;
-                self.by_feature = self.by_feature_only().then_some(true);
+                self.by_feature = if is_update || self.by_feature_only() {
+                    Some(true)
+                } else {
+                    None
+                };
             }
             Some(Ended::Failed) | None => {}
         }
@@ -2323,7 +2518,11 @@ impl PartsState {
         let (hover_feature, hover_morph) = self.morph_now(on);
         ModeNow {
             offer_back: self.offers_again(),
-            run: self.explain.as_ref().map(ExplainRun::now),
+            run: self
+                .explain
+                .as_ref()
+                .map(ExplainRun::now)
+                .or_else(|| self.active_out_of_date().cloned().map(RunNow::out_of_date)),
             selected: self.selected,
             by_feature: self.by_feature,
             follow: self.follow.map(|follow| {
