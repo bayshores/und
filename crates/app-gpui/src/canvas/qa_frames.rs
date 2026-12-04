@@ -433,3 +433,259 @@ fn qa_writes_saved_progress_pictures() {
         write_svg(&format!("b3-stopped-early-{w}"), &stopped_early.ops, room);
     }
 }
+
+/// Writes headless visual verification frames for the UX overhaul:
+/// - 3D Map (Dark & Light) with blocks, backed warning note, de-overlapped
+///   feature labels, calm hover credit pill, and Move mode lifted block.
+/// - Baked 48×48 metallic-shine agent logo PNGs (Claude, Codex, Antigravity)
+///   for resting, mid-glint, and Disconnected states in Dark & Light themes.
+#[test]
+#[ignore]
+fn qa_writes_ux_overhaul_frames() {
+    use crate::canvas::parts::sample;
+    use crate::canvas::parts_features::{ExplainedMode, OutOfDate, Progress};
+    use crate::canvas::parts_frame::{EditView, PartsMode, Target};
+    use crate::views::agent_logo::{
+        bake_colored_shine_rgba_frames, bake_disconnected_rgba_frame, AgentBrand,
+    };
+    use und_core::layout_parts::BlockRef;
+
+    let Ok(out) = std::env::var("UND_QA_OUT") else {
+        eprintln!("UND_QA_OUT is not set: nothing to write");
+        return;
+    };
+    let out = PathBuf::from(out);
+    std::fs::create_dir_all(&out).unwrap();
+
+    let fonts = fonts_folder();
+    let measure = FontMeasure::new(&fonts);
+    let (_root, picture) = sample::explained("ux-overhaul-qa", |_| {});
+    let features = picture
+        .features
+        .as_ref()
+        .expect("explained webapp fixture has features");
+    let room = (1280.0_f32, 748.0_f32);
+
+    // 1. Export Dark & Light 3D Maps with blocks, backed warning note,
+    //    de-overlapped feature labels, and calm hover credit pill.
+    let stale_key = features
+        .said
+        .explained
+        .features
+        .first()
+        .map(|f| f.key.clone())
+        .unwrap_or_default();
+    let out_of_date = OutOfDate {
+        features: vec![(stale_key, vec!["src/server/routes.ts".to_string()])],
+        gone: Vec::new(),
+        estimate: 1_200,
+    };
+
+    for (tag, theme) in [
+        ("dark", ThemeTokens::static_noir()),
+        ("light", ThemeTokens::coastal_linen()),
+    ] {
+        let colors = PartsColors::of(&theme);
+        // First build with no pointer to find a real projected block center.
+        let probe = build_frame(
+            &FrameInput {
+                scene: &features.scene,
+                words: &features.words,
+                camera: FIRST_CAMERA,
+                colors: &colors,
+                size: room,
+                t: 30.0,
+                reduce_motion: true,
+                pointer: None,
+                press: None,
+                follow: [None; 3],
+                mode: PartsMode {
+                    explained: Some(ExplainedMode {
+                        agent: "Claude Code",
+                        words: Some(&features.said),
+                        progress: Progress::OutOfDate(&out_of_date),
+                    }),
+                    can_follow: true,
+                    ..PartsMode::default()
+                },
+            },
+            &measure,
+        );
+        let hovered_block = probe
+            .hits
+            .iter()
+            .find(|h| matches!(h.target, Target::Block(_)))
+            .map(|h| h.target);
+        let pointer = hovered_block.and_then(|target| {
+            probe
+                .hits
+                .iter()
+                .find(|h| h.target == target)
+                .map(|h| h.area.center())
+        });
+        let frame = build_frame(
+            &FrameInput {
+                scene: &features.scene,
+                words: &features.words,
+                camera: FIRST_CAMERA,
+                colors: &colors,
+                size: room,
+                t: 30.0,
+                reduce_motion: true,
+                pointer,
+                press: None,
+                follow: [None; 3],
+                mode: PartsMode {
+                    explained: Some(ExplainedMode {
+                        agent: "Claude Code",
+                        words: Some(&features.said),
+                        progress: Progress::OutOfDate(&out_of_date),
+                    }),
+                    can_follow: true,
+                    ..PartsMode::default()
+                },
+            },
+            &measure,
+        );
+        let svg = to_svg(&frame.ops, room.0, room.1, colors.canvas, &fonts);
+        std::fs::write(out.join(format!("map-3d-{tag}.svg")), svg).unwrap();
+
+        // Also export a calm-hover Progress::Shown frame showing the backed
+        // warning note, de-overlapped feature labels, and bottom-left calm hover credit pill.
+        let shown_probe = build_frame(
+            &FrameInput {
+                scene: &features.scene,
+                words: &features.words,
+                camera: FIRST_CAMERA,
+                colors: &colors,
+                size: room,
+                t: 30.0,
+                reduce_motion: true,
+                pointer: None,
+                press: None,
+                follow: [None; 3],
+                mode: PartsMode {
+                    explained: Some(ExplainedMode {
+                        agent: "Claude Code",
+                        words: Some(&features.said),
+                        progress: Progress::Shown,
+                    }),
+                    can_follow: true,
+                    ..PartsMode::default()
+                },
+            },
+            &measure,
+        );
+        let shown_pointer = shown_probe
+            .hits
+            .iter()
+            .find(|h| matches!(h.target, Target::Feature(_)))
+            .or_else(|| {
+                shown_probe
+                    .hits
+                    .iter()
+                    .find(|h| matches!(h.target, Target::Block(_)))
+            })
+            .map(|h| h.area.center());
+        let shown_frame = build_frame(
+            &FrameInput {
+                scene: &features.scene,
+                words: &features.words,
+                camera: FIRST_CAMERA,
+                colors: &colors,
+                size: room,
+                t: 30.0,
+                reduce_motion: true,
+                pointer: shown_pointer,
+                press: None,
+                follow: [None; 3],
+                mode: PartsMode {
+                    explained: Some(ExplainedMode {
+                        agent: "Claude Code",
+                        words: Some(&features.said),
+                        progress: Progress::Shown,
+                    }),
+                    can_follow: true,
+                    ..PartsMode::default()
+                },
+            },
+            &measure,
+        );
+        let shown_svg = to_svg(&shown_frame.ops, room.0, room.1, colors.canvas, &fonts);
+        std::fs::write(out.join(format!("map-3d-hover-{tag}.svg")), shown_svg).unwrap();
+    }
+
+    // 2. Move mode lifted block (Dark theme) with accent silhouette + drop-zone ring.
+    let dark_theme = ThemeTokens::static_noir();
+    let dark_colors = PartsColors::of(&dark_theme);
+    let move_ground = if features.scene.grounds.len() > 1 {
+        1
+    } else {
+        0
+    };
+    let move_block = BlockRef {
+        ground: move_ground,
+        slab: 0,
+        block: 0,
+    };
+    let move_frame = build_frame(
+        &FrameInput {
+            scene: &features.scene,
+            words: &features.words,
+            camera: FIRST_CAMERA,
+            colors: &dark_colors,
+            size: room,
+            t: 30.0,
+            reduce_motion: true,
+            pointer: None,
+            press: None,
+            follow: [None; 3],
+            mode: PartsMode {
+                explained: Some(ExplainedMode {
+                    agent: "Claude Code",
+                    words: Some(&features.said),
+                    progress: Progress::Shown,
+                }),
+                edit: Some(EditView {
+                    ground: move_ground,
+                    typing: None,
+                    refused: None,
+                    block: Some(move_block),
+                    lift: 1.0,
+                    carrying: true,
+                }),
+                carry_at_origin: false,
+                can_follow: true,
+                ..PartsMode::default()
+            },
+        },
+        &measure,
+    );
+    let move_svg = to_svg(&move_frame.ops, room.0, room.1, dark_colors.canvas, &fonts);
+    std::fs::write(out.join("map-3d-move-dark.svg"), move_svg).unwrap();
+
+    // 3. Export real baked 48×48 metallic-shine agent logo frames (Dark & Light).
+    let logos_dir = out.join("logos");
+    std::fs::create_dir_all(&logos_dir).unwrap();
+    for (mode_tag, theme) in [
+        ("dark", ThemeTokens::static_noir()),
+        ("light", ThemeTokens::coastal_linen()),
+    ] {
+        for brand in AgentBrand::ALL {
+            let frames = bake_colored_shine_rgba_frames(brand, theme.mode);
+            for (frame_tag, idx) in [
+                ("rest", 0usize),
+                ("glint12", 12),
+                ("glint18", 18),
+                ("glint24", 24),
+            ] {
+                frames[idx]
+                    .save(logos_dir.join(format!("{}-{}-{frame_tag}.png", brand.id(), mode_tag)))
+                    .unwrap();
+            }
+            let disc = bake_disconnected_rgba_frame(brand, theme.text_muted);
+            disc.save(logos_dir.join(format!("{}-{}-disconnected.png", brand.id(), mode_tag)))
+                .unwrap();
+        }
+    }
+}

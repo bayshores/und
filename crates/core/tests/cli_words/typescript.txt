@@ -349,9 +349,9 @@ summary: It holds code in src/.
     "prompt": "Which of these calls `Circle.show` (from src/lib/shapes.ts)?",
     "choices": [
       {
-        "label": "Circle.constructor",
-        "id": "src/lib/shapes.ts#Circle.constructor",
-        "file": "src/lib/shapes.ts"
+        "label": "add",
+        "id": "src/lib/math.ts#add",
+        "file": "src/lib/math.ts"
       },
       {
         "label": "main",
@@ -364,9 +364,9 @@ summary: It holds code in src/.
         "file": "src/lib/shapes.ts"
       },
       {
-        "label": "Shape.area",
-        "id": "src/lib/shapes.ts#Shape.area",
-        "file": "src/lib/shapes.ts"
+        "label": "Store.keep",
+        "id": "src/store.ts#Store.keep",
+        "file": "src/store.ts"
       }
     ],
     "answer": 1,
@@ -504,9 +504,9 @@ summary: It holds code in src/.
         "file": "src/lib/shapes.ts"
       },
       {
-        "label": "Circle.show",
-        "id": "src/lib/shapes.ts#Circle.show",
-        "file": "src/lib/shapes.ts"
+        "label": "Store.keep",
+        "id": "src/store.ts#Store.keep",
+        "file": "src/store.ts"
       },
       {
         "label": "main",
@@ -514,9 +514,9 @@ summary: It holds code in src/.
         "file": "src/app.ts"
       },
       {
-        "label": "Shape.area",
-        "id": "src/lib/shapes.ts#Shape.area",
-        "file": "src/lib/shapes.ts"
+        "label": "add",
+        "id": "src/lib/math.ts#add",
+        "file": "src/lib/math.ts"
       }
     ],
     "answer": 2,
@@ -591,14 +591,14 @@ summary: It holds code in src/.
     "prompt": "Which of these calls `Store.report` (from src/store.ts)?",
     "choices": [
       {
-        "label": "Circle.show",
-        "id": "src/lib/shapes.ts#Circle.show",
-        "file": "src/lib/shapes.ts"
+        "label": "add",
+        "id": "src/lib/math.ts#add",
+        "file": "src/lib/math.ts"
       },
       {
-        "label": "Shape.describe",
-        "id": "src/lib/shapes.ts#Shape.describe",
-        "file": "src/lib/shapes.ts"
+        "label": "Store.keep",
+        "id": "src/store.ts#Store.keep",
+        "file": "src/store.ts"
       },
       {
         "label": "main",
@@ -746,9 +746,9 @@ summary: It holds code in src/.
         "file": "src/store.ts"
       },
       {
-        "label": "Circle.show",
-        "id": "src/lib/shapes.ts#Circle.show",
-        "file": "src/lib/shapes.ts"
+        "label": "add",
+        "id": "src/lib/math.ts#add",
+        "file": "src/lib/math.ts"
       },
       {
         "label": "main",
@@ -756,9 +756,9 @@ summary: It holds code in src/.
         "file": "src/app.ts"
       },
       {
-        "label": "Store.report",
-        "id": "src/store.ts#Store.report",
-        "file": "src/store.ts"
+        "label": "Circle.show",
+        "id": "src/lib/shapes.ts#Circle.show",
+        "file": "src/lib/shapes.ts"
       }
     ],
     "answer": 2,

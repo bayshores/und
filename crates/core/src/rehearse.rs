@@ -272,9 +272,12 @@ impl Maker<'_> {
     }
 
     /// Up to three wrong choices out of `pool`, with labels that differ
-    /// from each other and from the right answer. When `distinct_files` is
-    /// enabled, every choice also maps to a distinct file different from
-    /// `subject_file`.
+    /// from each other and from the right answer. Strongly prefers choices
+    /// whose plain display role (`plain::plain_role_for_file`) differs from
+    /// the right answer and from already-picked distractors, falling back to
+    /// colliding roles only when fewer than three distinct roles are
+    /// available. When `distinct_files` is enabled, every choice also maps to
+    /// a distinct file different from `subject_file`.
     fn pick_wrong(
         &self,
         rng: &mut Rng,
@@ -291,10 +294,18 @@ impl Maker<'_> {
                 label_of(self.id(node))
             }
         };
+        let role_of = |node: usize| -> Option<String> {
+            self.index.file_of[node].map(|file| {
+                crate::plain::plain_role_for_file(&self.index.nodes[file]).to_ascii_lowercase()
+            })
+        };
         let right_file = self.index.file_of[right];
+        let right_role = role_of(right);
         let mut pool = pool.to_vec();
         rng.shuffle(&mut pool);
         let mut taken: Vec<usize> = Vec::new();
+        let mut taken_roles: Vec<Option<String>> = vec![right_role];
+        let mut fallback: Vec<usize> = Vec::new();
         for candidate in pool {
             if taken.len() == CHOICES - 1 {
                 break;
@@ -313,7 +324,39 @@ impl Maker<'_> {
             let fresh = candidate != right
                 && self.index.nodes[candidate].name != self.index.nodes[right].name
                 && taken.iter().all(|&other| label(other) != label(candidate));
-            if fresh && file_ok && is_wrong(candidate) {
+            if !fresh || !file_ok || !is_wrong(candidate) {
+                continue;
+            }
+            let cand_role = role_of(candidate);
+            let role_distinct = cand_role
+                .as_ref()
+                .is_none_or(|role| !taken_roles.iter().any(|seen| seen.as_ref() == Some(role)));
+            if role_distinct {
+                taken.push(candidate);
+                taken_roles.push(cand_role);
+            } else {
+                fallback.push(candidate);
+            }
+        }
+        // Only fall back to colliding plain roles when fewer than CHOICES - 1
+        // distinct roles existed among valid distractors.
+        for candidate in fallback {
+            if taken.len() == CHOICES - 1 {
+                break;
+            }
+            let cand_file = self.index.file_of[candidate];
+            let file_ok = if self.distinct_files {
+                cand_file.is_some()
+                    && cand_file != right_file
+                    && cand_file != subject_file
+                    && taken
+                        .iter()
+                        .all(|&other| self.index.file_of[other] != cand_file)
+            } else {
+                true
+            };
+            let fresh = taken.iter().all(|&other| label(other) != label(candidate));
+            if fresh && file_ok {
                 taken.push(candidate);
             }
         }
@@ -919,5 +962,126 @@ mod tests {
             }
         }
         assert!(total > 0);
+    }
+
+    #[test]
+    fn distractors_prefer_distinct_plain_roles_and_fall_back_when_scarce() {
+        use crate::extract::extract;
+        use crate::lang::{classify, FileClass};
+        use crate::resolve::{build_graph, ProjectFile};
+        use std::collections::BTreeSet;
+        use std::path::Path;
+
+        let build_index = |sources: &[(&str, &str)]| {
+            let files: Vec<ProjectFile> = sources
+                .iter()
+                .map(|(path, src)| {
+                    let class = classify(path).unwrap();
+                    let facts = match class {
+                        FileClass::Code(_, g) => Some(extract(g, src).unwrap()),
+                        _ => None,
+                    };
+                    ProjectFile {
+                        path: path.to_string(),
+                        class,
+                        facts,
+                        loc: Some(crate::extract::count_lines(src)),
+                    }
+                })
+                .collect();
+            GraphIndex::new(build_graph(Path::new("/none"), &files).graph)
+        };
+
+        // Many colliding `scans.ts` files (all plain role "scans"), plus 3
+        // distinct roles (`visual theme`, `route map`, `data store`).
+        let rich_sources = [
+            (
+                "web/scans.ts",
+                "import { saveScan } from '../db/store';\nexport function startScan() { return saveScan(); }\n",
+            ),
+            ("db/store.ts", "export function saveScan() { return 1; }\n"),
+            ("api/scans.ts", "export function listScans() { return []; }\n"),
+            (
+                "worker/scans.ts",
+                "export function queueScan() { return 0; }\n",
+            ),
+            (
+                "mobile/scans.ts",
+                "export function captureScan() { return 2; }\n",
+            ),
+            ("cli/scans.ts", "export function printScan() { return 3; }\n"),
+            (
+                "src/theme.ts",
+                "export function palette() { return '#fff'; }\n",
+            ),
+            (
+                "src/router.ts",
+                "export function navigate() { return '/'; }\n",
+            ),
+            (
+                "src/config.ts",
+                "export function loadSettings() { return {}; }\n",
+            ),
+        ];
+        let index = build_index(&rich_sources);
+        let read = |path: &str| {
+            rich_sources
+                .iter()
+                .find(|(p, _)| *p == path)
+                .map(|(_, s)| (*s).to_string())
+        };
+
+        let mut checked = 0;
+        for seed in 1..=20 {
+            for q in index.rehearse_distinct_files(5, seed, &read) {
+                let roles: BTreeSet<String> = q
+                    .choices
+                    .iter()
+                    .map(|c| {
+                        let file = c.file.as_deref().unwrap();
+                        let idx = index.node_index(file).unwrap();
+                        crate::plain::plain_role_for_file(&index.nodes()[idx]).to_ascii_lowercase()
+                    })
+                    .collect();
+                assert_eq!(
+                    roles.len(),
+                    q.choices.len(),
+                    "expected distinct plain roles across choices (seed {seed}): {:?} -> {:?}",
+                    q.choices,
+                    roles
+                );
+                checked += 1;
+            }
+        }
+        assert!(checked > 0);
+
+        // Fallback case: fewer than 3 distinct distractor roles exist, so
+        // colliding roles are still used rather than dropping the question.
+        let scarce_sources = [
+            (
+                "a/scans.ts",
+                "import { runBeta } from '../b/scans';\nexport function runAlpha() { return runBeta(); }\n",
+            ),
+            ("b/scans.ts", "export function runBeta() { return 1; }\n"),
+            ("c/scans.ts", "export function runGamma() { return 2; }\n"),
+            ("d/scans.ts", "export function runDelta() { return 3; }\n"),
+            (
+                "src/router.ts",
+                "export function navigate() { return '/'; }\n",
+            ),
+        ];
+        let scarce_index = build_index(&scarce_sources);
+        let scarce_read = |path: &str| {
+            scarce_sources
+                .iter()
+                .find(|(p, _)| *p == path)
+                .map(|(_, s)| (*s).to_string())
+        };
+        let qs = scarce_index.rehearse_distinct_files(5, 1, &scarce_read);
+        assert!(
+            !qs.is_empty(),
+            "should fall back to colliding roles when fewer than 3 distinct roles exist"
+        );
+        assert!(qs.iter().all(|q| q.choices.len() == 4));
     }
 }

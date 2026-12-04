@@ -45,6 +45,9 @@ use crate::canvas::stack::StackCamera;
 
 /// The mouse may move this far between press and release and still click.
 const CLICK_SLACK: f32 = 3.0;
+/// Slightly wider slack on buttons (`Target::Key(_)`) so tiny pointer jitter
+/// while clicking never turns a button click into a camera drag.
+const BUTTON_CLICK_SLACK: f32 = 8.0;
 
 /// The picture of one project: its layout, its words, and the way of
 /// each bridge's request.
@@ -812,6 +815,11 @@ impl ModeNow {
                         carrying: edit.carrying(),
                     })
                 }),
+            carry_at_origin: features.is_some()
+                && self
+                    .edit
+                    .as_ref()
+                    .is_some_and(|edit| edit.carrying() && edit.carry == edit.selected),
             hiding: self.hiding.filter(|_| features.is_some()),
             hid: self.hid.as_deref().filter(|_| explained.is_some()),
             held_fit: features.and(self.held.as_deref()).map(|pictures| {
@@ -3793,6 +3801,57 @@ impl PartsState {
     // The keyboard's choice of a block or a bridge
     // -----------------------------------------------------------------
 
+    /// Selects the block belonging to `file_id` on the active Parts picture
+    /// (whether in normal or by-feature view), clearing transient overlays so
+    /// the jumped-to file is focused cleanly on the 3D map.
+    pub fn select_file(&mut self, file_id: &str) -> bool {
+        let Some(picture) = self.picture.as_ref().map(|(_, picture)| picture.clone()) else {
+            return false;
+        };
+        let (scene, words) = match picture.features.as_ref() {
+            Some(features) if self.shows_by_feature() => (&features.scene, &features.words),
+            _ => (&picture.scene, &picture.words),
+        };
+        let found = words.file_ids.iter().enumerate().find_map(|(g, slabs)| {
+            slabs.iter().enumerate().find_map(|(s, id)| {
+                if id != file_id {
+                    return None;
+                }
+                let slab = scene.grounds.get(g)?.slabs.get(s)?;
+                if slab.blocks.is_empty() {
+                    return None;
+                }
+                let b = slab
+                    .blocks
+                    .iter()
+                    .position(|block| block.node == slab.file)
+                    .unwrap_or(0);
+                Some(BlockRef {
+                    ground: g,
+                    slab: s,
+                    block: b,
+                })
+            })
+        });
+        let Some(block) = found else {
+            return false;
+        };
+        self.follow = None;
+        self.tour = false;
+        self.found = None;
+        self.block_code = None;
+        if self.shows_by_feature() {
+            if let Some(features) = picture.features.as_ref() {
+                self.edit
+                    .select_block(&features.scene, &features.said, block);
+            }
+            self.selected = None;
+        } else {
+            self.selected = Some(Target::Block(block));
+        }
+        true
+    }
+
     /// The arrow keys: `dx` along a slab, `dy` from slab to slab, the
     /// slabs of the web app first, then those across the gap. With
     /// nothing chosen, the block where the web app starts is chosen.
@@ -4443,8 +4502,50 @@ impl PartsState {
     /// to: a button, or a block, bridge or feature's name that answers a
     /// click. It shows a pointing hand.
     pub fn over_button(&self) -> bool {
-        self.pointed
+        if self
+            .pointed
             .is_some_and(|target| self.click_answers(target))
+        {
+            return true;
+        }
+        self.edit.carrying()
+            && self
+                .pointer
+                .and_then(|pos| self.carry_ground_at(pos))
+                .is_some_and(|g| {
+                    self.feature_key_of_ground(g)
+                        .is_some_and(|key| self.edit.carry.as_deref() != Some(key.as_str()))
+                })
+    }
+
+    /// While carrying a lifted block, returns the feature ground under
+    /// `position` (whether on its name, its ground, its slab, or any of its
+    /// blocks). Returns `None` when pointing at a button so `Put it here` /
+    /// `Put it back` never lose focus.
+    pub fn carry_ground_at(&self, position: Point<Pixels>) -> Option<usize> {
+        if !self.shows_by_feature() || self.follow.is_some() || !self.edit.carrying() {
+            return None;
+        }
+        match self.target_at(position) {
+            Some(Target::Key(_)) => return None,
+            Some(Target::Feature(g)) => return Some(g),
+            Some(Target::Block(block)) => return Some(block.ground),
+            _ => {}
+        }
+        let memo = self.memo.borrow();
+        let origin = memo.origin?;
+        let at = point(
+            f32::from(position.x) - origin.x,
+            f32::from(position.y) - origin.y,
+        );
+        let (_, picture) = self.picture.as_ref()?;
+        let features = picture.features.as_ref()?;
+        match memo.view?.item_at(&features.scene, at)? {
+            und_core::layout_parts::PartsItem::Block(block) => Some(block.ground),
+            und_core::layout_parts::PartsItem::Slab(slab) => Some(slab.ground),
+            und_core::layout_parts::PartsItem::Ground(g) => Some(g),
+            _ => None,
+        }
     }
 
     /// Whether a click on `target` does something now, as
@@ -4473,7 +4574,7 @@ impl PartsState {
         if by_feature && self.edit.carrying() {
             return match target {
                 Target::Key(_) => true,
-                Target::Feature(g) => self
+                Target::Feature(g) | Target::Block(BlockRef { ground: g, .. }) => self
                     .feature_key_of_ground(g)
                     .is_some_and(|key| self.edit.carry.as_deref() != Some(key.as_str())),
                 _ => false,
@@ -4795,8 +4896,16 @@ impl PartsState {
         let Some((from, last, moved)) = self.drag else {
             return false;
         };
-        let far = f32::from(position.x - from.x).abs() + f32::from(position.y - from.y).abs();
-        if !moved && far <= CLICK_SLACK {
+        let (dx, dy) = (
+            f32::from(position.x - from.x),
+            f32::from(position.y - from.y),
+        );
+        let within_slack = if matches!(self.pressed_on, Some(Target::Key(_))) {
+            dx.hypot(dy) <= BUTTON_CLICK_SLACK
+        } else {
+            dx.abs() + dy.abs() <= CLICK_SLACK
+        };
+        if !moved && within_slack {
             return false;
         }
         // The hand takes over from a move under way.
@@ -4804,8 +4913,10 @@ impl PartsState {
         self.camera = self.camera_now();
         self.glide = None;
         self.camera.turn += f32::from(position.x - last.x) * 0.4;
-        self.camera.tilt =
-            (self.camera.tilt + f32::from(position.y - last.y) * 0.25).clamp(8.0, 88.0);
+        self.camera.tilt = (self.camera.tilt + f32::from(position.y - last.y) * 0.25).clamp(
+            crate::canvas::stack::MIN_TILT,
+            crate::canvas::stack::MAX_TILT,
+        );
         self.drag = Some((from, position, true));
         self.pointed = None;
         true
@@ -6941,6 +7052,49 @@ mod feature_screens {
         assert!(state.carry_pictures.is_empty());
         assert!(state.hiding.is_none());
         assert!(Rc::ptr_eq(&state.picture(&root).unwrap(), &original));
+    }
+
+    #[test]
+    fn parts_camera_tilt_clamps_to_safe_bounds_and_buttons_keep_eight_px_slack() {
+        let mut state = PartsState::new();
+        let p = |x: f32, y: f32| gpui::point(gpui::px(x), gpui::px(y));
+
+        // Vertical drag clamps tilt to 20..=76 degrees.
+        state.press_at(p(200.0, 200.0));
+        state.pointer_moved(p(200.0, -2000.0), true);
+        assert_eq!(state.camera.tilt, crate::canvas::stack::MIN_TILT);
+        state.pointer_moved(p(200.0, 2000.0), true);
+        assert_eq!(state.camera.tilt, crate::canvas::stack::MAX_TILT);
+        let _ = state.release(p(200.0, 2000.0));
+
+        // Tiny drag (<= 8px) starting on a button stays a button click rather than a camera drag.
+        let button_box = Bounds {
+            origin: point(100.0, 100.0),
+            size: gpui::size(100.0, 40.0),
+        };
+        {
+            let mut memo = state.memo.borrow_mut();
+            memo.origin = Some(point(0.0, 0.0));
+            memo.hits.push(Hit {
+                target: Target::Key(ActionKey::PutHere),
+                area: button_box,
+                group: 0,
+            });
+        }
+        state.press_at(p(140.0, 120.0));
+        assert!(
+            !state.pointer_moved(p(145.0, 124.0), true),
+            "~6.4px jitter on a button must not turn into a camera drag"
+        );
+        assert!(matches!(
+            state.release(p(145.0, 124.0)),
+            PartsClick::Target(Some(Target::Key(ActionKey::PutHere)))
+        ));
+
+        // Larger drag (> 8px) still orbits the camera.
+        state.press_at(p(140.0, 120.0));
+        assert!(state.pointer_moved(p(155.0, 120.0), true));
+        assert!(matches!(state.release(p(155.0, 120.0)), PartsClick::Drag));
     }
 }
 

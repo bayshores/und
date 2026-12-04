@@ -5,6 +5,7 @@
 //! never speckle over translucent window surfaces, and applies
 //! `WindowControlArea::Drag` strictly to non-interactive brand/spacer elements.
 
+use gpui::prelude::FluentBuilder;
 use gpui::{
     canvas, div, point, px, rgb, rgba, svg, AnimationExt, AnyElement, ClickEvent, FontWeight,
     InteractiveElement, IntoElement, ParentElement, PathBuilder, SharedString,
@@ -19,9 +20,14 @@ use crate::assets::{FONT_MONO_FAMILY, FONT_UI_FAMILY, UND_MARK};
 use crate::platform;
 use crate::state::ActiveTab;
 use crate::theme::ThemeTokens;
+use crate::views::agent_logo::{render_agent_logo_animated, AgentSnapshot};
 
 pub type ToolbarCallback = Box<dyn Fn(&mut Window, &mut gpui::App)>;
+pub type ToolbarHoverCallback = Box<dyn Fn(bool, &mut Window, &mut gpui::App)>;
 pub type TabSelectCallback = Box<dyn Fn(ActiveTab, &mut Window, &mut gpui::App)>;
+
+/// Duration of the hover slide-out label expansion on the agent logo pill.
+const AGENT_PILL_HOVER_MS: u64 = 160;
 
 /// Callbacks wired from `ShellWindow` into the top toolbar.
 pub struct ToolbarActions {
@@ -31,6 +37,8 @@ pub struct ToolbarActions {
     pub on_open_search: ToolbarCallback,
     pub on_open_projects: ToolbarCallback,
     pub on_toggle_themes: ToolbarCallback,
+    pub on_open_agent_settings: ToolbarCallback,
+    pub on_agent_hover: ToolbarHoverCallback,
 }
 
 /// Snapshot of state required to render the 52px top titlebar.
@@ -44,12 +52,23 @@ pub struct ToolbarProps<'a> {
     pub can_go_back: bool,
     pub can_go_forward: bool,
     pub themes_open: bool,
+    pub agent_settings_open: bool,
     pub search_open: bool,
     pub compact_width: bool,
+    pub window_width: f32,
+    pub agent_snapshot: &'a AgentSnapshot,
+    pub agent_hovered: bool,
+    pub agent_hover_gen: u64,
+    pub agent_shine_gen: u64,
 }
 
 /// Renders the exact 52px cross-platform titlebar.
-pub fn render_toolbar(props: ToolbarProps<'_>, actions: ToolbarActions) -> AnyElement {
+pub fn render_toolbar(
+    props: ToolbarProps<'_>,
+    actions: ToolbarActions,
+    window: &mut Window,
+    cx: &mut gpui::App,
+) -> AnyElement {
     let theme = props.theme;
     let leading_inset = platform::leading_titlebar_inset();
     let has_project = props.project_name.is_some();
@@ -61,6 +80,8 @@ pub fn render_toolbar(props: ToolbarProps<'_>, actions: ToolbarActions) -> AnyEl
         on_open_search,
         on_open_projects,
         on_toggle_themes,
+        on_open_agent_settings,
+        on_agent_hover,
     } = actions;
 
     // Rex-style back/forward history capsule shown when a project is open.
@@ -125,47 +146,62 @@ pub fn render_toolbar(props: ToolbarProps<'_>, actions: ToolbarActions) -> AnyEl
     });
 
     // Lone broad-pen `u` mark plus repo name and active folder path (never duplicate "und" text).
-    let brand_max_w = if props.compact_width {
-        px(150.0)
+    // Generous non-compact budget (`280px`) plus explicit `…` truncation so long repo
+    // names never clip abruptly mid-letter.
+    let (brand_max_w, max_title_chars, max_sub_chars) = if props.compact_width {
+        (px(165.0), 19usize, 22usize)
     } else {
-        px(230.0)
+        (px(280.0), 32usize, 36usize)
     };
     let brand_block = match props.project_name {
-        Some(name) => div()
-            .h_full()
-            .flex()
-            .items_center()
-            .gap(px(9.0))
-            .window_control_area(WindowControlArea::Drag)
-            .child(und_mark(theme))
-            .child(
-                div()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .justify_center()
-                    .child(
-                        div()
-                            .max_w(brand_max_w)
-                            .truncate()
-                            .font_family(FONT_UI_FAMILY)
-                            .text_size(px(13.0))
-                            .font_weight(FontWeight::BOLD)
-                            .line_height(px(16.0))
-                            .text_color(rgb(theme.text_primary))
-                            .child(name.to_string()),
-                    )
-                    .children(props.folder_subtitle.map(|sub| {
-                        div()
-                            .max_w(brand_max_w)
-                            .truncate()
-                            .font_family(FONT_MONO_FAMILY)
-                            .text_size(px(11.0))
-                            .line_height(px(14.0))
-                            .text_color(rgb(theme.text_muted))
-                            .child(sub.to_string())
-                    })),
-            ),
+        Some(name) => {
+            let display_name = truncate_with_ellipsis(name, max_title_chars);
+            let display_sub = props
+                .folder_subtitle
+                .map(|sub| truncate_with_ellipsis(sub, max_sub_chars));
+            div()
+                .min_w_0()
+                .h_full()
+                .flex()
+                .items_center()
+                .gap(px(9.0))
+                .window_control_area(WindowControlArea::Drag)
+                .child(und_mark(theme))
+                .child(
+                    div()
+                        .min_w_0()
+                        .max_w(brand_max_w)
+                        .overflow_hidden()
+                        .flex()
+                        .flex_col()
+                        .justify_center()
+                        .child(
+                            div()
+                                .max_w(brand_max_w)
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .font_family(FONT_UI_FAMILY)
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::BOLD)
+                                .line_height(px(16.0))
+                                .text_color(rgb(theme.text_primary))
+                                .child(display_name),
+                        )
+                        .children(display_sub.map(|sub| {
+                            div()
+                                .max_w(brand_max_w)
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .font_family(FONT_MONO_FAMILY)
+                                .text_size(px(11.0))
+                                .line_height(px(14.0))
+                                .text_color(rgb(theme.text_muted))
+                                .child(sub)
+                        })),
+                )
+        }
         None => div()
             .h_full()
             .flex()
@@ -241,6 +277,7 @@ pub fn render_toolbar(props: ToolbarProps<'_>, actions: ToolbarActions) -> AnyEl
 
         div()
             .relative()
+            .debug_selector(|| "toolbar-tabs-capsule".to_string())
             .h(px(34.0))
             .px(px(TOOLBAR_CAPSULE_PAD_X))
             .rounded_full()
@@ -260,6 +297,11 @@ pub fn render_toolbar(props: ToolbarProps<'_>, actions: ToolbarActions) -> AnyEl
             )
     });
 
+    // Leftmost pill in the right cluster: 1 active Agent Logo Liquid Glass pill.
+    // Expands leftward into the drag spacer on hover so Find / Projects / Settings
+    // never shift by even a single pixel.
+    let agent_pill = render_agent_pill(&props, on_open_agent_settings, on_agent_hover, window, cx);
+
     // Right-side Find pill trigger. No printed key hint inside the pill.
     let find_btn = has_project.then(|| {
         let label = if props.compact_width {
@@ -270,10 +312,11 @@ pub fn render_toolbar(props: ToolbarProps<'_>, actions: ToolbarActions) -> AnyEl
         let min_w = if props.compact_width {
             px(64.0)
         } else {
-            px(136.0)
+            px(96.0)
         };
         let mut btn = div()
             .id("toolbar-find-btn")
+            .debug_selector(|| "toolbar-find-btn".to_string())
             .h(px(32.0))
             .min_w(min_w)
             .px(px(13.0))
@@ -310,6 +353,7 @@ pub fn render_toolbar(props: ToolbarProps<'_>, actions: ToolbarActions) -> AnyEl
     let projects_btn = has_project.then(|| {
         div()
             .id("toolbar-projects-btn")
+            .debug_selector(|| "toolbar-projects-btn".to_string())
             .h(px(32.0))
             .px(px(12.0))
             .rounded_full()
@@ -333,8 +377,9 @@ pub fn render_toolbar(props: ToolbarProps<'_>, actions: ToolbarActions) -> AnyEl
             .child("Projects")
     });
 
-    let mut themes_btn = div()
-        .id("titlebar-themes-btn")
+    let mut settings_btn = div()
+        .id("titlebar-settings-btn")
+        .debug_selector(|| "titlebar-settings-btn".to_string())
         .h(px(32.0))
         .px(px(14.0))
         .rounded_full()
@@ -350,14 +395,14 @@ pub fn render_toolbar(props: ToolbarProps<'_>, actions: ToolbarActions) -> AnyEl
         .hover(|s| s.bg(rgba(theme.control_hover_bg)))
         .active(|s| s.opacity(0.78))
         .on_click(move |_: &ClickEvent, window, cx| on_toggle_themes(window, cx))
-        .child("Themes");
+        .child("Settings");
 
     if props.themes_open {
-        themes_btn = themes_btn
+        settings_btn = settings_btn
             .bg(rgba(theme.control_hover_bg))
             .border_color(rgba(theme.border_strong));
     } else {
-        themes_btn = themes_btn
+        settings_btn = settings_btn
             .bg(rgba(theme.control_bg))
             .border_color(rgba(theme.border_subtle));
     }
@@ -483,13 +528,155 @@ pub fn render_toolbar(props: ToolbarProps<'_>, actions: ToolbarActions) -> AnyEl
                         .flex()
                         .items_center()
                         .gap(px(8.0))
+                        .child(agent_pill)
                         .children(find_btn)
                         .children(projects_btn)
-                        .child(themes_btn)
+                        .child(settings_btn)
                         .children(custom_controls),
                 ),
         )
         .into_any_element()
+}
+
+/// Renders the hover-expanding Liquid Glass agent logo pill.
+fn render_agent_pill(
+    props: &ToolbarProps<'_>,
+    on_open_agent_settings: ToolbarCallback,
+    on_agent_hover: ToolbarHoverCallback,
+    window: &mut Window,
+    cx: &mut gpui::App,
+) -> AnyElement {
+    let theme = props.theme;
+    let snapshot = props.agent_snapshot;
+    let hovered = props.agent_hovered;
+    let active_open = props.agent_settings_open;
+    let reduce_motion = platform::reduce_motion_enabled();
+
+    let logo = render_agent_logo_animated(
+        snapshot.active_brand,
+        snapshot.active_state,
+        props.agent_shine_gen,
+        theme,
+        18.0,
+        window,
+        cx,
+    );
+
+    // Only expand inline when the right wing has comfortable breathing room
+    // between the centered tab capsule and the right control cluster (accounting
+    // for client-side `- + x` window controls on Linux/Windows):
+    // - >= full_threshold (or no project open, so no center tabs): full "brand · status"
+    // - short_threshold..full_threshold: concise status word ("connected", "working", "ready", "not connected")
+    // - < short_threshold: keep compact icon pill so hover never collides with the tabs capsule.
+    let has_project = props.project_name.is_some();
+    let controls_reserve = if platform::uses_custom_window_controls() {
+        110.0
+    } else {
+        0.0
+    };
+    let full_threshold = 1440.0 + controls_reserve;
+    let short_threshold = 1240.0 + controls_reserve;
+    let (label, target_label_w) = if !has_project || props.window_width >= full_threshold {
+        let full = snapshot.hover_label();
+        let w = (full.chars().count() as f32 * 6.9 + 12.0).ceil();
+        (full, w)
+    } else if props.window_width >= short_threshold {
+        let short = snapshot.active_state.status_word().to_string();
+        let w = (short.chars().count() as f32 * 6.3 + 10.0).ceil();
+        (short, w)
+    } else {
+        (String::new(), 0.0)
+    };
+
+    let label_el: AnyElement = if reduce_motion || props.agent_hover_gen == 0 {
+        let width = if hovered { target_label_w } else { 0.0 };
+        let opacity = if hovered { 1.0 } else { 0.0 };
+        div()
+            .w(px(width))
+            .opacity(opacity)
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .flex()
+            .items_center()
+            .child(
+                div()
+                    .pl(px(7.0))
+                    .pr(px(3.0))
+                    .font_family(FONT_UI_FAMILY)
+                    .text_size(px(11.5))
+                    .text_color(rgb(theme.text_secondary))
+                    .child(label),
+            )
+            .into_any_element()
+    } else {
+        let (from_w, to_w) = if hovered {
+            (0.0, target_label_w)
+        } else {
+            (target_label_w, 0.0)
+        };
+        let (from_a, to_a) = if hovered { (0.0, 1.0) } else { (1.0, 0.0) };
+        let anim_id = SharedString::from(format!("toolbar-agent-label-{}", props.agent_hover_gen));
+        div()
+            .w(px(to_w))
+            .opacity(to_a)
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .flex()
+            .items_center()
+            .child(
+                div()
+                    .pl(px(7.0))
+                    .pr(px(3.0))
+                    .font_family(FONT_UI_FAMILY)
+                    .text_size(px(11.5))
+                    .text_color(rgb(theme.text_secondary))
+                    .child(label),
+            )
+            .with_animation(anim_id, ease_out_anim(AGENT_PILL_HOVER_MS), move |el, t| {
+                el.w(px(lerp(from_w, to_w, t)))
+                    .opacity(lerp(from_a, to_a, t))
+            })
+            .into_any_element()
+    };
+
+    div()
+        .id("toolbar-agent-pill")
+        .debug_selector(|| "toolbar-agent-pill".to_string())
+        .h(px(32.0))
+        .min_w(px(32.0))
+        .px(px(7.0))
+        .rounded_full()
+        .cursor_pointer()
+        .border_1()
+        .when(active_open || hovered, |el| {
+            el.bg(rgba(theme.control_hover_bg))
+                .border_color(rgba(theme.border_strong))
+        })
+        .when(!active_open && !hovered, |el| {
+            el.bg(rgba(theme.control_bg))
+                .border_color(rgba(theme.border_subtle))
+        })
+        .active(|s| s.opacity(0.78))
+        .flex()
+        .items_center()
+        .justify_center()
+        .on_hover(move |is_hovered, window, cx| on_agent_hover(*is_hovered, window, cx))
+        .on_click(move |_: &ClickEvent, window, cx| on_open_agent_settings(window, cx))
+        .child(logo)
+        .child(label_el)
+        .into_any_element()
+}
+
+/// Truncates long project or folder names with a crisp trailing `…` ellipsis so
+/// titlebar labels never clip abruptly mid-letter.
+fn truncate_with_ellipsis(text: &str, max_chars: usize) -> String {
+    let count = text.chars().count();
+    if count <= max_chars || max_chars <= 1 {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max_chars - 1).collect();
+    out.push('…');
+    out
 }
 
 /// Paints a crisp 2-segment vector chevron for back/forward history buttons.
@@ -544,4 +731,22 @@ fn und_mark(theme: &ThemeTokens) -> gpui::Div {
                 .rounded(px(0.5))
                 .bg(rgb(theme.accent_primary)),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncate_with_ellipsis_keeps_short_names_and_adds_crisp_ellipsis() {
+        assert_eq!(truncate_with_ellipsis("und", 32), "und");
+        assert_eq!(
+            truncate_with_ellipsis("UnderstandAnythingPrototype-work", 32),
+            "UnderstandAnythingPrototype-work"
+        );
+        assert_eq!(
+            truncate_with_ellipsis("UnderstandAnythingPrototype-work", 19),
+            "UnderstandAnything…"
+        );
+    }
 }

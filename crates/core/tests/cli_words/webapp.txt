@@ -46,19 +46,19 @@ summary: It holds a web app made with React and a server made with FastAPI.
     "prompt": "Which of these does `getScan` (in src/api.ts) call?",
     "choices": [
       {
+        "label": "list_scans",
+        "id": "backend/app/api/scans.py#list_scans",
+        "file": "backend/app/api/scans.py"
+      },
+      {
         "label": "listScans",
         "id": "src/api.ts#listScans",
         "file": "src/api.ts"
       },
       {
-        "label": "upload_video",
-        "id": "backend/app/api/scans.py#upload_video",
-        "file": "backend/app/api/scans.py"
-      },
-      {
-        "label": "list_scans",
-        "id": "backend/app/api/scans.py#list_scans",
-        "file": "backend/app/api/scans.py"
+        "label": "start",
+        "id": "src/main.tsx#start",
+        "file": "src/main.tsx"
       },
       {
         "label": "getJson",
@@ -261,14 +261,14 @@ summary: It holds a web app made with React and a server made with FastAPI.
         "file": "backend/app/api/scans.py"
       },
       {
-        "label": "upload_video",
-        "id": "backend/app/api/scans.py#upload_video",
-        "file": "backend/app/api/scans.py"
-      },
-      {
         "label": "postJson",
         "id": "src/client.ts#postJson",
         "file": "src/client.ts"
+      },
+      {
+        "label": "start",
+        "id": "src/main.tsx#start",
+        "file": "src/main.tsx"
       },
       {
         "label": "listScans",
@@ -323,9 +323,9 @@ summary: It holds a web app made with React and a server made with FastAPI.
         "file": "src/api.ts"
       },
       {
-        "label": "src/client.ts",
-        "id": "src/client.ts",
-        "file": "src/client.ts"
+        "label": "index.html",
+        "id": "index.html",
+        "file": "index.html"
       },
       {
         "label": "backend/app/api/scans.py",
@@ -333,9 +333,9 @@ summary: It holds a web app made with React and a server made with FastAPI.
         "file": "backend/app/api/scans.py"
       },
       {
-        "label": "index.html",
-        "id": "index.html",
-        "file": "index.html"
+        "label": "backend/app/api/__init__.py",
+        "id": "backend/app/api/__init__.py",
+        "file": "backend/app/api/__init__.py"
       }
     ],
     "answer": 0,
@@ -348,9 +348,9 @@ summary: It holds a web app made with React and a server made with FastAPI.
     "prompt": "Which of these calls `getJson` (from src/client.ts)?",
     "choices": [
       {
-        "label": "upload_video",
-        "id": "backend/app/api/scans.py#upload_video",
-        "file": "backend/app/api/scans.py"
+        "label": "postJson",
+        "id": "src/client.ts#postJson",
+        "file": "src/client.ts"
       },
       {
         "label": "listScans",
@@ -363,9 +363,9 @@ summary: It holds a web app made with React and a server made with FastAPI.
         "file": "backend/app/api/scans.py"
       },
       {
-        "label": "postJson",
-        "id": "src/client.ts#postJson",
-        "file": "src/client.ts"
+        "label": "start",
+        "id": "src/main.tsx#start",
+        "file": "src/main.tsx"
       }
     ],
     "answer": 1,
@@ -443,14 +443,14 @@ summary: It holds a web app made with React and a server made with FastAPI.
         "file": "src/client.ts"
       },
       {
-        "label": "start",
-        "id": "src/main.tsx#start",
-        "file": "src/main.tsx"
-      },
-      {
         "label": "upload_video",
         "id": "backend/app/api/scans.py#upload_video",
         "file": "backend/app/api/scans.py"
+      },
+      {
+        "label": "start",
+        "id": "src/main.tsx#start",
+        "file": "src/main.tsx"
       },
       {
         "label": "list_scans",
@@ -483,9 +483,9 @@ summary: It holds a web app made with React and a server made with FastAPI.
         "file": "index.html"
       },
       {
-        "label": "src/client.ts",
-        "id": "src/client.ts",
-        "file": "src/client.ts"
+        "label": "src/main.tsx",
+        "id": "src/main.tsx",
+        "file": "src/main.tsx"
       }
     ],
     "answer": 0,
@@ -503,9 +503,9 @@ summary: It holds a web app made with React and a server made with FastAPI.
         "file": "src/main.tsx"
       },
       {
-        "label": "listScans",
-        "id": "src/api.ts#listScans",
-        "file": "src/api.ts"
+        "label": "getJson",
+        "id": "src/client.ts#getJson",
+        "file": "src/client.ts"
       },
       {
         "label": "getScan",
@@ -513,9 +513,9 @@ summary: It holds a web app made with React and a server made with FastAPI.
         "file": "src/api.ts"
       },
       {
-        "label": "getJson",
-        "id": "src/client.ts#getJson",
-        "file": "src/client.ts"
+        "label": "list_scans",
+        "id": "backend/app/api/scans.py#list_scans",
+        "file": "backend/app/api/scans.py"
       }
     ],
     "answer": 0,
@@ -530,14 +530,14 @@ summary: It holds a web app made with React and a server made with FastAPI.
     "prompt": "Which of these does `createScan` (in src/api.ts) call?",
     "choices": [
       {
+        "label": "uploadVideo",
+        "id": "src/api.ts#uploadVideo",
+        "file": "src/api.ts"
+      },
+      {
         "label": "start",
         "id": "src/main.tsx#start",
         "file": "src/main.tsx"
-      },
-      {
-        "label": "upload_video",
-        "id": "backend/app/api/scans.py#upload_video",
-        "file": "backend/app/api/scans.py"
       },
       {
         "label": "postJson",
@@ -545,9 +545,9 @@ summary: It holds a web app made with React and a server made with FastAPI.
         "file": "src/client.ts"
       },
       {
-        "label": "uploadVideo",
-        "id": "src/api.ts#uploadVideo",
-        "file": "src/api.ts"
+        "label": "upload_video",
+        "id": "backend/app/api/scans.py#upload_video",
+        "file": "backend/app/api/scans.py"
       }
     ],
     "answer": 2,
@@ -680,19 +680,19 @@ summary: It holds a web app made with React and a server made with FastAPI.
     "prompt": "Which of these does `getScan` (in src/api.ts) call?",
     "choices": [
       {
-        "label": "postJson",
-        "id": "src/client.ts#postJson",
-        "file": "src/client.ts"
+        "label": "listScans",
+        "id": "src/api.ts#listScans",
+        "file": "src/api.ts"
+      },
+      {
+        "label": "create_scan",
+        "id": "backend/app/api/scans.py#create_scan",
+        "file": "backend/app/api/scans.py"
       },
       {
         "label": "start",
         "id": "src/main.tsx#start",
         "file": "src/main.tsx"
-      },
-      {
-        "label": "listScans",
-        "id": "src/api.ts#listScans",
-        "file": "src/api.ts"
       },
       {
         "label": "getJson",
@@ -710,9 +710,9 @@ summary: It holds a web app made with React and a server made with FastAPI.
     "prompt": "Which file holds `start`?",
     "choices": [
       {
-        "label": "backend/app/main.py",
-        "id": "backend/app/main.py",
-        "file": "backend/app/main.py"
+        "label": "backend/app/api/__init__.py",
+        "id": "backend/app/api/__init__.py",
+        "file": "backend/app/api/__init__.py"
       },
       {
         "label": "src/client.ts",
@@ -750,14 +750,14 @@ summary: It holds a web app made with React and a server made with FastAPI.
         "file": "src/main.tsx"
       },
       {
-        "label": "list_scans",
-        "id": "backend/app/api/scans.py#list_scans",
-        "file": "backend/app/api/scans.py"
-      },
-      {
         "label": "create_scan",
         "id": "backend/app/api/scans.py#create_scan",
         "file": "backend/app/api/scans.py"
+      },
+      {
+        "label": "postJson",
+        "id": "src/client.ts#postJson",
+        "file": "src/client.ts"
       }
     ],
     "answer": 1,

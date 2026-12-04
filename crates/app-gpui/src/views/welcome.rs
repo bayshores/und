@@ -50,6 +50,10 @@ use crate::state::{
     RepoPreferencesStore,
 };
 use crate::theme::{ExplainProgress, RecentProject, ThemeMode, ThemeStore, ThemeTokens};
+use crate::views::agent_logo::{
+    resolve_agent_snapshot, AgentBadgeState, AgentSnapshot, AgentStatusInputs,
+    SHINE_CONNECTED_CADENCE_MS, SHINE_HOVER_COOLDOWN_MS,
+};
 use crate::views::catchup_sheet::{render_catch_up_sheet, CatchUpSheetActions, CatchUpSheetProps};
 use crate::views::changes::{
     load_recent_commits, render_changes_panel, ChangeKind, ChangesActions, ChangesCanvasProps,
@@ -66,7 +70,7 @@ use crate::views::outline_sheet::{
 use crate::views::quiz_sheet::{render_quiz_sheet, QuizSheetActions, QuizSheetProps};
 use crate::views::search_modal::{render_search_modal, SearchModalActions, SearchModalProps};
 use crate::views::story_sheet::StorySheet;
-use crate::views::themes_popover::{PanelKey, ThemesPopover};
+use crate::views::themes_popover::{PanelKey, SettingsSection, ThemesPopover};
 use crate::views::toolbar::{render_toolbar, ToolbarActions, ToolbarProps};
 use crate::watch::SaveWatch;
 use crate::{
@@ -228,6 +232,21 @@ pub struct ShellWindow {
     catch_up: Option<CatchUpRun>,
     /// What a coding agent does in the project right now.
     agent: AgentTrail,
+    /// Verified live `und mcp` sessions observed via mtime-gated polling.
+    live_mcp_sessions: Vec<und_core::agent_status::LiveMcpSession>,
+    /// Top-bar agent logo pill hover and metallic-shine cadence state.
+    agent_pill_hovered: bool,
+    agent_pill_hover_gen: u64,
+    agent_shine_gen: u64,
+    agent_last_hover_glint: Option<Instant>,
+    agent_last_badge_state: AgentBadgeState,
+    agent_shine_timer_gen: u64,
+    agent_shine_timer_active: bool,
+    /// Tracks window deactivation so regaining focus after >=15s refreshes agents.
+    last_window_inactive_at: Option<Instant>,
+    /// Tracks whether `CliToolCenter` was running an action on the previous render
+    /// so completion triggers an automatic agent re-check.
+    cli_was_working: bool,
     /// Counts the projects opened, so that the watch of an earlier
     /// project stops.
     agent_watch_gen: u64,
@@ -379,6 +398,16 @@ impl ShellWindow {
             catch_up_read: false,
             catch_up: None,
             agent: AgentTrail::default(),
+            live_mcp_sessions: Vec::new(),
+            agent_pill_hovered: false,
+            agent_pill_hover_gen: 0,
+            agent_shine_gen: 0,
+            agent_last_hover_glint: None,
+            agent_last_badge_state: AgentBadgeState::Disconnected,
+            agent_shine_timer_gen: 0,
+            agent_shine_timer_active: false,
+            last_window_inactive_at: None,
+            cli_was_working: false,
             agent_watch_gen: 0,
             agent_wake: None,
             changes_gen: 0,
@@ -403,9 +432,13 @@ impl ShellWindow {
         };
         this.load_welcome_stack(cx);
         // The picture's idle motion stops while the window is not the
-        // active one, and starts again when it is.
+        // active one, and starts again when it is. Regaining focus after >=15s
+        // away also re-checks installed agents cleanly in the background.
         this.parts
-            .keep(cx.observe_window_activation(window, |_, _, cx| cx.notify()));
+            .keep(cx.observe_window_activation(window, |this, window, cx| {
+                this.on_window_activation_changed(window.is_window_active(), cx);
+                cx.notify();
+            }));
 
         if let Some(path) = initial_path {
             this.start_scan(path, cx);
@@ -505,15 +538,153 @@ impl ShellWindow {
         .detach();
     }
 
-    pub fn toggle_themes(&mut self, cx: &mut Context<Self>) {
-        if self.themes_open && !self.themes_closing {
+    fn on_window_activation_changed(&mut self, active: bool, cx: &mut Context<Self>) {
+        if active {
+            if let Some(away_since) = self.last_window_inactive_at.take() {
+                if crate::clock::since(away_since) >= Duration::from_secs(15) {
+                    let root = self.project.as_ref().map(|proj| proj.root.clone());
+                    agent_view::refresh_agents_for_project(root, cx);
+                }
+            }
+        } else {
+            self.last_window_inactive_at = Some(crate::clock::now());
+        }
+    }
+
+    pub(crate) fn agent_snapshot(&self, cx: &App) -> AgentSnapshot {
+        let settings = &cx.global::<ThemeStore>().settings;
+        let found = agent_view::found_agents(cx);
+        let env = agent_view::agent_environment(cx);
+        let in_app_working = self
+            .parts
+            .explain
+            .as_ref()
+            .is_some_and(|run| run.step == crate::canvas::parts_explain::Step::Running)
+            || self
+                .change_run
+                .as_ref()
+                .is_some_and(|run| run.step == crate::canvas::parts_explain::Step::Running);
+        let now_ms = agent::now_ms();
+        let recent_trail_active = self
+            .agent
+            .marks(now_ms, false)
+            .iter()
+            .any(|mark| !matches!(mark.did, AgentDid::Saved));
+        let trail_connected_recently = !self.agent.rows(now_ms).is_empty();
+        let live_sessions = if self.project.is_some() {
+            self.live_mcp_sessions.as_slice()
+        } else {
+            env.live_sessions.as_slice()
+        };
+        resolve_agent_snapshot(
+            settings,
+            &AgentStatusInputs {
+                found,
+                antigravity_installed: env.antigravity_installed,
+                mcp_configured: env.mcp_configured,
+                live_sessions,
+                in_app_working,
+                recent_trail_active,
+                trail_connected_recently,
+            },
+        )
+    }
+
+    fn on_agent_pill_hover(&mut self, hovered: bool, cx: &mut Context<Self>) {
+        if self.agent_pill_hovered == hovered {
+            return;
+        }
+        self.agent_pill_hovered = hovered;
+        self.agent_pill_hover_gen = self.agent_pill_hover_gen.wrapping_add(1);
+        if hovered && !platform::reduce_motion_enabled() {
+            let snapshot = self.agent_snapshot(cx);
+            if snapshot.active_state.is_colored() {
+                let now = crate::clock::now();
+                let ready = self.agent_last_hover_glint.is_none_or(|last| {
+                    crate::clock::since(last) >= Duration::from_millis(SHINE_HOVER_COOLDOWN_MS)
+                });
+                if ready {
+                    self.agent_shine_gen = self.agent_shine_gen.wrapping_add(1);
+                    self.agent_last_hover_glint = Some(now);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// Maintains the 3-tier metallic shine cadence:
+    /// - `Connected`: quiet 5.0s timer bumps `agent_shine_gen` for a 1-shot 850ms glint
+    ///   (gated on `window_active && !reduce_motion`; 0 FPS during rest or unfocused).
+    /// - `Working`: continuous 1.1s sweep owned by `render_agent_logo_animated` (timer paused).
+    /// - `Ready` / `Disconnected` / `reduce_motion` / unfocused: zero timers.
+    fn sync_agent_shine(
+        &mut self,
+        state: AgentBadgeState,
+        window_active: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let reduce_motion = platform::reduce_motion_enabled();
+        if state != self.agent_last_badge_state {
+            if state == AgentBadgeState::Connected && window_active && !reduce_motion {
+                self.agent_shine_gen = self.agent_shine_gen.wrapping_add(1);
+            }
+            self.agent_last_badge_state = state;
+        }
+
+        let want_timer =
+            state == AgentBadgeState::Connected && window_active && !reduce_motion && !cfg!(test);
+        if want_timer && !self.agent_shine_timer_active {
+            self.agent_shine_timer_active = true;
+            self.agent_shine_timer_gen = self.agent_shine_timer_gen.wrapping_add(1);
+            let gen = self.agent_shine_timer_gen;
+            cx.spawn(async move |this, cx| loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(SHINE_CONNECTED_CADENCE_MS))
+                    .await;
+                let keep_going = this.update(cx, |view, cx| {
+                    if !view.agent_shine_timer_active || view.agent_shine_timer_gen != gen {
+                        return false;
+                    }
+                    if platform::reduce_motion_enabled()
+                        || view.last_window_inactive_at.is_some()
+                        || view.agent_snapshot(cx).active_state != AgentBadgeState::Connected
+                    {
+                        view.agent_shine_timer_active = false;
+                        return false;
+                    }
+                    view.agent_shine_gen = view.agent_shine_gen.wrapping_add(1);
+                    cx.notify();
+                    true
+                });
+                if !matches!(keep_going, Ok(true)) {
+                    break;
+                }
+            })
+            .detach();
+        } else if !want_timer && self.agent_shine_timer_active {
+            self.agent_shine_timer_active = false;
+            self.agent_shine_timer_gen = self.agent_shine_timer_gen.wrapping_add(1);
+        }
+    }
+
+    pub fn open_settings(&mut self, section: SettingsSection, cx: &mut Context<Self>) {
+        let already_in_section = self.themes_open
+            && !self.themes_closing
+            && self.themes_popover.read(cx).active_section() == section;
+        if already_in_section {
             self.close_themes(cx);
             return;
         }
         sound::play(Moment::Press);
-        self.themes_popover
-            .update(cx, |panel, _| panel.forget_cursor());
+        let snapshot = self.agent_snapshot(cx);
+        self.themes_popover.update(cx, |panel, cx| {
+            panel.forget_cursor();
+            panel.sync_agent_snapshot(snapshot);
+            panel.set_section(section, cx);
+        });
         crate::cli_tool::refresh(cx);
+        let project_root = self.project.as_ref().map(|proj| proj.root.clone());
+        agent_view::refresh_agents_for_project(project_root, cx);
         self.themes_open = true;
         self.themes_closing = false;
         self.themes_open_gen = self.themes_open_gen.wrapping_add(1);
@@ -524,6 +695,14 @@ impl ShellWindow {
             self.search_closing = false;
         }
         cx.notify();
+    }
+
+    pub fn toggle_themes(&mut self, cx: &mut Context<Self>) {
+        if self.themes_open && !self.themes_closing {
+            self.close_themes(cx);
+            return;
+        }
+        self.open_settings(SettingsSection::Themes, cx);
     }
 
     pub fn close_themes(&mut self, cx: &mut Context<Self>) {
@@ -1117,6 +1296,8 @@ impl ShellWindow {
                         } else if initial_tab == ActiveTab::Changes {
                             view.refresh_changes(None, cx);
                         }
+                        let opened_root = view.project.as_ref().map(|p| p.root.clone());
+                        agent_view::refresh_agents_for_project(opened_root, cx);
                         view.watch_agent(cx);
                         view.refresh_catch_up(cx);
                     }
@@ -1180,6 +1361,7 @@ impl ShellWindow {
         const STILL_OPEN_MS: i64 = 10_000;
 
         self.agent = AgentTrail::default();
+        self.live_mcp_sessions.clear();
         self.agent_watch_gen = self.agent_watch_gen.wrapping_add(1);
         let watch = self.agent_watch_gen;
         self.stop_agent_watch();
@@ -1212,6 +1394,9 @@ impl ShellWindow {
                 .map(|watch| watch.saved.clone())
                 .unwrap_or_default();
             let mut seen_trail = None;
+            let mut seen_sessions_mtime = None;
+            let mut session_wake_at: Option<i64> = None;
+            let mut had_live_sessions = false;
             let mut after = 0;
             let mut wake_at = None;
             let mut first_look = true;
@@ -1233,28 +1418,62 @@ impl ShellWindow {
                                 let timer = executor.timer(Duration::from_millis(wait as u64));
                                 futures::future::select(timer, woken.next()).await;
                             }
+                            let now = agent::now_ms();
                             let saves = saved.take();
                             let folder_gone = !root.is_dir();
                             let trail_stamp = agent::trail_stamp(&root);
                             let map_stamp = agent::map_stamp(&root);
+                            let sessions_mtime = und_core::agent_status::sessions_dir_mtime();
                             let new_events = first_look || trail_stamp != seen_trail;
+                            let sessions_changed =
+                                first_look || sessions_mtime != seen_sessions_mtime;
+                            let session_working_due = session_wake_at.is_some_and(|at| now >= at);
                             first_look = false;
-                            let due = wake_at.is_some_and(|at: i64| agent::now_ms() >= at);
+                            let due = wake_at.is_some_and(|at: i64| now >= at);
+                            let check_sessions = sessions_changed
+                                || session_working_due
+                                || (due && had_live_sessions);
                             let news = new_events
                                 || map_stamp != seen_map
                                 || !saves.is_empty()
-                                || folder_gone != seen_gone;
+                                || folder_gone != seen_gone
+                                || check_sessions;
                             if news || due || stopped.load(Ordering::Relaxed) {
                                 let events = new_events.then(|| agent::ask_trail(&root, after));
-                                return (events, trail_stamp, map_stamp, saves, folder_gone, woken);
+                                let live_sessions = check_sessions.then(|| {
+                                    und_core::agent_status::read_live_sessions(
+                                        Some(&root),
+                                        und_core::agent_status::now_epoch_ms(),
+                                    )
+                                });
+                                return (
+                                    events,
+                                    trail_stamp,
+                                    map_stamp,
+                                    saves,
+                                    folder_gone,
+                                    live_sessions,
+                                    sessions_mtime,
+                                    woken,
+                                );
                             }
                         }
                     })
                 };
-                let (events, trail_stamp, map_stamp, saves, folder_gone, back) = look.await;
+                let (
+                    events,
+                    trail_stamp,
+                    map_stamp,
+                    saves,
+                    folder_gone,
+                    live_sessions,
+                    sessions_mtime,
+                    back,
+                ) = look.await;
                 woken = back;
                 seen_gone = folder_gone;
                 seen_trail = trail_stamp;
+                seen_sessions_mtime = sessions_mtime;
                 first_look = false;
                 let next = this.update(cx, |view, cx| {
                     if view.agent_watch_gen != watch || view.project.is_none() {
@@ -1276,20 +1495,47 @@ impl ShellWindow {
                     if edited || (map_stamp.is_some() && map_stamp != view.map_stamp) {
                         view.reload_map(edited, cx);
                     }
-                    if view.agent.changed(now, fades) {
+                    let mut notify = view.agent.changed(now, fades);
+                    if let Some(sessions) = live_sessions {
+                        if sessions != view.live_mcp_sessions {
+                            view.live_mcp_sessions = sessions;
+                            notify = true;
+                        }
+                    }
+                    if notify {
                         cx.notify();
                     }
+                    let next_session_wake = view
+                        .live_mcp_sessions
+                        .iter()
+                        .filter(|s| s.working_now)
+                        .map(|s| {
+                            s.session
+                                .last_seen_ms
+                                .saturating_add(und_core::agent_status::WORKING_WINDOW_MS)
+                                .saturating_add(50)
+                        })
+                        .min();
                     let still_open = now + STILL_OPEN_MS;
                     let wake_at = view
                         .agent
                         .next_change(now, fades)
-                        .map_or(still_open, |at| at.min(still_open));
-                    Some((view.agent.last_id, wake_at, view.map_stamp))
+                        .into_iter()
+                        .chain(next_session_wake)
+                        .fold(still_open, i64::min);
+                    Some((
+                        view.agent.last_id,
+                        wake_at,
+                        view.map_stamp,
+                        next_session_wake,
+                        !view.live_mcp_sessions.is_empty(),
+                    ))
                 });
-                let Ok(Some((last_id, at, map))) = next else {
+                let Ok(Some((last_id, at, map, next_session_wake, has_live))) = next else {
                     break;
                 };
-                (after, wake_at, seen_map) = (last_id, Some(at), map);
+                (after, wake_at, seen_map, session_wake_at, had_live_sessions) =
+                    (last_id, Some(at), map, next_session_wake, has_live);
             }
             drop(save_watch);
             if std::env::var_os("UND_WATCH_LOG").is_some() {
@@ -1743,6 +1989,7 @@ impl ShellWindow {
         self.ways_in = None;
         self.make_yours = None;
         self.parts_code_sheet = false;
+        self.live_mcp_sessions.clear();
         self.stop_agent_watch();
         self.story_state = None;
         self.story_sheet = None;
@@ -1808,14 +2055,50 @@ impl ShellWindow {
             .project
             .as_ref()
             .and_then(|p| p.selected_file_id.clone());
+
+        let mut missing_in_map = false;
+        let mut selected_after: Option<String> = None;
         if let Some(proj) = self.project.as_mut() {
             proj.search_open = false;
-            proj.jump_to_file(&file_id);
-            proj.notice_message = None;
+            if proj.index.node_index(&file_id).is_some() {
+                proj.jump_to_file(&file_id);
+                proj.notice_message = None;
+                selected_after = proj.selected_file_id.clone();
+            } else {
+                proj.set_tab(ActiveTab::Map);
+                proj.clear_selection();
+                proj.notice_message = Some(format!(
+                    "couldn't show {file_id} on the map — it isn't in this project anymore"
+                ));
+                missing_in_map = true;
+            }
         }
+
+        // If the 3D Stack is drilled into an unrelated folder that hides the
+        // jumped-to file, step back out until its block is visible and selected.
+        if let (Some(proj), Some(target_id)) = (self.project.as_ref(), selected_after.as_deref()) {
+            let mut backed_out = false;
+            while self.stack.opened_folder().is_some() {
+                let scene = self.stack.scene_for(&proj.root, &proj.index);
+                if block_of(&scene, &proj.index, target_id).is_some() {
+                    break;
+                }
+                self.stack.close_folder();
+                backed_out = true;
+            }
+            if backed_out {
+                self.remember_stack_folders();
+            }
+        }
+
         self.search_closing = false;
         self.ways_in = None;
-        self.parts_code_sheet = self.shows_parts();
+        let showing_parts = self.shows_parts();
+        self.parts_code_sheet = !missing_in_map && showing_parts;
+        if !missing_in_map && showing_parts {
+            let target_id = selected_after.as_deref().unwrap_or(file_id.as_str());
+            self.parts.select_file(target_id);
+        }
         if self.catch_up.take().is_some() {
             self.stack.look_at(None);
         }
@@ -1823,11 +2106,25 @@ impl ShellWindow {
             self.prev_tab = old_tab;
             self.tab_change_gen = self.tab_change_gen.wrapping_add(1);
         }
-        if prev_sel.as_deref() != Some(file_id.as_str()) {
+        if !missing_in_map && prev_sel.as_deref() != selected_after.as_deref() {
             sound::play(Moment::Select);
             self.sheet_anim_gen = self.sheet_anim_gen.wrapping_add(1);
         }
         self.refresh_cached_proof();
+        if !missing_in_map {
+            let missing_on_disk = self
+                .cached_proof
+                .as_ref()
+                .is_none_or(|proof| proof.read_error.is_some());
+            if missing_on_disk {
+                if let Some(proj) = self.project.as_mut() {
+                    let display = selected_after.as_deref().unwrap_or(file_id.as_str());
+                    proj.notice_message = Some(format!(
+                        "couldn't read {display} — it isn't on disk anymore"
+                    ));
+                }
+            }
+        }
         window.focus(&self.root_focus);
         cx.notify();
     }
@@ -1899,6 +2196,55 @@ impl ShellWindow {
                     proj.quiz.answer_choice(&proj.index, ans);
                 }
             }
+        }
+        self.sync_stack_for_quiz();
+    }
+
+    /// Ensures the Stack overview scopes to the current quiz question's view/root
+    /// instead of staying stuck inside an unrelated drilled folder (e.g. `crates/app-gpui/`).
+    fn sync_stack_for_quiz(&mut self) {
+        let Some(proj) = self.project.as_mut() else {
+            return;
+        };
+        let Some(question) = proj
+            .quiz
+            .current_question()
+            .filter(|_| !proj.quiz.finished)
+            .cloned()
+        else {
+            return;
+        };
+        if !question.view.is_empty() && proj.index.view(&question.view).is_some() {
+            proj.active_view_id = question.view.clone();
+        }
+        let mut refs: Vec<String> = Vec::new();
+        if let Some(subject) = proj.quiz.subject_id.as_ref() {
+            refs.push(subject.clone());
+        }
+        for choice in &question.choices {
+            if let Some(file) = choice.file.as_ref() {
+                refs.push(file.clone());
+            } else {
+                refs.push(choice.id.clone());
+            }
+        }
+
+        let mut backed_out = false;
+        while self.stack.opened_folder().is_some() {
+            let scene = self.stack.scene_for(&proj.root, &proj.index);
+            let all_visible = !refs.is_empty()
+                && refs.iter().all(|id| {
+                    proj.index.node_index(id).is_none()
+                        || block_of(&scene, &proj.index, id).is_some()
+                });
+            if all_visible {
+                break;
+            }
+            self.stack.close_folder();
+            backed_out = true;
+        }
+        if backed_out {
+            self.remember_stack_folders();
         }
     }
 
@@ -2051,6 +2397,8 @@ impl ShellWindow {
         }
         if needs_quiz_init {
             self.ensure_quiz_ready();
+        } else if tab == ActiveTab::Quiz {
+            self.sync_stack_for_quiz();
         }
         if needs_changes_load {
             self.refresh_changes(None, cx);
@@ -2264,6 +2612,25 @@ impl ShellWindow {
         if self.agent_escape(cx) || self.make_yours_escape(cx) || self.ways_in_escape(cx) {
             return;
         }
+        // If a docked code sheet was opened over the parts picture (via Find,
+        // Story, Quiz, or Changes), Esc closes that sheet first so one press
+        // returns cleanly to the 3D map.
+        let on_map = self
+            .project
+            .as_ref()
+            .is_some_and(|proj| proj.active_tab == ActiveTab::Map);
+        if on_map && self.shows_parts() && self.parts_code_sheet {
+            if let Some(proj) = self.project.as_mut() {
+                proj.clear_selection();
+            }
+            self.parts.selected = None;
+            self.cached_proof = None;
+            self.expanded_neighbors = None;
+            self.parts_code_sheet = false;
+            sound::play(Moment::View);
+            cx.notify();
+            return;
+        }
         if self.parts_escape(cx) {
             return;
         }
@@ -2276,24 +2643,9 @@ impl ShellWindow {
             cx.notify();
             return;
         }
-        // The picture had nothing left to leave. Close a code sheet that was
-        // opened over it (from Find, Story, Quiz, or Changes); otherwise the
-        // building waits behind it and keeps its selection and folders.
-        let on_map = self
-            .project
-            .as_ref()
-            .is_some_and(|proj| proj.active_tab == ActiveTab::Map);
+        // The picture had nothing left to leave: the building waits behind
+        // it and keeps its selection and folders.
         if on_map && self.shows_parts() {
-            if self.parts_code_sheet {
-                if let Some(proj) = self.project.as_mut() {
-                    proj.clear_selection();
-                }
-                self.cached_proof = None;
-                self.expanded_neighbors = None;
-                self.parts_code_sheet = false;
-                sound::play(Moment::View);
-                cx.notify();
-            }
             return;
         }
         let Some(proj) = self.project.as_mut() else {
@@ -2572,6 +2924,7 @@ impl ShellWindow {
             if key == "enter" {
                 sound::play(Moment::Press);
                 proj.quiz.restart_fresh(&proj.index, &proj.root);
+                self.sync_stack_for_quiz();
                 cx.notify();
             }
             return;
@@ -2579,6 +2932,7 @@ impl ShellWindow {
         if proj.quiz.is_current_answered() {
             if matches!(key, "enter" | "space") {
                 proj.quiz.next_question(&proj.index);
+                self.sync_stack_for_quiz();
                 cx.notify();
             }
             return;
@@ -3813,7 +4167,37 @@ impl ShellWindow {
                 .into_any_element()
         });
 
-        let panel = if shows_parts || building_explain {
+        let has_code_sheet = code_sheet_animated.is_some();
+        let map_notice = (!has_code_sheet)
+            .then(|| proj.notice_message.clone())
+            .flatten()
+            .map(|msg| {
+                div()
+                    .id("map-notice-banner")
+                    .absolute()
+                    .top(px(14.0))
+                    .left(px(16.0))
+                    .max_w(px(460.0))
+                    .px(px(12.0))
+                    .py(px(7.0))
+                    .rounded_full()
+                    .bg(rgb(theme.popover_bg))
+                    .border_1()
+                    .border_color(rgba(theme.border_strong))
+                    .font_family(FONT_UI_FAMILY)
+                    .text_size(px(12.0))
+                    .text_color(rgb(theme.text_primary))
+                    .child(msg)
+            });
+        let territory_el = territory_el.children(map_notice);
+
+        let panel = if shows_parts {
+            if self.parts_code_sheet {
+                code_sheet_animated
+            } else {
+                None
+            }
+        } else if building_explain {
             None
         } else {
             code_sheet_animated.or_else(|| {
@@ -4177,8 +4561,9 @@ impl ShellWindow {
                     let _ = weak_next.update(cx, |this, cx| {
                         if let Some(proj) = this.project.as_mut() {
                             proj.quiz.next_question(&proj.index);
-                            cx.notify();
                         }
+                        this.sync_stack_for_quiz();
+                        cx.notify();
                     });
                 }),
                 on_skip: Rc::new(move |_window, cx| {
@@ -4186,8 +4571,9 @@ impl ShellWindow {
                         if let Some(proj) = this.project.as_mut() {
                             sound::play(Moment::Press);
                             proj.quiz.skip_question(&proj.index);
-                            cx.notify();
                         }
+                        this.sync_stack_for_quiz();
+                        cx.notify();
                     });
                 }),
                 on_restart: Rc::new(move |_window, cx| {
@@ -4195,8 +4581,9 @@ impl ShellWindow {
                         if let Some(proj) = this.project.as_mut() {
                             sound::play(Moment::Press);
                             proj.quiz.restart_fresh(&proj.index, &proj.root);
-                            cx.notify();
                         }
+                        this.sync_stack_for_quiz();
+                        cx.notify();
                     });
                 }),
                 on_open_in_map: Rc::new(move |file_id, window, cx| {
@@ -4515,12 +4902,35 @@ impl Render for ShellWindow {
             .is_some_and(ProjectState::can_go_forward);
         let search_open = self.project.as_ref().is_some_and(|p| p.search_open);
 
+        let cli_working_now = cx
+            .try_global::<crate::cli_tool::CliToolCenter>()
+            .is_some_and(crate::cli_tool::CliToolCenter::working);
+        if self.cli_was_working && !cli_working_now {
+            let project_root = self.project.as_ref().map(|proj| proj.root.clone());
+            agent_view::refresh_agents_for_project(project_root, cx);
+        }
+        self.cli_was_working = cli_working_now;
+
+        let agent_snapshot = self.agent_snapshot(cx);
+        self.sync_agent_shine(agent_snapshot.active_state, window.is_window_active(), cx);
+        if self.themes_open {
+            let snapshot_for_settings = agent_snapshot.clone();
+            self.themes_popover.update(cx, |panel, _| {
+                panel.sync_agent_snapshot(snapshot_for_settings);
+            });
+        }
+        let agent_settings_open = self.themes_open
+            && !self.themes_closing
+            && self.themes_popover.read(cx).active_section() == SettingsSection::Agents;
+
         let weak_back = cx.weak_entity();
         let weak_fwd = cx.weak_entity();
         let weak_tab = cx.weak_entity();
         let weak_find = cx.weak_entity();
         let weak_projects = cx.weak_entity();
         let weak_themes = cx.weak_entity();
+        let weak_agent_settings = cx.weak_entity();
+        let weak_agent_hover = cx.weak_entity();
 
         let toolbar_el = render_toolbar(
             ToolbarProps {
@@ -4533,8 +4943,14 @@ impl Render for ShellWindow {
                 can_go_back: can_back,
                 can_go_forward: can_fwd,
                 themes_open: self.themes_open,
+                agent_settings_open,
                 search_open,
                 compact_width,
+                window_width,
+                agent_snapshot: &agent_snapshot,
+                agent_hovered: self.agent_pill_hovered,
+                agent_hover_gen: self.agent_pill_hover_gen,
+                agent_shine_gen: self.agent_shine_gen,
             },
             ToolbarActions {
                 on_back: Box::new(move |_window, cx| {
@@ -4605,7 +5021,19 @@ impl Render for ShellWindow {
                         this.toggle_themes(cx);
                     });
                 }),
+                on_open_agent_settings: Box::new(move |_window, cx| {
+                    let _ = weak_agent_settings.update(cx, |this, cx| {
+                        this.open_settings(SettingsSection::Agents, cx);
+                    });
+                }),
+                on_agent_hover: Box::new(move |hovered, _window, cx| {
+                    let _ = weak_agent_hover.update(cx, |this, cx| {
+                        this.on_agent_pill_hover(hovered, cx);
+                    });
+                }),
             },
+            window,
+            cx,
         );
 
         let visual_camera = self
@@ -5015,7 +5443,10 @@ impl Render for ShellWindow {
             root = root.child(notice);
         }
 
-        // Rex-style Themes popover overlay with smooth open + close transitions.
+        // Multi-section Settings overlay with smooth open + close transitions.
+        // Anchored below the 52px toolbar so clicking toolbar pills (Settings /
+        // Agent Logo / Projects / Find) cleanly toggles or switches sections
+        // without fighting the backdrop's mouse_down dismiss handler.
         if self.themes_open {
             let closing = self.themes_closing;
             let anim_id = if closing {
@@ -5027,7 +5458,10 @@ impl Render for ShellWindow {
                 div()
                     .id("themes-popover-backdrop")
                     .absolute()
-                    .inset_0()
+                    .top(px(52.0))
+                    .left_0()
+                    .right_0()
+                    .bottom_0()
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _, _, cx| {
@@ -5037,7 +5471,7 @@ impl Render for ShellWindow {
                     .child(
                         div()
                             .absolute()
-                            .top(px(52.0))
+                            .top(px(0.0))
                             .right(px(16.0))
                             .child(self.themes_popover.clone())
                             .with_animation(
@@ -5049,7 +5483,7 @@ impl Render for ShellWindow {
                                 }),
                                 move |el, t| {
                                     let p = if closing { 1.0 - t } else { t };
-                                    el.opacity(p).top(px(44.0 + 8.0 * p))
+                                    el.opacity(p).top(px(-8.0 + 8.0 * p))
                                 },
                             ),
                     ),
@@ -5248,7 +5682,8 @@ fn pointed_block(
 }
 
 /// Quiz: the file asked about, and the choices with the letters A to D.
-/// After an answer the right choice is green and a wrong pick is red.
+/// After an answer the right choice is green (and highlighted as the selected
+/// block) and a wrong pick is red.
 fn quiz_marks(quiz: &QuizSessionSlot, index: &GraphIndex, scene: &StackScene) -> StackMarks {
     let mut flags: Vec<StackFlag> = Vec::new();
     if quiz.finished {
@@ -5263,9 +5698,6 @@ fn quiz_marks(quiz: &QuizSessionSlot, index: &GraphIndex, scene: &StackScene) ->
     }
     let (right, wrong) = (block(&quiz.correct_id), block(&quiz.wrong_id));
     for (number, choice) in quiz_choice_blocks(quiz, index, scene) {
-        if flags.iter().any(|flag| flag.block == choice) {
-            continue;
-        }
         let letter = char::from(b'A' + number.min(25) as u8);
         let sign = if right.as_ref() == Some(&choice) {
             FlagSign::Right(letter)
@@ -5274,12 +5706,21 @@ fn quiz_marks(quiz: &QuizSessionSlot, index: &GraphIndex, scene: &StackScene) ->
         } else {
             FlagSign::Choice(letter)
         };
+        if let Some(existing) = flags.iter_mut().find(|flag| flag.block == choice) {
+            // If the correct answer shares a folder block with the asked file,
+            // upgrade it to `Right` so the answer highlight is never swallowed.
+            if matches!(sign, FlagSign::Right(_)) {
+                existing.sign = sign;
+            }
+            continue;
+        }
         flags.push(StackFlag {
             block: choice,
             sign,
         });
     }
     StackMarks {
+        selected: right,
         flags,
         ..StackMarks::default()
     }
@@ -5528,13 +5969,30 @@ fn stack_element(
     marks.hovered = stack.cursor.clone().or_else(|| stack.hovered.clone());
 
     // The Story goes to the files of its stop and the Quiz to the files
-    // of its question. The other tabs show the whole building.
+    // of its question (focusing on the correct answer block once answered).
+    // The other tabs show the whole building.
     let goes_near = match &shows {
         StackShows::Story { near, .. } => *near,
         StackShows::Quiz(_) => true,
         StackShows::Map | StackShows::Changes => false,
     };
-    let near: Vec<String> = marks.flags.iter().map(|flag| flag.block.clone()).collect();
+    let near: Vec<String> = match &shows {
+        StackShows::Quiz(quiz) if quiz.correct_id.is_some() => {
+            let mut focus = Vec::new();
+            if let Some(selected) = marks.selected.clone() {
+                focus.push(selected);
+            }
+            for flag in &marks.flags {
+                if matches!(flag.sign, FlagSign::Asked | FlagSign::Right(_))
+                    && !focus.contains(&flag.block)
+                {
+                    focus.push(flag.block.clone());
+                }
+            }
+            focus
+        }
+        _ => marks.flags.iter().map(|flag| flag.block.clone()).collect(),
+    };
     stack.look_at((goes_near && !near.is_empty()).then_some(near));
     stack.settle_look(!reduce_motion);
     // The user moved the picture away from what the panel talks about:
@@ -5911,10 +6369,9 @@ fn pinch_step(magnification: f32, over_picture: bool, covered: bool) -> Option<f
     Some(magnification.clamp(-0.18, 0.18))
 }
 
-mod agent_view;
+pub(crate) mod agent_view;
 mod explain_view;
 mod make_yours_view;
-pub(crate) use agent_view::agent_said;
 mod parts_view;
 mod screens_view;
 mod ways_view;
