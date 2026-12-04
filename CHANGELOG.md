@@ -2,7 +2,80 @@
 
 All notable changes to und are listed here. The newest is at the top.
 
-## Unreleased
+## 0.2.2 (2026-12-04)
+
+This version finishes the guided desktop app experience, adds file and change
+walks, brings screenshots onto the map, improves concurrent safety and polish
+from a full QA pass, and gives release downloads plain filenames.
+
+**Guided map and explanations**
+
+- Projects without a server (command-line tools, libraries, and single-folder
+  projects) can now be explained by your coding agent.
+- When an agent explain run stops early, the app shows a clear notice with a
+  Continue button that finishes the remaining features.
+- Make it yours: pick strips, islands, or a building look, switch between plain
+  and programmer wording, and rename, hide, show, or move features on the map.
+- When code changes after an explain run, out-of-date features are flagged so
+  you can refresh only the ones that changed.
+- From the project start screen, choose "Change something" and type in your own
+  words to light up matching features and functions on the exact map.
+- Feature walks frame islands and buildings cleanly and show end-of-walk
+  explanations.
+
+**Walk a file and walk a change**
+
+- Walk a file's stored lesson step by step in the desktop app, or click
+  "Explain this file" to have your coding agent write one.
+- Walk a change piece by piece with und's own sentences, or ask your coding
+  agent to explain the change and fill in the change walk.
+
+**Screenshots on the map**
+
+- Attached screenshots now stand directly in the map next to the code that
+  draws them.
+- Choose, paste, or drop a screenshot in the desktop app and point it at code,
+  or pick from screenshot candidates found in your project and READMEs.
+
+**Read-only projects and safe concurrent use**
+
+- When a project folder is read-only, und stores its exact map in a private
+  cache folder, shows a one-time notice, and guards pins cleanly.
+- Concurrent `und scan` runs on a fresh project wait on an advisory lock
+  instead of failing with "database is locked".
+- Desktop updates wait politely while another und process is running before
+  replacing files.
+
+**Polish, layout, and QA fixes**
+
+- Unified hover, press, and view-change transitions across the desktop app, and
+  clearer feedback when a feature has no walk yet.
+- Every walk stop carries a numbered flag, bridge request names and file names
+  stay clear of blocks and inside the window, and command signs stay apart on
+  crowded pictures.
+- Fixed keyboard and mouse details across Find, Projects, Settings, the agent
+  screen, commit picker, code tray clipping, feature renames, and hover/click
+  edits, with state cleanly isolated across projects and modes.
+- Clicking a CLI command on the map opens that command's own lines in the code
+  tray, and Quiz, Story, and walk tray buttons stay steady without flickering.
+- Foreign map banners and "Start fresh here" now work for building-only
+  projects, and broken agent trails report clearly and can be cleared with
+  `und trail clear`.
+- Applied plain, consistent wording across the desktop app, CLI, MCP, and docs.
+
+**CLI, MCP, and downloads**
+
+- Release downloads now use plain OS names (`und-mac.dmg`,
+  `und-windows-x64.msi`, `und-linux-x64.AppImage`, `und-linux-x64.deb`, and
+  `und-cli-*`) with direct download links at the top of each release page. The
+  updater and install scripts support both the new names and older releases.
+- Rewrote the README in shorter, plain English.
+- Added beginner-friendly CLI aliases, binary file guards, better scan output,
+  and clearer errors for invalid flag combinations, large `und pack` token
+  limits, and `und pin` paths with `--path` and `--db`.
+- Suggested Rust test commands now resolve Cargo package names accurately.
+- Improved MCP output size limits, home-folder guard, empty pack handling, and
+  clearer replies for ambiguous, wrong-kind, or typo queries.
 
 **Removed**
 
