@@ -33,6 +33,10 @@ pub const LIBRARY_NAME: &str = "its library";
 /// The size of a sign's words, and its height.
 pub const SIGN_SIZE: f32 = 13.0;
 pub const SIGN_HEIGHT: f32 = 22.0;
+/// Smallest height a sign shrinks to on a narrow window before signs lift.
+const MIN_SIGN_HEIGHT: f32 = 16.0;
+/// Vertical breathing room kept between neighboring signs in a row.
+const SIGN_MIN_GAP: f32 = 3.0;
 /// How far a sign's post reaches above the tallest command, and its width.
 const POST_HEIGHT: f32 = 10.0;
 const POST_WIDTH: f32 = 1.5;
@@ -364,6 +368,13 @@ pub fn sign_ops(
         let Some(Some(place)) = places.get(slab).copied() else {
             continue;
         };
+        let scale = place.bounds.size.height / SIGN_HEIGHT;
+        let metrics = SignMetrics {
+            height: place.bounds.size.height,
+            size: SIGN_SIZE * scale,
+            pad: SIGN_PAD * scale,
+            radius: SIGN_RADIUS * scale,
+        };
         let lift = (1.0 - alpha) * 4.0;
         let mut bounds = place.bounds;
         bounds.origin.y += lift;
@@ -381,17 +392,25 @@ pub fn sign_ops(
         posts += 1;
         ops.push(DrawOp::Rect {
             bounds,
-            radius: SIGN_RADIUS,
+            radius: metrics.radius,
             fill: colors.white.opacity(alpha),
-            border: None,
+            border: Some(colors.canvas.opacity(0.35 * alpha)),
             what: Thing::Sign(slab),
         });
+        // Dimmed signs blend toward the dark canvas; switch to soft light ink
+        // when the blended pill is dark so the label stays readable.
+        let pill_l = colors.canvas.l + (colors.white.l - colors.canvas.l) * alpha;
+        let ink = if pill_l < 0.45 {
+            colors.white.opacity((alpha * 2.4).min(0.75))
+        } else {
+            colors.canvas.opacity(alpha.sqrt())
+        };
         ops.push(DrawOp::Text {
             text: text.clone(),
-            at: point(bounds.origin.x + SIGN_PAD, bounds.origin.y),
-            size: SIGN_SIZE,
-            line_height: SIGN_HEIGHT,
-            color: colors.canvas.opacity(alpha),
+            at: point(bounds.origin.x + metrics.pad, bounds.origin.y),
+            size: metrics.size,
+            line_height: metrics.height,
+            color: ink,
             weight: FontWeight::NORMAL,
             mono: true,
             halo: None,
@@ -399,6 +418,76 @@ pub fn sign_ops(
         });
     }
     places
+}
+
+/// Sign box dimensions scaled to the vertical step between neighboring slabs.
+#[derive(Clone, Copy, Debug)]
+struct SignMetrics {
+    height: f32,
+    size: f32,
+    pad: f32,
+    radius: f32,
+}
+
+fn sign_metrics(scene: &PartsScene, view: &FrameView) -> SignMetrics {
+    let Some(ground) = scene
+        .grounds
+        .first()
+        .filter(|g| g.side == GroundSide::Sends)
+    else {
+        return SignMetrics {
+            height: SIGN_HEIGHT,
+            size: SIGN_SIZE,
+            pad: SIGN_PAD,
+            radius: SIGN_RADIUS,
+        };
+    };
+    let tallest = ground
+        .slabs
+        .iter()
+        .filter_map(|slab| slab.blocks.first())
+        .map(|block| block.area.y + block.area.height)
+        .fold(0.0, f32::max);
+    let mut min_dy = f32::INFINITY;
+    for row in [0usize, 1] {
+        let mut ys: Vec<f32> = ground
+            .slabs
+            .iter()
+            .filter(|slab| slab.row == row)
+            .filter_map(|slab| slab.blocks.first())
+            .map(|block| {
+                let a = block.area;
+                view.at(a.x + a.width / 2.0, tallest, a.z + a.depth).y
+            })
+            .collect();
+        ys.sort_by(f32::total_cmp);
+        for pair in ys.windows(2) {
+            let dy = pair[1] - pair[0];
+            if dy > 0.5 {
+                min_dy = min_dy.min(dy);
+            }
+        }
+    }
+    let height = if min_dy.is_finite() {
+        (min_dy - SIGN_MIN_GAP).clamp(MIN_SIGN_HEIGHT, SIGN_HEIGHT)
+    } else {
+        SIGN_HEIGHT
+    };
+    let scale = height / SIGN_HEIGHT;
+    SignMetrics {
+        height,
+        size: SIGN_SIZE * scale,
+        pad: SIGN_PAD * scale,
+        radius: SIGN_RADIUS * scale,
+    }
+}
+
+/// True when two sign boxes come closer than `gap` horizontally and vertically.
+fn signs_touch(a: &Bounds<f32>, b: &Bounds<f32>, gap: f32) -> bool {
+    a.origin.x < b.origin.x + b.size.width + gap
+        && b.origin.x < a.origin.x + a.size.width + gap
+        && a.origin.y < b.origin.y + b.size.height + gap
+        && b.origin.y < a.origin.y + a.size.height + gap
 }
 
 /// A function's name as the code writes it: `Store.open` for a method,
@@ -450,36 +539,69 @@ pub fn sign_places(
     else {
         return Vec::new();
     };
+    let metrics = sign_metrics(scene, view);
     let tallest = ground
         .slabs
         .iter()
         .filter_map(|slab| slab.blocks.first())
         .map(|block| block.area.y + block.area.height)
         .fold(0.0, f32::max);
-    (0..words.signs.len())
+    let mut places: Vec<Option<SignPlace>> = (0..words.signs.len())
         .map(|slab| {
             let found = ground.slabs.get(slab)?;
             let a = found.blocks.first()?.area;
-            let width = measure.width(&words.signs[slab], SIGN_SIZE, FontWeight::NORMAL, true)
-                + 2.0 * SIGN_PAD;
+            let width = measure.width(&words.signs[slab], metrics.size, FontWeight::NORMAL, true)
+                + 2.0 * metrics.pad;
             let foot = view.at(a.x + a.width / 2.0, a.y + a.height, a.z + a.depth);
             let hang = view.at(a.x + a.width / 2.0, tallest, a.z + a.depth);
             let top = point(hang.x, hang.y - POST_HEIGHT);
             let x = if found.row == 0 {
-                top.x - SIGN_PAD
+                top.x - metrics.pad
             } else {
-                top.x - width + SIGN_PAD
+                top.x - width + metrics.pad
             };
             Some(SignPlace {
                 bounds: Bounds {
-                    origin: point(x, top.y - SIGN_HEIGHT),
-                    size: size(width, SIGN_HEIGHT),
+                    origin: point(x, top.y - metrics.height),
+                    size: size(width, metrics.height),
                 },
                 foot,
                 top,
             })
         })
-        .collect()
+        .collect();
+    // Safety net for ultra-narrow views where even `MIN_SIGN_HEIGHT` overlaps:
+    // lift any higher sign straight up on its post until it clears lower ones.
+    let mut order: Vec<usize> = (0..places.len()).filter(|&i| places[i].is_some()).collect();
+    order.sort_by(|&a, &b| {
+        places[b]
+            .unwrap()
+            .bounds
+            .origin
+            .y
+            .total_cmp(&places[a].unwrap().bounds.origin.y)
+    });
+    let mut placed: Vec<Bounds<f32>> = Vec::with_capacity(order.len());
+    for i in order {
+        let Some(mut place) = places[i] else {
+            continue;
+        };
+        while let Some(hit) = placed
+            .iter()
+            .find(|other| signs_touch(&place.bounds, other, 1.0))
+        {
+            let shift =
+                (place.bounds.origin.y + place.bounds.size.height) - (hit.origin.y - SIGN_MIN_GAP);
+            if shift <= 0.0 {
+                break;
+            }
+            place.bounds.origin.y -= shift;
+            place.top.y -= shift;
+        }
+        placed.push(place.bounds);
+        places[i] = Some(place);
+    }
+    places
 }
 
 /// The program's name as a person types it, from the tool part's
@@ -1351,6 +1473,67 @@ func main() {
                 "server serve",
                 "worker status",
             ]
+        );
+    }
+
+    #[test]
+    fn command_signs_stay_apart_at_narrow_and_wide_windows() {
+        let colors = PartsColors::of(&ThemeTokens::static_noir());
+        let measure = FontMeasure::new(&fonts_folder());
+        let picture = picture_of(&folder("und"), "und");
+        for room in [
+            (960.0, 660.0),
+            (1100.0, 720.0),
+            (1280.0, 800.0),
+            (1424.0, 838.0),
+            (1920.0, 1080.0),
+        ] {
+            let frame = frame_of(&picture, room, 12.0, true, &colors, &measure);
+            let rects = sign_rects(&frame);
+            assert_eq!(rects.len(), 20, "all 20 signs draw at {room:?}");
+            for (i, a) in rects.iter().enumerate() {
+                assert!(
+                    a.origin.x >= 0.0
+                        && a.origin.y >= 0.0
+                        && a.origin.x + a.size.width <= room.0
+                        && a.origin.y + a.size.height <= room.1,
+                    "sign {i} off window at {room:?}: {a:?}"
+                );
+                for (j, b) in rects.iter().enumerate().skip(i + 1) {
+                    assert!(
+                        !overlap(a, b),
+                        "signs {i} and {j} overlap at {room:?}: {a:?} vs {b:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dimmed_command_signs_keep_readable_ink_contrast() {
+        let colors = PartsColors::of(&ThemeTokens::static_noir());
+        let measure = FontMeasure::new(&fonts_folder());
+        let picture = picture_of(&folder("cli-rust"), "cli-rust");
+        let commands = picture.commands.as_ref().unwrap();
+        let frame = frame_of(&picture, (1280.0, 800.0), 12.0, true, &colors, &measure);
+        let view = frame.view.as_ref().unwrap();
+        let places = sign_places(&picture.scene, view, &commands.pages[0].said, &measure);
+        let mut ops = Vec::new();
+        sign_ops(&mut ops, places, &commands.pages[0].said, &colors, &|_| 0.25);
+        let text_color = ops
+            .iter()
+            .find_map(|op| match op {
+                DrawOp::Text {
+                    color,
+                    what: Thing::Sign(_),
+                    ..
+                } => Some(*color),
+                _ => None,
+            })
+            .expect("dimmed sign text drawn");
+        assert!(
+            text_color.l > 0.7 && text_color.a >= 0.5,
+            "dimmed sign on dark canvas should use readable soft light ink, got {text_color:?}"
         );
     }
 }
