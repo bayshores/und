@@ -35,6 +35,7 @@ use crate::syntax::{highlight_source, HighlightedLine, SyntaxToken};
 use crate::theme::{ThemeId, ThemeMode, ThemeTokens};
 use crate::views::changes::{affected_links_to_changed, file_role_label, path_line};
 use crate::views::frame::{actions_row, main_pill, quiet_pill};
+use crate::views::glass::{glass_card, glass_code_well, CARD_RADIUS};
 use crate::views::quiz_sheet::{dedent_highlighted_line, truncate_gloss};
 
 const MAX_VISIBLE_LINES: usize = 60;
@@ -396,12 +397,8 @@ pub fn render_diff_sheet(props: DiffSheetProps<'_>, actions: DiffSheetActions) -
                 proof.linked_caller_names.join(", ")
             )
         };
-        div()
+        glass_card(theme, theme.surface_primary, CARD_RADIUS)
             .w_full()
-            .rounded(px(12.0))
-            .bg(rgb(theme.surface_primary))
-            .border_1()
-            .border_color(rgba(theme.border_subtle))
             .px(px(14.0))
             .py(px(12.0))
             .flex()
@@ -647,12 +644,7 @@ fn render_diff_hunks_block(
     };
 
     if proof.hunks.is_empty() {
-        return div()
-            .w_full()
-            .rounded(px(12.0))
-            .bg(rgb(theme.surface_code))
-            .border_1()
-            .border_color(rgba(theme.border_subtle))
+        return glass_code_well(theme, None)
             .px(px(14.0))
             .py(px(14.0))
             .font_family(FONT_UI_FAMILY)
@@ -793,16 +785,16 @@ fn render_diff_hunks_block(
         );
     }
 
-    div()
-        .id("diff-proof-scroll-x")
-        .w_full()
-        .rounded(px(12.0))
-        .bg(rgb(theme.surface_code))
-        .border_1()
-        .border_color(rgba(theme.border_subtle))
-        .py(px(8.0))
-        .overflow_x_scroll()
-        .child(div().min_w_full().flex().flex_col().children(rows))
+    glass_code_well(theme, Some(theme.accent_outgoing))
+        .child(
+            div()
+                .id("diff-proof-scroll-x")
+                .w_full()
+                .pl(px(4.0))
+                .py(px(8.0))
+                .overflow_x_scroll()
+                .child(div().min_w_full().flex().flex_col().children(rows)),
+        )
         .into_any_element()
 }
 

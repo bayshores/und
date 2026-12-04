@@ -20,6 +20,7 @@ use crate::assets::{FONT_MONO_FAMILY, FONT_UI_FAMILY};
 use crate::theme::ThemeTokens;
 use crate::views::catchup_sheet::{changed_files_text, CATCH_UP_TITLE};
 use crate::views::frame::{actions_row, main_pill, quiet_pill};
+use crate::views::glass::{glass_card, CARD_RADIUS};
 
 /// One flattened item in the virtualized Outline list.
 #[derive(Debug, Clone)]
@@ -496,32 +497,36 @@ pub fn render_outline_sheet(
                         .on_click(move |_: &ClickEvent, window, cx| on_start(window, cx)),
                 );
         }
-        part.py(px(16.0))
-            .bg(rgba(theme.control_bg))
-            .flex()
-            .flex_col()
-            .gap(px(6.0))
-            .child(
-                div()
-                    .font_family(FONT_UI_FAMILY)
-                    .text_size(px(15.0))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(rgb(theme.text_primary))
-                    .child(CATCH_UP_TITLE),
-            )
-            .child(what)
-            .child(
-                actions_row()
-                    .pt(px(6.0))
-                    .child(
-                        main_pill("catch-up-start-btn", "Catch me up", theme)
-                            .on_click(move |_: &ClickEvent, window, cx| on_start(window, cx)),
-                    )
-                    .child(
-                        quiet_pill("catch-up-not-now-btn", "Not now", theme)
-                            .on_click(move |_: &ClickEvent, window, cx| on_put_off(window, cx)),
-                    ),
-            )
+        part.py(px(14.0)).child(
+            glass_card(theme, theme.surface_primary, CARD_RADIUS)
+                .w_full()
+                .px(px(14.0))
+                .py(px(12.0))
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .font_family(FONT_UI_FAMILY)
+                        .text_size(px(15.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(theme.text_primary))
+                        .child(CATCH_UP_TITLE),
+                )
+                .child(what)
+                .child(
+                    actions_row()
+                        .pt(px(6.0))
+                        .child(
+                            main_pill("catch-up-start-btn", "Catch me up", theme)
+                                .on_click(move |_: &ClickEvent, window, cx| on_start(window, cx)),
+                        )
+                        .child(
+                            quiet_pill("catch-up-not-now-btn", "Not now", theme)
+                                .on_click(move |_: &ClickEvent, window, cx| on_put_off(window, cx)),
+                        ),
+                ),
+        )
     });
 
     div()

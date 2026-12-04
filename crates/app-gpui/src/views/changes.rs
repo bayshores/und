@@ -29,6 +29,7 @@ use crate::canvas::parts_frame::{with_commas, RunRow};
 use crate::state::{ChangesStateSlot, GitCommitOption};
 use crate::theme::ThemeTokens;
 use crate::views::frame::{actions_row, main_pill, quiet_pill};
+use crate::views::glass::{glass_card, CARD_RADIUS};
 
 /// High-level display category for the Changes tab (used by UI and unit tests).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -754,14 +755,10 @@ fn render_changes_list(
             }
             ChangesListEntry::ExplainSummary => {
                 let content = explanation_summary.as_ref().map(|summary| {
-                    div()
+                    glass_card(theme, theme.surface_primary, CARD_RADIUS)
                         .id("changes-explain-summary")
                         .debug_selector(|| "changes-explain-summary".to_string())
                         .w_full()
-                        .rounded(px(12.0))
-                        .bg(rgb(theme.surface_primary))
-                        .border_1()
-                        .border_color(rgba(theme.border_subtle))
                         .px(px(14.0))
                         .py(px(12.0))
                         .font_family(FONT_UI_FAMILY)
@@ -906,14 +903,10 @@ fn render_change_run_row(
     theme: &ThemeTokens,
     actions: &ChangesActions,
 ) -> AnyElement {
-    let card = div()
+    let card = glass_card(theme, theme.surface_primary, CARD_RADIUS)
         .id("changes-explain-row")
         .debug_selector(|| "changes-explain-row".to_string())
         .w_full()
-        .rounded(px(12.0))
-        .bg(rgb(theme.surface_primary))
-        .border_1()
-        .border_color(rgba(theme.border_subtle))
         .px(px(14.0))
         .py(px(12.0))
         .flex()
@@ -1260,12 +1253,8 @@ fn render_commit_picker(
         })
         .collect::<Vec<_>>();
 
-    div()
+    glass_card(theme, theme.surface_primary, CARD_RADIUS)
         .w_full()
-        .rounded(px(14.0))
-        .bg(rgb(theme.surface_primary))
-        .border_1()
-        .border_color(rgba(theme.border_subtle))
         .p(px(8.0))
         .flex()
         .flex_col()

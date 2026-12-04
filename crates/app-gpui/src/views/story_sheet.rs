@@ -26,6 +26,9 @@ pub use crate::canvas::overview::{
 };
 use crate::theme::{ThemeStore, ThemeTokens};
 use crate::views::frame::{actions_row, idle_pill, main_pill, quiet_pill};
+use crate::views::glass::{
+    glass_card, glass_pill, glass_surface_layer, GlassPillStyle, GlassSurfaceTone, CARD_RADIUS,
+};
 
 const MAX_KEY_FILE_CHIP_CHARS: usize = 28;
 
@@ -96,42 +99,29 @@ impl StorySheet {
         let show_jump = show_header_jump_button(state.current_step, state.total_steps());
         let on_jump = self.on_jump_to_map.clone();
 
-        // Prominent satin-white skip button on Step 1; calm smoked glass on Steps 2..5.
+        // Prominent frosted glass skip pill on Step 1; clear quiet glass on Steps 2..5.
         // Hidden on Step 6 where the footer already offers "Go to the map".
         let jump_btn = show_jump.then(|| {
-            let mut btn = div()
-                .id("story-jump-to-map-btn")
-                .h(px(30.0))
-                .px(px(13.0))
-                .rounded_full()
-                .border_1()
-                .cursor_pointer()
-                .flex()
-                .items_center()
-                .justify_center()
-                .font_family(FONT_UI_FAMILY)
-                .text_size(px(12.5))
-                .font_weight(FontWeight::BOLD)
-                .on_click(cx.listener(move |_, _: &ClickEvent, window, cx| {
-                    if let Some(cb) = &on_jump {
-                        cb(window, cx);
-                    }
-                }))
-                .child("Just the map");
-
-            if is_first_step {
-                btn = btn
-                    .bg(rgb(theme.primary_cta_bg))
-                    .border_color(rgba(theme.border_strong))
-                    .text_color(rgb(theme.primary_cta_text));
+            let style = if is_first_step {
+                GlassPillStyle::Main
             } else {
-                btn = btn
-                    .bg(rgba(theme.control_bg))
-                    .border_color(rgba(theme.border_subtle))
-                    .text_color(rgb(theme.text_primary))
-                    .hover(|s| s.bg(rgba(theme.control_hover_bg)));
-            }
-            btn
+                GlassPillStyle::Quiet
+            };
+            glass_pill(
+                "story-jump-to-map-btn",
+                "Just the map",
+                style,
+                30.0,
+                theme.surface_sheet,
+                theme,
+            )
+            .px(px(13.0))
+            .font_weight(FontWeight::BOLD)
+            .on_click(cx.listener(move |_, _: &ClickEvent, window, cx| {
+                if let Some(cb) = &on_jump {
+                    cb(window, cx);
+                }
+            }))
         });
 
         // Fixed 30px height keeps the chapter list steady across all 6 steps even
@@ -191,12 +181,8 @@ impl StorySheet {
             "Copy this"
         };
 
-        div()
+        glass_card(theme, theme.surface_primary, CARD_RADIUS)
             .w_full()
-            .rounded(px(12.0))
-            .bg(rgb(theme.surface_primary))
-            .border_1()
-            .border_color(rgba(theme.border_subtle))
             .p(px(12.0))
             .flex()
             .flex_col()
@@ -204,27 +190,19 @@ impl StorySheet {
             .children(bullet_rows)
             .child(
                 div().pt(px(2.0)).flex().items_center().justify_end().child(
-                    div()
-                        .id("story-copy-summary-btn")
-                        .h(px(30.0))
-                        .px(px(12.0))
-                        .rounded(px(8.0))
-                        .bg(rgb(theme.surface_elevated))
-                        .border_1()
-                        .border_color(rgba(theme.border_strong))
-                        .cursor_pointer()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .font_family(FONT_UI_FAMILY)
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(rgb(theme.text_primary))
-                        .hover(|s| s.bg(rgba(theme.control_hover_bg)))
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.copy_summary(cx);
-                        }))
-                        .child(copy_label),
+                    glass_pill(
+                        "story-copy-summary-btn",
+                        copy_label,
+                        GlassPillStyle::Quiet,
+                        30.0,
+                        theme.surface_primary,
+                        theme,
+                    )
+                    .px(px(12.0))
+                    .font_weight(FontWeight::BOLD)
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.copy_summary(cx);
+                    })),
                 ),
             )
             .into_any_element()
@@ -345,16 +323,17 @@ impl StorySheet {
 
                 div()
                     .id(chip_id)
+                    .relative()
+                    .overflow_hidden()
                     .h(px(28.0))
                     // Room for a disambiguated label ("view · app-gpui"); the row wraps.
                     .max_w(px(230.0))
                     .px(px(9.0))
-                    .rounded(px(8.0))
+                    .rounded_full()
                     .bg(rgb(theme.surface_primary))
-                    .border_1()
-                    .border_color(rgba(theme.border_subtle))
                     .cursor_pointer()
                     .hover(|s| s.bg(rgb(theme.surface_elevated)))
+                    .active(|s| s.opacity(0.8))
                     .flex()
                     .items_center()
                     .gap(px(6.0))
@@ -363,6 +342,11 @@ impl StorySheet {
                             cb(file_id.clone(), window, cx);
                         }
                     }))
+                    .child(glass_surface_layer(
+                        999.0,
+                        theme.mode,
+                        GlassSurfaceTone::ToolbarCapsule,
+                    ))
                     .children(file.icon_path.map(|icon| {
                         svg()
                             .path(icon)

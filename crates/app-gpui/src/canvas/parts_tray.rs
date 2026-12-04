@@ -1290,7 +1290,7 @@ pub fn inside_ops(
 }
 
 /// A rounded rectangle as corners, clockwise on a screen.
-fn rounded(r: Bounds<f32>, radius: f32) -> Vec<Pt> {
+pub(crate) fn rounded_outline(r: Bounds<f32>, radius: f32) -> Vec<Pt> {
     let radius = radius
         .min(r.size.width / 2.0)
         .min(r.size.height / 2.0)
@@ -1311,6 +1311,108 @@ fn rounded(r: Bounds<f32>, radius: f32) -> Vec<Pt> {
         }
     }
     out
+}
+
+/// Paints the Liquid Glass surface sheen + directional 1px specular rim matching
+/// `glass_ops` onto any GPUI panel, card, track, or code well.
+///
+/// Insets the 1px hairline stroke by 0.5px inside `bounds` so `overflow_hidden()`
+/// never clips the bright top-left highlight or bottom-right catchlight.
+pub(crate) fn paint_glass_surface_rim(
+    window: &mut gpui::Window,
+    bounds: Bounds<gpui::Pixels>,
+    radius: f32,
+    mode: crate::theme::ThemeMode,
+    rim_strength: f32,
+    top_sheen: f32,
+    bottom_shade: f32,
+) {
+    use gpui::{fill, linear_color_stop, linear_gradient, px};
+
+    let w = f32::from(bounds.size.width);
+    let h = f32::from(bounds.size.height);
+    if w < 2.0 || h < 2.0 {
+        return;
+    }
+    let clamped_r = radius.min(w / 2.0).min(h / 2.0).max(0.0);
+    let white = Hsla {
+        h: 0.0,
+        s: 0.0,
+        l: 1.0,
+        a: 1.0,
+    };
+    let black = Hsla {
+        h: 0.0,
+        s: 0.0,
+        l: 0.0,
+        a: 1.0,
+    };
+
+    if top_sheen > 0.0 || bottom_shade > 0.0 {
+        let top_c = white.opacity(top_sheen.clamp(0.0, 1.0));
+        let bot_c = black.opacity(bottom_shade.clamp(0.0, 1.0));
+        window.paint_quad(
+            fill(
+                bounds,
+                linear_gradient(
+                    180.0,
+                    linear_color_stop(top_c, 0.0),
+                    linear_color_stop(bot_c, 1.0),
+                ),
+            )
+            .corner_radii(px(clamped_r)),
+        );
+    }
+
+    let ox = f32::from(bounds.origin.x);
+    let oy = f32::from(bounds.origin.y);
+    let inset = Bounds {
+        origin: point(ox + 0.5, oy + 0.5),
+        size: size((w - 1.0).max(1.0), (h - 1.0).max(1.0)),
+    };
+    let outline = rounded_outline(inset, (clamped_r - 0.5).max(0.0));
+    let n = outline.len();
+    for k in 0..n {
+        let (a, b) = (outline[k], outline[(k + 1) % n]);
+        let (nx, ny) = (b.y - a.y, -(b.x - a.x));
+        let len = nx.hypot(ny).max(0.001);
+        let toward = (nx / len) * -0.6 + (ny / len) * -0.8;
+        match mode {
+            crate::theme::ThemeMode::Dark => {
+                let light =
+                    0.10 + 0.55 * toward.max(0.0).powf(1.6) + 0.18 * (-toward).max(0.0).powf(2.2);
+                crate::canvas::draw::shape::stroke_line(
+                    window,
+                    a,
+                    b,
+                    1.0,
+                    white.opacity((light * rim_strength).clamp(0.0, 1.0)),
+                );
+            }
+            crate::theme::ThemeMode::Light => {
+                // Crisp subtle dark hairline around the edge (stronger on bottom-right)
+                // plus bright top-left specular catchlight so light-mode glass reads cleanly.
+                let shade = 0.08 + 0.14 * (-toward).max(0.0).powf(1.5);
+                crate::canvas::draw::shape::stroke_line(
+                    window,
+                    a,
+                    b,
+                    1.0,
+                    black.opacity((shade * rim_strength).clamp(0.0, 0.32)),
+                );
+                let glint = toward.max(0.0).powf(1.5);
+                if glint > 0.05 {
+                    crate::canvas::draw::shape::stroke_line(
+                        window,
+                        a,
+                        b,
+                        1.0,
+                        white.opacity((0.78 * glint * rim_strength).clamp(0.0, 0.92)),
+                    );
+                }
+            }
+        }
+    }
 }
 
 /// The tray's glass over what is drawn so far (`ops`), as the buttons'
@@ -1343,7 +1445,7 @@ pub fn glass_ops(
             what: Thing::Tray,
         });
     }
-    let outline = rounded(r, radius);
+    let outline = rounded_outline(r, radius);
     let lens = crate::canvas::draw::lens::lens_ops(
         ops,
         &outline,

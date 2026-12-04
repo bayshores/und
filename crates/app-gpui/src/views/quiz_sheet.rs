@@ -32,6 +32,10 @@ use crate::state::{resolve_node_file_id, QuizQuestionOutcome, QuizSecondTry, Qui
 use crate::syntax::{highlight_source, HighlightedDocument, HighlightedLine};
 use crate::theme::{ThemeMode, ThemeTokens};
 use crate::views::frame::{actions_row, main_pill, quiet_pill};
+use crate::views::glass::{
+    glass_card, glass_code_well, glass_pill, glass_surface_layer, GlassPillStyle, GlassSurfaceTone,
+    CARD_RADIUS, PILL_HEIGHT_ACTION, PILL_HEIGHT_SWITCH,
+};
 
 pub type QuizUnitAction = Rc<dyn Fn(&mut Window, &mut gpui::App)>;
 pub type QuizChoiceAction = Rc<dyn Fn(usize, &mut Window, &mut gpui::App)>;
@@ -367,30 +371,17 @@ fn render_quiz_header(
     theme: &ThemeTokens,
 ) -> AnyElement {
     let progress = render_progress_header(question_index, total_questions, outcomes, theme);
-    let new_round_pill = div()
-        .id("quiz-new-round-btn")
-        .debug_selector(|| "quiz-new-round-btn".to_string())
-        .h(px(26.0))
-        .px(px(10.0))
-        .rounded_full()
-        .bg(rgba(theme.control_bg))
-        .border_1()
-        .border_color(rgba(theme.border_subtle))
-        .cursor_pointer()
-        .flex()
-        .items_center()
-        .justify_center()
-        .font_family(FONT_UI_FAMILY)
-        .text_size(px(11.5))
-        .font_weight(FontWeight::NORMAL)
-        .text_color(rgb(theme.text_secondary))
-        .hover(|s| {
-            s.bg(rgba(theme.control_hover_bg))
-                .text_color(rgb(theme.text_primary))
-        })
-        .active(|s| s.opacity(0.78))
-        .on_click(move |_: &ClickEvent, window, cx| on_restart(window, cx))
-        .child("5 new questions");
+    let new_round_pill = glass_pill(
+        "quiz-new-round-btn",
+        "5 new questions",
+        GlassPillStyle::Quiet,
+        PILL_HEIGHT_SWITCH,
+        theme.surface_sheet,
+        theme,
+    )
+    .debug_selector(|| "quiz-new-round-btn".to_string())
+    .text_size(px(11.5))
+    .on_click(move |_: &ClickEvent, window, cx| on_restart(window, cx));
 
     div()
         .w_full()
@@ -417,12 +408,8 @@ fn render_retry_feedback_card(
     inline_buttons: Vec<AnyElement>,
     theme: &ThemeTokens,
 ) -> AnyElement {
-    div()
+    glass_card(theme, theme.surface_elevated, CARD_RADIUS)
         .w_full()
-        .rounded(px(12.0))
-        .bg(rgb(theme.surface_elevated))
-        .border_1()
-        .border_color(rgba(theme.border_subtle))
         .px(px(14.0))
         .py(px(12.0))
         .flex()
@@ -609,32 +596,30 @@ fn render_choices_body_without(
 
             div()
                 .id(SharedString::from(format!("quiz-choice-btn-{idx}")))
+                .relative()
+                .overflow_hidden()
                 .w_full()
-                .rounded(px(12.0))
+                .rounded(px(CARD_RADIUS))
                 .bg(rgb(theme.surface_primary))
-                .border_1()
-                .border_color(rgba(theme.border_subtle))
                 .px(px(13.0))
                 .py(px(11.0))
                 .cursor_pointer()
-                .hover(|s| {
-                    s.bg(rgb(theme.surface_elevated))
-                        .border_color(rgba(theme.border_strong))
-                })
+                .hover(|s| s.bg(rgb(theme.surface_elevated)))
                 .active(|s| s.opacity(0.8))
                 .on_click(move |_: &ClickEvent, window, cx| cb(idx, window, cx))
                 .flex()
                 .items_center()
                 .gap(px(11.0))
+                .child(glass_surface_layer(
+                    CARD_RADIUS,
+                    theme.mode,
+                    GlassSurfaceTone::Card,
+                ))
                 .child(
-                    div()
+                    glass_card(theme, theme.surface_elevated, 7.0)
                         .w(px(26.0))
                         .h(px(26.0))
                         .flex_shrink_0()
-                        .rounded(px(7.0))
-                        .bg(rgb(theme.surface_elevated))
-                        .border_1()
-                        .border_color(rgba(theme.border_subtle))
                         .flex()
                         .items_center()
                         .justify_center()
@@ -726,12 +711,8 @@ fn render_feedback_body(
         theme.accent_danger
     };
 
-    let feedback_card = div()
+    let feedback_card = glass_card(theme, theme.surface_elevated, CARD_RADIUS)
         .w_full()
-        .rounded(px(12.0))
-        .bg(rgb(theme.surface_elevated))
-        .border_1()
-        .border_color(rgba(theme.border_subtle))
         .px(px(14.0))
         .py(px(12.0))
         .flex()
@@ -913,16 +894,15 @@ fn render_quiz_code_proof(proof: &QuizCodeProof, theme: &ThemeTokens) -> AnyElem
                 ),
         )
         .child(
-            div()
-                .id("quiz-proof-scroll-x")
-                .w_full()
-                .rounded(px(12.0))
-                .bg(rgb(theme.surface_code))
-                .border_1()
-                .border_color(rgba(theme.border_subtle))
-                .py(px(8.0))
-                .overflow_x_scroll()
-                .child(div().min_w_full().flex().flex_col().children(code_rows)),
+            glass_code_well(theme, Some(theme.accent_success)).child(
+                div()
+                    .id("quiz-proof-scroll-x")
+                    .w_full()
+                    .pl(px(4.0))
+                    .py(px(8.0))
+                    .overflow_x_scroll()
+                    .child(div().min_w_full().flex().flex_col().children(code_rows)),
+            ),
         )
         .into_any_element()
 }
@@ -1078,12 +1058,8 @@ fn render_summary_quiz_sheet(
                         })),
                 )
                 .child(
-                    div()
+                    glass_card(theme, theme.surface_primary, CARD_RADIUS)
                         .w_full()
-                        .rounded(px(12.0))
-                        .bg(rgb(theme.surface_primary))
-                        .border_1()
-                        .border_color(rgba(theme.border_subtle))
                         .p(px(6.0))
                         .flex()
                         .flex_col()
@@ -1145,24 +1121,16 @@ fn render_empty_quiz_sheet(theme: &ThemeTokens, on_back: QuizUnitAction) -> AnyE
                 ),
         )
         .child(
-            div()
-                .id("quiz-empty-back-map-btn")
-                .w_full()
-                .h(px(40.0))
-                .rounded(px(10.0))
-                .bg(rgb(theme.primary_cta_bg))
-                .border_1()
-                .border_color(rgba(theme.border_strong))
-                .cursor_pointer()
-                .flex()
-                .items_center()
-                .justify_center()
-                .font_family(FONT_UI_FAMILY)
-                .text_size(px(13.0))
-                .font_weight(FontWeight::BOLD)
-                .text_color(rgb(theme.primary_cta_text))
-                .on_click(move |_: &ClickEvent, window, cx| on_back(window, cx))
-                .child("Back to the map"),
+            glass_pill(
+                "quiz-empty-back-map-btn",
+                "Back to the map",
+                GlassPillStyle::Main,
+                PILL_HEIGHT_ACTION,
+                theme.surface_sheet,
+                theme,
+            )
+            .w_full()
+            .on_click(move |_: &ClickEvent, window, cx| on_back(window, cx)),
         )
         .into_any_element()
 }
