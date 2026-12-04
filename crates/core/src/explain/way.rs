@@ -7,8 +7,8 @@ use anyhow::{bail, Result};
 use serde_json::Value;
 
 use super::{
-    clean_text, cut, find_answer, Dropped, ExplainReport, Facts, Note, NoteKind, Refused, Stop,
-    QUOTE_LIMIT,
+    clean_text, cut, find_answer, Dropped, ExplainReport, Facts, FeatureStage, Note, NoteKind,
+    Refused, Stop, QUOTE_LIMIT, STAGES_KEPT, STAGE_SUMMARY_LIMIT, STAGE_TITLE_LIMIT,
 };
 use crate::model::NodeKind;
 use crate::requests::requests_in_store;
@@ -81,7 +81,13 @@ pub fn apply_way_in_run(
         run,
         ..ExplainReport::default()
     };
-    let checked = check_way(&facts, stops, answer.get("notes"), &mut report);
+    let checked = check_way(
+        &facts,
+        stops,
+        answer.get("notes"),
+        answer.get("stages"),
+        &mut report,
+    );
     let files: Vec<(String, String)> = checked
         .files
         .into_iter()
@@ -91,25 +97,28 @@ pub fn apply_way_in_run(
     let mut body = feature.body;
     body.way = checked.way;
     body.notes = checked.notes;
+    body.stages = checked.stages;
     store.save_way(key, &serde_json::to_string(&body)?, &files)?;
     report.stored = vec![key.to_string()];
     Ok(report)
 }
 
-/// A way and notes that passed the checks, with the files they point at.
+/// A way, conceptual stages, and notes that passed the checks, with the files they point at.
 pub(super) struct CheckedWay {
     pub way: Vec<Stop>,
     pub notes: Vec<Note>,
+    pub stages: Vec<FeatureStage>,
     pub files: BTreeSet<String>,
 }
 
-/// Check the stops of a way and its notes (`None` or `null` for none).
-/// Bad ones are dropped into `report` with a reason; a way left with
-/// fewer than 2 stops is dropped as a whole.
+/// Check the stops of a way, its optional conceptual stages, and its notes
+/// (`None` or `null` for none). Bad ones are dropped into `report` with a reason;
+/// a way left with fewer than 2 stops is dropped as a whole.
 pub(super) fn check_way(
     facts: &Facts,
     stops: &[Value],
     notes_value: Option<&Value>,
+    stages_value: Option<&Value>,
     report: &mut ExplainReport,
 ) -> CheckedWay {
     let mut files: BTreeSet<String> = BTreeSet::new();
@@ -196,15 +205,162 @@ pub(super) fn check_way(
         }
     }
 
+    let stages = check_stages(facts, stages_value, &way, &mut files, report);
+
     // Only the files of what was kept are tied to the feature.
     let kept: BTreeSet<String> = way
         .iter()
         .map(|stop| &stop.at)
         .chain(notes.iter().map(|note| &note.at))
+        .chain(stages.iter().flat_map(|stage| stage.functions.iter()))
         .filter_map(|id| facts.file_of(id))
         .collect();
     files.retain(|file| kept.contains(file));
-    CheckedWay { way, notes, files }
+    CheckedWay {
+        way,
+        notes,
+        stages,
+        files,
+    }
+}
+
+/// Validates optional conceptual `stages` returned alongside `way`.
+/// Invalid function references are dropped individually; if `stop_range` is
+/// omitted or invalid, it is inferred from matching stops in `way`.
+fn check_stages(
+    facts: &Facts,
+    stages_value: Option<&Value>,
+    way: &[Stop],
+    files: &mut BTreeSet<String>,
+    report: &mut ExplainReport,
+) -> Vec<FeatureStage> {
+    let raw_stages = match stages_value {
+        None | Some(Value::Null) => return Vec::new(),
+        Some(Value::Array(list)) => list.as_slice(),
+        Some(_) => {
+            report.dropped.push(Dropped {
+                what: "stages".to_string(),
+                reason: "it is not a list".to_string(),
+            });
+            return Vec::new();
+        }
+    };
+
+    let mut stages = Vec::new();
+    for (idx, entry) in raw_stages.iter().enumerate() {
+        let label = format!("stage {}", idx + 1);
+        let Some(obj) = entry.as_object() else {
+            report.dropped.push(Dropped {
+                what: label,
+                reason: "it is not an object".to_string(),
+            });
+            continue;
+        };
+        if stages.len() >= STAGES_KEPT {
+            report.dropped.push(Dropped {
+                what: label,
+                reason: format!("at most {STAGES_KEPT} stages are kept"),
+            });
+            continue;
+        }
+        let title = obj
+            .get("title")
+            .and_then(Value::as_str)
+            .map(|raw| clean_text(raw, &facts.names))
+            .unwrap_or_default();
+        let summary = obj
+            .get("summary")
+            .and_then(Value::as_str)
+            .map(|raw| clean_text(raw, &facts.names))
+            .unwrap_or_default();
+        if title.is_empty() || title.chars().count() > STAGE_TITLE_LIMIT {
+            report.dropped.push(Dropped {
+                what: label,
+                reason: format!("its title must have 1 to {STAGE_TITLE_LIMIT} characters"),
+            });
+            continue;
+        }
+        if summary.is_empty() || summary.chars().count() > STAGE_SUMMARY_LIMIT {
+            report.dropped.push(Dropped {
+                what: label,
+                reason: format!("its summary must have 1 to {STAGE_SUMMARY_LIMIT} characters"),
+            });
+            continue;
+        }
+
+        let mut functions = Vec::new();
+        if let Some(list) = obj.get("functions").and_then(Value::as_array) {
+            for item in list {
+                if let Some(raw_fn) = item.as_str() {
+                    match facts.function(raw_fn) {
+                        Ok(id) => {
+                            if !functions.contains(&id) {
+                                if let Some(file) = facts.file_of(&id) {
+                                    files.insert(file);
+                                }
+                                functions.push(id);
+                            }
+                        }
+                        Err(reason) => {
+                            report.dropped.push(Dropped {
+                                what: cut(raw_fn, QUOTE_LIMIT),
+                                reason: format!("in {label}: {reason}"),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        let parsed_range = obj
+            .get("stop_range")
+            .and_then(Value::as_array)
+            .and_then(|arr| {
+                if arr.len() == 2 {
+                    let start = arr[0].as_u64()? as usize;
+                    let end = arr[1].as_u64()? as usize;
+                    let max_len = way.len();
+                    let clamped_start = start.min(max_len);
+                    let clamped_end = end.clamp(clamped_start, max_len);
+                    Some((clamped_start, clamped_end))
+                } else {
+                    None
+                }
+            });
+
+        let stop_range = parsed_range.unwrap_or_else(|| {
+            if way.is_empty() || functions.is_empty() {
+                (0, 0)
+            } else {
+                let first = way.iter().position(|stop| functions.contains(&stop.at));
+                let last = way.iter().rposition(|stop| functions.contains(&stop.at));
+                match (first, last) {
+                    (Some(s), Some(e)) => (s, e + 1),
+                    _ => (0, 0),
+                }
+            }
+        });
+
+        // Fill in functions from the stop_range if the agent only gave stop_range.
+        if functions.is_empty() && stop_range.0 < stop_range.1 && stop_range.1 <= way.len() {
+            for stop in &way[stop_range.0..stop_range.1] {
+                if !functions.contains(&stop.at) {
+                    if let Some(file) = facts.file_of(&stop.at) {
+                        files.insert(file);
+                    }
+                    functions.push(stop.at.clone());
+                }
+            }
+        }
+
+        stages.push(FeatureStage {
+            title,
+            summary,
+            functions,
+            stop_range,
+        });
+    }
+    stages
 }
 
 /// A stop or a note's place and text: (function id, line, text, file),

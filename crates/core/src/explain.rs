@@ -25,6 +25,7 @@ use crate::requests::{requests_in_store, Requests};
 use crate::store::{RunOutcome, Store};
 use crate::view::GraphIndex;
 
+mod ask;
 mod change;
 mod job;
 mod lesson;
@@ -34,6 +35,10 @@ mod task;
 mod update;
 mod way;
 
+pub use ask::{
+    ask_answers_of, ask_task, ask_task_with_root, clear_ask_answers, parse_and_check_ask,
+    save_ask_answer, AskAnchor, AskAnswer, ASK_HISTORY_LIMIT, ASK_META_KEY, ASK_TASK,
+};
 pub use change::{
     apply_change, change_estimate, change_explanation_of, change_hash, change_meta_key,
     change_task, ChangeExplanation, CHANGE_EXPLAIN_PREFIX, CHANGE_PART_LIMIT,
@@ -75,9 +80,20 @@ const REQUESTS_KEPT: usize = 20;
 const NAME_LIMIT: usize = 40;
 const NAME_WORDS: usize = 5;
 /// The longest sentence about a feature, in characters.
-const ABOUT_LIMIT: usize = 200;
+pub const ABOUT_LIMIT: usize = 280;
 /// The longest sentence about the whole project, in characters.
-const SUMMARY_LIMIT: usize = 300;
+pub const SUMMARY_LIMIT: usize = 300;
+/// The `Store::meta` key holding the project's `ProjectStory` JSON.
+pub const STORY_META_KEY: &str = "explain_story";
+/// Limits for `ProjectStory`, `StoryChapter`, and `FeatureStage`.
+pub const STORY_WHAT_LIMIT: usize = 360;
+pub const CHAPTER_TITLE_LIMIT: usize = 80;
+pub const CHAPTER_SUMMARY_LIMIT: usize = 360;
+pub const CHAPTERS_KEPT: usize = 5;
+pub const PITCH_SENTENCE_LIMIT: usize = 240;
+pub const STAGES_KEPT: usize = 5;
+pub const STAGE_TITLE_LIMIT: usize = 80;
+pub const STAGE_SUMMARY_LIMIT: usize = 280;
 /// The longest name of an agent, in characters.
 const AGENT_LIMIT: usize = 40;
 /// The most functions a recipe may ask to show.
@@ -285,6 +301,49 @@ pub struct Note {
     pub text: String,
 }
 
+/// One conceptual stage of a feature's walkthrough (3 to 5 per feature),
+/// grouping lower-level line stops into a beginner-friendly mental model.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FeatureStage {
+    pub title: String,
+    pub summary: String,
+    #[serde(default)]
+    pub functions: Vec<String>,
+    /// Half-open range `(start, end)` of indices into `FeatureBody::way`.
+    #[serde(default)]
+    pub stop_range: (usize, usize),
+}
+
+/// One macro narrative beat of the project's story (3 to 5 per project).
+/// Every feature key and file path is checked against the map and features.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoryChapter {
+    pub title: String,
+    pub summary: String,
+    #[serde(default)]
+    pub features: Vec<String>,
+    #[serde(default)]
+    pub files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visual_hint: Option<String>,
+}
+
+/// The project's cohesive high-level story, written by the agent in Task A
+/// (or synthesized from stored features for older `.und` caches).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectStory {
+    /// 1 to 2 plain lowercase sentences explaining what the project does and
+    /// what a user sees or gets out of it (at most 360 characters).
+    #[serde(default)]
+    pub what_it_is: String,
+    /// 3 to 5 narrative beats walking through the project's main pieces.
+    #[serde(default)]
+    pub chapters: Vec<StoryChapter>,
+    /// 3 plain conversational sentences ready to say out loud.
+    #[serde(default)]
+    pub pitch_30s: Vec<String>,
+}
+
 /// What a feature points at, stored as JSON in `features.body`. The ids
 /// and requests are exact (each was found in the map when it was
 /// stored); which of them belong to the feature is the agent's choice.
@@ -302,6 +361,35 @@ pub struct FeatureBody {
     pub way: Vec<Stop>,
     #[serde(default)]
     pub notes: Vec<Note>,
+    /// Conceptual stages grouping `way` stops into a layered walkthrough.
+    /// Empty for older `.und` caches; call `effective_stages()` to auto-synthesize.
+    #[serde(default)]
+    pub stages: Vec<FeatureStage>,
+}
+
+impl FeatureBody {
+    /// Returns the stored conceptual stages if present, or synthesizes 1 to 5
+    /// sensible stages from `way` stops so older `.und` caches work out of the box.
+    pub fn effective_stages(&self) -> Vec<FeatureStage> {
+        if !self.stages.is_empty() {
+            let max_len = self.way.len();
+            return self
+                .stages
+                .iter()
+                .map(|stage| {
+                    let start = stage.stop_range.0.min(max_len);
+                    let end = stage.stop_range.1.clamp(start, max_len);
+                    FeatureStage {
+                        title: stage.title.clone(),
+                        summary: stage.summary.clone(),
+                        functions: stage.functions.clone(),
+                        stop_range: (start, end),
+                    }
+                })
+                .collect();
+        }
+        synthesize_stages_from_way(&self.way)
+    }
 }
 
 /// One feature as callers read it (`Store::features`). `name` and `about`
@@ -346,6 +434,25 @@ impl Feature {
     pub fn is_stale(&self) -> bool {
         !self.stale_files.is_empty()
     }
+
+    /// Conceptual stages for this feature's layered walkthrough, falling back
+    /// to auto-synthesized stages from `way` (or a single summary stage when
+    /// no way is stored yet).
+    pub fn effective_stages(&self) -> Vec<FeatureStage> {
+        let stages = self.body.effective_stages();
+        if !stages.is_empty() {
+            return stages;
+        }
+        if self.body.functions.is_empty() {
+            return Vec::new();
+        }
+        vec![FeatureStage {
+            title: self.name.to_lowercase(),
+            summary: self.about.clone(),
+            functions: self.body.functions.clone(),
+            stop_range: (0, 0),
+        }]
+    }
 }
 
 /// Everything an agent wrote about a project, kept apart from the exact
@@ -371,6 +478,208 @@ pub struct Explained {
     /// The recipe fields that are the person's (`arrangement`, `order`,
     /// `lead`, `ways`), not the agent's.
     pub recipe_edited: Vec<String>,
+}
+
+impl Explained {
+    /// Builds a cohesive `ProjectStory` from this `Explained` value when an
+    /// older `.und` cache (or simpler agent answer) did not store an explicit
+    /// `ProjectStory`.
+    pub fn synthesize_story(&self) -> ProjectStory {
+        let ordered: Vec<&Feature> = {
+            let mut list: Vec<&Feature> = Vec::new();
+            for key in &self.recipe.order {
+                if let Some(f) = self.features.iter().find(|f| &f.key == key) {
+                    list.push(f);
+                }
+            }
+            for f in &self.features {
+                if !list.iter().any(|existing| existing.key == f.key) {
+                    list.push(f);
+                }
+            }
+            list
+        };
+
+        let what_it_is = if !self.summary.trim().is_empty() {
+            self.summary.trim().trim_end_matches('.').to_string()
+        } else if let Some(first) = ordered.first() {
+            first.about.trim().trim_end_matches('.').to_string()
+        } else {
+            String::new()
+        };
+
+        let chapters: Vec<StoryChapter> = ordered
+            .iter()
+            .take(CHAPTERS_KEPT)
+            .map(|feature| StoryChapter {
+                title: feature.name.to_lowercase(),
+                summary: feature.about.trim().trim_end_matches('.').to_string(),
+                features: vec![feature.key.clone()],
+                files: feature.files.iter().take(4).cloned().collect(),
+                visual_hint: None,
+            })
+            .collect();
+
+        let mut pitch_30s: Vec<String> = Vec::new();
+        if !what_it_is.is_empty() {
+            pitch_30s.push(what_it_is.clone());
+        }
+        if !ordered.is_empty() {
+            let names: Vec<String> = ordered
+                .iter()
+                .take(4)
+                .map(|f| f.name.to_lowercase())
+                .collect();
+            let listed = match names.as_slice() {
+                [one] => one.clone(),
+                [first @ .., last] => format!("{} and {last}", first.join(", ")),
+                [] => String::new(),
+            };
+            if !listed.is_empty() {
+                pitch_30s.push(format!("its main parts focus on {listed}"));
+            }
+        }
+        if let Some(lead) = ordered
+            .iter()
+            .find(|f| f.key == self.recipe.lead)
+            .or_else(|| ordered.first())
+        {
+            let lead_about = lead.about.trim().trim_end_matches('.');
+            if !lead_about.is_empty() && !pitch_30s.iter().any(|p| p == lead_about) {
+                pitch_30s.push(lead_about.to_string());
+            }
+        }
+        pitch_30s.truncate(3);
+
+        ProjectStory {
+            what_it_is,
+            chapters,
+            pitch_30s,
+        }
+    }
+}
+
+/// Reads the stored `ProjectStory` from `Store::meta`, returning `Ok(None)`
+/// for unowned maps, missing keys, or unreadable JSON.
+pub fn stored_project_story(store: &Store) -> Result<Option<ProjectStory>> {
+    if !store.is_mine() {
+        return Ok(None);
+    }
+    let Some(raw) = store.meta(STORY_META_KEY)? else {
+        return Ok(None);
+    };
+    let Ok(story) = serde_json::from_str::<ProjectStory>(&raw) else {
+        return Ok(None);
+    };
+    if story.what_it_is.trim().is_empty() && story.chapters.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(story))
+}
+
+/// Returns the project's `ProjectStory`: the agent-written story stored in
+/// `.und` when present, or a synthesized story derived from `Store::explained()`
+/// for older `.und` caches. Returns `Ok(None)` when the project is unexplained.
+pub fn project_story_of(store: &Store) -> Result<Option<ProjectStory>> {
+    if let Some(story) = stored_project_story(store)? {
+        return Ok(Some(story));
+    }
+    Ok(store
+        .explained()?
+        .map(|explained| explained.synthesize_story()))
+}
+
+/// Persists a `ProjectStory` in `Store::meta` (refuses on unowned maps).
+pub fn save_project_story(store: &Store, story: &ProjectStory) -> Result<()> {
+    if !store.is_mine() {
+        return Err(store.refusal());
+    }
+    store.set_meta(STORY_META_KEY, &serde_json::to_string(story)?)
+}
+
+/// Synthesizes 1 to 5 conceptual stages from a feature's line-level `way` stops
+/// by grouping contiguous stops that share the same function (or merging into
+/// balanced chunks when there are more than 5 distinct function runs).
+pub(crate) fn synthesize_stages_from_way(way: &[Stop]) -> Vec<FeatureStage> {
+    if way.is_empty() {
+        return Vec::new();
+    }
+
+    // Group contiguous stops by function id first.
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    let mut start = 0usize;
+    for idx in 1..way.len() {
+        if way[idx].at != way[start].at {
+            runs.push((start, idx));
+            start = idx;
+        }
+    }
+    runs.push((start, way.len()));
+
+    // If there are more than STAGES_KEPT runs, merge adjacent runs into balanced
+    // chunks targeting 4 stages (between 3 and 5).
+    let ranges: Vec<(usize, usize)> = if runs.len() <= STAGES_KEPT {
+        runs
+    } else {
+        let target = if way.len() >= 8 { 4 } else { 3 };
+        let mut chunks = Vec::with_capacity(target);
+        for chunk_idx in 0..target {
+            let from = chunk_idx * runs.len() / target;
+            let to = (chunk_idx + 1) * runs.len() / target;
+            if from < to {
+                chunks.push((runs[from].0, runs[to - 1].1));
+            }
+        }
+        chunks
+    };
+
+    ranges
+        .into_iter()
+        .map(|(from, to)| {
+            let slice = &way[from..to];
+            let mut functions = Vec::new();
+            for stop in slice {
+                if !functions.contains(&stop.at) {
+                    functions.push(stop.at.clone());
+                }
+            }
+            let primary_name = slice[0]
+                .at
+                .rsplit_once('#')
+                .map(|(_, sym)| sym)
+                .unwrap_or(&slice[0].at);
+            let title = {
+                let plain = crate::plain::humanize_words(primary_name);
+                if plain.is_empty() {
+                    format!("step {}", from + 1)
+                } else {
+                    cut(&plain, STAGE_TITLE_LIMIT)
+                }
+            };
+            let summary = if slice.len() == 1 {
+                slice[0].text.clone()
+            } else {
+                let first = slice[0].text.trim().trim_end_matches('.');
+                let last = slice[slice.len() - 1].text.trim().trim_end_matches('.');
+                let combined = if first.eq_ignore_ascii_case(last) {
+                    first.to_string()
+                } else {
+                    format!("{first}, then {last}")
+                };
+                if combined.chars().count() <= STAGE_SUMMARY_LIMIT {
+                    combined
+                } else {
+                    cut(first, STAGE_SUMMARY_LIMIT)
+                }
+            };
+            FeatureStage {
+                title,
+                summary,
+                functions,
+                stop_range: (from, to),
+            }
+        })
+        .collect()
 }
 
 /// A part of an answer that was not stored, and why.
@@ -462,6 +771,11 @@ pub fn apply_features_in_run(
         &recipe_json,
         &checked.features,
     )?;
+    if let Some(story) = &checked.story {
+        store.set_meta(STORY_META_KEY, &serde_json::to_string(story)?)?;
+    } else {
+        let _ = store.remove_meta(STORY_META_KEY);
+    }
     let mut report = checked.report;
     report.run = run;
     Ok(report)
@@ -623,6 +937,7 @@ fn keep_ways(
         }
         body.way = old.body.way.clone();
         body.notes = old.body.notes.clone();
+        body.stages = old.body.stages.clone();
         feature.body = serde_json::to_string(&body)?;
         for path in &old.files {
             let known = feature.files.iter().any(|(p, _)| p == path);
@@ -815,6 +1130,7 @@ fn normalize_path(raw: &str) -> String {
 /// An answer that passed the checks.
 struct Checked {
     summary: String,
+    story: Option<ProjectStory>,
     features: Vec<NewFeature>,
     recipe: Recipe,
     report: ExplainReport,
@@ -1092,35 +1408,222 @@ fn check_answer(text: &str, map: &Facts, existing: &BTreeSet<String>) -> Result<
         .enumerate()
         .map(|(at, key)| (key.as_str(), at))
         .collect();
-    let mut features: Vec<NewFeature> = Vec::new();
-    for draft in drafts {
+    let body_for = |draft: Draft| -> Result<NewFeature, String> {
         let body = FeatureBody {
             functions: draft.functions,
             requests: draft.requests,
             way: Vec::new(),
             notes: Vec::new(),
+            stages: Vec::new(),
         };
         let files = draft
             .files
             .into_iter()
             .filter_map(|path| Some((path.clone(), map.hashes.get(&path)?.clone())))
             .collect();
-        features.push(NewFeature {
+        Ok(NewFeature {
             place: place[draft.key.as_str()],
             key: draft.key,
             name: draft.name,
             about: draft.about,
             body: serde_json::to_string(&body).map_err(|error| error.to_string())?,
             files,
-        });
+        })
+    };
+    let mut features: Vec<NewFeature> = Vec::new();
+    for draft in drafts {
+        features.push(body_for(draft)?);
     }
     features.sort_by_key(|feature| feature.place);
     report.stored = features.iter().map(|f| f.key.clone()).collect();
+    let kept_keys: HashSet<&str> = features.iter().map(|f| f.key.as_str()).collect();
+    let story = check_story(answer.get("story"), &summary, map, &kept_keys, &mut report);
     Ok(Checked {
         summary,
+        story,
         features,
         recipe,
         report,
+    })
+}
+
+/// Checks an optional `"story"` object returned in Task A. Every feature key
+/// and file path is verified against the stored features and map; hallucinated
+/// references are dropped with a reason into `report.dropped`.
+fn check_story(
+    raw: Option<&Value>,
+    summary: &str,
+    map: &Facts,
+    kept_keys: &HashSet<&str>,
+    report: &mut ExplainReport,
+) -> Option<ProjectStory> {
+    let raw = match raw {
+        None | Some(Value::Null) => return None,
+        Some(Value::Object(obj)) => obj,
+        Some(_) => {
+            report.dropped.push(Dropped {
+                what: "story".to_string(),
+                reason: "it is not an object".to_string(),
+            });
+            return None;
+        }
+    };
+
+    let what_it_is = match raw.get("what_it_is") {
+        Some(Value::String(text)) => {
+            let cleaned = clean_text(text, &map.names);
+            let len = cleaned.chars().count();
+            if len > STORY_WHAT_LIMIT {
+                report.dropped.push(Dropped {
+                    what: "story.what_it_is".to_string(),
+                    reason: format!("it has {len} characters, the limit is {STORY_WHAT_LIMIT}"),
+                });
+                cut(&cleaned, STORY_WHAT_LIMIT)
+            } else {
+                cleaned
+            }
+        }
+        None | Some(Value::Null) => summary.to_string(),
+        Some(_) => {
+            report.dropped.push(Dropped {
+                what: "story.what_it_is".to_string(),
+                reason: "it is not text".to_string(),
+            });
+            summary.to_string()
+        }
+    };
+
+    let mut chapters = Vec::new();
+    if let Some(entries) = raw.get("chapters").and_then(Value::as_array) {
+        for (idx, entry) in entries.iter().enumerate() {
+            let label = format!("story chapter {}", idx + 1);
+            let Some(obj) = entry.as_object() else {
+                report.dropped.push(Dropped {
+                    what: label,
+                    reason: "it is not an object".to_string(),
+                });
+                continue;
+            };
+            if chapters.len() >= CHAPTERS_KEPT {
+                report.dropped.push(Dropped {
+                    what: label,
+                    reason: format!("at most {CHAPTERS_KEPT} chapters are kept"),
+                });
+                continue;
+            }
+            let title = obj
+                .get("title")
+                .and_then(Value::as_str)
+                .map(|raw| clean_text(raw, &map.names))
+                .unwrap_or_default();
+            let ch_summary = obj
+                .get("summary")
+                .and_then(Value::as_str)
+                .map(|raw| clean_text(raw, &map.names))
+                .unwrap_or_default();
+            if title.is_empty() || title.chars().count() > CHAPTER_TITLE_LIMIT {
+                report.dropped.push(Dropped {
+                    what: label,
+                    reason: format!("its title must have 1 to {CHAPTER_TITLE_LIMIT} characters"),
+                });
+                continue;
+            }
+            if ch_summary.is_empty() || ch_summary.chars().count() > CHAPTER_SUMMARY_LIMIT {
+                report.dropped.push(Dropped {
+                    what: label,
+                    reason: format!(
+                        "its summary must have 1 to {CHAPTER_SUMMARY_LIMIT} characters"
+                    ),
+                });
+                continue;
+            }
+
+            let mut features = Vec::new();
+            if let Some(list) = obj.get("features").and_then(Value::as_array) {
+                for item in list {
+                    if let Some(key) = item.as_str().map(str::trim) {
+                        if kept_keys.contains(key) {
+                            if !features.iter().any(|k| k == key) {
+                                features.push(key.to_string());
+                            }
+                        } else {
+                            report.dropped.push(Dropped {
+                                what: cut(key, QUOTE_LIMIT),
+                                reason: format!("in {label}: no feature has this key"),
+                            });
+                        }
+                    }
+                }
+            }
+
+            let mut files = Vec::new();
+            if let Some(list) = obj.get("files").and_then(Value::as_array) {
+                for item in list {
+                    if let Some(raw_file) = item.as_str().map(str::trim) {
+                        let resolved = map
+                            .index
+                            .node_index(raw_file.trim_start_matches("./"))
+                            .and_then(|at| map.index.file_of(at))
+                            .map(|file| map.index.nodes()[file].id.clone())
+                            .or_else(|| {
+                                map.function(raw_file).ok().and_then(|id| map.file_of(&id))
+                            });
+                        match resolved {
+                            Some(path) => {
+                                if !files.contains(&path) {
+                                    files.push(path);
+                                }
+                            }
+                            None => {
+                                report.dropped.push(Dropped {
+                                    what: cut(raw_file, QUOTE_LIMIT),
+                                    reason: format!(
+                                        "in {label}: no file in the project matches this path"
+                                    ),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+
+            let visual_hint = obj
+                .get("visual_hint")
+                .and_then(Value::as_str)
+                .map(|s| clean_text(s, &map.names))
+                .filter(|s| !s.is_empty())
+                .map(|s| cut(&s, 160));
+
+            chapters.push(StoryChapter {
+                title,
+                summary: ch_summary,
+                features,
+                files,
+                visual_hint,
+            });
+        }
+    }
+
+    let mut pitch_30s = Vec::new();
+    if let Some(entries) = raw.get("pitch_30s").and_then(Value::as_array) {
+        for item in entries.iter().take(3) {
+            if let Some(raw_line) = item.as_str() {
+                let cleaned = clean_text(raw_line, &map.names);
+                if !cleaned.is_empty() && cleaned.chars().count() <= PITCH_SENTENCE_LIMIT {
+                    pitch_30s.push(cleaned);
+                }
+            }
+        }
+    }
+
+    if what_it_is.is_empty() && chapters.is_empty() && pitch_30s.is_empty() {
+        return None;
+    }
+
+    Some(ProjectStory {
+        what_it_is,
+        chapters,
+        pitch_30s,
     })
 }
 
