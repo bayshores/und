@@ -11,7 +11,7 @@ mod themes;
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    div, hsla, point, px, rgb, rgba, AnimationExt, BorrowAppContext, BoxShadow, ClickEvent,
+    div, point, px, rgb, rgba, AnimationExt, BorrowAppContext, BoxShadow, ClickEvent,
     ClipboardItem, Context, FontWeight, InteractiveElement, IntoElement, ParentElement,
     PathPromptOptions, Render, SharedString, StatefulInteractiveElement, Styled, Window,
 };
@@ -29,10 +29,16 @@ use crate::updates::Choice;
 use crate::views::agent_logo::{
     resolve_agent_snapshot, AgentBadgeState, AgentBrand, AgentSnapshot, AgentStatusInputs,
 };
+use crate::views::glass::{
+    glass_panel, glass_surface_layer, glass_switch_pill, glass_switch_track, setting_row,
+    GlassSurfaceTone, POPOVER_RADIUS,
+};
 use crate::views::welcome::agent_view;
 
 /// Swatches per row in the Themes section grid.
 pub(super) const SWATCHES_PER_ROW: usize = 3;
+const SETTINGS_CARD_WIDTH: f32 = 600.0;
+const NAV_RAIL_WIDTH: f32 = 140.0;
 const NAV_ITEM_HEIGHT: f32 = 32.0;
 const NAV_ITEM_GAP: f32 = 4.0;
 const NAV_RAIL_TOP_PAD: f32 = 10.0;
@@ -642,74 +648,37 @@ impl SettingsPopover {
         .detach();
     }
 
-    /// One pill inside a segmented switch or standalone control.
+    /// One pill inside a Liquid Glass segmented switch.
     pub(super) fn pill(
         id: &str,
         label: &str,
         selected: bool,
         theme: &ThemeTokens,
     ) -> gpui::Stateful<gpui::Div> {
-        div()
-            .id(SharedString::from(id.to_string()))
-            .h(px(26.0))
-            .px(px(10.0))
-            .rounded_full()
-            .flex()
-            .items_center()
-            .cursor_pointer()
-            .font_family(FONT_UI_FAMILY)
-            .text_size(px(12.0))
-            .font_weight(FontWeight::NORMAL)
-            .text_color(if selected {
-                rgb(theme.text_primary)
-            } else {
-                rgb(theme.text_muted)
-            })
-            .when(selected, |el| el.bg(rgba(theme.control_active_bg)))
-            .when(!selected, |el| {
-                el.hover(|s| s.text_color(rgb(theme.text_secondary)))
-            })
-            .child(label.to_string())
+        glass_switch_pill(
+            id.to_string(),
+            label.to_string(),
+            selected,
+            false,
+            theme.popover_bg,
+            theme,
+        )
     }
 
-    /// Single-line hairline row: lowercase label on the left, glass control group on the right.
+    /// Single-line hairline row: lowercase label on the left, Liquid Glass switch track on the right.
     pub(super) fn switch_row(
+        debug_name: &'static str,
+        track_debug_name: &'static str,
         label: String,
         pills: Vec<gpui::Stateful<gpui::Div>>,
         theme: &ThemeTokens,
     ) -> gpui::Div {
-        div()
-            .px(px(16.0))
-            .min_h(px(46.0))
-            .py(px(7.0))
-            .border_t_1()
-            .border_color(rgba(theme.border_subtle))
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(8.0))
-            .child(
-                div()
-                    .min_w_0()
-                    .flex_1()
-                    .font_family(FONT_UI_FAMILY)
-                    .text_size(px(12.5))
-                    .text_color(rgb(theme.text_secondary))
-                    .child(label),
-            )
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .p(px(2.5))
-                    .rounded_full()
-                    .bg(rgba(theme.control_bg))
-                    .border_1()
-                    .border_color(rgba(theme.border_subtle))
-                    .flex()
-                    .items_center()
-                    .gap(px(2.0))
-                    .children(pills),
-            )
+        setting_row(
+            debug_name,
+            label,
+            glass_switch_track(Some(track_debug_name), pills, theme),
+            theme,
+        )
     }
 
     fn render_nav_rail(&self, theme: &ThemeTokens, cx: &mut Context<Self>) -> gpui::Div {
@@ -724,10 +693,14 @@ impl SettingsPopover {
             .right(px(10.0))
             .top(px(to_y))
             .h(px(NAV_ITEM_HEIGHT))
+            .overflow_hidden()
             .rounded(px(9.0))
             .bg(rgba(theme.control_active_bg))
-            .border_1()
-            .border_color(rgba(theme.border_strong))
+            .child(glass_surface_layer(
+                9.0,
+                theme.mode,
+                GlassSurfaceTone::ToolbarCapsule,
+            ))
             .with_animation(pill_anim_id, ease_out_anim(TAB_PILL_MS), move |el, t| {
                 el.top(px(lerp(from_y, to_y, t)))
             });
@@ -772,7 +745,7 @@ impl SettingsPopover {
 
         div()
             .relative()
-            .w(px(148.0))
+            .w(px(NAV_RAIL_WIDTH))
             .flex_shrink_0()
             .border_r_1()
             .border_color(rgba(theme.border_subtle))
@@ -800,13 +773,8 @@ impl Default for SettingsPopover {
 impl Render for SettingsPopover {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let viewport_cap = (window.viewport_size().height - px(68.0)).max(px(240.0));
-        let max_height = viewport_cap.min(px(460.0));
+        let max_height = viewport_cap.min(px(500.0));
         let theme = cx.global::<ThemeStore>().active.clone();
-
-        let shadow_color = match theme.mode {
-            ThemeMode::Light => hsla(0.6, 0.2, 0.08, 0.16),
-            ThemeMode::Dark => hsla(0.0, 0.0, 0.0, 0.55),
-        };
 
         let content = match self.section {
             SettingsSection::Themes => themes::render_themes_section(self, &theme, cx),
@@ -814,49 +782,209 @@ impl Render for SettingsPopover {
             SettingsSection::General => general::render_general_section(self, &theme, cx),
         };
 
-        div()
-            .id("themes-popover-card")
-            .w(px(560.0))
-            .max_h(max_height)
-            .overflow_hidden()
-            .rounded(px(16.0))
-            .bg(rgb(theme.popover_bg))
-            .border_1()
-            .border_color(rgba(theme.border_subtle))
-            .shadow(vec![BoxShadow {
-                color: shadow_color,
-                offset: point(px(0.0), px(18.0)),
-                blur_radius: px(44.0),
-                spread_radius: px(-4.0),
-            }])
-            .flex()
-            .flex_row()
-            .on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, _, cx| {
-                let moved = this.mouse_at.is_none_or(|at| {
-                    (f32::from(at.x) - f32::from(event.position.x)).abs() > 1.0
-                        || (f32::from(at.y) - f32::from(event.position.y)).abs() > 1.0
-                });
-                this.mouse_at = Some(event.position);
-                if moved && this.cursor.is_some() {
-                    this.cursor = None;
-                    cx.notify();
-                }
-            }))
-            // Consume clicks inside the popover so backdrop clicks do not dismiss it.
-            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
-                cx.stop_propagation();
-            })
-            .child(self.render_nav_rail(&theme, cx))
-            .child(
-                div()
-                    .id("settings-content-scroll")
-                    .flex_1()
-                    .min_w_0()
-                    .max_h(max_height)
-                    .overflow_y_scroll()
-                    .flex()
-                    .flex_col()
-                    .child(content),
-            )
+        glass_panel(
+            &theme,
+            theme.popover_bg,
+            POPOVER_RADIUS,
+            GlassSurfaceTone::Popover,
+        )
+        .id("themes-popover-card")
+        .debug_selector(|| "settings-card".to_string())
+        .w(px(SETTINGS_CARD_WIDTH))
+        .max_h(max_height)
+        .flex()
+        .flex_row()
+        .on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, _, cx| {
+            let moved = this.mouse_at.is_none_or(|at| {
+                (f32::from(at.x) - f32::from(event.position.x)).abs() > 1.0
+                    || (f32::from(at.y) - f32::from(event.position.y)).abs() > 1.0
+            });
+            this.mouse_at = Some(event.position);
+            if moved && this.cursor.is_some() {
+                this.cursor = None;
+                cx.notify();
+            }
+        }))
+        // Consume clicks inside the popover so backdrop clicks do not dismiss it.
+        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+        })
+        .child(self.render_nav_rail(&theme, cx))
+        .child(
+            div()
+                .id("settings-content-scroll")
+                .flex_1()
+                .min_w_0()
+                .max_h(max_height)
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .child(div().w_full().pb(px(10.0)).flex().flex_col().child(content)),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::updates::center::Phase;
+
+    #[test]
+    fn updates_status_uses_plain_sentences_without_label_comma() {
+        for phase in [
+            Phase::Idle,
+            Phase::Checking,
+            Phase::UpToDate,
+            Phase::Installing("0.9.0".to_string()),
+            Phase::Command("0.9.0".to_string(), "sudo apt upgrade und".to_string()),
+            Phase::Failed("could not reach github".to_string()),
+        ] {
+            let line = general::updates_status_sentence(&phase, "0.8.0");
+            assert!(
+                !line.starts_with("updates,"),
+                "unexpected label-comma prefix in {line:?}"
+            );
+            assert!(
+                line.chars().next().is_some_and(char::is_lowercase),
+                "expected lowercase sentence outside button: {line:?}"
+            );
+        }
+        assert_eq!(
+            general::updates_status_sentence(&Phase::UpToDate, "0.8.0"),
+            "you have the newest version"
+        );
+    }
+
+    #[gpui::test]
+    fn settings_popover_rows_align_without_clipping_in_dark_and_light(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::theme::AppSettings;
+        use crate::updates::center::UpdateCenter;
+
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            cx.update(|app| {
+                let settings = AppSettings {
+                    mode_override: Some(mode),
+                    ..Default::default()
+                };
+                app.set_global(ThemeStore::new(settings, mode, true));
+                app.set_global(UpdateCenter::real());
+                app.set_global(CliToolCenter::real());
+            });
+
+            let (popover, wcx) = cx.add_window_view(|_, _| SettingsPopover::new());
+            wcx.refresh().unwrap();
+
+            // 1. Themes tab: motion row & switch track breathing room inside card.
+            let card = wcx
+                .debug_bounds("settings-card")
+                .expect("settings-card bounds");
+            let motion_row = wcx
+                .debug_bounds("settings-row-motion")
+                .expect("settings-row-motion bounds");
+            let motion_track = wcx
+                .debug_bounds("settings-switch-track-motion")
+                .expect("settings-switch-track-motion bounds");
+            assert!(
+                f32::from(motion_row.right()) <= f32::from(card.right()) + 0.5,
+                "motion row overflows settings-card right edge"
+            );
+            assert!(
+                f32::from(motion_row.size.height) >= 48.0,
+                "motion row height too small: {:?}",
+                motion_row.size.height
+            );
+            assert!(
+                f32::from(motion_track.origin.y - motion_row.origin.y) >= 6.0,
+                "motion track too close to top divider"
+            );
+            assert!(
+                f32::from(motion_row.bottom() - motion_track.bottom()) >= 6.0,
+                "motion track too close to bottom edge"
+            );
+
+            // 2. General tab: equal row heights, shared left edge, stacked editor row with zero right clipping.
+            popover.update(wcx, |this, cx| {
+                this.set_section(SettingsSection::General, cx);
+            });
+            wcx.refresh().unwrap();
+
+            let card = wcx
+                .debug_bounds("settings-card")
+                .expect("settings-card bounds on general");
+            let sounds_row = wcx
+                .debug_bounds("settings-row-sounds")
+                .expect("settings-row-sounds");
+            let editor_row = wcx
+                .debug_bounds("settings-row-editor")
+                .expect("settings-row-editor");
+            let last_editor_pill = wcx
+                .debug_bounds("settings-editor-last-pill")
+                .expect("settings-editor-last-pill");
+            let updates_row = wcx
+                .debug_bounds("settings-row-updates")
+                .expect("settings-row-updates");
+            let auto_row = wcx
+                .debug_bounds("settings-row-auto-updates")
+                .expect("settings-row-auto-updates");
+            let pre_row = wcx
+                .debug_bounds("settings-row-prereleases")
+                .expect("settings-row-prereleases");
+            let sounds_track = wcx
+                .debug_bounds("settings-switch-track-sounds")
+                .expect("settings-switch-track-sounds");
+
+            // Shared left edge across all rows.
+            for (name, row) in [
+                ("editor", editor_row),
+                ("updates", updates_row),
+                ("auto", auto_row),
+                ("pre", pre_row),
+            ] {
+                assert!(
+                    (f32::from(row.origin.x) - f32::from(sounds_row.origin.x)).abs() <= 0.5,
+                    "{name} row left edge mismatch: {:?} vs {:?}",
+                    row.origin.x,
+                    sounds_row.origin.x
+                );
+            }
+            // Equal heights for single-line switch rows (>= 48px, delta <= 1px).
+            for (name, row) in [("auto", auto_row), ("pre", pre_row)] {
+                let h = f32::from(row.size.height);
+                assert!(h >= 48.0, "{name} row compressed below 48px: {h}");
+                assert!(
+                    (h - f32::from(sounds_row.size.height)).abs() <= 1.0,
+                    "{name} row height {h} != sounds row height {:?}",
+                    sounds_row.size.height
+                );
+            }
+            // Breathing room between sounds pill switch and dividers.
+            assert!(f32::from(sounds_track.origin.y - sounds_row.origin.y) >= 6.0);
+            assert!(f32::from(sounds_row.bottom() - sounds_track.bottom()) >= 6.0);
+            // Rightmost editor pill fits strictly inside the card with zero right-edge clipping.
+            assert!(
+                f32::from(last_editor_pill.right()) <= f32::from(card.right()) - 12.0,
+                "editor last pill clipped right edge: pill_right={:?} card_right={:?}",
+                last_editor_pill.right(),
+                card.right()
+            );
+
+            // 3. Agents tab: spend & custom command rows share left edge and min height.
+            popover.update(wcx, |this, cx| {
+                this.set_section(SettingsSection::Agents, cx);
+            });
+            wcx.refresh().unwrap();
+
+            let spend_row = wcx
+                .debug_bounds("settings-row-spend")
+                .expect("settings-row-spend");
+            let agent_row = wcx
+                .debug_bounds("settings-row-agent")
+                .expect("settings-row-agent");
+            assert!(f32::from(spend_row.size.height) >= 48.0);
+            assert!(f32::from(agent_row.size.height) >= 48.0);
+            assert!((f32::from(spend_row.origin.x) - f32::from(agent_row.origin.x)).abs() <= 0.5);
+        }
     }
 }

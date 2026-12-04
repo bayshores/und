@@ -5,7 +5,6 @@
 //! never speckle over translucent window surfaces, and applies
 //! `WindowControlArea::Drag` strictly to non-interactive brand/spacer elements.
 
-use gpui::prelude::FluentBuilder;
 use gpui::{
     canvas, div, point, px, rgb, rgba, svg, AnimationExt, AnyElement, ClickEvent, FontWeight,
     InteractiveElement, IntoElement, ParentElement, PathBuilder, SharedString,
@@ -21,6 +20,10 @@ use crate::platform;
 use crate::state::ActiveTab;
 use crate::theme::ThemeTokens;
 use crate::views::agent_logo::{render_agent_logo_animated, AgentSnapshot};
+use crate::views::glass::{
+    glass_pill_ink, glass_pill_surface, glass_surface_layer, GlassPillStyle, GlassSurfaceTone,
+    PILL_HEIGHT_TOOLBAR,
+};
 
 pub type ToolbarCallback = Box<dyn Fn(&mut Window, &mut gpui::App)>;
 pub type ToolbarHoverCallback = Box<dyn Fn(bool, &mut Window, &mut gpui::App)>;
@@ -130,16 +133,21 @@ pub fn render_toolbar(
         }
 
         div()
-            .h(px(32.0))
+            .relative()
+            .overflow_hidden()
+            .h(px(PILL_HEIGHT_TOOLBAR))
             .px(px(3.0))
             .mr(px(10.0))
             .rounded_full()
             .bg(rgba(theme.control_bg))
-            .border_1()
-            .border_color(rgba(theme.border_subtle))
             .flex()
             .items_center()
             .gap(px(2.0))
+            .child(glass_surface_layer(
+                999.0,
+                theme.mode,
+                GlassSurfaceTone::ToolbarCapsule,
+            ))
             .child(back_btn)
             .child(fwd_btn)
     });
@@ -217,23 +225,26 @@ pub fn render_toolbar(
         let from_x = tab_pill_left(props.prev_tab);
         let to_x = tab_pill_left(props.active_tab);
         let pill_anim_id = SharedString::from(format!("toolbar-tab-pill-{}", props.tab_change_gen));
-        let pill_bg = rgba(theme.control_active_bg);
-        let pill_border = rgba(theme.border_strong);
-
         let gliding_pill = div()
             .absolute()
-            .top(px(3.0))
+            .top(px(4.0))
             .left(px(to_x))
             .w(px(TOOLBAR_TAB_WIDTH))
             .h(px(26.0))
+            .overflow_hidden()
             .rounded_full()
-            .bg(pill_bg)
-            .border_1()
-            .border_color(pill_border)
+            .child(glass_pill_surface(
+                theme.window_bg_opaque,
+                GlassPillStyle::ToolbarActive,
+                theme,
+                false,
+            ))
             .with_animation(pill_anim_id, ease_out_anim(TAB_PILL_MS), move |el, t| {
                 el.left(px(lerp(from_x, to_x, t)))
             });
 
+        let active_tab_ink =
+            glass_pill_ink(theme.window_bg_opaque, GlassPillStyle::ToolbarActive, theme);
         let tab_items = ActiveTab::ALL
             .into_iter()
             .map(|tab| {
@@ -257,9 +268,9 @@ pub fn render_toolbar(
                         FontWeight::NORMAL
                     })
                     .text_color(if selected {
-                        rgb(theme.text_primary)
+                        active_tab_ink
                     } else {
-                        rgb(theme.text_secondary)
+                        rgb(theme.text_secondary).into()
                     })
                     .active(|s| s.opacity(0.78))
                     .on_click(move |_: &ClickEvent, window, cx| callback(tab, window, cx))
@@ -276,14 +287,18 @@ pub fn render_toolbar(
 
         div()
             .relative()
+            .overflow_hidden()
             .h(px(34.0))
             .px(px(TOOLBAR_CAPSULE_PAD_X))
             .rounded_full()
             .bg(rgba(theme.control_bg))
-            .border_1()
-            .border_color(rgba(theme.border_subtle))
             .flex()
             .items_center()
+            .child(glass_surface_layer(
+                999.0,
+                theme.mode,
+                GlassSurfaceTone::SwitchTrack,
+            ))
             .child(gliding_pill)
             .child(
                 div()
@@ -312,50 +327,53 @@ pub fn render_toolbar(
         } else {
             px(128.0)
         };
-        let mut btn = div()
+        let style = if props.search_open {
+            GlassPillStyle::ToolbarActive
+        } else {
+            GlassPillStyle::ToolbarSubtle
+        };
+        let ink = if props.search_open {
+            glass_pill_ink(theme.window_bg_opaque, style, theme)
+        } else {
+            rgb(theme.text_secondary).into()
+        };
+        div()
             .id("toolbar-find-btn")
-            .h(px(32.0))
+            .relative()
+            .overflow_hidden()
+            .h(px(PILL_HEIGHT_TOOLBAR))
             .min_w(min_w)
             .px(px(13.0))
             .rounded_full()
             .cursor_pointer()
-            .border_1()
             .flex()
             .items_center()
             .justify_start()
             .font_family(FONT_UI_FAMILY)
             .text_size(px(12.5))
             .font_weight(FontWeight::NORMAL)
-            .text_color(rgb(theme.text_secondary))
-            .hover(|s| {
-                s.bg(rgba(theme.control_hover_bg))
-                    .text_color(rgb(theme.text_primary))
-            })
+            .text_color(ink)
+            .hover(|s| s.text_color(rgb(theme.text_primary)))
             .active(|s| s.opacity(0.78))
+            .on_hover(|_, window, _| window.refresh())
             .on_click(move |_: &ClickEvent, window, cx| on_open_search(window, cx))
-            .child(label);
-        if props.search_open {
-            btn = btn
-                .bg(rgba(theme.control_hover_bg))
-                .border_color(rgba(theme.border_strong))
-                .text_color(rgb(theme.text_primary));
-        } else {
-            btn = btn
-                .bg(rgba(theme.control_bg))
-                .border_color(rgba(theme.border_subtle));
-        }
-        btn
+            .child(glass_pill_surface(
+                theme.window_bg_opaque,
+                style,
+                theme,
+                true,
+            ))
+            .child(div().relative().whitespace_nowrap().child(label))
     });
 
     let projects_btn = has_project.then(|| {
         div()
             .id("toolbar-projects-btn")
-            .h(px(32.0))
+            .relative()
+            .overflow_hidden()
+            .h(px(PILL_HEIGHT_TOOLBAR))
             .px(px(12.0))
             .rounded_full()
-            .bg(rgba(theme.control_bg))
-            .border_1()
-            .border_color(rgba(theme.border_subtle))
             .cursor_pointer()
             .flex()
             .items_center()
@@ -364,19 +382,31 @@ pub fn render_toolbar(
             .text_size(px(12.5))
             .font_weight(FontWeight::NORMAL)
             .text_color(rgb(theme.text_secondary))
-            .hover(|s| {
-                s.bg(rgba(theme.control_hover_bg))
-                    .text_color(rgb(theme.text_primary))
-            })
+            .hover(|s| s.text_color(rgb(theme.text_primary)))
             .active(|s| s.opacity(0.78))
+            .on_hover(|_, window, _| window.refresh())
             .on_click(move |_: &ClickEvent, window, cx| on_open_projects(window, cx))
-            .child("Projects")
+            .child(glass_pill_surface(
+                theme.window_bg_opaque,
+                GlassPillStyle::ToolbarSubtle,
+                theme,
+                true,
+            ))
+            .child(div().relative().whitespace_nowrap().child("Projects"))
     });
 
-    let mut settings_btn = div()
+    let settings_style = if props.themes_open {
+        GlassPillStyle::ToolbarActive
+    } else {
+        GlassPillStyle::ToolbarSubtle
+    };
+    let settings_ink = glass_pill_ink(theme.window_bg_opaque, settings_style, theme);
+    let settings_btn = div()
         .id("titlebar-settings-btn")
         .debug_selector(|| "titlebar-settings-btn".to_string())
-        .h(px(32.0))
+        .relative()
+        .overflow_hidden()
+        .h(px(PILL_HEIGHT_TOOLBAR))
         .px(px(14.0))
         .rounded_full()
         .cursor_pointer()
@@ -386,22 +416,17 @@ pub fn render_toolbar(
         .font_family(FONT_UI_FAMILY)
         .text_size(px(12.5))
         .font_weight(FontWeight::BOLD)
-        .text_color(rgb(theme.text_primary))
-        .border_1()
-        .hover(|s| s.bg(rgba(theme.control_hover_bg)))
+        .text_color(settings_ink)
         .active(|s| s.opacity(0.78))
+        .on_hover(|_, window, _| window.refresh())
         .on_click(move |_: &ClickEvent, window, cx| on_toggle_themes(window, cx))
-        .child("Settings");
-
-    if props.themes_open {
-        settings_btn = settings_btn
-            .bg(rgba(theme.control_hover_bg))
-            .border_color(rgba(theme.border_strong));
-    } else {
-        settings_btn = settings_btn
-            .bg(rgba(theme.control_bg))
-            .border_color(rgba(theme.border_subtle));
-    }
+        .child(glass_pill_surface(
+            theme.window_bg_opaque,
+            settings_style,
+            theme,
+            true,
+        ))
+        .child(div().relative().whitespace_nowrap().child("Settings"));
 
     let custom_controls = platform::uses_custom_window_controls().then(|| {
         div()
@@ -613,31 +638,41 @@ fn render_agent_pill(
             .into_any_element()
     };
 
+    let agent_style = if active_open || hovered {
+        GlassPillStyle::ToolbarActive
+    } else {
+        GlassPillStyle::ToolbarSubtle
+    };
     div()
         .id("toolbar-agent-pill")
         .debug_selector(|| "toolbar-agent-pill".to_string())
-        .h(px(32.0))
-        .min_w(px(32.0))
+        .relative()
+        .overflow_hidden()
+        .h(px(PILL_HEIGHT_TOOLBAR))
+        .min_w(px(PILL_HEIGHT_TOOLBAR))
         .px(px(7.0))
         .rounded_full()
         .cursor_pointer()
-        .border_1()
-        .when(active_open || hovered, |el| {
-            el.bg(rgba(theme.control_hover_bg))
-                .border_color(rgba(theme.border_strong))
-        })
-        .when(!active_open && !hovered, |el| {
-            el.bg(rgba(theme.control_bg))
-                .border_color(rgba(theme.border_subtle))
-        })
         .active(|s| s.opacity(0.78))
         .flex()
         .items_center()
         .justify_center()
         .on_hover(move |is_hovered, window, cx| on_agent_hover(*is_hovered, window, cx))
         .on_click(move |_: &ClickEvent, window, cx| on_open_agent_settings(window, cx))
-        .child(logo)
-        .child(label_el)
+        .child(glass_pill_surface(
+            theme.window_bg_opaque,
+            agent_style,
+            theme,
+            false,
+        ))
+        .child(
+            div()
+                .relative()
+                .flex()
+                .items_center()
+                .child(logo)
+                .child(label_el),
+        )
         .into_any_element()
 }
 

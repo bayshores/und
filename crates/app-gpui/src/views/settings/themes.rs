@@ -10,6 +10,7 @@ use gpui::{
 
 use crate::assets::{FONT_MONO_FAMILY, FONT_UI_FAMILY};
 use crate::theme::{ThemeId, ThemeMode, ThemeStore, ThemeTokens};
+use crate::views::glass::{glass_switch_pill, glass_switch_track, SETTING_ROW_PX};
 
 use super::{Pick, SettingsPopover, SWATCHES_PER_ROW};
 
@@ -47,7 +48,7 @@ pub(super) fn render_themes_section(
             div()
                 .flex()
                 .items_start()
-                .gap(px(8.0))
+                .gap(px(14.0))
                 .children(row)
                 .into_any_element(),
         );
@@ -58,7 +59,8 @@ pub(super) fn render_themes_section(
         .flex_col()
         .child(
             div()
-                .px(px(16.0))
+                .flex_shrink_0()
+                .px(px(SETTING_ROW_PX))
                 .pt(px(14.0))
                 .pb(px(12.0))
                 .flex()
@@ -77,7 +79,8 @@ pub(super) fn render_themes_section(
         )
         .child(
             div()
-                .px(px(14.0))
+                .flex_shrink_0()
+                .px(px(SETTING_ROW_PX))
                 .pb(px(14.0))
                 .flex()
                 .flex_col()
@@ -86,7 +89,8 @@ pub(super) fn render_themes_section(
         )
         .children(popover.status_message.as_ref().map(|(is_err, msg)| {
             div()
-                .px(px(16.0))
+                .flex_shrink_0()
+                .px(px(SETTING_ROW_PX))
                 .pb(px(10.0))
                 .font_family(FONT_UI_FAMILY)
                 .text_size(px(12.0))
@@ -112,28 +116,21 @@ fn render_mode_switch(
         ("Dark", Some(ThemeMode::Dark)),
         ("System", None),
     ];
-    let buttons = choices.into_iter().map(|(label, mode)| {
-        let selected = match mode {
-            None => follows_system,
-            Some(mode) => !follows_system && theme.mode == mode,
-        };
-        SettingsPopover::pill(&format!("theme-mode-{label}"), label, selected, theme)
-            .shadow(popover.ring(&Pick::Mode(mode), theme))
-            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                this.pick(Pick::Mode(mode), window, cx);
-            }))
-    });
-    div()
-        .p(px(2.5))
-        .rounded_full()
-        .bg(rgba(theme.control_bg))
-        .border_1()
-        .border_color(rgba(theme.border_subtle))
-        .flex()
-        .items_center()
-        .gap(px(2.0))
-        .children(buttons)
-        .into_any_element()
+    let buttons = choices
+        .into_iter()
+        .map(|(label, mode)| {
+            let selected = match mode {
+                None => follows_system,
+                Some(mode) => !follows_system && theme.mode == mode,
+            };
+            SettingsPopover::pill(&format!("theme-mode-{label}"), label, selected, theme)
+                .shadow(popover.ring(&Pick::Mode(mode), theme))
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    this.pick(Pick::Mode(mode), window, cx);
+                }))
+        })
+        .collect();
+    glass_switch_track(Some("settings-switch-track-mode"), buttons, theme).into_any_element()
 }
 
 fn render_swatch(
@@ -350,14 +347,20 @@ fn render_motion_switch(
         .map(|(label, wants_less)| {
             let selected = less == wants_less;
             let locked = by_system && !wants_less;
-            SettingsPopover::pill(&format!("motion-{label}"), label, selected, theme)
-                .when(locked, |el| el.cursor_default().opacity(0.45))
-                .shadow(popover.ring(&Pick::Motion(wants_less), theme))
-                .when(!locked, |el| {
-                    el.on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        this.pick(Pick::Motion(wants_less), window, cx);
-                    }))
-                })
+            glass_switch_pill(
+                format!("motion-{label}"),
+                label,
+                selected,
+                locked,
+                theme.popover_bg,
+                theme,
+            )
+            .shadow(popover.ring(&Pick::Motion(wants_less), theme))
+            .when(!locked, |el| {
+                el.on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    this.pick(Pick::Motion(wants_less), window, cx);
+                }))
+            })
         })
         .collect();
 
@@ -367,5 +370,12 @@ fn render_motion_switch(
         "motion".to_string()
     };
 
-    SettingsPopover::switch_row(label, buttons, theme).into_any_element()
+    SettingsPopover::switch_row(
+        "settings-row-motion",
+        "settings-switch-track-motion",
+        label,
+        buttons,
+        theme,
+    )
+    .into_any_element()
 }

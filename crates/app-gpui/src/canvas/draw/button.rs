@@ -431,7 +431,45 @@ fn button_ink(
     mix(chosen_ink, toward, accent_share * lit.max(sunk))
 }
 
+/// Computes the WCAG AA readable ink color for a glass pill of arbitrary height
+/// using the exact same tint gradient and contrast guarantee as `button_drawing`.
+pub(crate) fn pill_ink_for(colors: &ButtonColors, main: bool, can: bool, lit: f32) -> Hsla {
+    let base = if main {
+        colors.tint_main
+    } else {
+        colors.tint_plain
+    };
+    let alpha = if can { base + 0.10 * lit } else { 0.04 };
+    let tint = |share: f32| Hsla {
+        a: (alpha * share).min(1.0),
+        ..colors.tint
+    };
+    let face = RoundShape {
+        bounds: Bounds {
+            origin: point(0.0, 0.0),
+            size: size(100.0, HEIGHT),
+        },
+        radius: HEIGHT / 2.0,
+        top: tint(1.25),
+        bottom: tint(0.8),
+    };
+    button_ink(colors, &face, main, can, lit, 0.0, 0.0)
+}
+
 pub fn button_drawing(spec: &ButtonSpec, colors: &ButtonColors) -> ButtonDrawing {
+    button_drawing_with_height(spec, HEIGHT, 1.0, colors)
+}
+
+/// Generalizes `button_drawing` to compact glass heights (`34px`, `32px`, `26px`)
+/// and restrained rim strength (`rim_scale < 1.0` for top toolbar controls) while
+/// preserving `HEIGHT = 40.0` with `rim_scale = 1.0` byte-identical.
+pub fn button_drawing_with_height(
+    spec: &ButtonSpec,
+    height: f32,
+    rim_scale: f32,
+    colors: &ButtonColors,
+) -> ButtonDrawing {
+    let height = height.max(8.0);
     let ButtonSpec {
         left,
         middle,
@@ -455,15 +493,15 @@ pub fn button_drawing(spec: &ButtonSpec, colors: &ButtonColors) -> ButtonDrawing
         .cannot_since
         .map_or(0.0, |since| cannot_shake_dx(since, reduce_motion));
     let dip = beat.cannot_since.map_or(0.0, cannot_dip);
-    let top_y = middle - HEIGHT / 2.0 - drop_px;
+    let top_y = middle - height / 2.0 - drop_px;
     let x = left + dx;
-    let center = point(x + width / 2.0, top_y + HEIGHT / 2.0);
+    let center = point(x + width / 2.0, top_y + height / 2.0);
     let (sx, sy) = (1.0 + SQUASH * squash, 1.0 - SQUASH * squash);
     // Pressed it also leads a little to the right, from its left edge.
     let lead = 1.0 + stretch * sunk;
-    let (w, h) = (width * sx * lead, HEIGHT * sy);
+    let (w, h) = (width * sx * lead, height * sy);
     let bounds = Bounds {
-        origin: point(x + (width - width * sx) / 2.0, top_y + (HEIGHT - h) / 2.0),
+        origin: point(x + (width - width * sx) / 2.0, top_y + (height - h) / 2.0),
         size: size(w, h),
     };
     let outline = outline_of(bounds);
@@ -478,13 +516,17 @@ pub fn button_drawing(spec: &ButtonSpec, colors: &ButtonColors) -> ButtonDrawing
             })
             .collect()
     };
+    let mark_scale = (height / HEIGHT).clamp(0.55, 1.0);
     let marks: Vec<Vec<Pt>> = mark
-        .map(|mark| mark_polygons(mark, center, MARK_UNIT))
+        .map(|mark| mark_polygons(mark, center, MARK_UNIT * mark_scale))
         .unwrap_or_default()
         .into_iter()
         .map(squashed)
         .collect();
-    let hit = hit_box(left, middle, width);
+    let hit = Bounds {
+        origin: point(left, middle - height / 2.0 - HIT_REACH),
+        size: size(width, height + EDGE + 2.0 * HIT_REACH),
+    };
     let points: Vec<Pt> = outline.iter().map(|(p, _)| *p).collect();
 
     // The tint: lighter when pointed at and pressed.
@@ -519,7 +561,7 @@ pub fn button_drawing(spec: &ButtonSpec, colors: &ButtonColors) -> ButtonDrawing
     let glow: Vec<RoundShape> = if can && sunk > 0.0 {
         (0..7)
             .map(|i| {
-                let inset = 2.0 + 2.6 * i as f32;
+                let inset = (2.0 + 2.6 * i as f32) * mark_scale;
                 let inner = Bounds {
                     origin: point(bounds.origin.x + inset, bounds.origin.y + inset),
                     size: size(
@@ -546,9 +588,9 @@ pub fn button_drawing(spec: &ButtonSpec, colors: &ButtonColors) -> ButtonDrawing
         Vec::new()
     };
     let strength = if can {
-        1.0 + 0.25 * lit + 0.25 * sunk
+        (1.0 + 0.25 * lit + 0.25 * sunk) * rim_scale
     } else {
-        0.35
+        0.35 * rim_scale
     };
     let rim = rim_pieces(
         &outline,
@@ -558,13 +600,18 @@ pub fn button_drawing(spec: &ButtonSpec, colors: &ButtonColors) -> ButtonDrawing
         light.dir,
     );
     let glint_alpha = if can {
-        0.11 + 0.05 * lit + 0.05 * sunk
+        (0.11 + 0.05 * lit + 0.05 * sunk) * rim_scale.clamp(0.55, 1.0)
     } else {
-        0.03
+        0.03 * rim_scale.clamp(0.55, 1.0)
     };
     let glints = vec![
         (
-            crescent(&outline, light.dir, RIM + 1.4, 3.4),
+            crescent(
+                &outline,
+                light.dir,
+                RIM + 1.4 * mark_scale,
+                3.4 * mark_scale,
+            ),
             faded(
                 Hsla {
                     a: glint_alpha,
@@ -574,10 +621,15 @@ pub fn button_drawing(spec: &ButtonSpec, colors: &ButtonColors) -> ButtonDrawing
             ),
         ),
         (
-            crescent(&outline, (-light.dir.0, -light.dir.1), RIM + 0.6, 2.2),
+            crescent(
+                &outline,
+                (-light.dir.0, -light.dir.1),
+                RIM + 0.6 * mark_scale,
+                2.2 * mark_scale,
+            ),
             faded(
                 Hsla {
-                    a: 0.12,
+                    a: 0.12 * rim_scale.clamp(0.55, 1.0),
                     ..colors.shadow
                 },
                 opacity,
@@ -944,6 +996,55 @@ mod tests {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn compact_glass_heights_preserve_geometry_and_aa_contrast() {
+        use crate::canvas::parts_frame::color;
+        use crate::theme::{ThemeId, ThemeTokens};
+        let default_spec = spec(None);
+        let dark = colors();
+        let at_40 = button_drawing(&default_spec, &dark);
+        let at_40_explicit = button_drawing_with_height(&default_spec, HEIGHT, 1.0, &dark);
+        assert_eq!(at_40.face, at_40_explicit.face);
+        assert_eq!(at_40.rim.len(), at_40_explicit.rim.len());
+
+        for h in [34.0_f32, 32.0, 26.0] {
+            let d = button_drawing_with_height(&default_spec, h, 0.72, &dark);
+            assert!((d.face.bounds.size.height - h).abs() < 1e-4);
+            assert!((d.face.radius - h / 2.0).abs() < 1e-4);
+            assert!(!d.rim.is_empty());
+            assert_eq!(d.glints.len(), 2);
+        }
+
+        let themes: Vec<ThemeTokens> = ThemeId::builtin_dark()
+            .iter()
+            .chain(ThemeId::builtin_light().iter())
+            .filter_map(ThemeTokens::builtin)
+            .collect();
+        for theme in themes {
+            let palette = ButtonColors::of(
+                color(theme.surface_sheet),
+                color(theme.text_primary),
+                color(theme.text_secondary),
+                theme.mode,
+            );
+            for (main, lit) in [(false, 0.0), (true, 0.0), (true, 1.0)] {
+                let mut s = spec(None);
+                s.main = main;
+                s.beat.lit = lit;
+                let drawing = button_drawing_with_height(&s, 34.0, 1.0, &palette);
+                let ink = pill_ink_for(&palette, main, true, lit);
+                let mid_face = mix(drawing.face.top, drawing.face.bottom, 0.5);
+                let mid_bg = blend_over(mid_face, palette.canvas);
+                let ratio = wcag_contrast(blend_over(ink, mid_bg), mid_bg);
+                assert!(
+                    ratio >= 4.5,
+                    "{} main={main} lit={lit}: compact pill AA contrast too low ({ratio:.2})",
+                    theme.name
+                );
             }
         }
     }

@@ -15,6 +15,10 @@ use gpui::{
 use crate::assets::FONT_UI_FAMILY;
 use crate::theme::{AgentChoice, SpendRule, ThemeStore, ThemeTokens};
 use crate::views::agent_logo::{render_agent_logo_static, AgentBadgeState, AgentOverviewRow};
+use crate::views::glass::{
+    glass_card, glass_pill, glass_switch_pill, GlassPillStyle, CARD_RADIUS, PILL_HEIGHT_SWITCH,
+    SETTING_ROW_PX,
+};
 use crate::views::welcome::agent_view;
 
 use super::{Pick, SettingsPopover};
@@ -41,45 +45,33 @@ pub(super) fn render_agents_section(
     );
     let active_status_color = status_color(snapshot.active_state, theme);
 
-    let check_again_btn = div()
-        .id("settings-agents-refresh")
-        .debug_selector(|| "settings-agents-refresh".to_string())
-        .h(px(26.0))
-        .px(px(10.0))
-        .rounded_full()
-        .flex()
-        .items_center()
-        .font_family(FONT_UI_FAMILY)
-        .text_size(px(12.0))
-        .font_weight(FontWeight::NORMAL)
-        .shadow(popover.ring(&Pick::AgentRefresh, theme))
-        .when(refreshing, |el| {
-            el.opacity(0.55)
-                .cursor_default()
-                .text_color(rgb(theme.text_muted))
-                .bg(rgba(theme.control_bg))
-                .border_1()
-                .border_color(rgba(theme.border_subtle))
-        })
-        .when(!refreshing, |el| {
-            el.cursor_pointer()
-                .text_color(rgb(theme.text_primary))
-                .bg(rgba(theme.control_bg))
-                .border_1()
-                .border_color(rgba(theme.border_subtle))
-                .hover(|s| s.bg(rgba(theme.control_hover_bg)))
-                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                    this.pick(Pick::AgentRefresh, window, cx);
-                }))
-        })
-        .child(if refreshing {
+    let check_again_btn = glass_pill(
+        "settings-agents-refresh",
+        if refreshing {
             "Checking…"
         } else {
             "Check again"
-        });
+        },
+        if refreshing {
+            GlassPillStyle::Idle
+        } else {
+            GlassPillStyle::Quiet
+        },
+        PILL_HEIGHT_SWITCH,
+        theme.popover_bg,
+        theme,
+    )
+    .debug_selector(|| "settings-agents-refresh".to_string())
+    .shadow(popover.ring(&Pick::AgentRefresh, theme))
+    .when(!refreshing, |el| {
+        el.on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+            this.pick(Pick::AgentRefresh, window, cx);
+        }))
+    });
 
     let pinned_header = div()
-        .px(px(16.0))
+        .flex_shrink_0()
+        .px(px(SETTING_ROW_PX))
         .pt(px(14.0))
         .pb(px(12.0))
         .flex()
@@ -94,13 +86,9 @@ pub(super) fn render_agents_section(
                 .items_center()
                 .gap(px(10.0))
                 .child(
-                    div()
+                    glass_card(theme, theme.surface_elevated, 9.0)
                         .w(px(30.0))
                         .h(px(30.0))
-                        .rounded(px(9.0))
-                        .bg(rgba(theme.control_bg))
-                        .border_1()
-                        .border_color(rgba(theme.border_subtle))
                         .flex()
                         .items_center()
                         .justify_center()
@@ -132,7 +120,7 @@ pub(super) fn render_agents_section(
         )
         .child(check_again_btn);
 
-    // Single hairline-divided list of Claude Code, Codex, and Antigravity.
+    // Single hairline-divided Liquid Glass card for Claude Code, Codex, and Antigravity.
     let agent_rows: Vec<AnyElement> = snapshot
         .rows
         .iter()
@@ -140,14 +128,10 @@ pub(super) fn render_agents_section(
         .map(|(idx, row)| render_brand_row(popover, row, idx > 0, theme, window, cx))
         .collect();
 
-    let grouped_list = div()
-        .mx(px(16.0))
+    let grouped_list = glass_card(theme, theme.surface_primary, CARD_RADIUS)
+        .flex_shrink_0()
+        .mx(px(SETTING_ROW_PX))
         .mb(px(10.0))
-        .rounded(px(11.0))
-        .border_1()
-        .border_color(rgba(theme.border_subtle))
-        .bg(rgba(theme.control_bg))
-        .overflow_hidden()
         .flex()
         .flex_col()
         .children(agent_rows);
@@ -161,9 +145,8 @@ pub(super) fn render_agents_section(
     .into_iter()
     .map(|(id, label, rule)| {
         let selected = !agent_is_off && settings.spend == rule;
-        SettingsPopover::pill(id, label, selected, theme)
+        glass_switch_pill(id, label, selected, agent_is_off, theme.popover_bg, theme)
             .shadow(popover.ring(&Pick::Spend(rule), theme))
-            .when(agent_is_off, |el| el.opacity(0.45).cursor_default())
             .when(!agent_is_off, |el| {
                 el.on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                     this.pick(Pick::Spend(rule), window, cx);
@@ -204,7 +187,8 @@ pub(super) fn render_agents_section(
         .when_some(popover.agent_note.as_ref(), |el, note| {
             el.child(
                 div()
-                    .px(px(16.0))
+                    .flex_shrink_0()
+                    .px(px(SETTING_ROW_PX))
                     .pb(px(10.0))
                     .font_family(FONT_UI_FAMILY)
                     .text_size(px(11.5))
@@ -213,11 +197,15 @@ pub(super) fn render_agents_section(
             )
         })
         .child(SettingsPopover::switch_row(
+            "settings-row-spend",
+            "settings-switch-track-spend",
             "spend limit".to_string(),
             spend_pills,
             theme,
         ))
         .child(SettingsPopover::switch_row(
+            "settings-row-agent",
+            "settings-switch-track-agent",
             "custom command".to_string(),
             vec![custom_pill, off_pill],
             theme,
@@ -251,30 +239,23 @@ fn render_brand_row(
         "Set up"
     };
     let action_id = SharedString::from(format!("agent-brand-action-{}", brand.id()));
-    let pill = div()
-        .id(action_id)
-        .debug_selector(move || format!("agent-brand-action-{}", brand.id()))
-        .h(px(26.0))
-        .px(px(10.0))
-        .rounded_full()
-        .flex()
-        .items_center()
-        .cursor_pointer()
-        .font_family(FONT_UI_FAMILY)
-        .text_size(px(12.0))
-        .font_weight(FontWeight::NORMAL)
-        .text_color(rgb(theme.text_primary))
-        .shadow(popover.ring(&Pick::AgentBrand(brand), theme))
-        .when(highlighted, |el| el.bg(rgba(theme.control_active_bg)))
-        .when(!highlighted, |el| {
-            el.border_1()
-                .border_color(rgba(theme.border_subtle))
-                .hover(|s| s.bg(rgba(theme.control_hover_bg)))
-        })
-        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-            this.pick(Pick::AgentBrand(brand), window, cx);
-        }))
-        .child(action_label);
+    let pill = glass_pill(
+        action_id,
+        action_label,
+        if highlighted {
+            GlassPillStyle::Chosen
+        } else {
+            GlassPillStyle::Quiet
+        },
+        PILL_HEIGHT_SWITCH,
+        theme.surface_primary,
+        theme,
+    )
+    .debug_selector(move || format!("agent-brand-action-{}", brand.id()))
+    .shadow(popover.ring(&Pick::AgentBrand(brand), theme))
+    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+        this.pick(Pick::AgentBrand(brand), window, cx);
+    }));
 
     div()
         .id(SharedString::from(format!(

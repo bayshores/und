@@ -11,9 +11,9 @@ use std::time::Duration;
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    div, hsla, point, px, rgb, rgba, svg, Animation, AnimationExt, AnyElement, BoxShadow,
-    ClickEvent, FocusHandle, FontWeight, InteractiveElement, IntoElement, KeyDownEvent,
-    MouseButton, ParentElement, SharedString, StatefulInteractiveElement, Styled, Window,
+    div, px, rgb, rgba, svg, Animation, AnimationExt, AnyElement, ClickEvent, FocusHandle,
+    FontWeight, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement,
+    SharedString, StatefulInteractiveElement, Styled, Window,
 };
 use und_core::model::NodeKind;
 use und_core::name_match::{NameMatch, TypedWord};
@@ -24,6 +24,9 @@ use crate::anim::{ease_out_anim, POPOVER_TRANSITION_MS};
 use crate::assets::{icon_path_for_file, FONT_MONO_FAMILY, FONT_UI_FAMILY};
 use crate::canvas::territory::icon_tint;
 use crate::theme::{ThemeMode, ThemeTokens};
+use crate::views::glass::{
+    glass_panel, glass_pill, GlassPillStyle, GlassSurfaceTone, PILL_HEIGHT_SWITCH, POPOVER_RADIUS,
+};
 
 /// One ranked search match returned by `search_project_files`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -267,10 +270,6 @@ pub fn render_search_modal(props: SearchModalProps<'_>, actions: SearchModalActi
         ThemeMode::Dark => rgba(0x0000_0099),
         ThemeMode::Light => rgba(0x1417_1F40),
     };
-    let shadow_color = match theme.mode {
-        ThemeMode::Dark => hsla(0.0, 0.0, 0.0, 0.6),
-        ThemeMode::Light => hsla(0.6, 0.18, 0.08, 0.2),
-    };
 
     let on_close_backdrop = Rc::clone(&actions.on_close);
     let on_close_btn = Rc::clone(&actions.on_close);
@@ -447,87 +446,68 @@ pub fn render_search_modal(props: SearchModalProps<'_>, actions: SearchModalActi
             on_close_backdrop(window, cx);
         })
         .child(
-            div()
-                .id("search-modal-card")
-                .track_focus(props.focus_handle)
-                .w(px(600.0))
-                .max_h(px(480.0))
-                .rounded(px(16.0))
-                .bg(rgb(theme.popover_bg))
-                .border_1()
-                .border_color(rgba(theme.border_subtle))
-                .shadow(vec![BoxShadow {
-                    color: shadow_color,
-                    offset: point(px(0.0), px(24.0)),
-                    blur_radius: px(56.0),
-                    spread_radius: px(-6.0),
-                }])
-                .overflow_hidden()
-                .flex()
-                .flex_col()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_key_down(move |event, window, cx| {
-                    cx.stop_propagation();
-                    on_key(event, window, cx);
-                })
-                .child(
-                    div()
-                        .w_full()
-                        .h(px(56.0))
-                        .px(px(20.0))
-                        .border_b_1()
-                        .border_color(rgba(theme.border_subtle))
-                        .flex()
-                        .items_center()
-                        .gap(px(12.0))
-                        .child(div().min_w_0().flex_1().child(query_display))
-                        .child(
-                            div()
-                                .id("search-modal-close-btn")
-                                .h(px(26.0))
-                                .px(px(9.0))
-                                .rounded(px(7.0))
-                                .bg(rgba(theme.control_bg))
-                                .border_1()
-                                .border_color(rgba(theme.border_subtle))
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .font_family(FONT_UI_FAMILY)
-                                .text_size(px(12.5))
-                                .font_weight(FontWeight::NORMAL)
-                                .text_color(rgb(theme.text_secondary))
-                                .hover(|s| {
-                                    s.bg(rgba(theme.control_hover_bg))
-                                        .text_color(rgb(theme.text_primary))
-                                })
-                                .on_click(move |_: &ClickEvent, window, cx| {
-                                    on_close_btn(window, cx);
-                                })
-                                .child("Close"),
-                        ),
-                )
-                .child(
-                    div()
-                        .id("search-modal-results-scroll")
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_y_scroll()
-                        .p(px(8.0))
-                        .flex()
-                        .flex_col()
-                        .gap(px(1.0))
-                        .children(rows),
-                )
-                .with_animation(
-                    card_anim_id,
-                    ease_out_anim(if closing { 140 } else { POPOVER_TRANSITION_MS }),
-                    move |el, t| {
-                        let p = if closing { 1.0 - t } else { t };
-                        el.opacity(p).mt(px((1.0 - p) * -12.0))
-                    },
-                ),
+            glass_panel(
+                theme,
+                theme.popover_bg,
+                POPOVER_RADIUS,
+                GlassSurfaceTone::Popover,
+            )
+            .id("search-modal-card")
+            .track_focus(props.focus_handle)
+            .w(px(600.0))
+            .max_h(px(480.0))
+            .flex()
+            .flex_col()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_key_down(move |event, window, cx| {
+                cx.stop_propagation();
+                on_key(event, window, cx);
+            })
+            .child(
+                div()
+                    .w_full()
+                    .h(px(56.0))
+                    .px(px(20.0))
+                    .border_b_1()
+                    .border_color(rgba(theme.border_subtle))
+                    .flex()
+                    .items_center()
+                    .gap(px(12.0))
+                    .child(div().min_w_0().flex_1().child(query_display))
+                    .child(
+                        glass_pill(
+                            "search-modal-close-btn",
+                            "Close",
+                            GlassPillStyle::Quiet,
+                            PILL_HEIGHT_SWITCH,
+                            theme.popover_bg,
+                            theme,
+                        )
+                        .on_click(move |_: &ClickEvent, window, cx| {
+                            on_close_btn(window, cx);
+                        }),
+                    ),
+            )
+            .child(
+                div()
+                    .id("search-modal-results-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .p(px(8.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.0))
+                    .children(rows),
+            )
+            .with_animation(
+                card_anim_id,
+                ease_out_anim(if closing { 140 } else { POPOVER_TRANSITION_MS }),
+                move |el, t| {
+                    let p = if closing { 1.0 - t } else { t };
+                    el.opacity(p).mt(px((1.0 - p) * -12.0))
+                },
+            ),
         )
         .with_animation(
             backdrop_anim_id,

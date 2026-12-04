@@ -24,6 +24,7 @@ use und_core::plain::{
 use und_core::view::{GraphIndex, Neighbor, NodeDetail};
 
 use crate::views::frame::{actions_row, idle_pill, main_pill, quiet_pill};
+use crate::views::glass::{glass_code_well, glass_pill, GlassPillStyle, PILL_HEIGHT_SWITCH};
 
 use crate::assets::{FONT_MONO_FAMILY, FONT_UI_FAMILY};
 use crate::canvas::territory::{icon_for_card, icon_tint};
@@ -879,67 +880,54 @@ fn render_code_proof_block(
                             let snippet = visible_snippet.clone();
                             let copy_cb = Rc::clone(&on_copy_code);
                             row.child(
-                                div()
-                                    .id("code-proof-copy-snippet-btn")
-                                    .px(px(7.0))
-                                    .py(px(2.0))
-                                    .rounded(px(6.0))
-                                    .bg(rgba(theme.control_bg))
-                                    .border_1()
-                                    .border_color(rgba(theme.border_subtle))
-                                    .cursor_pointer()
-                                    .font_family(FONT_UI_FAMILY)
-                                    .text_size(px(12.5))
-                                    .font_weight(FontWeight::NORMAL)
-                                    .text_color(rgb(theme.text_secondary))
-                                    .hover(|s| s.text_color(rgb(theme.text_primary)))
-                                    .active(|s| s.opacity(0.78))
-                                    .on_click(move |_: &ClickEvent, window, cx| {
+                                glass_pill(
+                                    "code-proof-copy-snippet-btn",
+                                    "Copy",
+                                    GlassPillStyle::Quiet,
+                                    PILL_HEIGHT_SWITCH,
+                                    theme.surface_sheet,
+                                    theme,
+                                )
+                                .on_click(
+                                    move |_: &ClickEvent, window, cx| {
                                         copy_cb(snippet.clone(), window, cx);
-                                    })
-                                    .child("Copy"),
+                                    },
+                                ),
                             )
                         })
                         .when(can_expand, |row| {
                             row.child(
-                                div()
-                                    .id("code-proof-toggle-full-btn")
-                                    .px(px(7.0))
-                                    .py(px(2.0))
-                                    .rounded(px(6.0))
-                                    .bg(rgba(theme.control_bg))
-                                    .border_1()
-                                    .border_color(rgba(theme.border_subtle))
-                                    .cursor_pointer()
-                                    .font_family(FONT_UI_FAMILY)
-                                    .text_size(px(12.5))
-                                    .font_weight(FontWeight::NORMAL)
-                                    .text_color(rgb(theme.text_secondary))
-                                    .hover(|s| s.text_color(rgb(theme.text_primary)))
-                                    .active(|s| s.opacity(0.78))
-                                    .on_click(move |_: &ClickEvent, window, cx| {
-                                        on_toggle_full_file(window, cx);
-                                    })
-                                    .child(if show_full_file {
+                                glass_pill(
+                                    "code-proof-toggle-full-btn",
+                                    if show_full_file {
                                         "Key lines"
                                     } else {
                                         "Whole file"
-                                    }),
+                                    },
+                                    GlassPillStyle::Quiet,
+                                    PILL_HEIGHT_SWITCH,
+                                    theme.surface_sheet,
+                                    theme,
+                                )
+                                .on_click(
+                                    move |_: &ClickEvent, window, cx| {
+                                        on_toggle_full_file(window, cx);
+                                    },
+                                ),
                             )
                         }),
                 ),
         )
         .child(
-            div()
-                .id("code-proof-scroll-x")
-                .w_full()
-                .rounded(px(12.0))
-                .bg(rgb(theme.surface_code))
-                .border_1()
-                .border_color(rgba(theme.border_subtle))
-                .py(px(8.0))
-                .overflow_x_scroll()
-                .child(div().min_w_full().flex().flex_col().children(code_rows)),
+            glass_code_well(theme, Some(theme.accent_outgoing)).child(
+                div()
+                    .id("code-proof-scroll-x")
+                    .w_full()
+                    .pl(px(4.0))
+                    .py(px(8.0))
+                    .overflow_x_scroll()
+                    .child(div().min_w_full().flex().flex_col().children(code_rows)),
+            ),
         )
         .into_any_element()
 }
