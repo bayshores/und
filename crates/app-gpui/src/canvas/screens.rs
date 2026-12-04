@@ -42,6 +42,8 @@ use crate::canvas::parts_looks as looks;
 pub const HEADLINE: &str = "this is what you see in the app, and the code behind each screen";
 /// Board B7 headline while pointing at the code behind a new screenshot (#285).
 pub const PENDING_HEADLINE: &str = "point at the code behind this screen";
+/// Board B7 headline when offering images already in the project (#286).
+pub const CANDIDATES_HEADLINE: &str = "found in your project";
 /// Plain lowercase helper line beside the suggested block while adding a screenshot.
 pub const PENDING_HINT: &str = "pick another block if it comes from somewhere else";
 /// Gold note on an out-of-date screenshot (code changed after it was added).
@@ -70,8 +72,88 @@ pub fn app_shelf() -> Option<Shelf> {
 /// Where a pending screenshot came from before the person keeps or cancels it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PendingSource {
+    /// A file chosen by the person via file chooser or drag-and-drop (`Source::Person`).
     File(PathBuf),
+    /// An image already in the project confirmed from `"found in your project"` (`Source::Project`).
+    ProjectFile(PathBuf),
+    /// Pasted clipboard image bytes (`Source::Person`).
     Bytes(Vec<u8>),
+}
+
+/// One project image file offered in the `"found in your project"` picker (#286).
+///
+/// The image file is never opened or decoded when listed; validation and
+/// decoding happen only when the person confirms it in the point-at-code step.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProjectCandidate {
+    /// Relative POSIX-style display path (e.g. `"docs/screenshot.png"`).
+    pub display: String,
+    /// Full path rooted at the project folder.
+    pub path: PathBuf,
+}
+
+/// State held while offering images already in the project alongside the file
+/// chooser (board B7, #286).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CandidatePicker {
+    pub candidates: Vec<ProjectCandidate>,
+    pub chosen: usize,
+}
+
+impl CandidatePicker {
+    /// Builds a picker from `und_core::screens::candidates` paths rooted at
+    /// `root`. Returns `None` when `paths` is empty.
+    pub fn from_paths(root: &Path, paths: Vec<PathBuf>) -> Option<Self> {
+        if paths.is_empty() {
+            return None;
+        }
+        let candidates = paths
+            .into_iter()
+            .map(|path| ProjectCandidate {
+                display: clean_display_path(root, &path),
+                path,
+            })
+            .collect();
+        Some(Self {
+            candidates,
+            chosen: 0,
+        })
+    }
+
+    pub fn current(&self) -> Option<&ProjectCandidate> {
+        self.candidates.get(self.chosen)
+    }
+
+    pub fn as_view(&self) -> CandidatePickerView<'_> {
+        CandidatePickerView {
+            candidates: &self.candidates,
+            chosen: self.chosen,
+        }
+    }
+}
+
+/// Frame-level view of the `"found in your project"` candidate list (#286).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CandidatePickerView<'a> {
+    pub candidates: &'a [ProjectCandidate],
+    pub chosen: usize,
+}
+
+fn clean_display_path(root: &Path, path: &Path) -> String {
+    let raw = path
+        .strip_prefix(root)
+        .map(|rel| rel.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_else(|_| path.to_string_lossy().into_owned());
+    raw.chars()
+        .map(|c| {
+            if matches!(c, '\n' | '\r' | '\t') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .filter(|c| !c.is_control())
+        .collect()
 }
 
 /// One function or class block on the active scene that a screenshot can point at.
@@ -1266,6 +1348,182 @@ pub(crate) fn emit_pending_screen(
     text_ops(ops, &laid, &pieces, bounds.origin, |_| (1.0, 0.0), what);
 }
 
+/// Left edge margin matching `parts_frame::LEFT`.
+const PICKER_LEFT: f32 = 48.0;
+/// Equal vertical step between candidate rows.
+const PICKER_ROW_STEP: f32 = 34.0;
+/// Font size and line height for candidate relative paths (JetBrains Mono).
+const PICKER_TEXT_SIZE: f32 = 16.0;
+const PICKER_TEXT_HEIGHT: f32 = 22.0;
+/// Accent cursor block beside the active candidate (matches und's logo mark).
+const PICKER_MARK_W: f32 = 4.0;
+const PICKER_MARK_H: f32 = 18.0;
+const PICKER_MARK_GAP: f32 = 12.0;
+/// Breathing room between the candidate list and the dimmed picture to its right.
+const PICKER_PICTURE_GAP: f32 = 36.0;
+
+fn candidate_column_width(
+    picker: CandidatePickerView<'_>,
+    room: (f32, f32),
+    measure: &dyn Measure,
+) -> f32 {
+    let widest = picker
+        .candidates
+        .iter()
+        .map(|c| measure.width(&c.display, PICKER_TEXT_SIZE, FontWeight::BOLD, true))
+        .fold(0.0_f32, f32::max);
+    let max_col = (room.0 * 0.42).clamp(220.0, 480.0);
+    (PICKER_MARK_W + PICKER_MARK_GAP + widest + 12.0).clamp(180.0, max_col)
+}
+
+/// Horizontal space reserved on the left for the `"found in your project"` list
+/// so the dimmed 3D picture sits cleanly to its right with zero overlap (#286).
+pub(crate) fn candidate_picture_shift(
+    picker: CandidatePickerView<'_>,
+    room: (f32, f32),
+    measure: &dyn Measure,
+) -> f32 {
+    let col_w = candidate_column_width(picker, room, measure);
+    (PICKER_LEFT + col_w + PICKER_PICTURE_GAP).min(room.0 * 0.48)
+}
+
+fn fit_candidate_label(label: &str, max_w: f32, measure: &dyn Measure) -> String {
+    if measure.width(label, PICKER_TEXT_SIZE, FontWeight::BOLD, true) <= max_w {
+        return label.to_string();
+    }
+    let chars: Vec<char> = label.chars().collect();
+    for start in 1..chars.len() {
+        let tail: String = std::iter::once('…')
+            .chain(chars[start..].iter().copied())
+            .collect();
+        if measure.width(&tail, PICKER_TEXT_SIZE, FontWeight::BOLD, true) <= max_w {
+            return tail;
+        }
+    }
+    "…".to_string()
+}
+
+/// Inputs for emitting the `"found in your project"` candidate list (#286).
+pub(crate) struct CandidatePickerEmit<'a> {
+    pub colors: &'a PartsColors,
+    pub room: (f32, f32),
+    pub line_bounds: Bounds<f32>,
+    pub row_bounds: Bounds<f32>,
+    pub pointer: Option<Pt>,
+    pub picker: CandidatePickerView<'a>,
+}
+
+/// Emits the left-aligned `"found in your project"` candidate list under the
+/// headline, sharing `PICKER_LEFT` with the headline and action row, with equal
+/// row gaps, clickable `Target::ScreenCandidate(idx)` hits, and zero boxes/cards.
+pub(crate) fn emit_candidate_picker(
+    ops: &mut Vec<DrawOp>,
+    hits: &mut Vec<Hit>,
+    input: &CandidatePickerEmit<'_>,
+    measure: &dyn Measure,
+) -> Option<Target> {
+    let CandidatePickerEmit {
+        colors,
+        room,
+        line_bounds,
+        row_bounds,
+        pointer,
+        picker,
+    } = *input;
+    let total = picker.candidates.len();
+    if total == 0 {
+        return None;
+    }
+
+    let col_w = candidate_column_width(picker, room, measure);
+    let text_x = PICKER_LEFT + PICKER_MARK_W + PICKER_MARK_GAP;
+    let max_text_w = (col_w - PICKER_MARK_W - PICKER_MARK_GAP - 4.0).max(60.0);
+    let list_top = line_bounds.origin.y + line_bounds.size.height + 24.0;
+    let list_bottom = (row_bounds.origin.y - 20.0).max(list_top + PICKER_ROW_STEP);
+    let max_visible = ((list_bottom - list_top) / PICKER_ROW_STEP)
+        .floor()
+        .max(1.0) as usize;
+
+    let chosen = picker.chosen.min(total - 1);
+    let (start, end) = if total <= max_visible {
+        (0, total)
+    } else {
+        let half = max_visible / 2;
+        let s = chosen.saturating_sub(half).min(total - max_visible);
+        (s, (s + max_visible).min(total))
+    };
+
+    let mut hovered: Option<Target> = None;
+    for (vis_i, idx) in (start..end).enumerate() {
+        let cand = &picker.candidates[idx];
+        let row_y = list_top + vis_i as f32 * PICKER_ROW_STEP;
+        let is_chosen = idx == chosen;
+        let hit_area = Bounds {
+            origin: point(PICKER_LEFT - 4.0, row_y - 4.0),
+            size: size(col_w + 8.0, PICKER_ROW_STEP - 4.0),
+        };
+        let is_hovered = pointer.is_some_and(|p| {
+            p.x >= hit_area.origin.x
+                && p.x < hit_area.origin.x + hit_area.size.width
+                && p.y >= hit_area.origin.y
+                && p.y < hit_area.origin.y + hit_area.size.height
+        });
+        if is_hovered && hovered.is_none() {
+            hovered = Some(Target::ScreenCandidate(idx));
+        }
+
+        let what = Thing::ScreenCandidate(idx);
+        if is_chosen || is_hovered {
+            ops.push(DrawOp::Rect {
+                bounds: Bounds {
+                    origin: point(
+                        PICKER_LEFT,
+                        row_y + (PICKER_TEXT_HEIGHT - PICKER_MARK_H) / 2.0,
+                    ),
+                    size: size(PICKER_MARK_W, PICKER_MARK_H),
+                },
+                radius: 1.5,
+                fill: if is_chosen {
+                    colors.accent
+                } else {
+                    colors.accent.opacity(0.45)
+                },
+                border: None,
+                what,
+            });
+        }
+
+        let label = fit_candidate_label(&cand.display, max_text_w, measure);
+        ops.push(DrawOp::Text {
+            text: label,
+            at: point(text_x, row_y),
+            size: PICKER_TEXT_SIZE,
+            line_height: PICKER_TEXT_HEIGHT,
+            color: if is_chosen || is_hovered {
+                colors.accent
+            } else {
+                colors.text
+            },
+            weight: if is_chosen {
+                FontWeight::BOLD
+            } else {
+                FontWeight::NORMAL
+            },
+            mono: true,
+            halo: None,
+            what,
+        });
+
+        hits.push(Hit {
+            target: Target::ScreenCandidate(idx),
+            area: hit_area,
+            group: 0,
+        });
+    }
+
+    hovered
+}
+
 /// Emits a small 3-face isometric plinth at the base of the screenshot post,
 /// matching the ground/slab material of the picture.
 fn emit_foot(ops: &mut Vec<DrawOp>, center: Pt, colors: &PartsColors, alpha: f32, what: Thing) {
@@ -2418,6 +2676,315 @@ mod tests {
                 "refusal sentence must use theme warning color"
             );
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn candidate_picker_frame_aligns_paths_and_buttons_clear_of_picture() {
+        use crate::canvas::parts_frame::ActionKey;
+
+        let theme = ThemeTokens::static_noir();
+        let colors = PartsColors::of(&theme);
+        let fonts = fonts_folder();
+        let measure = FontMeasure::new(&fonts);
+        let (dir, _index, _store, picture) = webapp_fixture("cand-picker-frame", "strips");
+        let features = picture.features.as_ref().unwrap();
+
+        let picker = CandidatePicker::from_paths(
+            &dir,
+            vec![
+                dir.join("assets/preview.png"),
+                dir.join("docs/screenshot.png"),
+                dir.join("docs/mobile-screen.webp"),
+            ],
+        )
+        .expect("picker with 3 candidates");
+
+        let frame = build_frame(
+            &FrameInput {
+                scene: &features.scene,
+                words: &features.words,
+                camera: FIRST_CAMERA,
+                size: (1424.0, 838.0),
+                colors: &colors,
+                t: 30.0,
+                reduce_motion: true,
+                pointer: None,
+                press: None,
+                follow: [None; 3],
+                mode: PartsMode {
+                    explained: Some(ExplainedMode {
+                        agent: "Claude Code",
+                        words: Some(&features.said),
+                        progress: Progress::Shown,
+                    }),
+                    has_app: true,
+                    candidate_picker: Some(picker.as_view()),
+                    ..PartsMode::default()
+                },
+            },
+            &measure,
+        );
+
+        let headline: String = frame
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                DrawOp::Text {
+                    text,
+                    what: Thing::TopLine,
+                    ..
+                } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_eq!(headline, CANDIDATES_HEADLINE);
+
+        let rows: Vec<(usize, &str, Pt, FontWeight)> = frame
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                DrawOp::Text {
+                    text,
+                    at,
+                    weight,
+                    what: Thing::ScreenCandidate(idx),
+                    ..
+                } => Some((*idx, text.as_str(), *at, *weight)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].1, "assets/preview.png");
+        assert_eq!(rows[1].1, "docs/screenshot.png");
+        assert_eq!(rows[2].1, "docs/mobile-screen.webp");
+        // Shared left edge and equal vertical gaps.
+        assert!((rows[0].2.x - rows[1].2.x).abs() < 0.01);
+        assert!((rows[1].2.x - rows[2].2.x).abs() < 0.01);
+        assert!((rows[1].2.y - rows[0].2.y - PICKER_ROW_STEP).abs() < 0.01);
+        assert!((rows[2].2.y - rows[1].2.y - PICKER_ROW_STEP).abs() < 0.01);
+        assert_eq!(rows[0].3, FontWeight::BOLD);
+        assert_eq!(rows[1].3, FontWeight::NORMAL);
+
+        // Clickable candidate hits and glass action buttons.
+        for idx in 0..3 {
+            assert!(frame
+                .hits
+                .iter()
+                .any(|h| h.target == Target::ScreenCandidate(idx)));
+        }
+        assert!(frame
+            .hits
+            .iter()
+            .any(|h| h.target == Target::Key(ActionKey::PickScreenCandidate)));
+        assert!(frame
+            .hits
+            .iter()
+            .any(|h| h.target == Target::Key(ActionKey::ChooseScreenFile)));
+        assert!(frame
+            .hits
+            .iter()
+            .any(|h| h.target == Target::Key(ActionKey::CancelScreen)));
+
+        // Candidate rows never overlap drawn blocks or action buttons.
+        let cand_boxes: Vec<Bounds<f32>> = frame
+            .hits
+            .iter()
+            .filter(|h| matches!(h.target, Target::ScreenCandidate(_)))
+            .map(|h| h.area)
+            .collect();
+        let button_boxes: Vec<Bounds<f32>> = frame
+            .hits
+            .iter()
+            .filter(|h| matches!(h.target, Target::Key(_)))
+            .map(|h| h.area)
+            .collect();
+        for cb in &cand_boxes {
+            for bb in &button_boxes {
+                assert!(!overlaps(cb, bb, 0.0), "candidate overlaps button");
+            }
+        }
+        if let Some(view) = frame.view {
+            for g in &features.scene.grounds {
+                for s in &g.slabs {
+                    for b in &s.blocks {
+                        let hull = box_outline(&view, &b.area);
+                        for cb in &cand_boxes {
+                            assert!(
+                                !rect_meets_outline(cb, &hull),
+                                "candidate row must stay clear of 3D picture blocks"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // Empty list returns None; 20 candidates stay within bounds and scroll cleanly.
+        assert!(CandidatePicker::from_paths(&dir, Vec::new()).is_none());
+        let twenty_paths: Vec<PathBuf> = (0..20)
+            .map(|i| dir.join(format!("docs/screen-{i:02}.png")))
+            .collect();
+        let mut twenty = CandidatePicker::from_paths(&dir, twenty_paths).unwrap();
+        twenty.chosen = 19;
+        let twenty_frame = build_frame(
+            &FrameInput {
+                scene: &features.scene,
+                words: &features.words,
+                camera: FIRST_CAMERA,
+                size: (1280.0, 520.0),
+                colors: &colors,
+                t: 30.0,
+                reduce_motion: true,
+                pointer: None,
+                press: None,
+                follow: [None; 3],
+                mode: PartsMode {
+                    explained: Some(ExplainedMode {
+                        agent: "Claude Code",
+                        words: Some(&features.said),
+                        progress: Progress::Shown,
+                    }),
+                    has_app: true,
+                    candidate_picker: Some(twenty.as_view()),
+                    ..PartsMode::default()
+                },
+            },
+            &measure,
+        );
+        assert!(
+            twenty_frame
+                .hits
+                .iter()
+                .any(|h| h.target == Target::ScreenCandidate(19)),
+            "chosen 20th candidate must remain visible in scrolled window"
+        );
+        let twenty_buttons: Vec<Bounds<f32>> = twenty_frame
+            .hits
+            .iter()
+            .filter(|h| matches!(h.target, Target::Key(_)))
+            .map(|h| h.area)
+            .collect();
+        for hit in twenty_frame
+            .hits
+            .iter()
+            .filter(|h| matches!(h.target, Target::ScreenCandidate(_)))
+        {
+            for bb in &twenty_buttons {
+                assert!(
+                    !overlaps(&hit.area, bb, 0.0),
+                    "scrolled candidates must stay clear of action row"
+                );
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Writes SVG check pictures of the add step with project candidates
+    /// into `UND_PARTS_OUT/screen-candidates` (board B7, #286).
+    /// Run manually with:
+    /// `UND_PARTS_OUT=/tmp/und-screen-candidates cargo test -p und-app-gpui candidate_picker_svg_writes_stills -- --ignored`
+    #[test]
+    #[ignore]
+    fn candidate_picker_svg_writes_stills() {
+        let Ok(out) = std::env::var("UND_PARTS_OUT") else {
+            eprintln!("UND_PARTS_OUT is not set: nothing to write");
+            return;
+        };
+        let out_dir = PathBuf::from(&out).join("screen-candidates");
+        let _ = std::fs::remove_dir_all(&out_dir);
+        std::fs::create_dir_all(&out_dir).unwrap();
+
+        let theme = ThemeTokens::static_noir();
+        let colors = PartsColors::of(&theme);
+        let fonts = fonts_folder();
+        let measure = FontMeasure::new(&fonts);
+        let (dir, index, _store, picture) = webapp_fixture("cand-svg", "strips");
+        let features = picture.features.as_ref().unwrap();
+        let (cands, chosen) = pending_candidates(&index, &picture, true).unwrap();
+
+        let base_explained = || {
+            Some(ExplainedMode {
+                agent: "Claude Code",
+                words: Some(&features.said),
+                progress: Progress::Shown,
+            })
+        };
+        let render = |mode: PartsMode<'_>, pointer: Option<Pt>| {
+            let f = build_frame(
+                &FrameInput {
+                    scene: &features.scene,
+                    words: &features.words,
+                    camera: FIRST_CAMERA,
+                    size: (1424.0, 838.0),
+                    colors: &colors,
+                    t: 30.0,
+                    reduce_motion: true,
+                    pointer,
+                    press: None,
+                    follow: [None; 3],
+                    mode,
+                },
+                &measure,
+            );
+            to_svg(&f.ops, 1424.0, 838.0, colors.canvas, &fonts)
+        };
+
+        let mut picker = CandidatePicker::from_paths(
+            &dir,
+            vec![
+                dir.join("assets/home-preview.png"),
+                dir.join("docs/screenshot.png"),
+                dir.join("docs/upload-screen.png"),
+            ],
+        )
+        .unwrap();
+
+        let first = render(
+            PartsMode {
+                explained: base_explained(),
+                has_app: true,
+                candidate_picker: Some(picker.as_view()),
+                ..PartsMode::default()
+            },
+            None,
+        );
+        std::fs::write(out_dir.join("01-candidates.svg"), &first).unwrap();
+
+        picker.chosen = 1;
+        let second = render(
+            PartsMode {
+                explained: base_explained(),
+                has_app: true,
+                candidate_picker: Some(picker.as_view()),
+                ..PartsMode::default()
+            },
+            None,
+        );
+        std::fs::write(out_dir.join("02-candidates-selected-second.svg"), &second).unwrap();
+
+        let pending = PendingScreen {
+            source: PendingSource::ProjectFile(picker.candidates[1].path.clone()),
+            candidates: cands,
+            chosen,
+        };
+        let point_at_code = render(
+            PartsMode {
+                explained: base_explained(),
+                has_app: true,
+                pending_screen: pending.as_view(),
+                ..PartsMode::default()
+            },
+            None,
+        );
+        std::fs::write(
+            out_dir.join("03-candidate-point-at-code.svg"),
+            &point_at_code,
+        )
+        .unwrap();
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 

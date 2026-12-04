@@ -238,6 +238,10 @@ pub struct ShellWindow {
     /// so tests never open native OS file dialogs.
     #[cfg(test)]
     pub(crate) next_screenshot_path: Option<PathBuf>,
+    /// Number of times the file chooser path (`open_screenshot_file_chooser`)
+    /// was invoked in headless tests (#286).
+    #[cfg(test)]
+    pub(crate) screenshot_file_chooser_opened: usize,
     /// The map's file as it was when the map was last read, and what
     /// stands for the files in it. See `reload_map`.
     map_stamp: Option<u128>,
@@ -366,6 +370,8 @@ impl ShellWindow {
             test_now_ms: None,
             #[cfg(test)]
             next_screenshot_path: None,
+            #[cfg(test)]
+            screenshot_file_chooser_opened: 0,
             map_stamp: None,
             map_print: String::new(),
             map_reloading: false,

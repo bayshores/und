@@ -565,6 +565,8 @@ pub struct ModeNow {
     pub walk_explain: Option<WalkExplain>,
     /// Point-at-code state while adding a screenshot (#285).
     pub pending_screen: Option<crate::canvas::screens::PendingScreen>,
+    /// Project screenshot candidate picker (#286).
+    pub candidate_picker: Option<crate::canvas::screens::CandidatePicker>,
     /// Warning sentence shown next to the action row when a screenshot is refused (#285).
     pub screen_warning: Option<String>,
 }
@@ -792,6 +794,10 @@ impl ModeNow {
                 .pending_screen
                 .as_ref()
                 .and_then(|pending| pending.as_view()),
+            candidate_picker: self
+                .candidate_picker
+                .as_ref()
+                .map(|picker| picker.as_view()),
             screen_warning: self.screen_warning.as_deref(),
         }
     }
@@ -1232,6 +1238,8 @@ pub struct PartsState {
     pub walk_explain: WalkExplain,
     /// Point-at-code state while adding a screenshot (#285).
     pub pending_screen: Option<crate::canvas::screens::PendingScreen>,
+    /// Project screenshot candidate picker (#286).
+    pub candidate_picker: Option<crate::canvas::screens::CandidatePicker>,
     /// Plain sentence shown in warning color next to the row when a screenshot
     /// was refused (#275, #285).
     pub screen_warning: Option<String>,
@@ -1306,6 +1314,7 @@ impl PartsState {
             lights: None,
             walk_explain: WalkExplain::default(),
             pending_screen: None,
+            candidate_picker: None,
             screen_warning: None,
         }
     }
@@ -1350,6 +1359,7 @@ impl PartsState {
         self.carry_pictures.clear();
         self.fresh_asked = false;
         self.pending_screen = None;
+        self.candidate_picker = None;
         self.screen_warning = None;
         self.dismissed_stale = None;
         self.acknowledged_gone.clear();
@@ -1460,6 +1470,7 @@ impl PartsState {
         }
         self.fresh_asked = false;
         self.pending_screen = None;
+        self.candidate_picker = None;
         self.screen_warning = None;
         // A block's code stays in the tray only while its place in the
         // picture still holds the same file: the file may be gone, or
@@ -1547,6 +1558,7 @@ impl PartsState {
             || self.active_out_of_date().is_some()
             || self.lights_on
             || self.pending_screen.is_some()
+            || self.candidate_picker.is_some()
         {
             return Answer::Pass;
         }
@@ -1787,6 +1799,7 @@ impl PartsState {
         self.lights_since = None;
         self.walk_explain = WalkExplain::default();
         self.pending_screen = None;
+        self.candidate_picker = None;
         self.screen_warning = None;
         true
     }
@@ -1811,6 +1824,62 @@ impl PartsState {
         self.picture = Some((built_for.clone(), Rc::new(updated)));
     }
 
+    /// Opens the `"found in your project"` candidate picker (#286).
+    pub fn begin_candidate_picker(&mut self, picker: crate::canvas::screens::CandidatePicker) {
+        self.selected = None;
+        self.pointed = None;
+        self.press = None;
+        self.edit = Default::default();
+        self.block_code = None;
+        self.found = None;
+        self.lights_on = false;
+        self.lights_since = None;
+        self.screen_warning = None;
+        self.pending_screen = None;
+        self.candidate_picker = Some(picker);
+    }
+
+    /// Closes the `"found in your project"` candidate picker without adding anything.
+    pub fn cancel_candidate_picker(&mut self) -> bool {
+        self.candidate_picker.take().is_some()
+    }
+
+    /// Moves the highlighted candidate in the project picker by `by` (+1 or -1).
+    pub fn step_candidate_picker(&mut self, by: isize) -> bool {
+        let Some(picker) = self.candidate_picker.as_mut() else {
+            return false;
+        };
+        let len = picker.candidates.len();
+        if len <= 1 {
+            return false;
+        }
+        let next = (picker.chosen as isize + by).rem_euclid(len as isize) as usize;
+        picker.chosen = next;
+        true
+    }
+
+    /// Consumes the candidate picker and returns the path at `idx`.
+    pub fn take_candidate_at(&mut self, idx: usize) -> Option<PathBuf> {
+        let path = self
+            .candidate_picker
+            .as_ref()
+            .and_then(|picker| picker.candidates.get(idx))
+            .map(|cand| cand.path.clone())?;
+        self.candidate_picker = None;
+        Some(path)
+    }
+
+    /// Consumes the candidate picker and returns the currently highlighted path.
+    pub fn take_chosen_candidate(&mut self) -> Option<PathBuf> {
+        let path = self
+            .candidate_picker
+            .as_ref()
+            .and_then(|picker| picker.current())
+            .map(|cand| cand.path.clone())?;
+        self.candidate_picker = None;
+        Some(path)
+    }
+
     /// Enters point-at-code mode for a chosen, pasted, or dropped screenshot (#285).
     pub fn begin_pending_screen(&mut self, pending: crate::canvas::screens::PendingScreen) {
         self.selected = None;
@@ -1822,6 +1891,7 @@ impl PartsState {
         self.lights_on = false;
         self.lights_since = None;
         self.screen_warning = None;
+        self.candidate_picker = None;
         self.pending_screen = Some(pending);
     }
 
@@ -2045,6 +2115,7 @@ impl PartsState {
         self.block_code = None;
         self.tray_left = None;
         self.pending_screen = None;
+        self.candidate_picker = None;
         self.screen_warning = None;
         if self.follow.is_none() {
             self.start_reframe();
@@ -2239,6 +2310,7 @@ impl PartsState {
             self.found = None;
             self.block_code = None;
             self.pending_screen = None;
+            self.candidate_picker = None;
             self.screen_warning = None;
             self.lights_on = true;
             self.lights_since = Some(crate::clock::now());
@@ -2320,6 +2392,7 @@ impl PartsState {
         self.pointed = None;
         self.walk_explain = WalkExplain::default();
         self.pending_screen = None;
+        self.candidate_picker = None;
         self.screen_warning = None;
         if by_feature {
             self.lights_on = false;
@@ -3053,6 +3126,7 @@ impl PartsState {
                 .at_feature_last_stop()
                 .then(|| self.walk_explain.clone()),
             pending_screen: self.pending_screen.clone(),
+            candidate_picker: self.candidate_picker.clone(),
             screen_warning: self.screen_warning.clone(),
             tray: (
                 self.follow
@@ -3291,6 +3365,9 @@ impl PartsState {
     /// found one is chosen); a bridge follows its request. A word only
     /// lights the thing it names.
     pub fn click_answers(&self, target: Target) -> bool {
+        if self.candidate_picker.is_some() {
+            return matches!(target, Target::Key(_) | Target::ScreenCandidate(_));
+        }
         if let Some(pending) = &self.pending_screen {
             return match target {
                 Target::Key(_) => true,
@@ -3304,7 +3381,7 @@ impl PartsState {
         }
         match target {
             Target::Key(_) | Target::Screen(_) => true,
-            Target::Word(_) => false,
+            Target::Word(_) | Target::ScreenCandidate(_) => false,
             Target::Feature(_) => by_feature,
             Target::Bridge(bridge) => self
                 .picture

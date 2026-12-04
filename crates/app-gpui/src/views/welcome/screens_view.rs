@@ -10,7 +10,7 @@ use und_core::store::Store;
 
 use super::*;
 use crate::canvas::screens::{
-    app_shelf, load_screens, pending_candidates, PendingScreen, PendingSource,
+    app_shelf, load_screens, pending_candidates, CandidatePicker, PendingScreen, PendingSource,
 };
 use crate::sound::{self, Moment};
 
@@ -61,10 +61,13 @@ impl ShellWindow {
             && !self.parts.edit.typing()
     }
 
-    /// Opens GPUI's native file chooser for picking a screenshot image.
-    ///
-    /// In headless tests (`#[cfg(test)]`), an injected `next_screenshot_path`
-    /// is consumed directly so tests never open native OS dialogs.
+    /// Starts adding a screenshot (`S` or clicking `"Add a screenshot"`):
+    /// - Calls `und_core::screens::candidates` (which reads names/metadata only
+    ///   and never opens or decodes candidate image files).
+    /// - If one or more candidates exist, opens the `"found in your project"`
+    ///   picker alongside `"Choose another file"` (#286).
+    /// - If no candidates exist, goes straight to `#285`'s file chooser so
+    ///   there is no extra click.
     pub(super) fn prompt_add_screenshot(&mut self, cx: &mut Context<Self>) {
         let Some(proj) = self.project.as_ref() else {
             return;
@@ -78,12 +81,50 @@ impl ShellWindow {
             cx.notify();
             return;
         }
+        let found = screens::candidates(&proj.root, &proj.index);
+        if let Some(picker) = CandidatePicker::from_paths(&proj.root, found) {
+            self.parts.begin_candidate_picker(picker);
+            sound::play(Moment::Select);
+            cx.notify();
+            return;
+        }
+        self.open_screenshot_file_chooser(cx);
+    }
+
+    /// Opens GPUI's native file chooser for picking a screenshot image (`Source::Person`).
+    ///
+    /// In headless tests (`#[cfg(test)]`), an injected `next_screenshot_path`
+    /// is consumed directly so tests never open native OS dialogs.
+    pub(super) fn open_screenshot_file_chooser(&mut self, cx: &mut Context<Self>) {
+        let Some(proj) = self.project.as_ref() else {
+            return;
+        };
+        if !self.shows_parts() {
+            return;
+        }
+        if proj.foreign {
+            self.parts.screen_warning = Some(und_core::trust::FOREIGN_MAP.to_string());
+            sound::play(Moment::Error);
+            cx.notify();
+            return;
+        }
+        let closed_picker = self.parts.cancel_candidate_picker();
         #[cfg(test)]
-        if let Some(path) = self.next_screenshot_path.take() {
-            self.begin_add_screenshot_path(path, cx);
+        {
+            self.screenshot_file_chooser_opened += 1;
+            if let Some(path) = self.next_screenshot_path.take() {
+                self.begin_add_screenshot_path(path, cx);
+                return;
+            }
+            if closed_picker {
+                cx.notify();
+            }
         }
         #[cfg(not(test))]
         {
+            if closed_picker {
+                cx.notify();
+            }
             let receiver = cx.prompt_for_paths(PathPromptOptions {
                 files: true,
                 directories: false,
@@ -105,13 +146,42 @@ impl ShellWindow {
         }
     }
 
-    /// Starts point-at-code mode for a screenshot file path (chosen or dropped).
+    /// Picks candidate `idx` from `"found in your project"` and enters
+    /// point-at-code mode with `Source::Project` (without opening the file).
+    pub(super) fn pick_project_candidate_at(&mut self, idx: usize, cx: &mut Context<Self>) {
+        let Some(path) = self.parts.take_candidate_at(idx) else {
+            return;
+        };
+        self.begin_add_screenshot_project_path(path, cx);
+    }
+
+    /// Picks the highlighted candidate from `"found in your project"` and
+    /// enters point-at-code mode with `Source::Project`.
+    pub(super) fn pick_chosen_candidate(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.parts.take_chosen_candidate() else {
+            return;
+        };
+        self.begin_add_screenshot_project_path(path, cx);
+    }
+
+    /// Starts point-at-code mode for a screenshot file path chosen or dropped
+    /// by the person (`Source::Person`).
     pub(crate) fn begin_add_screenshot_path(
         &mut self,
         path: PathBuf,
         cx: &mut Context<Self>,
     ) -> bool {
         self.begin_pending_screen(PendingSource::File(path), cx)
+    }
+
+    /// Starts point-at-code mode for a project candidate image (`Source::Project`).
+    /// Never opens or decodes the image file until the person confirms (`Keep`).
+    pub(crate) fn begin_add_screenshot_project_path(
+        &mut self,
+        path: PathBuf,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.begin_pending_screen(PendingSource::ProjectFile(path), cx)
     }
 
     /// Starts point-at-code mode for pasted screenshot bytes.
@@ -232,6 +302,14 @@ impl ShellWindow {
                 Source::Person,
                 None,
             ),
+            PendingSource::ProjectFile(path) => screens::add(
+                &store,
+                &shelf,
+                path,
+                &cand.function_id,
+                Source::Project,
+                None,
+            ),
             PendingSource::Bytes(bytes) => screens::add_bytes(
                 &store,
                 &shelf,
@@ -254,9 +332,12 @@ impl ShellWindow {
         cx.notify();
     }
 
-    /// Discards the pending screenshot (`Esc` / `Cancel`) without writing.
+    /// Discards the pending screenshot or closes the project candidate picker
+    /// (`Esc` / `Cancel`) without writing.
     pub(super) fn cancel_pending_screen(&mut self, cx: &mut Context<Self>) {
-        if self.parts.cancel_pending_screen() {
+        let closed_pending = self.parts.cancel_pending_screen();
+        let closed_picker = self.parts.cancel_candidate_picker();
+        if closed_pending || closed_picker {
             cx.notify();
         }
     }

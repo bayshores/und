@@ -144,6 +144,14 @@ impl ShellWindow {
         let PartsClick::Target(target) = self.parts.release(position) else {
             return;
         };
+        if self.parts.candidate_picker.is_some() {
+            match target {
+                Some(Target::Key(key)) => self.press_action(key, cx),
+                Some(Target::ScreenCandidate(idx)) => self.pick_project_candidate_at(idx, cx),
+                _ => {}
+            }
+            return;
+        }
         if self.parts.pending_screen.is_some() {
             match target {
                 Some(Target::Key(key)) => self.press_action(key, cx),
@@ -274,8 +282,9 @@ impl ShellWindow {
         if !on_map || !self.shows_parts() {
             return false;
         }
-        // While pointing at the code behind a new screenshot, Esc cancels it.
-        if self.parts.pending_screen.is_some() {
+        // While picking a project image or pointing at the code behind a new
+        // screenshot, Esc cancels cleanly without adding anything.
+        if self.parts.candidate_picker.is_some() || self.parts.pending_screen.is_some() {
             self.press_action(ActionKey::CancelScreen, cx);
             return true;
         }
@@ -356,6 +365,42 @@ impl ShellWindow {
             return false;
         }
         let glides = !platform::reduce_motion_enabled();
+        // While offering project images in "found in your project", arrows/Tab
+        // move the selection, Enter picks the highlighted image, F opens the
+        // file chooser, and Esc cancels cleanly (#286).
+        if self.parts.candidate_picker.is_some() {
+            match key {
+                "enter" => self.press_action(ActionKey::PickScreenCandidate, cx),
+                "f" => self.press_action(ActionKey::ChooseScreenFile, cx),
+                "escape" => self.press_action(ActionKey::CancelScreen, cx),
+                "left" | "up" => {
+                    if self.parts.step_candidate_picker(-1) {
+                        sound::play(Moment::Select);
+                        cx.notify();
+                    } else {
+                        sound::play(Moment::Cannot);
+                    }
+                }
+                "right" | "down" => {
+                    if self.parts.step_candidate_picker(1) {
+                        sound::play(Moment::Select);
+                        cx.notify();
+                    } else {
+                        sound::play(Moment::Cannot);
+                    }
+                }
+                "tab" => {
+                    if self.parts.step_candidate_picker(if back { -1 } else { 1 }) {
+                        sound::play(Moment::Select);
+                        cx.notify();
+                    } else {
+                        sound::play(Moment::Cannot);
+                    }
+                }
+                _ => {}
+            }
+            return true;
+        }
         // While pointing at the code behind a new screenshot, arrows/Tab move
         // the suggested block, Enter keeps it, and Esc cancels it (#285).
         if self.parts.pending_screen.is_some() {
@@ -1273,6 +1318,8 @@ impl ShellWindow {
                 }
             }
             ActionKey::AddScreen => self.prompt_add_screenshot(cx),
+            ActionKey::PickScreenCandidate => self.pick_chosen_candidate(cx),
+            ActionKey::ChooseScreenFile => self.open_screenshot_file_chooser(cx),
             ActionKey::KeepScreen => self.keep_pending_screen(cx),
             ActionKey::CancelScreen => self.cancel_pending_screen(cx),
             ActionKey::RemoveScreen => self.remove_selected_screen(cx),

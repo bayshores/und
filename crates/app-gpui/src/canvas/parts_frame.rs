@@ -211,6 +211,8 @@ pub enum Thing {
     ScreensLocal,
     /// Point-at-code highlight ring and callout while adding a screenshot (#285).
     PendingScreen,
+    /// One project image offered in the "found in your project" picker (#286).
+    ScreenCandidate(usize),
     /// Warning sentence next to the action row when a screenshot is refused (#285).
     ScreenWarning,
 }
@@ -366,9 +368,13 @@ pub enum ActionKey {
     KeepMap,
     /// On the picture, S: choose a screenshot to attach to its code (board B7).
     AddScreen,
+    /// In the "found in your project" picker, Enter: use the selected image (#286).
+    PickScreenCandidate,
+    /// In the "found in your project" picker, F: open the file chooser instead (#286).
+    ChooseScreenFile,
     /// While pointing at a screenshot's code, Enter: keeps and stores it.
     KeepScreen,
-    /// While pointing at a screenshot's code, Esc: discards it without storing.
+    /// While pointing at a screenshot's code or picking a candidate, Esc: cancels.
     CancelScreen,
     /// With a screenshot selected, Delete: removes it.
     RemoveScreen,
@@ -387,7 +393,7 @@ pub fn rising_count(scene: &PartsScene) -> usize {
 impl ActionKey {
     /// Every action, in the order they are declared.
     #[cfg(test)]
-    pub const ALL: [ActionKey; 48] = [
+    pub const ALL: [ActionKey; 50] = [
         ActionKey::Main,
         ActionKey::Open,
         ActionKey::FollowThis,
@@ -433,6 +439,8 @@ impl ActionKey {
         ActionKey::SureFresh,
         ActionKey::KeepMap,
         ActionKey::AddScreen,
+        ActionKey::PickScreenCandidate,
+        ActionKey::ChooseScreenFile,
         ActionKey::KeepScreen,
         ActionKey::CancelScreen,
         ActionKey::RemoveScreen,
@@ -485,6 +493,7 @@ impl ActionKey {
             | ActionKey::Walk
             | ActionKey::Explain
             | ActionKey::TryAgain
+            | ActionKey::PickScreenCandidate
             | ActionKey::KeepScreen => "Enter",
             ActionKey::NotNow
             | ActionKey::Stop
@@ -500,6 +509,7 @@ impl ActionKey {
             ActionKey::CopySaid => "C",
             ActionKey::Lights | ActionKey::HideLights => "L",
             ActionKey::AddScreen => "S",
+            ActionKey::ChooseScreenFile => "F",
             ActionKey::RemoveScreen => "Delete",
             ActionKey::Move => "Space",
             ActionKey::PutBack => "Esc",
@@ -568,6 +578,8 @@ impl ActionKey {
             ActionKey::SureFresh => "Yes, start fresh",
             ActionKey::KeepMap => "Keep this map",
             ActionKey::AddScreen => "Add a screenshot",
+            ActionKey::PickScreenCandidate => "Use this image",
+            ActionKey::ChooseScreenFile => "Choose another file",
             ActionKey::KeepScreen => "Keep",
             ActionKey::CancelScreen => "Cancel",
             ActionKey::RemoveScreen => "Remove",
@@ -596,6 +608,7 @@ impl ActionKey {
                 | ActionKey::KeepSaid
                 | ActionKey::PutHere
                 | ActionKey::FollowCommand
+                | ActionKey::PickScreenCandidate
                 | ActionKey::KeepScreen
         )
     }
@@ -716,6 +729,8 @@ pub enum Target {
     Key(ActionKey),
     /// A screenshot standing in the picture (board B7), by screen id.
     Screen(i64),
+    /// A project image candidate in the "found in your project" picker (#286).
+    ScreenCandidate(usize),
 }
 
 /// A place the pointer can point at. Words of one run share a `group`.
@@ -1411,6 +1426,9 @@ pub struct PartsMode<'a> {
     pub has_app: bool,
     /// Point-at-code state while adding a screenshot (#285).
     pub pending_screen: Option<crate::canvas::screens::PendingScreenView<'a>>,
+    /// Project image picker shown before the file chooser when project
+    /// screenshots exist (board B7, #286).
+    pub candidate_picker: Option<crate::canvas::screens::CandidatePickerView<'a>>,
     /// Plain sentence shown in warning color next to the action row when a
     /// screenshot could not be added or removed (#275, #285).
     pub screen_warning: Option<&'a str>,
@@ -3864,9 +3882,17 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
     let pending_screen = mode
         .pending_screen
         .filter(|_| !bare && following.is_none() && found.is_none() && mode.run.is_none());
+    let candidate_picker = mode.candidate_picker.filter(|_| {
+        !bare
+            && following.is_none()
+            && found.is_none()
+            && mode.run.is_none()
+            && pending_screen.is_none()
+    });
     let dims = following.is_some()
         || found.is_some()
         || pending_screen.is_some()
+        || candidate_picker.is_some()
         || explained.is_some_and(|ex| ex.progress != Progress::Shown);
     let failed = match mode.run {
         Some(RunRow::Failed { error }) if following.is_none() => Some(error),
@@ -3879,6 +3905,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         && mode.run.is_none()
         && commands.is_none()
         && lights.is_none()
+        && candidate_picker.is_none()
         && explained.is_none_or(|ex| ex.progress == Progress::Shown);
     let active_screens = if screens_allowed && !mode.screens.is_empty() {
         crate::canvas::screens::active_screens(scene, mode.screens)
@@ -3894,6 +3921,14 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         None if pending_screen.is_some() => {
             vec![Piece::plain(
                 crate::canvas::screens::PENDING_HEADLINE,
+                colors.text,
+                LINE_SIZE,
+            )
+            .bold()]
+        }
+        None if candidate_picker.is_some() => {
+            vec![Piece::plain(
+                crate::canvas::screens::CANDIDATES_HEADLINE,
                 colors.text,
                 LINE_SIZE,
             )
@@ -4048,6 +4083,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         Some(Target::Screen(id))
             if !foreign
                 && pending_screen.is_none()
+                && candidate_picker.is_none()
                 && active_screens.iter().any(|(screen, _)| screen.id == id) =>
         {
             Some(id)
@@ -4059,6 +4095,13 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
     match (&following, mode.selected) {
         (None, _) if pending_screen.is_some() => {
             keys.extend([ActionKey::KeepScreen, ActionKey::CancelScreen]);
+        }
+        (None, _) if candidate_picker.is_some() => {
+            keys.extend([
+                ActionKey::PickScreenCandidate,
+                ActionKey::ChooseScreenFile,
+                ActionKey::CancelScreen,
+            ]);
         }
         (None, _) if selected_screen.is_some() => {
             keys.push(ActionKey::RemoveScreen);
@@ -4154,6 +4197,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         && explained.is_none()
         && run.is_none()
         && pending_screen.is_none()
+        && candidate_picker.is_none()
         && selected_screen.is_none()
     {
         keys.push(ActionKey::ByFeature);
@@ -4164,6 +4208,7 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         && commands.is_none()
         && run.is_none()
         && pending_screen.is_none()
+        && candidate_picker.is_none()
         && selected_screen.is_none()
     {
         keys.extend([ActionKey::Quiz, ActionKey::Building]);
@@ -4330,12 +4375,23 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         let laid = lay_out(&pieces, width, size * lights::SAID_LINE, measure);
         (pieces, laid, x)
     });
+    let picker_shift = candidate_picker
+        .map(|picker| crate::canvas::screens::candidate_picture_shift(picker, room, measure))
+        .unwrap_or(0.0);
     let fit_width = mode
         .fit_width
+        .or((picker_shift > 0.0).then(|| (room.0 - picker_shift).max(120.0)))
         .or(said.as_ref().map(|(_, _, x)| x - SAID_GAP));
     // A file name keeps `NAME_EDGE` from the window's sides, as the
     // grounds' names do.
-    let name_sides = (NAME_EDGE, fit_width.unwrap_or(room.0) - NAME_EDGE);
+    let name_sides = if picker_shift > 0.0 {
+        (
+            picker_shift + NAME_EDGE,
+            (room.0 - NAME_EDGE).max(picker_shift + NAME_EDGE + 40.0),
+        )
+    } else {
+        (NAME_EDGE, fit_width.unwrap_or(room.0) - NAME_EDGE)
+    };
 
     // A headline of two lines and the mark push the picture down. When
     // screenshots stand in the picture, reserve clean sky above the scene
@@ -4533,6 +4589,11 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         }
     };
     let mut view = fit_of(scene, words);
+    if picker_shift > 0.0 {
+        if let Some(ref mut v) = view {
+            v.left += picker_shift;
+        }
+    }
     // While a block is carried the view holds still: fitted once so that
     // every place the block can go stays in it, and gliding there when
     // the block is lifted and back once it is down.
@@ -4604,9 +4665,14 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
     // They wait while the view glides back from a walked feature's
     // stops, so that no sentence lies over a block on the way.
     let gliding_back = mode.walk_view.is_some();
-    if let (Some(view), None, None, false, false) =
-        (&view, &following, pending_screen, bare, gliding_back)
-    {
+    if let (Some(view), None, None, None, false, false) = (
+        &view,
+        &following,
+        pending_screen,
+        candidate_picker,
+        bare,
+        gliding_back,
+    ) {
         let mut taken = vec![line_bounds, row_bounds];
         // The paragraph's whole column: a note above or below it would
         // read as part of it.
@@ -5175,14 +5241,14 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                     || (picked(at.ground)
                         && edit.is_none_or(|edit| !edit.carrying || edit.block == Some(at)));
                 let faces = brighten(faces, if lit { LIT_BRIGHTEN } else { 0.0 });
-                let faces = match (&following, found, pending_screen) {
-                    (Some(following), _, _) => {
+                let faces = match (&following, found, pending_screen, candidate_picker) {
+                    (Some(following), _, _, _) => {
                         following.faces(StopOn::Block(at), faces, colors, rm).0
                     }
-                    (None, Some(found), _) => {
+                    (None, Some(found), _, _) => {
                         faces_for(found.look(StopOn::Block(at)), faces, colors)
                     }
-                    (None, None, Some(pending)) => {
+                    (None, None, Some(pending), _) => {
                         let look = if pending.block == at {
                             Look::Now
                         } else {
@@ -5190,7 +5256,8 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                         };
                         features::faces(look, faces, colors)
                     }
-                    (None, None, None) => match (
+                    (None, None, None, Some(_)) => features::faces(Look::Dim, faces, colors),
+                    (None, None, None, None) => match (
                         lights,
                         explained.and_then(|ex| ex.look(scene, StopOn::Block(at))),
                     ) {
@@ -5264,7 +5331,10 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
                         faces_for(following.bridge_look_on(scene, b), colors.bridge, colors)
                     }
                     // The places found stand on the boxes; every bridge is dim.
-                    None if found.is_some() || pending_screen.is_some() => {
+                    None if found.is_some()
+                        || pending_screen.is_some()
+                        || candidate_picker.is_some() =>
+                    {
                         faces_for(Look::Dim, colors.bridge, colors)
                     }
                     None if lights.is_some() => {
@@ -6140,6 +6210,25 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         );
     }
 
+    // "found in your project" candidate list while adding a screenshot (#286).
+    if let Some(picker) = candidate_picker {
+        if let Some(cand_hit) = crate::canvas::screens::emit_candidate_picker(
+            &mut ops,
+            &mut hits,
+            &crate::canvas::screens::CandidatePickerEmit {
+                colors,
+                room,
+                line_bounds,
+                row_bounds,
+                pointer,
+                picker,
+            },
+            measure,
+        ) {
+            pointed = Some(cand_hit);
+        }
+    }
+
     // The top line: word by word, then the accent sweeps over the name.
     let groups = line.words.iter().map(|word| word.group).max().unwrap_or(1);
     let first_group = line.words.first().map_or(1, |word| word.group);
@@ -6941,21 +7030,32 @@ pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
         .or(pointed);
     let mut lines = Vec::new();
     if let (Some(_), Some(target)) = (pointer, under) {
-        let says = match target {
-            Target::Block(_) if following.is_none() && explained.is_none() => {
-                Some("click to see its code")
+        let says = if candidate_picker.is_some() || pending_screen.is_some() {
+            None
+        } else {
+            match target {
+                Target::Block(_) if following.is_none() && explained.is_none() => {
+                    Some("click to see its code")
+                }
+                Target::Bridge(_) if following.is_none() && mode.can_follow => {
+                    Some("click to see what happens")
+                }
+                Target::Feature(_) if edit.is_some() || hovering => {
+                    Some("click to see how it works")
+                }
+                _ => None,
             }
-            Target::Bridge(_) if following.is_none() && mode.can_follow => {
-                Some("click to see what happens")
-            }
-            Target::Feature(_) if edit.is_some() || hovering => Some("click to see how it works"),
-            _ => None,
         };
         lines.extend(says.map(str::to_string));
     }
     // Over words the agent wrote, who wrote them and when, under what a
     // click does.
-    if let (Some(at), Some(ex)) = (pointer, explained.as_ref()) {
+    if let (Some(at), Some(ex)) = (
+        pointer,
+        explained
+            .as_ref()
+            .filter(|_| candidate_picker.is_none() && pending_screen.is_none()),
+    ) {
         // While a feature is walked, the title is the agent's sentence for
         // the step: the hint names that feature's agent and time.
         let walked = following.as_ref().and_then(|following| {
@@ -9209,6 +9309,7 @@ mod tests {
                 screens: &[],
                 has_app: false,
                 pending_screen: None,
+                candidate_picker: None,
                 screen_warning: None,
             },
         };

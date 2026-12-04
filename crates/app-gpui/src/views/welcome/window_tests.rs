@@ -6293,7 +6293,7 @@ fn add_screenshot_choose_path_arrows_click_keep_and_exact_suggestion(cx: &mut Te
     let project = explained_webapp_with_ways("b7-choose");
     let (window, cx) = open_by_feature(&project, true, cx);
 
-    let img_path = project.root.join("chosen-screen.png");
+    let img_path = project.root.join("chosen.png");
     std::fs::write(&img_path, sample_png_bytes([140, 192, 250])).unwrap();
 
     // B3 starts with "Add a screenshot" (`S`) as its changing 4th button.
@@ -6744,4 +6744,298 @@ fn select_screenshot_and_remove_by_button_and_delete_key(cx: &mut TestAppContext
     assert!(und_core::screens::list(&store, &shelf).unwrap().is_empty());
     // With 0 screenshots again, B3's changing 4th button returns to "Add a screenshot".
     button_place(&window, cx, ActionKey::AddScreen);
+}
+
+/// Board B7 (#286): project with `docs/screenshot.png`, a README image, and an
+/// ignored `node_modules/pkg/screen.png` decoy shows `"found in your project"`
+/// on `S` (never opening the OS file chooser), lists only the first two, and
+/// selecting via click or keyboard enters `#285`'s point-at-code step and saves
+/// with `Source::Project`.
+#[gpui::test]
+fn project_screenshot_candidates_click_and_keyboard_save_with_project_source(
+    cx: &mut TestAppContext,
+) {
+    use crate::canvas::parts_frame::{ActionKey, DrawOp, Target, Thing};
+
+    let _config = TestConfigFolder::new();
+    let project = explained_webapp_with_ways("b7-cands-select");
+    std::fs::create_dir_all(project.root.join("docs")).unwrap();
+    std::fs::create_dir_all(project.root.join("assets")).unwrap();
+    std::fs::create_dir_all(project.root.join("node_modules/pkg")).unwrap();
+    std::fs::write(
+        project.root.join("docs/screenshot.png"),
+        sample_png_bytes([140, 192, 250]),
+    )
+    .unwrap();
+    std::fs::write(
+        project.root.join("assets/preview.png"),
+        sample_png_bytes([92, 196, 138]),
+    )
+    .unwrap();
+    std::fs::write(
+        project.root.join("node_modules/pkg/screen.png"),
+        sample_png_bytes([226, 112, 92]),
+    )
+    .unwrap();
+    std::fs::write(
+        project.root.join("README.md"),
+        "# Sample\n\n![App preview](assets/preview.png)\n",
+    )
+    .unwrap();
+
+    let (window, cx) = open_by_feature(&project, true, cx);
+
+    // Clicking "Add a screenshot" opens "found in your project" without opening OS chooser.
+    let add_btn = button_place(&window, cx, ActionKey::AddScreen);
+    cx.simulate_click(add_btn, Modifiers::none());
+    wait_for(&window, cx, "candidate picker opens", |w| {
+        w.parts.candidate_picker.is_some()
+    });
+    assert_eq!(
+        window.read_with(cx, |w, _| w.screenshot_file_chooser_opened),
+        0,
+        "OS file chooser must not open when project candidates exist"
+    );
+
+    let listed: Vec<String> = window.read_with(cx, |w, _| {
+        w.parts
+            .candidate_picker
+            .as_ref()
+            .unwrap()
+            .candidates
+            .iter()
+            .map(|c| c.display.clone())
+            .collect()
+    });
+    assert_eq!(listed, vec!["assets/preview.png", "docs/screenshot.png"]);
+
+    // Frame headline says "found in your project" and "Choose another file" button is present.
+    let frame_ops = window.read_with(cx, |w, _| {
+        let root = &w.project.as_ref().unwrap().root;
+        crate::canvas::parts_explain::tests_frame_for_window(&w.parts, root).ops
+    });
+    let headline: String = frame_ops
+        .iter()
+        .filter_map(|op| match op {
+            DrawOp::Text {
+                text,
+                what: Thing::TopLine,
+                ..
+            } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert_eq!(headline, crate::canvas::screens::CANDIDATES_HEADLINE);
+    button_place(&window, cx, ActionKey::ChooseScreenFile);
+    button_place(&window, cx, ActionKey::PickScreenCandidate);
+    button_place(&window, cx, ActionKey::CancelScreen);
+
+    // 1. Select first candidate via click -> enters #285's point-at-code step -> Keep saves Source::Project.
+    let cand0_pt = target_place(&window, cx, Target::ScreenCandidate(0));
+    cx.simulate_click(cand0_pt, Modifiers::none());
+    wait_for(&window, cx, "click candidate enters point-at-code", |w| {
+        w.parts.candidate_picker.is_none() && w.parts.pending_screen.is_some()
+    });
+    cx.simulate_keystrokes("enter");
+    wait_for(&window, cx, "first project candidate saved", |w| {
+        let root = &w.project.as_ref().unwrap().root;
+        w.parts.pending_screen.is_none()
+            && w.parts.picture(root).is_some_and(|p| p.screens.len() == 1)
+    });
+
+    // 2. Press S again -> select second candidate via keyboard (down + enter) -> save on next block.
+    cx.simulate_keystrokes("s");
+    wait_for(&window, cx, "candidate picker reopens via S", |w| {
+        w.parts.candidate_picker.is_some()
+    });
+    assert_eq!(
+        window.read_with(cx, |w, _| w.screenshot_file_chooser_opened),
+        0
+    );
+    cx.simulate_keystrokes("down");
+    step(cx);
+    assert_eq!(
+        window.read_with(cx, |w, _| w.parts.candidate_picker.as_ref().unwrap().chosen),
+        1
+    );
+    cx.simulate_keystrokes("enter");
+    wait_for(&window, cx, "keyboard Enter enters point-at-code", |w| {
+        w.parts.candidate_picker.is_none() && w.parts.pending_screen.is_some()
+    });
+    cx.simulate_keystrokes("right enter");
+    wait_for(&window, cx, "second project candidate saved", |w| {
+        let root = &w.project.as_ref().unwrap().root;
+        w.parts.pending_screen.is_none()
+            && w.parts.picture(root).is_some_and(|p| p.screens.len() == 2)
+    });
+
+    let shelf = crate::canvas::screens::app_shelf().expect("test shelf");
+    let store =
+        und_core::store::Store::open(&und_core::store::Store::default_path(&project.root)).unwrap();
+    let stored = und_core::screens::list(&store, &shelf).unwrap();
+    assert_eq!(stored.len(), 2);
+    assert!(
+        stored
+            .iter()
+            .all(|s| s.source == und_core::screens::Source::Project),
+        "candidates picked from project must save with Source::Project, got {stored:?}"
+    );
+}
+
+/// Board B7 (#286): a fake-bytes `.png` candidate in the project is listed by
+/// name without opening/decoding it, enters point-at-code cleanly, and is
+/// refused with `NotAdded.sentence` in warning color only when confirmed.
+#[gpui::test]
+fn project_screenshot_fake_bytes_candidate_refused_only_on_confirm(cx: &mut TestAppContext) {
+    let _config = TestConfigFolder::new();
+    let project = explained_webapp_with_ways("b7-cands-fake");
+    std::fs::create_dir_all(project.root.join("docs")).unwrap();
+    std::fs::write(
+        project.root.join("docs/fake-screenshot.png"),
+        b"not a real png image at all",
+    )
+    .unwrap();
+
+    let (window, cx) = open_by_feature(&project, true, cx);
+
+    cx.simulate_keystrokes("s");
+    wait_for(&window, cx, "fake-bytes candidate listed", |w| {
+        w.parts.candidate_picker.is_some()
+    });
+    let listed: Vec<String> = window.read_with(cx, |w, _| {
+        w.parts
+            .candidate_picker
+            .as_ref()
+            .unwrap()
+            .candidates
+            .iter()
+            .map(|c| c.display.clone())
+            .collect()
+    });
+    assert_eq!(listed, vec!["docs/fake-screenshot.png"]);
+    assert!(window.read_with(cx, |w, _| w.parts.screen_warning.is_none()));
+
+    // Selecting it enters point-at-code without opening or refusing yet.
+    cx.simulate_keystrokes("enter");
+    wait_for(&window, cx, "enters point-at-code without decoding", |w| {
+        w.parts.candidate_picker.is_none() && w.parts.pending_screen.is_some()
+    });
+    assert!(window.read_with(cx, |w, _| w.parts.screen_warning.is_none()));
+
+    // Confirming via Enter decodes through #275 and shows NotAdded.sentence warning.
+    cx.simulate_keystrokes("enter");
+    wait_for(&window, cx, "refused only on confirm", |w| {
+        w.parts.pending_screen.is_none() && w.parts.screen_warning.is_some()
+    });
+    let warning = window.read_with(cx, |w, _| w.parts.screen_warning.clone().unwrap());
+    assert!(
+        warning.contains("not a PNG, JPEG or WebP"),
+        "expected NotAdded.sentence refusal, got {warning:?}"
+    );
+
+    let shelf = crate::canvas::screens::app_shelf().expect("test shelf");
+    let store =
+        und_core::store::Store::open(&und_core::store::Store::default_path(&project.root)).unwrap();
+    assert!(und_core::screens::list(&store, &shelf).unwrap().is_empty());
+}
+
+/// Board B7 (#286): Esc / Cancel closes the candidate picker cleanly; clicking
+/// `"Choose another file"` opens `#285`'s file chooser (`Source::Person`); and
+/// a project with 0 candidates goes straight to `#285`'s file chooser.
+#[gpui::test]
+fn project_screenshot_choose_another_file_cancel_and_zero_candidates_flow(cx: &mut TestAppContext) {
+    use crate::canvas::parts_frame::ActionKey;
+
+    let _config = TestConfigFolder::new();
+    let project = explained_webapp_with_ways("b7-cands-fallback");
+    std::fs::create_dir_all(project.root.join("docs")).unwrap();
+    let candidate_path = project.root.join("docs/screenshot.png");
+    std::fs::write(&candidate_path, sample_png_bytes([140, 192, 250])).unwrap();
+
+    // Non-candidate file (not in README, name does not contain "screen").
+    let other_path = project.root.join("chosen-photo.png");
+    std::fs::write(&other_path, sample_png_bytes([125, 207, 232])).unwrap();
+
+    let (window, cx) = open_by_feature(&project, true, cx);
+
+    // 1. Esc closes picker without opening chooser or adding anything.
+    cx.simulate_keystrokes("s");
+    wait_for(&window, cx, "picker opens", |w| {
+        w.parts.candidate_picker.is_some()
+    });
+    cx.simulate_keystrokes("escape");
+    wait_for(&window, cx, "Esc closes picker", |w| {
+        w.parts.candidate_picker.is_none() && w.parts.pending_screen.is_none()
+    });
+    assert_eq!(
+        window.read_with(cx, |w, _| w.screenshot_file_chooser_opened),
+        0
+    );
+
+    // 2. Clicking glass Cancel closes picker cleanly.
+    cx.simulate_keystrokes("s");
+    wait_for(&window, cx, "picker opens again", |w| {
+        w.parts.candidate_picker.is_some()
+    });
+    let cancel_btn = button_place(&window, cx, ActionKey::CancelScreen);
+    cx.simulate_click(cancel_btn, Modifiers::none());
+    wait_for(&window, cx, "Cancel closes picker", |w| {
+        w.parts.candidate_picker.is_none() && w.parts.pending_screen.is_none()
+    });
+
+    // 3. Clicking glass "Choose another file" invokes #285's file chooser (Source::Person).
+    cx.simulate_keystrokes("s");
+    wait_for(&window, cx, "picker opens third time", |w| {
+        w.parts.candidate_picker.is_some()
+    });
+    let choose_btn = button_place(&window, cx, ActionKey::ChooseScreenFile);
+    window.update(cx, |w, _| {
+        w.next_screenshot_path = Some(other_path.clone());
+    });
+    cx.simulate_click(choose_btn, Modifiers::none());
+    wait_for(
+        &window,
+        cx,
+        "Choose another file enters point-at-code",
+        |w| w.parts.candidate_picker.is_none() && w.parts.pending_screen.is_some(),
+    );
+    assert_eq!(
+        window.read_with(cx, |w, _| w.screenshot_file_chooser_opened),
+        1
+    );
+    cx.simulate_keystrokes("enter");
+    wait_for(&window, cx, "chosen file saved", |w| {
+        let root = &w.project.as_ref().unwrap().root;
+        w.parts.pending_screen.is_none()
+            && w.parts.picture(root).is_some_and(|p| p.screens.len() == 1)
+    });
+
+    let shelf = crate::canvas::screens::app_shelf().expect("test shelf");
+    let store =
+        und_core::store::Store::open(&und_core::store::Store::default_path(&project.root)).unwrap();
+    let stored = und_core::screens::list(&store, &shelf).unwrap();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].source, und_core::screens::Source::Person);
+
+    // 4. With 0 candidates in the project, pressing S goes straight to #285's file chooser.
+    std::fs::remove_file(&candidate_path).unwrap();
+    window.update(cx, |w, _| {
+        w.next_screenshot_path = Some(other_path.clone());
+    });
+    cx.simulate_keystrokes("s");
+    wait_for(
+        &window,
+        cx,
+        "0 candidates goes straight to file chooser",
+        |w| w.parts.candidate_picker.is_none() && w.parts.pending_screen.is_some(),
+    );
+    assert_eq!(
+        window.read_with(cx, |w, _| w.screenshot_file_chooser_opened),
+        2
+    );
+    cx.simulate_keystrokes("escape");
+    wait_for(&window, cx, "Esc cancels pending", |w| {
+        w.parts.pending_screen.is_none()
+    });
 }
