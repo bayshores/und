@@ -1,18 +1,29 @@
-//! Adding and removing screenshots in the app (board B7, #285):
-//! choose via GPUI's file prompt, paste with Cmd/Ctrl-V, or drop an image file
-//! on the window, then point at the code block behind it and keep or cancel.
+//! Adding, inspecting, and removing visuals in the app (website screenshots,
+//! notebook plots, native DataFrame tables, and diagrams):
+//! choose via GPUI's file prompt, pick from `"found in your project"`, paste
+//! with Cmd/Ctrl-V, or drop an image file on the window, then point at the
+//! code block behind it and keep or cancel. Clicking any 3D visual anchor opens
+//! the Liquid Glass Visual Inspector Lightbox (`render_visual_lightbox`).
+
+#[path = "../visual_lightbox.rs"]
+pub mod visual_lightbox;
 
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
-use gpui::{ClipboardEntry, Context};
-use und_core::screens::{self, NotAdded, Source};
+use gpui::{AnyElement, ClipboardEntry, Context};
+use und_core::screens::{self, AddVisualOptions, ArtifactKind, NotAdded, Source};
 use und_core::store::Store;
 
 use super::*;
+use crate::canvas::parts_frame::Target;
 use crate::canvas::screens::{
-    app_shelf, load_screens, pending_candidates, CandidatePicker, PendingScreen, PendingSource,
+    active_screens, app_shelf, load_screens, pending_candidates, CandidatePicker, PendingScreen,
+    PendingSource,
 };
 use crate::sound::{self, Moment};
+use crate::theme::ThemeTokens;
+use visual_lightbox::{render_visual_lightbox, VisualLightboxActions, VisualLightboxState};
 
 /// True when a dropped path is an image file (never a directory) that should
 /// enter the add-screenshot flow while a project is open, instead of scanning
@@ -36,6 +47,25 @@ fn refusal_sentence(err: &anyhow::Error) -> String {
         not_added.sentence.clone()
     } else {
         err.to_string()
+    }
+}
+
+/// Infers a sensible `ArtifactKind` from a project image file path (e.g. files
+/// in `plots/`, `figures/`, or `charts/` become `ArtifactKind::Plot`).
+fn infer_artifact_kind(path: &Path) -> ArtifactKind {
+    let lower = path.to_string_lossy().to_ascii_lowercase();
+    if lower.contains("/plots/")
+        || lower.contains("/figures/")
+        || lower.contains("/charts/")
+        || lower.starts_with("plots/")
+        || lower.starts_with("figures/")
+        || lower.starts_with("charts/")
+    {
+        ArtifactKind::Plot
+    } else if lower.contains("/diagrams/") || lower.starts_with("diagrams/") {
+        ArtifactKind::Diagram
+    } else {
+        ArtifactKind::UiScreen
     }
 }
 
@@ -129,7 +159,7 @@ impl ShellWindow {
                 files: true,
                 directories: false,
                 multiple: false,
-                prompt: Some("Choose a screenshot".into()),
+                prompt: Some("Choose a visual".into()),
             });
             cx.spawn(async move |this, cx| {
                 let Ok(Ok(Some(paths))) = receiver.await else {
@@ -213,7 +243,7 @@ impl ShellWindow {
             pending_candidates(&proj.index, &picture, self.parts.shows_by_feature())
         else {
             self.parts.screen_warning =
-                Some("this picture has no function block to attach a screenshot to".to_string());
+                Some("this picture has no block to attach a visual to".to_string());
             sound::play(Moment::Error);
             cx.notify();
             return false;
@@ -294,29 +324,38 @@ impl ShellWindow {
             return;
         };
         let result = match &pending.source {
-            PendingSource::File(path) => screens::add(
+            PendingSource::File(path) => screens::add_visual(
                 &store,
                 &shelf,
                 path,
                 &cand.function_id,
-                Source::Person,
-                None,
+                AddVisualOptions {
+                    kind: infer_artifact_kind(path),
+                    source: Some(Source::Person),
+                    ..Default::default()
+                },
             ),
-            PendingSource::ProjectFile(path) => screens::add(
+            PendingSource::ProjectFile(path) => screens::add_visual(
                 &store,
                 &shelf,
                 path,
                 &cand.function_id,
-                Source::Project,
-                None,
+                AddVisualOptions {
+                    kind: infer_artifact_kind(path),
+                    source: Some(Source::Project),
+                    ..Default::default()
+                },
             ),
-            PendingSource::Bytes(bytes) => screens::add_bytes(
+            PendingSource::Bytes(bytes) => screens::add_visual_bytes(
                 &store,
                 &shelf,
                 bytes,
                 &cand.function_id,
-                Source::Person,
-                None,
+                AddVisualOptions {
+                    kind: ArtifactKind::UiScreen,
+                    source: Some(Source::Person),
+                    ..Default::default()
+                },
             ),
         };
         match result {
@@ -397,5 +436,134 @@ impl ShellWindow {
         };
         let loaded = load_screens(&proj.index, store, shelf);
         self.parts.set_screens(&proj.root, loaded);
+    }
+
+    /// Renders the Liquid Glass Visual Inspector Lightbox overlay whenever a 3D
+    /// visual anchor is selected (`Target::Screen(id)`).
+    ///
+    /// Phase 3 merge hook in `welcome.rs` (`ShellWindow::render`):
+    /// ```ignore
+    /// if let Some(lightbox) = self.render_visual_lightbox(&theme, cx) {
+    ///     root = root.child(lightbox);
+    /// }
+    /// ```
+    #[allow(dead_code, reason = "mounted in welcome.rs during Phase 3 merge")]
+    pub fn render_visual_lightbox(
+        &self,
+        theme: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let proj = self.project.as_ref()?;
+        if proj.search_open
+            || self.themes_open
+            || self.projects_open
+            || self.agent_screen.is_some()
+            || self.make_yours.is_some()
+            || self.ways_in.is_some()
+            || self.parts.pending_screen.is_some()
+            || self.parts.candidate_picker.is_some()
+        {
+            return None;
+        }
+        let selected_id = self.parts.selected_screen_id()?;
+        let picture = self.parts.picture(&proj.root)?;
+        let scene = match picture.features.as_ref() {
+            Some(features) if self.parts.shows_by_feature() => &features.scene,
+            _ => &picture.scene,
+        };
+        let active = active_screens(scene, &picture.screens);
+        let &(screen, anchor_block) = active.iter().find(|(s, _)| s.id == selected_id)?;
+
+        // Build deterministic navigation order: stack siblings on the same block
+        // first, then any remaining active visuals on the scene.
+        let mut nav_ids: Vec<i64> = active
+            .iter()
+            .filter(|(_, at)| *at == anchor_block)
+            .map(|(s, _)| s.id)
+            .collect();
+        for &(other, _) in &active {
+            if !nav_ids.contains(&other.id) {
+                nav_ids.push(other.id);
+            }
+        }
+        let position = nav_ids
+            .iter()
+            .position(|&id| id == selected_id)
+            .unwrap_or(0);
+        let total_count = nav_ids.len();
+        let prev_id = nav_ids[(position + total_count - 1) % total_count];
+        let next_id = nav_ids[(position + 1) % total_count];
+
+        let state =
+            VisualLightboxState::build(&proj.root, screen, position, total_count, proj.foreign);
+
+        let entity_prev = cx.entity().downgrade();
+        let on_prev = Rc::new(move |_window: &mut gpui::Window, cx: &mut gpui::App| {
+            let _ = entity_prev.update(cx, |this, cx| {
+                this.parts.selected = Some(Target::Screen(prev_id));
+                sound::play(Moment::Select);
+                cx.notify();
+            });
+        });
+
+        let entity_next = cx.entity().downgrade();
+        let on_next = Rc::new(move |_window: &mut gpui::Window, cx: &mut gpui::App| {
+            let _ = entity_next.update(cx, |this, cx| {
+                this.parts.selected = Some(Target::Screen(next_id));
+                sound::play(Moment::Select);
+                cx.notify();
+            });
+        });
+
+        let jump_file = screen.file.clone();
+        let jump_line = screen.start_line.unwrap_or(1);
+        let jump_block = anchor_block;
+        let entity_jump = cx.entity().downgrade();
+        let on_jump_to_code = Rc::new(move |_window: &mut gpui::Window, cx: &mut gpui::App| {
+            let _ = entity_jump.update(cx, |this, cx| {
+                this.parts.selected = None;
+                sound::play(Moment::Select);
+                if this
+                    .project
+                    .as_ref()
+                    .is_some_and(|p| p.active_tab == ActiveTab::Map)
+                {
+                    this.open_parts_block(jump_block, cx);
+                } else {
+                    this.open_project_file(&jump_file, jump_line, cx);
+                }
+                cx.notify();
+            });
+        });
+
+        let on_remove = state.can_remove.then(|| {
+            let entity_remove = cx.entity().downgrade();
+            Rc::new(move |_window: &mut gpui::Window, cx: &mut gpui::App| {
+                let _ = entity_remove.update(cx, |this, cx| {
+                    this.remove_selected_screen(cx);
+                });
+            }) as visual_lightbox::LightboxAction
+        });
+
+        let entity_close = cx.entity().downgrade();
+        let on_close = Rc::new(move |_window: &mut gpui::Window, cx: &mut gpui::App| {
+            let _ = entity_close.update(cx, |this, cx| {
+                this.parts.selected = None;
+                sound::play(Moment::Select);
+                cx.notify();
+            });
+        });
+
+        Some(render_visual_lightbox(
+            &state,
+            VisualLightboxActions {
+                on_prev,
+                on_next,
+                on_jump_to_code,
+                on_remove,
+                on_close,
+            },
+            theme,
+        ))
     }
 }

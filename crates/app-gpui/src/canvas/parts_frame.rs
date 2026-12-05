@@ -615,7 +615,7 @@ impl ActionKey {
             ActionKey::KeepMap => "Keep this map",
             ActionKey::WalkFile => "Walk this file",
             ActionKey::ExplainFile => "Explain this file",
-            ActionKey::AddScreen => "Add a screenshot",
+            ActionKey::AddScreen => "Add visual",
             ActionKey::PickScreenCandidate => "Use this image",
             ActionKey::ChooseScreenFile => "Choose another file",
             ActionKey::KeepScreen => "Keep",
@@ -1520,9 +1520,10 @@ pub struct PartsMode<'a> {
     pub walk_explain: Option<WalkExplainView<'a>>,
     /// Screenshots standing in the picture (board B7).
     pub screens: &'a [crate::canvas::screens::LoadedScreen],
-    /// True when the project has a web, phone, or desktop app part, so B3's
-    /// changing fourth button offers `S` ("Add a screenshot") while no
-    /// screenshots are stored yet (#282, #285).
+    /// True when the project has an app part. Kept for compatibility with
+    /// callers populating `PartsMode`; `"Add visual"` is now always offered
+    /// on non-foreign projects regardless of project kind.
+    #[allow(dead_code)]
     pub has_app: bool,
     /// Point-at-code state while adding a screenshot (#285).
     pub pending_screen: Option<crate::canvas::screens::PendingScreenView<'a>>,
@@ -1615,26 +1616,26 @@ impl RunRow<'_> {
     /// sentence with the file path in monospace.
     fn top_line_pieces(self, colors: &PartsColors, size: f32) -> Option<Vec<Piece>> {
         match self {
-            RunRow::Failed { error } => Some(vec![Piece::plain(error, colors.claim, size).bold()]),
+            RunRow::Failed { error } => Some(vec![Piece::plain(error, colors.claim, size)]),
             RunRow::Offer {
                 agent,
                 target: RunTarget::Lesson(path),
                 ..
             } => Some(vec![
-                Piece::plain(agent, colors.accent, size).bold(),
-                Piece::plain("can read", colors.text, size).bold(),
-                Piece::plain(path, colors.text, size).mono().bold().whole(),
-                Piece::plain("and explain it part by part", colors.text, size).bold(),
+                Piece::plain(agent, colors.accent, size),
+                Piece::plain("can read", colors.text, size),
+                Piece::plain(path, colors.text, size).mono().whole(),
+                Piece::plain("and explain it part by part", colors.text, size),
             ]),
             RunRow::Working {
                 agent,
                 target: RunTarget::Lesson(path),
                 ..
             } => Some(vec![
-                Piece::plain(agent, colors.accent, size).bold(),
-                Piece::plain("is reading", colors.text, size).bold(),
-                Piece::plain(path, colors.text, size).mono().bold().whole(),
-                Piece::plain("to explain it part by part", colors.text, size).bold(),
+                Piece::plain(agent, colors.accent, size),
+                Piece::plain("is reading", colors.text, size),
+                Piece::plain(path, colors.text, size).mono().whole(),
+                Piece::plain("to explain it part by part", colors.text, size),
             ]),
             RunRow::Offer {
                 target: RunTarget::Project | RunTarget::Recipe | RunTarget::Change,
@@ -2078,10 +2079,8 @@ fn top_line_pieces(
             format!("has {count} main parts")
         };
         return vec![
-            Piece::plain(&words.project, colors.accent, LINE_SIZE)
-                .bold()
-                .naming(Names::Project),
-            Piece::plain(&rest, colors.text, LINE_SIZE).bold(),
+            Piece::plain(&words.project, colors.accent, LINE_SIZE).naming(Names::Project),
+            Piece::plain(&rest, colors.text, LINE_SIZE),
         ];
     }
     let sends = scene
@@ -2107,10 +2106,8 @@ fn top_line_pieces(
     };
     let rest = format!("is {} {sends} that talks to {to}", article(&sends));
     vec![
-        Piece::plain(&words.project, colors.accent, LINE_SIZE)
-            .bold()
-            .naming(Names::Project),
-        Piece::plain(&rest, colors.text, LINE_SIZE).bold(),
+        Piece::plain(&words.project, colors.accent, LINE_SIZE).naming(Names::Project),
+        Piece::plain(&rest, colors.text, LINE_SIZE),
     ]
 }
 
@@ -4574,16 +4571,72 @@ fn build_frame_inner(input: &FrameInput, measure: &dyn Measure) -> Frame {
     let run = mode.run.filter(|_| following.is_none() && found.is_none());
     let run_top_line = run.and_then(|run| run.top_line_pieces(colors, LINE_SIZE));
     let screens_allowed = !bare
-        && !has_tab_focus
-        && following.is_none()
         && found.is_none()
         && mode.run.is_none()
-        && commands.is_none()
         && lights.is_none()
         && candidate_picker.is_none()
         && explained.is_none_or(|ex| ex.progress == Progress::Shown);
     let active_screens = if screens_allowed && !mode.screens.is_empty() {
         crate::canvas::screens::active_screens(scene, mode.screens)
+    } else {
+        Vec::new()
+    };
+    let emphasized_screen_ids: Vec<i64> = if active_screens.is_empty() {
+        Vec::new()
+    } else if let Some(following) = &following {
+        active_screens
+            .iter()
+            .filter(|(_, at)| {
+                following.way.stops.iter().any(|stop| match stop.on {
+                    StopOn::Block(b) => b == *at,
+                    StopOn::Slab(s) => s.ground == at.ground && s.slab == at.slab,
+                    StopOn::Nowhere => false,
+                })
+            })
+            .map(|(s, _)| s.id)
+            .collect()
+    } else if let Some(focus) = tab_focus {
+        use crate::canvas::parts::{CatchUpFocus, FocusTarget, TabFocus};
+        let matches_target = |target: FocusTarget, at: BlockRef| match target {
+            FocusTarget::Block(b) => b == at,
+            FocusTarget::Slab(s) => s.ground == at.ground && s.slab == at.slab,
+            FocusTarget::Ground(g) => g == at.ground,
+        };
+        active_screens
+            .iter()
+            .filter(|(_, at)| match focus {
+                TabFocus::Story(story) => {
+                    story.blocks.contains(at)
+                        || story
+                            .slabs
+                            .iter()
+                            .any(|s| s.ground == at.ground && s.slab == at.slab)
+                        || story.grounds.contains(&at.ground)
+                }
+                TabFocus::Quiz(quiz) | TabFocus::CatchUp(CatchUpFocus::Question(quiz)) => {
+                    quiz.subject.is_some_and(|t| matches_target(t, *at))
+                        || quiz.choices.iter().any(|c| matches_target(c.target, *at))
+                }
+                TabFocus::Changes(changes) => {
+                    changes.marks.iter().any(|m| matches_target(m.target, *at))
+                }
+                TabFocus::CatchUp(CatchUpFocus::Stop { target }) => {
+                    target.is_some_and(|t| matches_target(t, *at))
+                }
+                TabFocus::CatchUp(CatchUpFocus::End {
+                    known_blocks,
+                    known_slabs,
+                    known_grounds,
+                }) => {
+                    known_blocks.contains(at)
+                        || known_slabs
+                            .iter()
+                            .any(|s| s.ground == at.ground && s.slab == at.slab)
+                        || known_grounds.contains(&at.ground)
+                }
+            })
+            .map(|(s, _)| s.id)
+            .collect()
     } else {
         Vec::new()
     };
@@ -4600,19 +4653,24 @@ fn build_frame_inner(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 crate::canvas::screens::PENDING_HEADLINE,
                 colors.text,
                 LINE_SIZE,
-            )
-            .bold()]
+            )]
         }
         None if candidate_picker.is_some() => {
             vec![Piece::plain(
                 crate::canvas::screens::CANDIDATES_HEADLINE,
                 colors.text,
                 LINE_SIZE,
-            )
-            .bold()]
+            )]
         }
-        None if !active_screens.is_empty() => {
-            vec![Piece::plain(crate::canvas::screens::HEADLINE, colors.text, LINE_SIZE).bold()]
+        None if active_screens
+            .iter()
+            .any(|(s, _)| s.kind == und_core::screens::ArtifactKind::UiScreen) =>
+        {
+            vec![Piece::plain(
+                crate::canvas::screens::HEADLINE,
+                colors.text,
+                LINE_SIZE,
+            )]
         }
         None if explained.is_some() => {
             features::top_line_pieces(&explained.unwrap(), &words.project, colors, LINE_SIZE)
@@ -4914,7 +4972,14 @@ fn build_frame_inner(input: &FrameInput, measure: &dyn Measure) -> Frame {
             ]);
         }
         (None, _) if selected_screen.is_some() => {
-            keys.push(ActionKey::RemoveScreen);
+            let can_remove = selected_screen.is_some_and(|id| {
+                active_screens
+                    .iter()
+                    .any(|(screen, _)| screen.id == id && screen.can_remove())
+            });
+            if can_remove {
+                keys.push(ActionKey::RemoveScreen);
+            }
         }
         (None, _) if run.is_some() => keys.extend_from_slice(run.unwrap().keys()),
         (None, _) if found.is_some() => {
@@ -4974,10 +5039,11 @@ fn build_frame_inner(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 keys.push(ActionKey::MakeYours);
             }
             if mode.edit.is_none() {
-                if !foreign && mode.has_app && mode.screens.is_empty() {
-                    keys.push(ActionKey::AddScreen);
-                } else if mode.has_lit {
+                if mode.has_lit {
                     keys.push(ActionKey::Lights);
+                }
+                if !foreign {
+                    keys.push(ActionKey::AddScreen);
                 }
             }
         }
@@ -5018,6 +5084,19 @@ fn build_frame_inner(input: &FrameInput, measure: &dyn Measure) -> Frame {
         && selected_screen.is_none()
     {
         keys.push(ActionKey::Quiz);
+    }
+    if !foreign
+        && following.is_none()
+        && found.is_none()
+        && explained.is_none()
+        && run.is_none()
+        && lights.is_none()
+        && pending_screen.is_none()
+        && candidate_picker.is_none()
+        && selected_screen.is_none()
+        && mode.selected.is_none()
+    {
+        keys.push(ActionKey::AddScreen);
     }
     if foreign && mode.fresh_asked {
         // The yes stands alone, so it is not pressed by habit.
@@ -5240,9 +5319,11 @@ fn build_frame_inner(input: &FrameInput, measure: &dyn Measure) -> Frame {
     };
 
     // A headline of two lines and the mark push the picture down. When
-    // screenshots stand in the picture, reserve clean sky above the scene
-    // so screenshots above top blocks stay clear of the headline.
-    let picture_top = if !active_screens.is_empty() {
+    // visuals stand in the picture, reserve clean sky above the scene
+    // so cards above top blocks stay clear of the headline and tab overlays.
+    let picture_top = if !active_screens.is_empty() && has_tab_focus {
+        Some(124.0)
+    } else if !active_screens.is_empty() {
         Some(
             (line_origin.y + line_h + crate::canvas::screens::SKY_HEADROOM).max(PICTURE_TOP + 64.0),
         )
@@ -6171,6 +6252,25 @@ fn build_frame_inner(input: &FrameInput, measure: &dyn Measure) -> Frame {
         })
         .unwrap_or_default();
 
+    let mut lit_screen_blocks: std::collections::HashMap<BlockRef, f32> =
+        std::collections::HashMap::new();
+    for &(screen, at) in &active_screens {
+        let strength = if selected_screen == Some(screen.id) {
+            1.0
+        } else {
+            item_lit(
+                Target::Screen(screen.id),
+                pointed == Some(Target::Screen(screen.id)),
+            )
+        };
+        if strength > 0.01 {
+            lit_screen_blocks
+                .entry(at)
+                .and_modify(|s| *s = s.max(strength))
+                .or_insert(strength);
+        }
+    }
+
     // The boxes, farthest first.
     for item in scene.paint_order(&view.projection) {
         match item {
@@ -6305,10 +6405,11 @@ fn build_frame_inner(input: &FrameInput, measure: &dyn Measure) -> Frame {
                     || pending_screen.is_some_and(|p| p.block == at)
                     || (picked(at.ground)
                         && edit.is_none_or(|edit| !edit.carrying || edit.block == Some(at)));
+                let screen_lit = lit_screen_blocks.get(&at).copied().unwrap_or(0.0);
                 let hover_lit = if selected_here {
                     1.0
                 } else {
-                    item_lit(Target::Block(at), pointed == Some(Target::Block(at)))
+                    item_lit(Target::Block(at), pointed == Some(Target::Block(at))).max(screen_lit)
                 };
                 let dip = beat.cannot_since.map_or(0.0, cannot_dip);
                 let faces = brighten(faces, LIT_BRIGHTEN * hover_lit);
@@ -6396,6 +6497,21 @@ fn build_frame_inner(input: &FrameInput, measure: &dyn Measure) -> Frame {
                     for op in &mut ops[before_box..] {
                         *op = shift_op(op.clone(), point(block_shake_dx, 0.0));
                     }
+                }
+                // Bidirectional hover: hovering or selecting a 3D visual anchor
+                // outlines its connected 3D block with a crisp accent ring.
+                if screen_lit > 0.05 && pending_screen.is_none_or(|p| p.block != at) {
+                    let outline: Vec<Pt> = box_outline(&view, &area)
+                        .into_iter()
+                        .map(|p| point(p.x, p.y - block_lift_px))
+                        .collect();
+                    let alpha = shown.alpha * screen_lit;
+                    ops.push(DrawOp::Ring {
+                        points: outline,
+                        width: 1.8,
+                        color: colors.accent.opacity(0.92 * alpha),
+                        what: Thing::FocusRing,
+                    });
                 }
                 // While pointing at the code behind a new screenshot, draw a
                 // crisp accent outline around the suggested block (#285).
@@ -7627,8 +7743,29 @@ fn build_frame_inner(input: &FrameInput, measure: &dyn Measure) -> Frame {
         });
     }
 
-    // Screenshots standing on thin posts above their blocks (board B7).
+    // Visual anchors standing on thin posts above their blocks (Map, Story,
+    // Walkthroughs, Quiz, CLI, and Notebooks).
     if !active_screens.is_empty() {
+        let hovered_block = match pointed.or(mode.selected).or(coded) {
+            Some(Target::Block(at)) => Some(at),
+            _ => None,
+        };
+        let screen_row_bounds = if let Some(tray) = &tray {
+            Bounds {
+                origin: point(0.0, tray.drawn.origin.y.min(row_bounds.origin.y)),
+                size: size(
+                    room.0,
+                    (room.1 - tray.drawn.origin.y).max(row_bounds.size.height),
+                ),
+            }
+        } else if has_tab_focus {
+            Bounds {
+                origin: point(0.0, (room.1 - 104.0).max(0.0)),
+                size: size(room.0, 104.0),
+            }
+        } else {
+            row_bounds
+        };
         if let Some(screen_hit) = crate::canvas::screens::emit_screens(
             &mut ops,
             &mut hits,
@@ -7638,12 +7775,17 @@ fn build_frame_inner(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 colors,
                 room,
                 line_bounds,
-                row_bounds,
+                row_bounds: screen_row_bounds,
                 t,
                 reduce_motion: rm,
                 pointer,
                 pointed,
                 selected: selected_screen,
+                hovered_block,
+                emphasized_ids: (!emphasized_screen_ids.is_empty())
+                    .then_some(emphasized_screen_ids.as_slice()),
+                suppress_callouts: has_tab_focus || following.is_some(),
+                suppress_local_note: has_tab_focus || following.is_some(),
                 active: &active_screens,
             },
             measure,
@@ -11634,10 +11776,17 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(buttons, [(ActionKey::Main, true), (ActionKey::Quiz, false)]);
+        assert_eq!(
+            buttons,
+            [
+                (ActionKey::Main, true),
+                (ActionKey::Quiz, false),
+                (ActionKey::AddScreen, false),
+            ]
+        );
         assert_eq!(
             texts(&frame, |what| matches!(what, Thing::KeyWords(_))),
-            ["See what happens", "Quiz me"]
+            ["See what happens", "Quiz me", "Add visual"]
         );
         // The words are plain, not bold, and sit in the middle of their
         // button.

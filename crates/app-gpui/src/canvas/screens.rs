@@ -22,7 +22,10 @@ use gpui::{point, size, Bounds, FontWeight, RenderImage};
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits};
 use und_core::layout_parts::{BlockRef, GroundSide, PartsScene};
 use und_core::model::NodeKind;
-use und_core::screens::{Screen, Shelf, DECODE_LIMIT, FILE_LIMIT, PIXEL_LIMIT, SIDE_LIMIT};
+use und_core::screens::{
+    ArtifactKind, Screen, Shelf, Source, TableSnapshot, DECODE_LIMIT, FILE_LIMIT, PIXEL_LIMIT,
+    SIDE_LIMIT,
+};
 use und_core::store::Store;
 use und_core::view::GraphIndex;
 
@@ -217,7 +220,7 @@ pub fn pending_candidates(
                 let Some(node) = nodes.get(block.node) else {
                     continue;
                 };
-                if !matches!(node.kind, NodeKind::Function | NodeKind::Class) {
+                if node.kind == NodeKind::Module {
                     continue;
                 }
                 let at = BlockRef {
@@ -297,15 +300,19 @@ pub const SCREEN_RISE_LEN: f32 = 0.45;
 /// How many pixels a screenshot rises during its arrival animation.
 pub const SCREEN_RISE_PX: f32 = 36.0;
 
-/// Maximum inner image size inside a screenshot frame, matching board B7
-/// (`110 x 70` inside a `116 x 76` frame with a `3 px` bezel).
-const MAX_IMAGE_W: f32 = 110.0;
-const MAX_IMAGE_H: f32 = 70.0;
-const MIN_IMAGE_W: f32 = 28.0;
-const MIN_IMAGE_H: f32 = 20.0;
+/// Maximum inner image size inside a 3D visual card (`154 x 99` inside a
+/// `160 x 105` frame with a `3 px` bezel) so website screenshots, notebook
+/// plots, and native DataFrame tables stay crisp and readable right in 3D.
+const MAX_IMAGE_W: f32 = 154.0;
+const MAX_IMAGE_H: f32 = 99.0;
+const MIN_IMAGE_W: f32 = 44.0;
+const MIN_IMAGE_H: f32 = 30.0;
+/// Outer dimensions for native DataFrame table cards standing in 3D.
+const TABLE_CARD_W: f32 = 160.0;
+const TABLE_CARD_H: f32 = 105.0;
 const FRAME_BEZEL: f32 = 3.0;
-const FRAME_RADIUS: f32 = 5.0;
-const IMAGE_RADIUS: f32 = 3.0;
+const FRAME_RADIUS: f32 = 6.0;
+const IMAGE_RADIUS: f32 = 3.5;
 /// Height of the thin vertical post below the frame.
 const POST_HEIGHT: f32 = 16.0;
 const POST_WIDTH: f32 = 2.0;
@@ -318,16 +325,16 @@ const FOOT_H: f32 = 3.5;
 const SCREEN_EDGE: f32 = 16.0;
 const BLOCK_PAD: f32 = 6.0;
 const NAME_PAD: f32 = 6.0;
-const SCREEN_GAP: f32 = 12.0;
+const SCREEN_GAP: f32 = 14.0;
 const CALLOUT_MAX_W: f32 = 300.0;
 const NOTE_SIZE: f32 = 16.0;
 const NOTE_HEIGHT: f32 = 22.4;
 const PLACE_SIZE: f32 = 15.0;
 const LOCAL_MARGIN: f32 = 36.0;
 
-/// Extra sky headroom reserved above the 3D scene when screenshots show, so
-/// even the highest block has clean air above it below the headline.
-pub const SKY_HEADROOM: f32 = 108.0;
+/// Extra sky headroom reserved above the 3D scene when visuals stand in the
+/// picture, so even the highest block has clean air above it below the headline.
+pub const SKY_HEADROOM: f32 = 138.0;
 
 /// A decoded screenshot image shared cheaply across frames.
 ///
@@ -343,6 +350,7 @@ pub struct ScreenImage {
 struct ScreenImageData {
     width: u32,
     height: u32,
+    has_transparency: bool,
     png: Vec<u8>,
     render: Arc<RenderImage>,
 }
@@ -396,8 +404,12 @@ impl ScreenImage {
         }
         decoder.set_limits(limits).ok()?;
         let mut bgra = DynamicImage::from_decoder(decoder).ok()?.into_rgba8();
+        let mut has_transparency = false;
         // GPUI 0.2.2 RenderImage expects BGRA pixel order (see gpui::elements::img).
         for pixel in bgra.as_chunks_mut::<4>().0 {
+            if pixel[3] < 250 {
+                has_transparency = true;
+            }
             pixel.swap(0, 2);
         }
         let render = Arc::new(RenderImage::new(vec![image::Frame::new(bgra)]));
@@ -405,6 +417,7 @@ impl ScreenImage {
             inner: Arc::new(ScreenImageData {
                 width,
                 height,
+                has_transparency,
                 png: bytes,
                 render,
             }),
@@ -426,8 +439,12 @@ impl ScreenImage {
         DynamicImage::ImageRgba8(rgba_img)
             .write_to(&mut Cursor::new(&mut png), ImageFormat::Png)
             .ok()?;
+        let mut has_transparency = false;
         // Convert RGBA -> BGRA for GPUI 0.2.2 RenderImage.
         for pixel in rgba.as_chunks_mut::<4>().0 {
+            if pixel[3] < 250 {
+                has_transparency = true;
+            }
             pixel.swap(0, 2);
         }
         let bgra_img = image::RgbaImage::from_raw(width, height, rgba)?;
@@ -436,6 +453,7 @@ impl ScreenImage {
             inner: Arc::new(ScreenImageData {
                 width,
                 height,
+                has_transparency,
                 png,
                 render,
             }),
@@ -458,6 +476,10 @@ impl ScreenImage {
         (self.inner.width, self.inner.height)
     }
 
+    pub fn has_transparency(&self) -> bool {
+        self.inner.has_transparency
+    }
+
     #[cfg(test)]
     pub fn png_bytes(&self) -> &[u8] {
         &self.inner.png
@@ -468,27 +490,125 @@ impl ScreenImage {
     }
 }
 
-/// One screenshot ready to stand in the picture.
+/// Parses the 0-based cell index from a notebook `cell_ref` such as `"cell:12:0"`.
+pub fn parse_cell_index(cell_ref: Option<&str>) -> Option<usize> {
+    let raw = cell_ref?.trim();
+    let rest = raw.strip_prefix("cell:")?;
+    let first = rest.split(':').next()?;
+    first.parse::<usize>().ok()
+}
+
+/// One visual artifact (UI screenshot, notebook plot, DataFrame table, or diagram)
+/// ready to stand in the 3D picture and open in the Visual Inspector Lightbox.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LoadedScreen {
     pub id: i64,
-    /// Index of the function node in `GraphIndex`.
+    /// Index of the primary target node in `GraphIndex` (function, class, file,
+    /// notebook section, dataset, etc.).
     pub node: usize,
-    /// Display name of the function (e.g. `"start"`).
+    /// Optional fallback file node index in `GraphIndex`, used when `node` is
+    /// not directly visible in the current `PartsScene`.
+    pub fallback_node: Option<usize>,
+    /// Target node id in the graph (`Screen::function`).
+    pub target_id: String,
+    /// Owning file path (`Screen::file`).
+    pub file: String,
+    /// Optional source line range of the target node.
+    pub start_line: Option<u32>,
+    pub end_line: Option<u32>,
+    /// Display name of the target node (e.g. `"start"` or `"Explore"`).
     pub function_name: String,
-    /// Mono location string (e.g. `"src/main.tsx:3"`).
+    /// Mono location string (e.g. `"src/main.tsx:3"` or `"analysis.ipynb · cell 4"`).
     pub place: String,
-    /// True when the function's file changed since the screenshot was added.
+    /// Kind of visual artifact (`UiScreen`, `Plot`, `Table`, `Diagram`).
+    pub kind: ArtifactKind,
+    /// Provenance (`Person`, `Agent`, `Project`, `NotebookOutput`, `ProjectAuto`).
+    pub source: Source,
+    /// Optional short human-readable caption.
+    pub caption: Option<String>,
+    /// Optional notebook cell reference (e.g. `"cell:12:0"`).
+    pub cell_ref: Option<String>,
+    /// Optional label (e.g. agent name).
+    pub label: Option<String>,
+    /// True when the target's file changed since the visual was added.
     pub out_of_date: bool,
-    pub image: ScreenImage,
+    /// Decoded image for image-backed visuals (`None` for native tables).
+    pub image: Option<ScreenImage>,
+    /// Structured table snapshot for `ArtifactKind::Table` visuals.
+    pub table: Option<TableSnapshot>,
 }
 
-/// Loads all screenshots of `store` from `shelf`.
+impl LoadedScreen {
+    /// True when this visual renders as a native vector/text DataFrame table.
+    pub fn is_table(&self) -> bool {
+        self.kind == ArtifactKind::Table && self.table.is_some()
+    }
+
+    /// Short lowercase badge word describing the visual kind.
+    pub fn kind_badge(&self) -> &'static str {
+        match self.kind {
+            ArtifactKind::UiScreen => "screen",
+            ArtifactKind::Plot => "chart",
+            ArtifactKind::Table => "table",
+            ArtifactKind::Diagram => "diagram",
+        }
+    }
+
+    /// True when this visual was added by a person, agent, or project picker
+    /// (and can be removed from the Lightbox). Auto-extracted notebook outputs
+    /// live inside the `.ipynb` file and stay synced with scans.
+    pub fn can_remove(&self) -> bool {
+        self.source != Source::NotebookOutput
+    }
+
+    /// 0-based notebook cell index parsed from `cell_ref`, if present.
+    pub fn cell_index(&self) -> Option<usize> {
+        parse_cell_index(self.cell_ref.as_deref())
+    }
+
+    /// Plain lowercase provenance phrase for the Lightbox companion pane.
+    pub fn source_phrase(&self) -> String {
+        match self.source {
+            Source::NotebookOutput => match self.cell_index() {
+                Some(idx) => format!("from notebook cell {}", idx + 1),
+                None => "from notebook".to_string(),
+            },
+            Source::Agent => match self.label.as_deref() {
+                Some(agent) if !agent.trim().is_empty() => format!("from {agent}"),
+                _ => "from your agent".to_string(),
+            },
+            Source::Project | Source::ProjectAuto => "from your project".to_string(),
+            Source::Person => match self.kind {
+                ArtifactKind::UiScreen => "screenshot".to_string(),
+                ArtifactKind::Plot => "chart".to_string(),
+                ArtifactKind::Table => "table".to_string(),
+                ArtifactKind::Diagram => "diagram".to_string(),
+            },
+        }
+    }
+
+    /// Plain lowercase caption for display in the Lightbox (falls back cleanly
+    /// when no explicit caption was stored).
+    pub fn display_caption(&self) -> String {
+        if let Some(cap) = self.caption.as_deref().filter(|s| !s.trim().is_empty()) {
+            return cap.to_lowercase();
+        }
+        match self.kind {
+            ArtifactKind::UiScreen => format!("{} runs from this screen", self.function_name),
+            ArtifactKind::Plot => format!("chart from {}", self.function_name),
+            ArtifactKind::Table => format!("table from {}", self.function_name),
+            ArtifactKind::Diagram => format!("diagram for {}", self.function_name),
+        }
+    }
+}
+
+/// Loads all visual artifacts of `store` from `shelf` (including auto-extracted
+/// notebook plots and native `TableSnapshot`s).
 ///
 /// On a foreign map (`!store.is_mine()`), `und_core::screens::list` returns an
-/// empty list (`trust::NotYours`), so no screenshots are loaded. Any screenshot
-/// whose function is missing from `index` or whose image file cannot be read or
-/// decoded is gracefully skipped.
+/// empty list (`trust::NotYours`), so no visuals are loaded. Any visual whose
+/// target and fallback are missing from `index`, or whose image cannot be read
+/// or decoded, is gracefully skipped.
 pub fn load_screens(index: &GraphIndex, store: &Store, shelf: &Shelf) -> Vec<LoadedScreen> {
     let Ok(records) = und_core::screens::list(store, shelf) else {
         return Vec::new();
@@ -502,8 +622,9 @@ pub fn load_screens(index: &GraphIndex, store: &Store, shelf: &Shelf) -> Vec<Loa
     })
 }
 
-/// Resolves `records` against `index` and `hashes`, decoding each image with
-/// `decode`. Unresolved functions and unloadable images are omitted cleanly.
+/// Resolves `records` against `index` and `hashes`, decoding image artifacts
+/// with `decode` and parsing `TableSnapshot`s for `ArtifactKind::Table`.
+/// Unresolved targets and unloadable images are omitted cleanly.
 pub fn load_from_records(
     index: &GraphIndex,
     records: &[Screen],
@@ -513,39 +634,93 @@ pub fn load_from_records(
     let nodes = index.nodes();
     let mut loaded = Vec::new();
     for screen in records {
-        let Some(node_idx) = index.node_index(&screen.function) else {
+        let fallback_node = screen
+            .fallback_file
+            .as_deref()
+            .and_then(|f| index.node_index(f))
+            .or_else(|| index.node_index(&screen.file));
+        let Some(node_idx) = index.node_index(&screen.function).or(fallback_node) else {
             continue;
         };
-        let Some(image) = decode(screen) else {
-            continue;
+        let resolved_fallback = fallback_node.or_else(|| index.file_of(node_idx));
+
+        let (image, table) = if screen.kind == ArtifactKind::Table {
+            let Some(tbl) = screen.table() else {
+                continue;
+            };
+            (None, Some(tbl))
+        } else {
+            let Some(img) = decode(screen) else {
+                continue;
+            };
+            (Some(img), None)
         };
+
         let node = &nodes[node_idx];
         let path = node.path.clone().unwrap_or_else(|| screen.file.clone());
-        let place = match node.start_line {
-            Some(line) => format!("{path}:{line}"),
-            None => path,
+        let place = if let Some(cell_idx) = parse_cell_index(screen.cell_ref.as_deref()) {
+            format!("{path}#cell-{}", cell_idx + 1)
+        } else {
+            match node.start_line {
+                Some(line) => format!("{path}:{line}"),
+                None => path.clone(),
+            }
         };
         loaded.push(LoadedScreen {
             id: screen.id,
             node: node_idx,
+            fallback_node: resolved_fallback,
+            target_id: screen.function.clone(),
+            file: screen.file.clone(),
+            start_line: node.start_line,
+            end_line: node.end_line,
             function_name: node.name.clone(),
             place,
+            kind: screen.kind,
+            source: screen.source,
+            caption: screen.display_caption().map(str::to_string),
+            cell_ref: screen.cell_ref.clone(),
+            label: screen.label.clone(),
             out_of_date: screen.is_out_of_date(hashes),
             image,
+            table,
         });
     }
     loaded
 }
 
-/// Returns the `(LoadedScreen, BlockRef)` pairs that match a block in `scene`.
+/// Returns the `(LoadedScreen, BlockRef)` pairs that match a block in `scene`,
+/// using flexible fallback binding:
+/// 1. Exact block whose `block.node == screen.node`
+/// 2. First block on a slab whose `slab.file == screen.node`
+/// 3. Exact block whose `block.node == fallback_node`
+/// 4. First block on a slab whose `slab.file == fallback_node`
+///
+/// Visuals anchored to functions, classes, files, notebook sections, or
+/// datasets therefore stay visible even when a scene groups them at file level.
 pub fn active_screens<'a>(
     scene: &PartsScene,
     screens: &'a [LoadedScreen],
 ) -> Vec<(&'a LoadedScreen, BlockRef)> {
     screens
         .iter()
-        .filter_map(|screen| Some((screen, first_block_of(scene, screen.node)?)))
+        .filter_map(|screen| Some((screen, resolve_block_for(scene, screen)?)))
         .collect()
+}
+
+fn resolve_block_for(scene: &PartsScene, screen: &LoadedScreen) -> Option<BlockRef> {
+    first_block_of(scene, screen.node)
+        .or_else(|| first_block_on_slab_of(scene, screen.node))
+        .or_else(|| {
+            screen
+                .fallback_node
+                .and_then(|fb| first_block_of(scene, fb))
+        })
+        .or_else(|| {
+            screen
+                .fallback_node
+                .and_then(|fb| first_block_on_slab_of(scene, fb))
+        })
 }
 
 /// First block in `scene` standing for `node`.
@@ -566,14 +741,50 @@ fn first_block_of(scene: &PartsScene, node: usize) -> Option<BlockRef> {
     None
 }
 
-/// Frame dimensions (outer bezel + inner image) preserving the image's aspect
-/// ratio within `MAX_IMAGE_W x MAX_IMAGE_H`.
-fn frame_size(image: &ScreenImage) -> (f32, f32) {
+/// First block on the slab whose `slab.file == file_node`.
+fn first_block_on_slab_of(scene: &PartsScene, file_node: usize) -> Option<BlockRef> {
+    for (g, ground) in scene.grounds.iter().enumerate() {
+        for (s, slab) in ground.slabs.iter().enumerate() {
+            if slab.file == file_node && !slab.blocks.is_empty() {
+                return Some(BlockRef {
+                    ground: g,
+                    slab: s,
+                    block: 0,
+                });
+            }
+        }
+    }
+    None
+}
+
+/// Outer frame dimensions for a 3D visual card (bezel + image or native table),
+/// targeting up to `160 x 105` on normal viewports and gently compacting on
+/// smaller windows so cards stay overlap-free.
+fn card_size_for(screen: &LoadedScreen, room: (f32, f32)) -> (f32, f32) {
+    let scale_room = if room.0 < 1050.0 || room.1 < 680.0 {
+        0.82
+    } else {
+        1.0
+    };
+    if screen.is_table() {
+        return (
+            (TABLE_CARD_W * scale_room).round(),
+            (TABLE_CARD_H * scale_room).round(),
+        );
+    }
+    let Some(image) = screen.image.as_ref() else {
+        return (
+            (TABLE_CARD_W * scale_room).round(),
+            (TABLE_CARD_H * scale_room).round(),
+        );
+    };
+    let max_w = MAX_IMAGE_W * scale_room;
+    let max_h = MAX_IMAGE_H * scale_room;
     let (iw, ih) = image.dimensions();
     let (w, h) = (iw.max(1) as f32, ih.max(1) as f32);
-    let scale = (MAX_IMAGE_W / w).min(MAX_IMAGE_H / h);
-    let img_w = (w * scale).clamp(MIN_IMAGE_W, MAX_IMAGE_W);
-    let img_h = (h * scale).clamp(MIN_IMAGE_H, MAX_IMAGE_H);
+    let scale = (max_w / w).min(max_h / h);
+    let img_w = (w * scale).clamp(MIN_IMAGE_W, max_w);
+    let img_h = (h * scale).clamp(MIN_IMAGE_H, max_h);
     (img_w + 2.0 * FRAME_BEZEL, img_h + 2.0 * FRAME_BEZEL)
 }
 
@@ -621,7 +832,7 @@ fn inflated(r: &Bounds<f32>, pad: f32) -> Bounds<f32> {
     }
 }
 
-/// Inputs for placing and emitting screenshots into a frame.
+/// Inputs for placing and emitting visual artifacts into a frame.
 pub(crate) struct ScreenEmit<'a> {
     pub scene: &'a PartsScene,
     pub view: &'a FrameView,
@@ -634,15 +845,234 @@ pub(crate) struct ScreenEmit<'a> {
     pub pointer: Option<Pt>,
     pub pointed: Option<Target>,
     pub selected: Option<i64>,
+    pub hovered_block: Option<BlockRef>,
+    /// When `Some` and non-empty (e.g. focused Story chapter or Walkthrough stop),
+    /// matching visuals stay full-strength while other scene visuals gently dim.
+    pub emphasized_ids: Option<&'a [i64]>,
+    /// Suppress side callouts during Story/Quiz/Walkthrough so 3D visual cards
+    /// never crowd mode overlays.
+    pub suppress_callouts: bool,
+    /// Suppress bottom-right local privacy note when bottom chrome occupies that edge.
+    pub suppress_local_note: bool,
     pub active: &'a [(&'a LoadedScreen, BlockRef)],
 }
 
-/// Places every active screenshot above its block without overlapping blocks,
-/// names, tags, headline, buttons, or other screenshots, and appends their
+/// True when a cell string looks like a numeric value (for right alignment in
+/// native DataFrame tables on both the 3D canvas and the Lightbox).
+pub fn is_numeric_cell(text: &str) -> bool {
+    let t = text.trim();
+    if t.is_empty() {
+        return false;
+    }
+    let stripped = t
+        .trim_start_matches(['$', '€', '£', '+', '-'])
+        .trim_end_matches('%');
+    if stripped.is_empty() {
+        return false;
+    }
+    let compact: String = stripped.chars().filter(|&c| c != ',' && c != '_').collect();
+    compact.parse::<f64>().is_ok()
+}
+
+fn fit_mono_text(
+    text: &str,
+    font_size: f32,
+    weight: FontWeight,
+    max_w: f32,
+    measure: &dyn Measure,
+) -> String {
+    if max_w <= 4.0 || text.is_empty() {
+        return String::new();
+    }
+    if measure.width(text, font_size, weight, true) <= max_w {
+        return text.to_string();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    for len in (1..chars.len()).rev() {
+        let mut cand: String = chars[..len].iter().collect();
+        cand.push('…');
+        if measure.width(&cand, font_size, weight, true) <= max_w {
+            return cand;
+        }
+    }
+    String::new()
+}
+
+/// Emits a crisp native vector/text DataFrame mini-table directly inside
+/// `inner` on the 3D canvas — zero rasterized blur.
+fn emit_table_card(
+    ops: &mut Vec<DrawOp>,
+    inner: Bounds<f32>,
+    table: &TableSnapshot,
+    colors: &PartsColors,
+    alpha: f32,
+    what: Thing,
+    measure: &dyn Measure,
+) {
+    let w = inner.size.width;
+    let h = inner.size.height;
+    if w < 30.0 || h < 24.0 {
+        return;
+    }
+
+    // Crisp recessed table surface.
+    let bg = mix(colors.canvas, colors.slab.top, 0.45).opacity(0.96 * alpha);
+    ops.push(DrawOp::Rect {
+        bounds: inner,
+        radius: IMAGE_RADIUS,
+        fill: bg,
+        border: None,
+        what,
+    });
+
+    let header_h: f32 = 18.0;
+    let footer_h: f32 = 15.0;
+    let body_top = inner.origin.y + header_h;
+    let body_h = (h - header_h - footer_h).max(0.0);
+
+    // Header tint strip.
+    ops.push(DrawOp::Rect {
+        bounds: Bounds {
+            origin: inner.origin,
+            size: size(w, header_h.min(h)),
+        },
+        radius: IMAGE_RADIUS,
+        fill: colors.accent.opacity(0.14 * alpha),
+        border: None,
+        what,
+    });
+    ops.push(DrawOp::Line {
+        from: point(inner.origin.x, body_top),
+        to: point(inner.origin.x + w, body_top),
+        width: 1.0,
+        color: colors.tag_edge.opacity(0.75 * alpha),
+        what,
+    });
+
+    // Determine how many columns fit comfortably (up to 4).
+    let total_cols = table
+        .headers
+        .len()
+        .max(table.rows.first().map_or(0, Vec::len));
+    let max_fit = ((w - 8.0) / 36.0).floor().max(1.0) as usize;
+    let visible_cols = total_cols.clamp(1, max_fit.min(4));
+    let pad_x = 4.0;
+    let col_w = (w - 2.0 * pad_x) / visible_cols as f32;
+
+    // Header labels.
+    let hdr_size = 8.5;
+    let hdr_lh = 12.0;
+    let hdr_y = inner.origin.y + (header_h - hdr_lh) * 0.5;
+    for col in 0..visible_cols {
+        let raw = table.headers.get(col).map(String::as_str).unwrap_or("");
+        let fitted = fit_mono_text(raw, hdr_size, FontWeight::MEDIUM, col_w - 4.0, measure);
+        if !fitted.is_empty() {
+            let x = inner.origin.x + pad_x + col as f32 * col_w + 2.0;
+            ops.push(DrawOp::Text {
+                text: fitted,
+                at: point(x, hdr_y),
+                size: hdr_size,
+                line_height: hdr_lh,
+                color: colors.text.opacity(0.95 * alpha),
+                weight: FontWeight::MEDIUM,
+                mono: true,
+                halo: None,
+                what,
+            });
+        }
+    }
+
+    // Data rows (up to 4 compact rows).
+    let row_h = 15.0;
+    let max_rows = ((body_h / row_h).floor() as usize).min(4);
+    let cell_size = 8.0;
+    let cell_lh = 11.5;
+    for (r_idx, row) in table.rows.iter().take(max_rows).enumerate() {
+        let ry = body_top + r_idx as f32 * row_h;
+        if r_idx % 2 == 1 {
+            ops.push(DrawOp::Rect {
+                bounds: Bounds {
+                    origin: point(inner.origin.x + 1.0, ry),
+                    size: size((w - 2.0).max(1.0), row_h),
+                },
+                radius: 0.0,
+                fill: colors.text.opacity(0.04 * alpha),
+                border: None,
+                what,
+            });
+        }
+        for col in 0..visible_cols {
+            let raw = row.get(col).map(String::as_str).unwrap_or("");
+            let fitted = fit_mono_text(raw, cell_size, FontWeight::NORMAL, col_w - 4.0, measure);
+            if fitted.is_empty() {
+                continue;
+            }
+            let text_w = measure.width(&fitted, cell_size, FontWeight::NORMAL, true);
+            let cell_left = inner.origin.x + pad_x + col as f32 * col_w + 2.0;
+            let x = if is_numeric_cell(raw) {
+                (cell_left + (col_w - 4.0) - text_w).max(cell_left)
+            } else {
+                cell_left
+            };
+            let ty = ry + (row_h - cell_lh) * 0.5;
+            ops.push(DrawOp::Text {
+                text: fitted,
+                at: point(x, ty),
+                size: cell_size,
+                line_height: cell_lh,
+                color: colors.text.opacity(0.86 * alpha),
+                weight: FontWeight::NORMAL,
+                mono: true,
+                halo: None,
+                what,
+            });
+        }
+        if r_idx + 1 < max_rows {
+            ops.push(DrawOp::Line {
+                from: point(inner.origin.x + 2.0, ry + row_h),
+                to: point(inner.origin.x + w - 2.0, ry + row_h),
+                width: 0.5,
+                color: colors.tag_edge.opacity(0.35 * alpha),
+                what,
+            });
+        }
+    }
+
+    // Footer strip with exact row x col dimensions.
+    let footer_y = inner.origin.y + h - footer_h;
+    ops.push(DrawOp::Line {
+        from: point(inner.origin.x, footer_y),
+        to: point(inner.origin.x + w, footer_y),
+        width: 0.75,
+        color: colors.tag_edge.opacity(0.55 * alpha),
+        what,
+    });
+    let dims = format!("{} rows x {} cols", table.total_rows, table.total_cols);
+    let foot_size = 8.0;
+    let foot_lh = 11.0;
+    let fitted_dims = fit_mono_text(&dims, foot_size, FontWeight::NORMAL, w - 10.0, measure);
+    if !fitted_dims.is_empty() {
+        ops.push(DrawOp::Text {
+            text: fitted_dims,
+            at: point(inner.origin.x + 5.0, footer_y + (footer_h - foot_lh) * 0.5),
+            size: foot_size,
+            line_height: foot_lh,
+            color: colors.text_quiet.opacity(0.92 * alpha),
+            weight: FontWeight::NORMAL,
+            mono: true,
+            halo: None,
+            what,
+        });
+    }
+}
+
+/// Places every active visual anchor (grouping multiple outputs on the same
+/// block into a crisp stack) above its block without overlapping blocks,
+/// names, tags, badges, headline, buttons, or other visuals, and appends their
 /// drawing commands and hit targets to `ops` and `hits`.
 ///
 /// Returns `Some(Target::Screen(id))` if `pointer` rests over a drawn
-/// screenshot frame (and `pointed` was `None`).
+/// visual card (and `pointed` was `None`).
 pub(crate) fn emit_screens(
     ops: &mut Vec<DrawOp>,
     hits: &mut Vec<Hit>,
@@ -665,10 +1095,14 @@ pub(crate) fn emit_screens(
         pointer,
         pointed,
         selected,
+        hovered_block,
+        emphasized_ids,
+        suppress_callouts,
+        suppress_local_note,
         active,
     } = *input;
 
-    // 1. Place the bottom-right local-only line first so screenshots and
+    // 1. Place the bottom-right local-only line first (on Map) so visuals and
     //    callouts keep clear of it.
     let local_w = measure.width(LOCAL_NOTE, NOTE_SIZE, FontWeight::NORMAL, false);
     let local_h = NOTE_HEIGHT;
@@ -682,8 +1116,8 @@ pub(crate) fn emit_screens(
     };
 
     // 2. Collect every obstacle already drawn in the frame: block & bridge
-    //    convex hulls, all drawn text names, tags, existing notes, headline,
-    //    action row, and bottom-right local line.
+    //    convex hulls, all drawn text names, tags, badges, tray, existing notes,
+    //    headline, action row, and bottom-right local line.
     let block_hulls: Vec<Vec<Pt>> = scene
         .grounds
         .iter()
@@ -697,11 +1131,11 @@ pub(crate) fn emit_screens(
         .map(|b| box_outline(view, &b.area))
         .collect();
 
-    let mut forbidden_rects: Vec<Bounds<f32>> = vec![
-        inflated(&line_bounds, 10.0),
-        inflated(&row_bounds, 8.0),
-        inflated(&local_bounds, 10.0),
-    ];
+    let mut forbidden_rects: Vec<Bounds<f32>> =
+        vec![inflated(&line_bounds, 10.0), inflated(&row_bounds, 8.0)];
+    if !suppress_local_note {
+        forbidden_rects.push(inflated(&local_bounds, 10.0));
+    }
     for op in ops.iter() {
         let keep = matches!(
             op.what(),
@@ -717,6 +1151,10 @@ pub(crate) fn emit_screens(
                 | Thing::Gone
                 | Thing::Stub(_)
                 | Thing::Flag(_)
+                | Thing::QuizBadge(_)
+                | Thing::Tray
+                | Thing::WalkWarningPill
+                | Thing::WalkExplain
         );
         if keep {
             if let Some(b) = op_bounds(op, measure) {
@@ -731,56 +1169,122 @@ pub(crate) fn emit_screens(
     let max_x = (room.0 - SCREEN_EDGE).max(min_x + 40.0);
     let building = looks::is_building(scene);
 
-    // 3. Order screenshots deterministically top-to-bottom, left-to-right by
-    //    their block so higher screenshots claim higher sky cleanly.
-    let mut ordered: Vec<(usize, &LoadedScreen, BlockRef, Bounds<f32>, Pt)> = active
-        .iter()
-        .enumerate()
-        .map(|(orig_idx, &(screen, at))| {
+    // 3. Group multiple visuals anchored to the same BlockRef into crisp stacks.
+    struct StackGroup<'a> {
+        at: BlockRef,
+        block_rect: Bounds<f32>,
+        anchor: Pt,
+        members: Vec<&'a LoadedScreen>,
+        lead_idx: usize,
+        emphasized: bool,
+    }
+    let has_emphasis_filter = emphasized_ids.is_some_and(|ids| !ids.is_empty());
+    let is_id_emphasized = |id: i64| -> bool {
+        match emphasized_ids {
+            Some(ids) if !ids.is_empty() => ids.contains(&id),
+            _ => true,
+        }
+    };
+
+    let mut groups: Vec<StackGroup<'_>> = Vec::new();
+    for &(screen, at) in active {
+        if let Some(existing) = groups.iter_mut().find(|g| g.at == at) {
+            existing.members.push(screen);
+        } else {
             let hull = box_outline(view, &scene.block(at).area);
             let rect = bounds_of(&hull);
             let anchor = block_anchor(scene, view, at);
-            (orig_idx, screen, at, rect, anchor)
-        })
-        .collect();
-    ordered.sort_by(|a, b| {
-        a.3.origin
-            .y
-            .total_cmp(&b.3.origin.y)
-            .then_with(|| a.3.origin.x.total_cmp(&b.3.origin.x))
-            .then_with(|| a.1.id.cmp(&b.1.id))
+            groups.push(StackGroup {
+                at,
+                block_rect: rect,
+                anchor,
+                members: vec![screen],
+                lead_idx: 0,
+                emphasized: true,
+            });
+        }
+    }
+    for group in &mut groups {
+        group.emphasized = group.members.iter().any(|s| is_id_emphasized(s.id));
+        group.lead_idx = selected
+            .and_then(|sel| group.members.iter().position(|s| s.id == sel))
+            .or_else(|| match pointed {
+                Some(Target::Screen(pid)) => group.members.iter().position(|s| s.id == pid),
+                _ => None,
+            })
+            .or_else(|| {
+                has_emphasis_filter
+                    .then(|| group.members.iter().position(|s| is_id_emphasized(s.id)))
+                    .flatten()
+            })
+            .unwrap_or(0);
+    }
+
+    // Order stacks deterministically: emphasized stacks first, then top-to-bottom,
+    // left-to-right by block so higher visuals claim higher sky cleanly.
+    groups.sort_by(|a, b| {
+        b.emphasized
+            .cmp(&a.emphasized)
+            .then_with(|| a.block_rect.origin.y.total_cmp(&b.block_rect.origin.y))
+            .then_with(|| a.block_rect.origin.x.total_cmp(&b.block_rect.origin.x))
+            .then_with(|| a.members[a.lead_idx].id.cmp(&b.members[b.lead_idx].id))
     });
 
-    // 4. First pass: place every screenshot stand strictly above its block,
-    //    completely clear of all blocks, bridges, names, tags, and each other.
+    // 4. First pass: place every visual stand strictly above its block,
+    //    completely clear of all blocks, bridges, names, tags, badges, and each other.
     struct PlacedScreen<'a> {
         rank: usize,
         screen: &'a LoadedScreen,
+        stack_idx: usize,
+        stack_len: usize,
+        emphasized: bool,
         at: BlockRef,
         anchor: Pt,
         frame: Bounds<f32>,
     }
-    let mut placed: Vec<PlacedScreen<'_>> = Vec::with_capacity(ordered.len());
+    let mut placed: Vec<PlacedScreen<'_>> = Vec::with_capacity(groups.len());
     let mut taken_stands: Vec<Bounds<f32>> = Vec::new();
 
-    for (rank, (_, screen, at, block_rect, anchor)) in ordered.iter().enumerate() {
-        let (fw, fh) = frame_size(&screen.image);
+    for (rank, group) in groups.iter().enumerate() {
+        let screen = group.members[group.lead_idx];
+        let stack_len = group.members.len();
+        let (fw, fh) = card_size_for(screen, room);
+        let stack_back_off = if stack_len > 2 {
+            8.0
+        } else if stack_len > 1 {
+            4.0
+        } else {
+            0.0
+        };
+        // Reserve clean vertical room above stacked cards for the perched
+        // stack badge so it never overlaps table headers or blocks above.
+        let stack_pad_top = if stack_len > 1 {
+            stack_back_off + 20.0
+        } else {
+            0.0
+        };
+        let stack_pad_right = stack_back_off;
         let stand_h = fh + POST_HEIGHT + FOOT_RY + FOOT_H;
-        let block_cx = block_rect.origin.x + block_rect.size.width / 2.0;
-        let block_top = block_rect.origin.y;
+        let block_cx = group.block_rect.origin.x + group.block_rect.size.width / 2.0;
+        let block_top = group.block_rect.origin.y;
 
         // Preferred resting center: on the building, floor names sit on the
         // left so prefer the right side above the block; on strips, islands,
-        // and exact picture, prefer slightly upper-left (matching board B7).
+        // notebooks, and exact picture, prefer slightly upper-left (matching board B7).
         let pref_x = if building {
             block_cx + 150.0
         } else {
-            block_cx - fw * 0.6
+            block_cx - fw * 0.55
         };
-        let pref_y = (block_top - stand_h - 14.0).max(top_limit);
+        let pref_y = (block_top - stand_h - 14.0).max(top_limit + stack_pad_top);
 
         let is_clear = |frame: Bounds<f32>, strict_above: bool| -> bool {
-            let stand = stand_bounds(frame);
+            let mut stand = stand_bounds(frame);
+            if stack_pad_top > 0.0 {
+                stand.origin.y -= stack_pad_top;
+                stand.size.height += stack_pad_top;
+                stand.size.width += stack_pad_right;
+            }
             if !rect_inside(&stand, min_x, top_limit, max_x, bottom_limit) {
                 return false;
             }
@@ -815,12 +1319,10 @@ pub(crate) fn emit_screens(
             let dx = cx - pref_x;
             let dy = cy - (pref_y + fh / 2.0);
             let dist = dx.hypot(dy);
-            // Slight preference for staying close to the block horizontally
-            // and for clean leader lines that cross few blocks.
-            let from = frame_edge_toward(frame, *anchor);
+            let from = frame_edge_toward(frame, group.anchor);
             let crossed: f32 = block_hulls
                 .iter()
-                .map(|h| length_inside(h, from, *anchor))
+                .map(|h| length_inside(h, from, group.anchor))
                 .sum();
             dist + (cx - block_cx).abs() * 0.25 + crossed * 1.5
         };
@@ -828,9 +1330,9 @@ pub(crate) fn emit_screens(
         let best = search_frame_place(
             fw,
             fh,
-            (min_x, max_x),
+            (min_x, max_x - stack_pad_right),
             (
-                top_limit,
+                top_limit + stack_pad_top,
                 (block_top - 4.0 - fh).min(bottom_limit - stand_h),
             ),
             (pref_x - fw / 2.0, pref_y),
@@ -838,27 +1340,27 @@ pub(crate) fn emit_screens(
             score,
         )
         .or_else(|| {
-            // Fallback only if extreme zoom leaves no sky strictly above
-            // `block_top`: still keep frame center above block center.
-            let block_cy = block_rect.origin.y + block_rect.size.height / 2.0;
+            let block_cy = group.block_rect.origin.y + group.block_rect.size.height / 2.0;
             search_frame_place(
                 fw,
                 fh,
-                (min_x, max_x),
-                (top_limit, (block_cy - fh / 2.0).min(bottom_limit - stand_h)),
-                (pref_x - fw / 2.0, top_limit),
+                (min_x, max_x - stack_pad_right),
+                (
+                    top_limit + stack_pad_top,
+                    (block_cy - fh / 2.0).min(bottom_limit - stand_h),
+                ),
+                (pref_x - fw / 2.0, top_limit + stack_pad_top),
                 |f| is_clear(f, false),
                 score,
             )
         })
         .or_else(|| {
-            // Last resort on tiny canvases: any clear place in the window.
             search_frame_place(
                 fw,
                 fh,
-                (min_x, max_x),
-                (top_limit, bottom_limit - stand_h),
-                (pref_x - fw / 2.0, top_limit),
+                (min_x, max_x - stack_pad_right),
+                (top_limit + stack_pad_top, bottom_limit - stand_h),
+                (pref_x - fw / 2.0, top_limit + stack_pad_top),
                 |f| is_clear(f, false),
                 score,
             )
@@ -867,12 +1369,21 @@ pub(crate) fn emit_screens(
         let Some(frame) = best else {
             continue;
         };
-        taken_stands.push(stand_bounds(frame));
+        let mut taken = stand_bounds(frame);
+        if stack_pad_top > 0.0 {
+            taken.origin.y -= stack_pad_top;
+            taken.size.height += stack_pad_top;
+            taken.size.width += stack_pad_right;
+        }
+        taken_stands.push(taken);
         placed.push(PlacedScreen {
             rank,
             screen,
-            at: *at,
-            anchor: *anchor,
+            stack_idx: group.lead_idx,
+            stack_len,
+            emphasized: group.emphasized,
+            at: group.at,
+            anchor: group.anchor,
             frame,
         });
     }
@@ -881,8 +1392,8 @@ pub(crate) fn emit_screens(
         return None;
     }
 
-    // 5. Second pass: lay out and place each screenshot's callout clear of
-    //    all blocks, bridges, names, placed screenshots, and earlier callouts.
+    // 5. Second pass: lay out and place each visual's callout (on Map) clear of
+    //    all blocks, bridges, names, placed visuals, and earlier callouts.
     struct PlacedCallout {
         pieces: Vec<Piece>,
         laid: crate::canvas::parts_frame::Laid,
@@ -893,15 +1404,39 @@ pub(crate) fn emit_screens(
     let mut placed_callouts: Vec<Option<PlacedCallout>> = Vec::with_capacity(placed.len());
 
     for item in &placed {
+        if suppress_callouts {
+            placed_callouts.push(None);
+            continue;
+        }
         let side = looks::block_side(scene, item.at);
         let fn_color = colors.part_color(side);
-        let mut pieces = vec![
-            Piece::plain(&item.screen.function_name, fn_color, NOTE_SIZE).mono(),
-            Piece::plain("runs from this screen", colors.text, NOTE_SIZE),
-            Piece::plain(&item.screen.place, colors.accent, PLACE_SIZE)
-                .mono()
-                .on_new_row(),
-        ];
+        let mut pieces = if let Some(cap) = item
+            .screen
+            .caption
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            vec![
+                Piece::plain(&cap.to_lowercase(), colors.text, NOTE_SIZE),
+                Piece::plain(&item.screen.place, colors.accent, PLACE_SIZE)
+                    .mono()
+                    .on_new_row(),
+            ]
+        } else {
+            let verb = match item.screen.kind {
+                ArtifactKind::UiScreen => "runs from this screen",
+                ArtifactKind::Plot => "draws this chart",
+                ArtifactKind::Table => "produces this table",
+                ArtifactKind::Diagram => "shows this diagram",
+            };
+            vec![
+                Piece::plain(&item.screen.function_name, fn_color, NOTE_SIZE).mono(),
+                Piece::plain(verb, colors.text, NOTE_SIZE),
+                Piece::plain(&item.screen.place, colors.accent, PLACE_SIZE)
+                    .mono()
+                    .on_new_row(),
+            ]
+        };
         if item.screen.out_of_date {
             pieces.push(Piece::plain(OUT_OF_DATE_NOTE, colors.warning, NOTE_SIZE).on_new_row());
         }
@@ -973,14 +1508,15 @@ pub(crate) fn emit_screens(
         } else {
             crate::anim::ease_out_cubic(raw)
         };
-        let frame_alpha = if rm { 1.0 } else { (raw * 2.5).min(1.0) };
-        let foot_alpha = if rm { 1.0 } else { (raw * 3.0).min(1.0) };
+        let emphasis_scale = if item.emphasized { 1.0 } else { 0.52 };
+        let frame_alpha = (if rm { 1.0 } else { (raw * 2.5).min(1.0) }) * emphasis_scale;
+        let foot_alpha = (if rm { 1.0 } else { (raw * 3.0).min(1.0) }) * emphasis_scale;
         let post_share = if rm { 1.0 } else { (raw * 2.0).min(1.0) };
-        let note_alpha = if rm {
+        let note_alpha = (if rm {
             1.0
         } else {
             crate::anim::ease_out_cubic(span(t, start + SCREEN_RISE_LEN * 0.55, 0.3))
-        };
+        }) * emphasis_scale;
 
         let rise_offset = (1.0 - rise) * SCREEN_RISE_PX;
         let drawn_frame = Bounds {
@@ -1001,6 +1537,27 @@ pub(crate) fn emit_screens(
         let is_pointed = is_selected
             || pointed == Some(Target::Screen(item.screen.id))
             || hovered_screen == Some(Target::Screen(item.screen.id));
+        let block_hovered = hovered_block == Some(item.at);
+        let highlighted = is_pointed || block_hovered;
+        // Hovering a dimmed visual restores full clarity immediately.
+        let frame_alpha = if highlighted {
+            if rm {
+                1.0
+            } else {
+                (raw * 2.5).min(1.0)
+            }
+        } else {
+            frame_alpha
+        };
+        let note_alpha = if highlighted {
+            if rm {
+                1.0
+            } else {
+                crate::anim::ease_out_cubic(span(t, start + SCREEN_RISE_LEN * 0.55, 0.3))
+            }
+        } else {
+            note_alpha
+        };
 
         // Foot at resting base (frame_cx, frame_bottom + POST_HEIGHT).
         let cx = item.frame.origin.x + item.frame.size.width / 2.0;
@@ -1015,46 +1572,86 @@ pub(crate) fn emit_screens(
             from: point(cx, foot_center.y),
             to: point(cx, post_top_y),
             width: POST_WIDTH,
-            color: colors.text_quiet.opacity(frame_alpha),
+            color: if highlighted {
+                colors.accent.opacity(0.85 * frame_alpha)
+            } else {
+                colors.text_quiet.opacity(frame_alpha)
+            },
             what,
         });
 
-        // Leader line connecting the screenshot to its function block.
+        // Leader line connecting the visual card to its source 3D block.
         if note_alpha > 0.0 {
             let from = frame_edge_toward(drawn_frame, item.anchor);
             let to = point(
                 from.x + (item.anchor.x - from.x) * note_alpha,
                 from.y + (item.anchor.y - from.y) * note_alpha,
             );
-            let line_color = if is_pointed {
+            let line_color = if highlighted {
                 colors.accent
             } else {
-                colors.accent.opacity(0.8)
+                colors.accent.opacity(0.78)
+            };
+            let line_width = if is_selected {
+                2.2
+            } else if highlighted {
+                2.0
+            } else {
+                1.5
             };
             ops.push(DrawOp::Line {
                 from,
                 to,
-                width: if is_selected { 2.2 } else { 1.5 },
+                width: line_width,
                 color: line_color.opacity(note_alpha),
                 what,
             });
             ops.push(DrawOp::Ellipse {
                 center: item.anchor,
-                rx: DOT_RADIUS * note_alpha,
-                ry: DOT_RADIUS * note_alpha,
+                rx: (if highlighted {
+                    DOT_RADIUS * 1.25
+                } else {
+                    DOT_RADIUS
+                }) * note_alpha,
+                ry: (if highlighted {
+                    DOT_RADIUS * 1.25
+                } else {
+                    DOT_RADIUS
+                }) * note_alpha,
                 color: colors.accent.opacity(note_alpha),
                 what,
             });
         }
 
-        // Framed screenshot bezel + decoded image.
-        let frame_fill = mix(colors.canvas, colors.text, 0.22).opacity(frame_alpha);
-        let frame_border = if is_pointed {
+        // Stacked back-cards when multiple outputs share this block.
+        if item.stack_len > 1 {
+            let back_layers = if item.stack_len >= 3 { 2 } else { 1 };
+            for layer in (1..=back_layers).rev() {
+                let off = layer as f32 * 4.0;
+                let back_rect = Bounds {
+                    origin: point(drawn_frame.origin.x + off, drawn_frame.origin.y - off),
+                    size: drawn_frame.size,
+                };
+                let layer_opacity = (0.76 - 0.16 * (layer - 1) as f32) * frame_alpha;
+                ops.push(DrawOp::Rect {
+                    bounds: back_rect,
+                    radius: FRAME_RADIUS,
+                    fill: mix(colors.canvas, colors.slab.top, 0.5).opacity(layer_opacity),
+                    border: Some(colors.text.opacity(0.32 * layer_opacity)),
+                    what,
+                });
+            }
+        }
+
+        // Framed Liquid Glass card bezel: crisp 1px top-bright rim + 2px hard edge
+        // underneath (zero blurred CSS halos).
+        let frame_fill = mix(colors.canvas, colors.text, 0.18).opacity(frame_alpha);
+        let frame_border = if highlighted {
             colors.accent.opacity(frame_alpha)
         } else if item.screen.out_of_date {
             colors.warning.opacity(0.85 * frame_alpha)
         } else {
-            colors.text.opacity(0.6 * frame_alpha)
+            colors.text.opacity(0.55 * frame_alpha)
         };
         ops.push(DrawOp::Rect {
             bounds: drawn_frame,
@@ -1063,6 +1660,34 @@ pub(crate) fn emit_screens(
             border: Some(frame_border),
             what,
         });
+        // Crisp 1px top specular glint + 2px hard bottom edge.
+        let rim_inset = FRAME_RADIUS * 0.7;
+        ops.push(DrawOp::Line {
+            from: point(
+                drawn_frame.origin.x + rim_inset,
+                drawn_frame.origin.y + 0.75,
+            ),
+            to: point(
+                drawn_frame.origin.x + drawn_frame.size.width - rim_inset,
+                drawn_frame.origin.y + 0.75,
+            ),
+            width: 1.0,
+            color: colors
+                .white
+                .opacity((if highlighted { 0.45 } else { 0.24 }) * frame_alpha),
+            what,
+        });
+        ops.push(DrawOp::Line {
+            from: point(drawn_frame.origin.x + rim_inset, drawn_bottom + 1.0),
+            to: point(
+                drawn_frame.origin.x + drawn_frame.size.width - rim_inset,
+                drawn_bottom + 1.0,
+            ),
+            width: 2.0,
+            color: colors.canvas.opacity(0.75 * frame_alpha),
+            what,
+        });
+
         if is_selected {
             let outer = inflated(&drawn_frame, 2.5);
             ops.push(DrawOp::Ring {
@@ -1080,6 +1705,7 @@ pub(crate) fn emit_screens(
                 what,
             });
         }
+
         let img_bounds = Bounds {
             origin: point(
                 drawn_frame.origin.x + FRAME_BEZEL,
@@ -1090,13 +1716,94 @@ pub(crate) fn emit_screens(
                 (drawn_frame.size.height - 2.0 * FRAME_BEZEL).max(1.0),
             ),
         };
-        ops.push(DrawOp::Image {
-            bounds: img_bounds,
-            radius: IMAGE_RADIUS,
-            alpha: frame_alpha,
-            image: item.screen.image.clone(),
-            what,
-        });
+        if let Some(table) = item
+            .screen
+            .table
+            .as_ref()
+            .filter(|_| item.screen.is_table())
+        {
+            emit_table_card(ops, img_bounds, table, colors, frame_alpha, what, measure);
+        } else if let Some(image) = item.screen.image.as_ref() {
+            // Plots & diagrams with transparent PNG backgrounds often use black
+            // axis labels; give them a crisp paper matte so they stay sharp on dark themes.
+            if image.has_transparency()
+                && matches!(item.screen.kind, ArtifactKind::Plot | ArtifactKind::Diagram)
+            {
+                ops.push(DrawOp::Rect {
+                    bounds: img_bounds,
+                    radius: IMAGE_RADIUS,
+                    fill: gpui::hsla(0.6, 0.10, 0.96, 0.96 * frame_alpha),
+                    border: None,
+                    what,
+                });
+            }
+            ops.push(DrawOp::Image {
+                bounds: img_bounds,
+                radius: IMAGE_RADIUS,
+                alpha: frame_alpha,
+                image: image.clone(),
+                what,
+            });
+        }
+
+        // Multi-output stack badge (e.g. "1 of 6 · chart") perched cleanly
+        // ABOVE the top-right corner of the card so it never covers table
+        // headers, plot titles, or UI navbars inside the frame.
+        if item.stack_len > 1 {
+            let back_off = if item.stack_len >= 3 { 8.0 } else { 4.0 };
+            let badge_text = format!(
+                "{} of {} · {}",
+                item.stack_idx + 1,
+                item.stack_len,
+                item.screen.kind_badge()
+            );
+            let badge_size = 9.5;
+            let badge_lh = 13.0;
+            let text_w = measure.width(&badge_text, badge_size, FontWeight::MEDIUM, true);
+            let bw = (text_w + 12.0).min(drawn_frame.size.width);
+            let bh = 16.0;
+            let badge_rect = Bounds {
+                origin: point(
+                    drawn_frame.origin.x + drawn_frame.size.width + back_off - bw,
+                    drawn_frame.origin.y - back_off - bh - 3.0,
+                ),
+                size: size(bw, bh),
+            };
+            ops.push(DrawOp::Rect {
+                bounds: badge_rect,
+                radius: 5.0,
+                fill: mix(colors.canvas, colors.slab.top, 0.35).opacity(0.94 * frame_alpha),
+                border: Some(if highlighted {
+                    colors.accent.opacity(0.95 * frame_alpha)
+                } else {
+                    colors.text.opacity(0.38 * frame_alpha)
+                }),
+                what,
+            });
+            let fitted_badge = fit_mono_text(
+                &badge_text,
+                badge_size,
+                FontWeight::MEDIUM,
+                bw - 8.0,
+                measure,
+            );
+            if !fitted_badge.is_empty() {
+                ops.push(DrawOp::Text {
+                    text: fitted_badge,
+                    at: point(
+                        badge_rect.origin.x + 6.0,
+                        badge_rect.origin.y + (bh - badge_lh) * 0.5,
+                    ),
+                    size: badge_size,
+                    line_height: badge_lh,
+                    color: colors.text.opacity(frame_alpha),
+                    weight: FontWeight::MEDIUM,
+                    mono: true,
+                    halo: None,
+                    what,
+                });
+            }
+        }
 
         hits.push(Hit {
             target: Target::Screen(item.screen.id),
@@ -1104,8 +1811,7 @@ pub(crate) fn emit_screens(
             group: 0,
         });
 
-        // Callout line + words (`"{fn} runs from this screen"`, `file:line`,
-        // and gold out-of-date note when stale).
+        // Callout line + words beside the visual card (on Map).
         if let Some(PlacedCallout {
             pieces,
             laid,
@@ -1173,23 +1879,25 @@ pub(crate) fn emit_screens(
     }
 
     // 7. Bottom-right local-only line: "screenshots stay on your computer".
-    let local_alpha = if rm {
-        1.0
-    } else {
-        crate::anim::ease_out_cubic(span(t, SCREEN_RISE_START + 0.25, 0.4))
-    };
-    if local_alpha > 0.0 {
-        ops.push(DrawOp::Text {
-            text: LOCAL_NOTE.to_string(),
-            at: local_bounds.origin,
-            size: NOTE_SIZE,
-            line_height: local_h,
-            color: colors.text_quiet.opacity(local_alpha),
-            weight: FontWeight::NORMAL,
-            mono: false,
-            halo: None,
-            what: Thing::ScreensLocal,
-        });
+    if !suppress_local_note {
+        let local_alpha = if rm {
+            1.0
+        } else {
+            crate::anim::ease_out_cubic(span(t, SCREEN_RISE_START + 0.25, 0.4))
+        };
+        if local_alpha > 0.0 {
+            ops.push(DrawOp::Text {
+                text: LOCAL_NOTE.to_string(),
+                at: local_bounds.origin,
+                size: NOTE_SIZE,
+                line_height: local_h,
+                color: colors.text_quiet.opacity(local_alpha),
+                weight: FontWeight::NORMAL,
+                mono: false,
+                halo: None,
+                what: Thing::ScreensLocal,
+            });
+        }
     }
 
     hovered_screen
@@ -1887,37 +2595,79 @@ mod tests {
             let path = node.path.clone().unwrap_or_else(|| node.id.clone());
             let place = match node.start_line {
                 Some(line) => format!("{path}:{line}"),
-                None => path,
+                None => path.clone(),
             };
-            (node_idx, node.name.clone(), place)
+            (
+                node_idx,
+                index.file_of(node_idx),
+                node.id.clone(),
+                path,
+                node.start_line,
+                node.end_line,
+                node.name.clone(),
+                place,
+            )
         };
-        let (n1, fn1, p1) = pick("start");
-        let (n2, fn2, p2) = pick("listScans");
-        let (n3, fn3, p3) = pick("createScan");
+        let (n1, fb1, id1, f1, sl1, el1, fn1, p1) = pick("start");
+        let (n2, fb2, id2, f2, sl2, el2, fn2, p2) = pick("listScans");
+        let (n3, fb3, id3, f3, sl3, el3, fn3, p3) = pick("createScan");
         vec![
             LoadedScreen {
                 id: 1,
                 node: n1,
+                fallback_node: fb1,
+                target_id: id1,
+                file: f1,
+                start_line: sl1,
+                end_line: el1,
                 function_name: fn1,
                 place: p1,
+                kind: ArtifactKind::UiScreen,
+                source: Source::Person,
+                caption: None,
+                cell_ref: None,
+                label: None,
                 out_of_date: false,
-                image: test_screen_image([140, 192, 250]),
+                image: Some(test_screen_image([140, 192, 250])),
+                table: None,
             },
             LoadedScreen {
                 id: 2,
                 node: n2,
+                fallback_node: fb2,
+                target_id: id2,
+                file: f2,
+                start_line: sl2,
+                end_line: el2,
                 function_name: fn2,
                 place: p2,
+                kind: ArtifactKind::UiScreen,
+                source: Source::Person,
+                caption: None,
+                cell_ref: None,
+                label: None,
                 out_of_date: true,
-                image: test_screen_image([217, 160, 74]),
+                image: Some(test_screen_image([217, 160, 74])),
+                table: None,
             },
             LoadedScreen {
                 id: 3,
                 node: n3,
+                fallback_node: fb3,
+                target_id: id3,
+                file: f3,
+                start_line: sl3,
+                end_line: el3,
                 function_name: fn3,
                 place: p3,
+                kind: ArtifactKind::UiScreen,
+                source: Source::Person,
+                caption: None,
+                cell_ref: None,
+                label: None,
                 out_of_date: false,
-                image: test_screen_image([226, 112, 92]),
+                image: Some(test_screen_image([226, 112, 92])),
+                table: None,
             },
         ]
     }
@@ -3211,6 +3961,654 @@ mod tests {
                 }
             }
             let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    fn copy_dir_recursive(src: &Path, dst: &Path) {
+        std::fs::create_dir_all(dst).unwrap();
+        for entry in std::fs::read_dir(src).unwrap() {
+            let entry = entry.unwrap();
+            let ty = entry.file_type().unwrap();
+            let to = dst.join(entry.file_name());
+            if ty.is_dir() {
+                copy_dir_recursive(&entry.path(), &to);
+            } else {
+                std::fs::copy(entry.path(), &to).unwrap();
+            }
+        }
+    }
+
+    fn notebook_ds_fixture(tag: &str) -> (PathBuf, GraphIndex, Store, Shelf, PartsPicture) {
+        let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let fixture = repo.join("fixtures/notebook-ds");
+        let dir = std::env::temp_dir().join(format!(
+            "und-notebook-ds-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let project_dir = dir.join("project");
+        let shelf_dir = dir.join("shelf");
+        copy_dir_recursive(&fixture, &project_dir);
+        let shelf = Shelf::at(&shelf_dir);
+        let report = und_core::scan::scan_with_shelf(
+            &ScanOptions {
+                root: project_dir.clone(),
+                db_path: None,
+                force: true,
+            },
+            &shelf,
+        )
+        .expect("scan notebook-ds fixture with shelf");
+        let store = Store::open(&report.db_path).expect("open notebook-ds store");
+        let graph = store.load_graph().expect("load notebook-ds graph");
+        let index = GraphIndex::new(graph);
+        let picture = PartsPicture::from_store_with_shelf(
+            &index,
+            &store,
+            "notebook-ds",
+            &project_dir,
+            Some(&shelf),
+        )
+        .expect("notebook-ds parts picture");
+        (dir, index, store, shelf, picture)
+    }
+
+    #[test]
+    fn notebook_ds_auto_loads_plots_and_native_tables_into_3d_scene() {
+        let theme = ThemeTokens::static_noir();
+        let colors = PartsColors::of(&theme);
+        let measure = FontMeasure::new(&fonts_folder());
+
+        let (dir, index, _store, _shelf, picture) = notebook_ds_fixture("auto-load");
+        let project_dir = dir.join("project");
+
+        // 1. Auto-loaded without needing `explained`: both Plot and native Table exist.
+        assert!(picture.features.is_none());
+        let plots: Vec<&LoadedScreen> = picture
+            .screens
+            .iter()
+            .filter(|s| s.kind == ArtifactKind::Plot)
+            .collect();
+        let tables: Vec<&LoadedScreen> = picture.screens.iter().filter(|s| s.is_table()).collect();
+        assert!(
+            !plots.is_empty(),
+            "expected auto-extracted notebook PNG plot in picture.screens"
+        );
+        assert!(
+            !tables.is_empty(),
+            "expected auto-extracted notebook TableSnapshot in picture.screens"
+        );
+
+        // 2. Active binding attaches both plot & table to blocks in the 3D scene.
+        let active = active_screens(&picture.scene, &picture.screens);
+        assert_eq!(
+            active.len(),
+            picture.screens.len(),
+            "every notebook visual must bind onto the 3D scene"
+        );
+
+        // 3. Build frame -> renders native table vector/text ops, plot image, and "Add visual" button.
+        let frame = build_frame(
+            &FrameInput {
+                scene: &picture.scene,
+                words: &picture.words,
+                camera: FIRST_CAMERA,
+                colors: &colors,
+                size: (1424.0, 838.0),
+                t: 30.0,
+                reduce_motion: true,
+                pointer: None,
+                press: None,
+                follow: [None; 3],
+                mode: PartsMode {
+                    screens: &picture.screens,
+                    ..Default::default()
+                },
+            },
+            &measure,
+        );
+
+        // "Add visual" button is always discoverable on non-foreign notebooks.
+        assert!(frame
+            .hits
+            .iter()
+            .any(|h| h.target == Target::Key(crate::canvas::parts_frame::ActionKey::AddScreen)));
+        assert!(frame.ops.iter().any(|op| matches!(
+            op,
+            DrawOp::Text {
+                text,
+                what: Thing::KeyWords(crate::canvas::parts_frame::ActionKey::AddScreen),
+                ..
+            } if text == "Add visual"
+        )));
+
+        // Native DataFrame table emits crisp text ("rows x ... cols") and NO DrawOp::Image.
+        let table_id = tables[0].id;
+        assert!(
+            frame.ops.iter().any(|op| matches!(
+                op,
+                DrawOp::Text { text, what, .. }
+                    if *what == Thing::Screen(table_id) && text.contains("rows x")
+            )),
+            "expected native DataFrame table dimensions text on 3D card"
+        );
+        assert!(
+            !frame.ops.iter().any(|op| matches!(
+                op,
+                DrawOp::Image { what, .. } if *what == Thing::Screen(table_id)
+            )),
+            "native table card must not rasterize as DrawOp::Image"
+        );
+
+        // Plot emits a DrawOp::Image (when it is the lead card in its stack).
+        let plot_id = plots[0].id;
+        let plot_selected_frame = build_frame(
+            &FrameInput {
+                scene: &picture.scene,
+                words: &picture.words,
+                camera: FIRST_CAMERA,
+                colors: &colors,
+                size: (1424.0, 838.0),
+                t: 30.0,
+                reduce_motion: true,
+                pointer: None,
+                press: None,
+                follow: [None; 3],
+                mode: PartsMode {
+                    screens: &picture.screens,
+                    selected: Some(Target::Screen(plot_id)),
+                    ..Default::default()
+                },
+            },
+            &measure,
+        );
+        assert!(plot_selected_frame.ops.iter().any(|op| matches!(
+            op,
+            DrawOp::Image { what, .. } if *what == Thing::Screen(plot_id)
+        )));
+
+        // Expanded candidate picker finds `figures/overview.png` in notebook-ds.
+        let cands = screens::candidates(&project_dir, &index);
+        assert!(
+            cands.iter().any(|p| p.ends_with("figures/overview.png")),
+            "expected figures/overview.png in candidates: {cands:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn visual_anchors_visible_across_map_story_walkthrough_and_quiz() {
+        use crate::canvas::parts::{
+            ChoiceVisual, FocusTarget, QuizChoiceMark, QuizFocus, StoryFocus, TabFocus,
+        };
+        use crate::canvas::parts_follow::Following;
+
+        let theme = ThemeTokens::static_noir();
+        let colors = PartsColors::of(&theme);
+        let measure = FontMeasure::new(&fonts_folder());
+        let (dir, index, _store, picture) = webapp_fixture("multi-mode", "strips");
+        let screens = three_test_screens(&index);
+        let first_block = first_block_of(&picture.scene, screens[0].node).unwrap();
+
+        // 1. Story mode (with chapter focus on first_block).
+        let story_focus = TabFocus::Story(StoryFocus {
+            step: 1,
+            blocks: vec![first_block],
+            slabs: Vec::new(),
+            grounds: vec![first_block.ground],
+            bridges: Vec::new(),
+            frame_targets: false,
+            highlight_all_grounds: false,
+        });
+        let story_frame = build_frame(
+            &FrameInput {
+                scene: &picture.scene,
+                words: &picture.words,
+                camera: FIRST_CAMERA,
+                colors: &colors,
+                size: (1424.0, 838.0),
+                t: 30.0,
+                reduce_motion: true,
+                pointer: None,
+                press: None,
+                follow: [None; 3],
+                mode: PartsMode {
+                    screens: &screens,
+                    tab_focus: Some(&story_focus),
+                    ..Default::default()
+                },
+            },
+            &measure,
+        );
+        assert!(
+            story_frame
+                .hits
+                .iter()
+                .any(|h| matches!(h.target, Target::Screen(_))),
+            "3D visual anchors must remain visible in Story mode"
+        );
+
+        // 2. Walkthrough mode (`How it works` / Following).
+        let way_idx = picture.first_way().expect("webapp has a request way");
+        let way = picture.ways[way_idx].as_ref().expect("way present");
+        let walk_frame = build_frame(
+            &FrameInput {
+                scene: &picture.scene,
+                words: &picture.words,
+                camera: FIRST_CAMERA,
+                colors: &colors,
+                size: (1424.0, 838.0),
+                t: 30.0,
+                reduce_motion: true,
+                pointer: None,
+                press: None,
+                follow: [None; 3],
+                mode: PartsMode {
+                    screens: &screens,
+                    following: Some(Following {
+                        way,
+                        stop: 0,
+                        since: 5.0,
+                        came_from: None,
+                    }),
+                    ..Default::default()
+                },
+            },
+            &measure,
+        );
+        assert!(
+            walk_frame
+                .hits
+                .iter()
+                .any(|h| matches!(h.target, Target::Screen(_))),
+            "3D visual anchors must remain visible during Walkthroughs"
+        );
+
+        // 3. Quiz mode (visuals visible AND zero overlap with A/B/C/D badges).
+        let quiz_focus = TabFocus::Quiz(QuizFocus {
+            subject: Some(FocusTarget::Block(first_block)),
+            choices: vec![
+                QuizChoiceMark {
+                    index: 0,
+                    letter: 'A',
+                    target: FocusTarget::Block(first_block),
+                    visual: ChoiceVisual::Neutral,
+                },
+                QuizChoiceMark {
+                    index: 1,
+                    letter: 'B',
+                    target: FocusTarget::Ground(0),
+                    visual: ChoiceVisual::Neutral,
+                },
+            ],
+            answered: false,
+        });
+        let quiz_frame = build_frame(
+            &FrameInput {
+                scene: &picture.scene,
+                words: &picture.words,
+                camera: FIRST_CAMERA,
+                colors: &colors,
+                size: (1424.0, 838.0),
+                t: 30.0,
+                reduce_motion: true,
+                pointer: None,
+                press: None,
+                follow: [None; 3],
+                mode: PartsMode {
+                    screens: &screens,
+                    tab_focus: Some(&quiz_focus),
+                    ..Default::default()
+                },
+            },
+            &measure,
+        );
+        let screen_hits: Vec<Bounds<f32>> = quiz_frame
+            .hits
+            .iter()
+            .filter(|h| matches!(h.target, Target::Screen(_)))
+            .map(|h| h.area)
+            .collect();
+        assert!(
+            !screen_hits.is_empty(),
+            "3D visual anchors must remain visible in Quiz mode"
+        );
+        let badge_boxes: Vec<Bounds<f32>> = quiz_frame
+            .ops
+            .iter()
+            .filter(|op| matches!(op.what(), Thing::QuizBadge(_)))
+            .filter_map(|op| op_bounds(op, &measure))
+            .collect();
+        for s_rect in &screen_hits {
+            for b_rect in &badge_boxes {
+                assert!(
+                    !overlaps(s_rect, b_rect, 0.0),
+                    "3D visual card must never overlap Quiz A/B/C/D badge"
+                );
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multi_output_stack_and_bidirectional_hover_and_fallback_binding() {
+        let theme = ThemeTokens::static_noir();
+        let colors = PartsColors::of(&theme);
+        let measure = FontMeasure::new(&fonts_folder());
+        let (dir, index, _store, picture) = webapp_fixture("stack-hover", "strips");
+        let base = three_test_screens(&index);
+        let shared_node = base[0].node;
+        let shared_block = first_block_of(&picture.scene, shared_node).unwrap();
+
+        // 1. Three outputs anchored to the exact same block group into one stack.
+        let stacked = vec![
+            LoadedScreen {
+                id: 10,
+                kind: ArtifactKind::Plot,
+                caption: Some("latency trend".to_string()),
+                ..base[0].clone()
+            },
+            LoadedScreen {
+                id: 11,
+                kind: ArtifactKind::Table,
+                image: None,
+                table: Some(TableSnapshot {
+                    caption: Some("summary stats".to_string()),
+                    headers: vec!["metric".into(), "p50".into(), "p99".into()],
+                    rows: vec![
+                        vec!["upload".into(), "42.1".into(), "118.4".into()],
+                        vec!["scan".into(), "88.0".into(), "210.5".into()],
+                    ],
+                    total_rows: 2,
+                    total_cols: 3,
+                }),
+                ..base[0].clone()
+            },
+            LoadedScreen {
+                id: 12,
+                kind: ArtifactKind::UiScreen,
+                ..base[0].clone()
+            },
+        ];
+
+        let frame = build_screen_frame(&picture, false, &stacked, 30.0, true, &colors, &measure);
+        // Only ONE hit target for the stacked block (lead id = 10) with "1 of 3 · chart" badge.
+        let screen_hits: Vec<Target> = frame
+            .hits
+            .iter()
+            .filter(|h| matches!(h.target, Target::Screen(_)))
+            .map(|h| h.target)
+            .collect();
+        assert_eq!(screen_hits, vec![Target::Screen(10)]);
+        assert!(frame.ops.iter().any(|op| matches!(
+            op,
+            DrawOp::Text { text, what: Thing::Screen(10), .. } if text == "1 of 3 · chart"
+        )));
+
+        // Selecting the 2nd stack member switches the lead card to the native table ("2 of 3 · table")
+        // AND highlights the connected 3D block with a FocusRing (bidirectional hover/selection).
+        let sel_frame = build_frame(
+            &FrameInput {
+                scene: &picture.scene,
+                words: &picture.words,
+                camera: FIRST_CAMERA,
+                colors: &colors,
+                size: (1424.0, 838.0),
+                t: 30.0,
+                reduce_motion: true,
+                pointer: None,
+                press: None,
+                follow: [None; 3],
+                mode: PartsMode {
+                    screens: &stacked,
+                    selected: Some(Target::Screen(11)),
+                    ..Default::default()
+                },
+            },
+            &measure,
+        );
+        assert!(sel_frame.ops.iter().any(|op| matches!(
+            op,
+            DrawOp::Text { text, what: Thing::Screen(11), .. } if text == "2 of 3 · table"
+        )));
+        assert!(sel_frame.ops.iter().any(|op| matches!(
+            op,
+            DrawOp::Ring {
+                what: Thing::FocusRing,
+                ..
+            }
+        )));
+
+        // Hovering the connected 3D block brightens & thickens the visual's leader line.
+        let block_hover_frame = build_frame(
+            &FrameInput {
+                scene: &picture.scene,
+                words: &picture.words,
+                camera: FIRST_CAMERA,
+                colors: &colors,
+                size: (1424.0, 838.0),
+                t: 30.0,
+                reduce_motion: true,
+                pointer: None,
+                press: None,
+                follow: [None; 3],
+                mode: PartsMode {
+                    screens: &stacked,
+                    selected: Some(Target::Block(shared_block)),
+                    ..Default::default()
+                },
+            },
+            &measure,
+        );
+        assert!(
+            block_hover_frame.ops.iter().any(|op| matches!(
+                op,
+                DrawOp::Line { width, what: Thing::Screen(10), .. } if *width >= 1.95
+            )),
+            "hovering/selecting connected block must brighten visual leader line"
+        );
+
+        // 2. Fallback binding: a visual targeting an unrendered node falls back to its slab's block.
+        let slab_ref = und_core::layout_parts::SlabRef {
+            ground: shared_block.ground,
+            slab: shared_block.slab,
+        };
+        let fallback_visual = LoadedScreen {
+            id: 99,
+            node: usize::MAX, // not present directly in scene
+            fallback_node: Some(picture.scene.slab(slab_ref).file),
+            ..base[0].clone()
+        };
+        let fallback_list = [fallback_visual];
+        let bound = active_screens(&picture.scene, &fallback_list);
+        assert_eq!(bound.len(), 1);
+        assert_eq!(bound[0].1.ground, shared_block.ground);
+        assert_eq!(bound[0].1.slab, shared_block.slab);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Headless visual inspection helper: writes SVGs of Track 4 3D scenes
+    /// (notebook plots + native tables, stacked outputs, Story & Quiz
+    /// multi-mode visibility) into `UND_TRACK4_OUT` for rasterization and inspection.
+    #[test]
+    #[ignore]
+    fn render_track4_visual_check_svgs() {
+        use crate::canvas::parts::{
+            ChoiceVisual, FocusTarget, QuizChoiceMark, QuizFocus, StoryFocus, TabFocus,
+        };
+
+        let out_dir = PathBuf::from(
+            std::env::var("UND_TRACK4_OUT").unwrap_or_else(|_| "/tmp/und-track4-check".to_string()),
+        );
+        std::fs::create_dir_all(&out_dir).unwrap();
+
+        let fonts = fonts_folder();
+        let measure = FontMeasure::new(&fonts);
+
+        let save_svg = |svg: &str, name: &str| {
+            std::fs::write(out_dir.join(name), svg).unwrap();
+        };
+
+        for (theme, suffix) in [
+            (ThemeTokens::static_noir(), "dark"),
+            (ThemeTokens::coastal_linen(), "light"),
+        ] {
+            let colors = PartsColors::of(&theme);
+
+            // 1. Notebook-DS with auto-loaded Plot + native DataFrame Table.
+            let (nb_dir, _nb_idx, _nb_store, _nb_shelf, nb_pic) =
+                notebook_ds_fixture(&format!("png-{suffix}"));
+            let nb_frame = build_frame(
+                &FrameInput {
+                    scene: &nb_pic.scene,
+                    words: &nb_pic.words,
+                    camera: FIRST_CAMERA,
+                    colors: &colors,
+                    size: (1424.0, 838.0),
+                    t: 30.0,
+                    reduce_motion: true,
+                    pointer: None,
+                    press: None,
+                    follow: [None; 3],
+                    mode: PartsMode {
+                        screens: &nb_pic.screens,
+                        ..Default::default()
+                    },
+                },
+                &measure,
+            );
+            let svg = to_svg(&nb_frame.ops, 1424.0, 838.0, colors.canvas, &fonts);
+            save_svg(&svg, &format!("01-notebook-3d-{suffix}.svg"));
+            let _ = std::fs::remove_dir_all(&nb_dir);
+
+            // 2. Webapp with multi-output stack + native DataFrame table + Quiz mode.
+            let (wa_dir, wa_idx, _wa_store, wa_pic) =
+                webapp_fixture(&format!("png-wa-{suffix}"), "strips");
+            let mut screens = three_test_screens(&wa_idx);
+            let first_block = first_block_of(&wa_pic.scene, screens[0].node).unwrap();
+            screens.push(LoadedScreen {
+                id: 99,
+                kind: ArtifactKind::Table,
+                image: None,
+                caption: Some("scan throughput by region".to_string()),
+                table: Some(TableSnapshot {
+                    caption: Some("scan throughput by region".to_string()),
+                    headers: vec!["region".into(), "scans".into(), "ms".into()],
+                    rows: vec![
+                        vec!["us-west".into(), "1,240".into(), "42.3".into()],
+                        vec!["us-east".into(), "980".into(), "51.0".into()],
+                        vec!["eu-west".into(), "715".into(), "63.8".into()],
+                    ],
+                    total_rows: 24,
+                    total_cols: 3,
+                }),
+                ..screens[0].clone()
+            });
+            // Select the table so it displays on top of the stack ("2 of 2 · table").
+            let stack_frame = build_frame(
+                &FrameInput {
+                    scene: &wa_pic.scene,
+                    words: &wa_pic.words,
+                    camera: FIRST_CAMERA,
+                    colors: &colors,
+                    size: (1424.0, 838.0),
+                    t: 30.0,
+                    reduce_motion: true,
+                    pointer: None,
+                    press: None,
+                    follow: [None; 3],
+                    mode: PartsMode {
+                        screens: &screens,
+                        selected: Some(Target::Screen(99)),
+                        ..Default::default()
+                    },
+                },
+                &measure,
+            );
+            let svg = to_svg(&stack_frame.ops, 1424.0, 838.0, colors.canvas, &fonts);
+            save_svg(&svg, &format!("02-stack-table-hover-{suffix}.svg"));
+
+            // 3. Quiz mode with visuals + A/B/C/D badges.
+            let quiz_focus = TabFocus::Quiz(QuizFocus {
+                subject: Some(FocusTarget::Block(first_block)),
+                choices: vec![
+                    QuizChoiceMark {
+                        index: 0,
+                        letter: 'A',
+                        target: FocusTarget::Block(first_block),
+                        visual: ChoiceVisual::Neutral,
+                    },
+                    QuizChoiceMark {
+                        index: 1,
+                        letter: 'B',
+                        target: FocusTarget::Ground(0),
+                        visual: ChoiceVisual::Neutral,
+                    },
+                ],
+                answered: false,
+            });
+            let quiz_frame = build_frame(
+                &FrameInput {
+                    scene: &wa_pic.scene,
+                    words: &wa_pic.words,
+                    camera: FIRST_CAMERA,
+                    colors: &colors,
+                    size: (1424.0, 838.0),
+                    t: 30.0,
+                    reduce_motion: true,
+                    pointer: None,
+                    press: None,
+                    follow: [None; 3],
+                    mode: PartsMode {
+                        screens: &screens,
+                        tab_focus: Some(&quiz_focus),
+                        ..Default::default()
+                    },
+                },
+                &measure,
+            );
+            let svg = to_svg(&quiz_frame.ops, 1424.0, 838.0, colors.canvas, &fonts);
+            save_svg(&svg, &format!("03-quiz-visuals-{suffix}.svg"));
+
+            // 4. Story mode with chapter focus + emphasized visual.
+            let story_focus = TabFocus::Story(StoryFocus {
+                step: 1,
+                blocks: vec![first_block],
+                slabs: Vec::new(),
+                grounds: vec![first_block.ground],
+                bridges: Vec::new(),
+                frame_targets: false,
+                highlight_all_grounds: false,
+            });
+            let story_frame = build_frame(
+                &FrameInput {
+                    scene: &wa_pic.scene,
+                    words: &wa_pic.words,
+                    camera: FIRST_CAMERA,
+                    colors: &colors,
+                    size: (1424.0, 838.0),
+                    t: 30.0,
+                    reduce_motion: true,
+                    pointer: None,
+                    press: None,
+                    follow: [None; 3],
+                    mode: PartsMode {
+                        screens: &screens,
+                        tab_focus: Some(&story_focus),
+                        ..Default::default()
+                    },
+                },
+                &measure,
+            );
+            let svg = to_svg(&story_frame.ops, 1424.0, 838.0, colors.canvas, &fonts);
+            save_svg(&svg, &format!("04-story-visuals-{suffix}.svg"));
+
+            let _ = std::fs::remove_dir_all(&wa_dir);
         }
     }
 }

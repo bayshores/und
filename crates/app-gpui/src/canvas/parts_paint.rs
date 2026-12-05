@@ -396,6 +396,18 @@ pub fn ellipse_points(center: Pt, rx: f32, ry: f32) -> Vec<Pt> {
 
 /// Paints the commands, each moved by `origin`.
 pub fn paint_ops(ops: &[DrawOp], origin: Pt, window: &mut Window, cx: &mut App) {
+    paint_ops_on(ops, origin, gpui::hsla(0.0, 0.0, 0.05, 1.0), window, cx);
+}
+
+/// Paints the commands onto a canvas with background `canvas_bg` (used for
+/// theme-matched image opacity veils on both dark and light themes).
+pub fn paint_ops_on(
+    ops: &[DrawOp],
+    origin: Pt,
+    canvas_bg: Hsla,
+    window: &mut Window,
+    cx: &mut App,
+) {
     let vp_size = window.viewport_size();
     let viewport = Bounds {
         origin: point(0.0, 0.0),
@@ -536,7 +548,7 @@ pub fn paint_ops(ops: &[DrawOp], origin: Pt, window: &mut Window, cx: &mut App) 
                     false,
                 );
                 if *alpha < 0.99 {
-                    let veil = gpui::hsla(0.0, 0.0, 0.05, (1.0 - *alpha).clamp(0.0, 1.0));
+                    let veil = canvas_bg.opacity((1.0 - *alpha).clamp(0.0, 1.0));
                     window.paint_quad(fill(target, veil).corner_radii(px(*radius)));
                 }
             }
@@ -685,10 +697,10 @@ pub fn render_parts_canvas(props: PartsCanvasProps) -> AnyElement {
                                 &WindowMeasure { window },
                             );
                             let ops = crate::canvas::parts_looks::fading(before.ops, *since);
-                            paint_ops(&ops, origin, window, cx);
+                            paint_ops_on(&ops, origin, colors.canvas, window, cx);
                         }
                     }
-                    paint_ops(&frame.ops, origin, window, cx);
+                    paint_ops_on(&frame.ops, origin, colors.canvas, window, cx);
                     let mut memo = memo.borrow_mut();
                     memo.cannot = frame.cannot;
                     memo.hover_hull = frame.hover_hull;

@@ -1338,7 +1338,10 @@ mod tests {
         );
         assert!(state.end_explain());
         let frame = frame_of(&state, &picture(&state, &root));
-        assert_eq!(keys(&frame), [ActionKey::Main, ActionKey::Quiz]);
+        assert_eq!(
+            keys(&frame),
+            [ActionKey::Main, ActionKey::Quiz, ActionKey::AddScreen]
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -1677,10 +1677,10 @@ mod tests {
         let line = texts(&frame, |what| what == Thing::TopLine).join(" ");
         assert!(line.starts_with("scan-videos lets you"), "{line}");
         assert_eq!(texts(&frame, |what| what == Thing::Mark).join(" "), "");
-        // With no way to walk, the keys for the exact map and make it yours.
+        // With no way to walk, the keys for the exact map, make it yours, and add visual.
         assert_eq!(
             texts(&frame, |what| matches!(what, Thing::KeyWords(_))),
-            ["Exact map", "Make it yours"]
+            ["Exact map", "Make it yours", "Add visual"]
         );
     }
 

@@ -6359,7 +6359,7 @@ mod feature_screens {
         );
         assert_eq!(
             texts(&frame.ops, |what| matches!(what, Thing::KeyWords(_))),
-            "How it works Exact map Make it yours Add a screenshot"
+            "How it works Exact map Make it yours Add visual"
         );
         assert!(frame
             .ops
