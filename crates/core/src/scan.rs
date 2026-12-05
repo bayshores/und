@@ -217,6 +217,18 @@ pub fn scan_until_stopped(
     scan_inner(options, progress, stop, false, None)
 }
 
+/// Like `scan_until_stopped`, writing any auto-extracted notebook visual blobs
+/// into `shelf` when provided (keeping tests, offscreen QA capture, and custom
+/// settings folders aligned with the UI's visual loader).
+pub fn scan_until_stopped_with_shelf(
+    options: &ScanOptions,
+    progress: &(dyn Fn(ScanProgress) + Sync),
+    stop: &AtomicBool,
+    shelf: Option<&Shelf>,
+) -> Result<ScanReport> {
+    scan_inner(options, progress, stop, false, shelf)
+}
+
 fn has_untracked_go_mod(root: &Path, found: &[FoundFile]) -> bool {
     let has_go = found.iter().any(|f| f.path.ends_with(".go"));
     if !has_go {

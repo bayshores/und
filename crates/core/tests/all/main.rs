@@ -31,6 +31,7 @@ mod impact;
 mod lights;
 mod notebooks;
 mod own_file;
+mod qa_gates;
 mod read_only_cache;
 mod rehearse;
 mod screen_sweep;

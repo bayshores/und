@@ -757,13 +757,14 @@ fn render_code_snippet_well(
                     .flex_row()
                     .items_start()
                     .gap(px(10.0))
-                    .h(px(18.0))
+                    .min_h(px(18.0))
                     .child(
                         div()
                             .flex_shrink_0()
                             .w(px(26.0))
                             .font_family(FONT_MONO_FAMILY)
                             .text_size(px(11.0))
+                            .line_height(px(18.0))
                             .text_color(rgb(theme.text_muted))
                             .child(format!("{line_no:>3}")),
                     )
@@ -771,9 +772,9 @@ fn render_code_snippet_well(
                         div()
                             .min_w_0()
                             .flex_1()
-                            .overflow_hidden()
                             .font_family(FONT_MONO_FAMILY)
                             .text_size(px(11.5))
+                            .line_height(px(18.0))
                             .text_color(rgb(theme.syntax_code))
                             .child(styled),
                     )

@@ -66,6 +66,11 @@ pub fn app_shelf() -> Option<Shelf> {
     }
     #[cfg(not(test))]
     {
+        if std::env::var_os("UND_SETTINGS_DIR").is_some() {
+            if let Some(dir) = crate::config::folder() {
+                return Some(Shelf::at(&dir));
+            }
+        }
         Shelf::person()
             .ok()
             .or_else(|| crate::config::folder().map(|dir| Shelf::at(&dir)))

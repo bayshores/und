@@ -402,6 +402,26 @@ jobs:
         run: |
           cargo build --release -p und-app-gpui --target ${{ matrix.target }}
           file "target/${{ matrix.target }}/release/und-gpui"
+      # macOS QA gate before DMG packaging: runs the full GPUI test suite
+      # (reusing the release build's compiled crates to stay inside the 6m
+      # release budget) and captures offscreen Metal PNGs of all flagship views.
+      - name: Run macOS GPUI QA tests (arm64)
+        if: matrix.arch == 'arm64'
+        run: cargo test --release -p und-app-gpui --target ${{ matrix.target }}
+      - name: Offscreen macOS Metal PNG QA gate (arm64)
+        if: matrix.arch == 'arm64'
+        run: |
+          qa_out="$RUNNER_TEMP/macos-qa-pngs"
+          mkdir -p "$qa_out"
+          "target/${{ matrix.target }}/release/und-gpui" --qa-capture "$qa_out" --qa-spike
+          ls -la "$qa_out"
+      - uses: actions/upload-artifact@v4
+        if: matrix.arch == 'arm64' && (startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch')
+        with:
+          name: macos-qa-pngs
+          path: ${{ runner.temp }}/macos-qa-pngs/*.png
+          if-no-files-found: error
+          retention-days: 3
       - uses: actions/upload-artifact@v4
         if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
         with:

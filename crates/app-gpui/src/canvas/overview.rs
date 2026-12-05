@@ -963,9 +963,11 @@ fn build_30s_summary(
         }
     });
 
-    // Each line ends without a period, as every text of the app.
-    let bullets =
-        [bullet1, bullet2, bullet3].map(|bullet| bullet.trim_end_matches('.').to_string());
+    // Each line ends without a period, as every text of the app, and never
+    // emits robotic `"it has code in X/"` filler on manifest-less repos.
+    let bullets = [bullet1, bullet2, bullet3].map(|bullet| {
+        strip_robotic_folder_filler(bullet.trim_end_matches('.'), project_name, parts)
+    });
     let clipboard_text = format!(
         "{project_name} in 30 seconds\n- {}\n- {}\n- {}",
         bullets[0], bullets[1], bullets[2]

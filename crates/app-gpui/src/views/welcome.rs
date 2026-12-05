@@ -23,7 +23,7 @@ use und_core::overview::Overview;
 use und_core::pins::{in_pinned_folder, Pins};
 use und_core::store::Store;
 use und_core::view::GraphIndex;
-use und_core::{scan, scan_until_stopped, ScanOptions, ScanProgress, ScanStopped};
+use und_core::{scan, ScanOptions, ScanProgress, ScanStopped};
 
 use crate::agent::{self, AgentDid, AgentMark, AgentTrail};
 use crate::anim::{
@@ -1200,7 +1200,7 @@ impl ShellWindow {
                 db_path: None,
                 force: false,
             };
-            let report = scan_until_stopped(
+            let report = und_core::scan::scan_until_stopped_with_shelf(
                 &options,
                 &move |update| {
                     if let Ok(mut guard) = progress_writer.lock() {
@@ -1208,6 +1208,7 @@ impl ShellWindow {
                     }
                 },
                 &bg_stop,
+                shelf.as_ref(),
             )?;
             let store = Store::open(&report.db_path)?;
             let foreign = !store.is_mine();
@@ -1725,11 +1726,15 @@ impl ShellWindow {
             let _working = working;
             let read = || -> anyhow::Result<MapReload> {
                 let store = if scan_first {
-                    let report = scan(&ScanOptions {
+                    let opts = ScanOptions {
                         root: bg_root.clone(),
                         db_path: None,
                         force: false,
-                    })?;
+                    };
+                    let report = match shelf.as_ref() {
+                        Some(s) => und_core::scan::scan_with_shelf(&opts, s)?,
+                        None => scan(&opts)?,
+                    };
                     Store::open(&report.db_path)?
                 } else {
                     Store::open_for_project(&bg_root)?
@@ -7978,6 +7983,260 @@ fn abbreviate_path(path: &Path) -> String {
 const BROKEN_MAP_TEXT: &str = "und's map of this project is broken, so it can't be read. a copy that stopped halfway, a full disk or another program can do that. a new map is made from the code, but the features, names and notes in the old one are lost";
 
 /// Helper used by `main.rs` to open a new ShellWindow with consistent cross-platform options.
+#[cfg(any(test, target_os = "macos"))]
+impl ShellWindow {
+    /// QA harness helper: opens the Visual Inspector Lightbox on the first active
+    /// 3D visual matching `want_table` (table card vs image/plot card).
+    pub(crate) fn qa_open_visual_lightbox(
+        &mut self,
+        want_table: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(proj) = self.project.as_ref() else {
+            return false;
+        };
+        let Some(picture) = self.parts.picture(&proj.root) else {
+            return false;
+        };
+        let scene = match picture.features.as_ref() {
+            Some(features) if self.parts.shows_by_feature() => &features.scene,
+            _ => &picture.scene,
+        };
+        let active = crate::canvas::screens::active_screens(scene, &picture.screens);
+        let picked = active
+            .iter()
+            .find(|(s, _)| s.table.is_some() == want_table)
+            .map(|(s, _)| s.id);
+        let Some(id) = picked else {
+            return false;
+        };
+        self.parts.selected = Some(crate::canvas::parts_frame::Target::Screen(id));
+        cx.notify();
+        true
+    }
+
+    /// QA harness helper: closes any open Visual Inspector Lightbox.
+    pub(crate) fn qa_close_visual_lightbox(&mut self, cx: &mut Context<Self>) {
+        if self.parts.selected_screen_id().is_some() {
+            self.parts.selected = None;
+            cx.notify();
+        }
+    }
+
+    /// QA harness helper: opens the floating Ask bar with an optional seeded query.
+    pub(crate) fn qa_open_ask_bar(
+        &mut self,
+        seed: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_ask_bar(seed, window, cx);
+    }
+
+    /// QA harness helper: closes the floating Ask bar.
+    pub(crate) fn qa_close_ask_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_ask_bar(window, cx);
+    }
+
+    /// QA harness helper: enters by-feature mode (when needed) and starts walking
+    /// the lead explained feature on the Map tab.
+    pub(crate) fn qa_start_feature_walk(&mut self, cx: &mut Context<Self>) -> bool {
+        use crate::canvas::parts_frame::ActionKey;
+        if !self.parts.shows_by_feature() {
+            let _ = self.parts.show_by_feature();
+        }
+        let started = self.parts.run_feature_action(ActionKey::Walk);
+        if started {
+            self.show_walk_code = false;
+            cx.notify();
+        }
+        started
+    }
+
+    /// QA harness helper: toggles the layered `Show code` / `Hide code` state
+    /// during a feature walkthrough.
+    pub(crate) fn qa_set_walk_code(&mut self, show: bool, cx: &mut Context<Self>) {
+        self.show_walk_code = show;
+        cx.notify();
+    }
+
+    /// QA harness helper: exits an active walkthrough cleanly.
+    pub(crate) fn qa_stop_walk(&mut self, cx: &mut Context<Self>) {
+        self.parts.leave(false);
+        self.show_walk_code = false;
+        cx.notify();
+    }
+
+    /// QA harness helper: returns `true` once `expected_root` has finished
+    /// scanning and is the active loaded project (never fooled by a prior open project).
+    pub(crate) fn qa_project_ready(&self, expected_root: &Path) -> bool {
+        if self.scanning.is_some() {
+            return false;
+        }
+        let Some(proj) = self.project.as_ref() else {
+            return false;
+        };
+        if proj.root == expected_root {
+            return true;
+        }
+        match (proj.root.canonicalize(), expected_root.canonicalize()) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+#[cfg(test)]
+impl ShellWindow {
+    /// Returns `(search_open, search_closing, projects_open, projects_closing,
+    /// themes_open, themes_closing, agent_settings_open)` for overlay switching QA.
+    pub(crate) fn qa_overlay_flags(&self, cx: &App) -> (bool, bool, bool, bool, bool, bool, bool) {
+        let search_open = self.project.as_ref().is_some_and(|p| p.search_open);
+        let agent_settings_open = self.themes_open
+            && !self.themes_closing
+            && self.themes_popover.read(cx).active_section() == SettingsSection::Agents;
+        (
+            search_open,
+            self.search_closing,
+            self.projects_open,
+            self.projects_closing,
+            self.themes_open,
+            self.themes_closing,
+            agent_settings_open,
+        )
+    }
+
+    /// Returns `(sheet_choice_labels, focus_3d_labels)` for the active Quiz question.
+    pub(crate) fn qa_quiz_labels_and_focus(&self) -> (Vec<String>, Vec<String>) {
+        const LETTERS: [&str; 4] = ["A", "B", "C", "D"];
+        let sheet_labels = self
+            .project
+            .as_ref()
+            .and_then(|p| p.quiz.current_question())
+            .map(|q| {
+                (0..q.choices.len())
+                    .map(|idx| LETTERS.get(idx).copied().unwrap_or("?").to_string())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let focus_labels = match self.parts.tab_focus.as_deref() {
+            Some(crate::canvas::parts::TabFocus::Quiz(q)) => {
+                q.choices.iter().map(|c| c.letter.to_string()).collect()
+            }
+            _ => Vec::new(),
+        };
+        (sheet_labels, focus_labels)
+    }
+
+    /// Returns all Story titles, subtitles, explanations, and summary bullets.
+    pub(crate) fn qa_story_texts(&self, cx: &App) -> Vec<String> {
+        let Some(state) = self.story_state.as_ref() else {
+            return Vec::new();
+        };
+        let s = state.read(cx);
+        let mut out = vec![s.what_it_is.clone()];
+        for stop in &s.stops {
+            out.push(stop.title.clone());
+            out.push(stop.short_subtitle.clone());
+            out.push(stop.explanation.clone());
+        }
+        out.extend(s.summary.bullets.iter().cloned());
+        out
+    }
+
+    /// Returns window-coordinate bounds of a 3D canvas hit target, if painted.
+    pub(crate) fn qa_parts_hit_bounds(
+        &self,
+        target: crate::canvas::parts_frame::Target,
+    ) -> Option<gpui::Bounds<Pixels>> {
+        let memo = self.parts.memo.borrow();
+        let origin = memo.origin?;
+        let hit = memo.hits.iter().find(|h| h.target == target)?;
+        Some(gpui::Bounds {
+            origin: point(
+                px(origin.x + hit.area.origin.x),
+                px(origin.y + hit.area.origin.y),
+            ),
+            size: gpui::size(px(hit.area.size.width), px(hit.area.size.height)),
+        })
+    }
+
+    /// True when the active walkthrough sits on the final stop (inline explain prompt).
+    pub(crate) fn qa_at_feature_last_stop(&self) -> bool {
+        self.parts.at_feature_last_stop()
+    }
+
+    /// True when the inline walkthrough explanation input has a refusal notice.
+    pub(crate) fn qa_walk_explain_refused(&self) -> Option<String> {
+        self.parts.walk_explain.refused.clone()
+    }
+
+    /// True when at least one feature has been lit up by the user's own words.
+    pub(crate) fn qa_walk_has_lit(&self) -> bool {
+        self.parts.has_lit()
+    }
+
+    /// Returns `(id, is_table)` for every active 3D visual anchored in the scene.
+    pub(crate) fn qa_active_visual_ids(&self) -> Vec<(i64, bool)> {
+        let Some(proj) = self.project.as_ref() else {
+            return Vec::new();
+        };
+        let Some(picture) = self.parts.picture(&proj.root) else {
+            return Vec::new();
+        };
+        let scene = match picture.features.as_ref() {
+            Some(features) if self.parts.shows_by_feature() => &features.scene,
+            _ => &picture.scene,
+        };
+        crate::canvas::screens::active_screens(scene, &picture.screens)
+            .into_iter()
+            .map(|(s, _)| (s.id, s.table.is_some()))
+            .collect()
+    }
+
+    /// Sets the live Find search query for headless QA testing.
+    pub(crate) fn qa_set_search_query(&mut self, query: &str, cx: &mut Context<Self>) {
+        if let Some(proj) = self.project.as_mut() {
+            proj.search_query = query.to_string();
+            proj.search_selected_idx = 0;
+            cx.notify();
+        }
+    }
+
+    /// Returns `(plain_role, relative_path)` pairs for the current Find query.
+    pub(crate) fn qa_search_results(&self) -> Vec<(String, String)> {
+        let Some(proj) = self.project.as_ref() else {
+            return Vec::new();
+        };
+        crate::views::search_modal::search_project_files(&proj.index, &proj.search_query, 12)
+            .into_iter()
+            .map(|m| (m.plain_role, m.relative_path))
+            .collect()
+    }
+
+    /// Returns `true` when the floating Ask bar is currently open.
+    pub(crate) fn qa_ask_bar_open(&self) -> bool {
+        self.ask_bar.open
+    }
+
+    /// Returns whether a 3D frame draw op dims `key` as disabled (`cannot`).
+    pub(crate) fn qa_action_is_dimmed(&self, key: crate::canvas::parts_frame::ActionKey) -> bool {
+        let Some(proj) = self.project.as_ref() else {
+            return false;
+        };
+        let frame = crate::canvas::parts_explain::tests_frame_for_window(&self.parts, &proj.root);
+        let target_alpha = frame.ops.iter().find_map(|op| match op {
+            crate::canvas::parts_frame::DrawOp::Text { color, what, .. }
+                if *what == crate::canvas::parts_frame::Thing::KeyWords(key) =>
+            {
+                Some(color.a)
+            }
+            _ => None,
+        });
+        target_alpha.is_some_and(|a| a < 0.7)
+    }
+}
+
 pub fn open_shell_window(
     initial_path: Option<PathBuf>,
     open_themes_on_start: bool,

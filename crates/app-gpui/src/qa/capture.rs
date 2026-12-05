@@ -523,6 +523,53 @@ mod macos {
         (scratch, root)
     }
 
+    fn prepare_explained_webapp_copy(scratch: &Path) -> PathBuf {
+        let root = scratch.join("webapp-explained");
+        let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        copy_dir(&repo.join("fixtures/webapp"), &root);
+        if let Ok(report) = und_core::scan(&und_core::ScanOptions {
+            root: root.clone(),
+            db_path: None,
+            force: true,
+        }) {
+            if let Ok(mut store) = und_core::store::Store::open(&report.db_path) {
+                if let Ok(good) =
+                    std::fs::read_to_string(repo.join("crates/core/tests/explain/good.json"))
+                {
+                    let _ = und_core::explain::apply_features(&mut store, &good, "Claude Code");
+                    for key in [
+                        "uploading-a-video",
+                        "looking-at-past-scans",
+                        "keeping-scans-on-the-server",
+                    ] {
+                        if let Ok(way) = std::fs::read_to_string(
+                            repo.join(format!("crates/core/tests/explain/way-{key}.json")),
+                        ) {
+                            let _ = und_core::explain::apply_way(&mut store, key, &way);
+                        }
+                    }
+                }
+            }
+        }
+        root
+    }
+
+    fn prepare_notebook_copy(scratch: &Path, cfg_dir: &Path) -> PathBuf {
+        let root = scratch.join("notebook-ds");
+        let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        copy_dir(&repo.join("fixtures/notebook-ds"), &root);
+        let shelf = und_core::screens::Shelf::at(cfg_dir);
+        let _ = und_core::scan::scan_with_shelf(
+            &und_core::ScanOptions {
+                root: root.clone(),
+                db_path: None,
+                force: true,
+            },
+            &shelf,
+        );
+        root
+    }
+
     fn copy_dir(from: &Path, to: &Path) {
         let _ = std::fs::create_dir_all(to);
         if let Ok(entries) = std::fs::read_dir(from) {
@@ -554,8 +601,12 @@ mod macos {
         install_metal_drawable_hook();
 
         let (webapp_scratch, webapp_root) = prepare_webapp_copy();
+        let explained_root = prepare_explained_webapp_copy(&webapp_scratch);
+        let notebook_root = prepare_notebook_copy(&webapp_scratch, &cfg_dir);
         let out_for_closure = out_dir.clone();
         let webapp_for_closure = webapp_root.clone();
+        let explained_for_closure = explained_root.clone();
+        let notebook_for_closure = notebook_root.clone();
 
         Application::headless()
             .with_assets(UndAssets)
@@ -997,6 +1048,264 @@ mod macos {
                                     window.refresh();
                                 });
                             }
+
+                            // 8. Ask bar overlay on Map
+                            let _ = handle.update(cx, |view, window, cx| {
+                                view.qa_open_ask_bar(
+                                    Some("how does uploading a video reach the server?"),
+                                    window,
+                                    cx,
+                                );
+                                window.refresh();
+                            });
+                            cx.background_executor()
+                                .timer(Duration::from_millis(40))
+                                .await;
+                            snap(
+                                &handle,
+                                cx,
+                                *w,
+                                *h,
+                                out_for_closure.join(format!("ask_bar-{theme_tag}-{size_tag}.png")),
+                                &mut captured,
+                                &mut failures,
+                            );
+                            let _ = handle.update(cx, |view, window, cx| {
+                                view.qa_close_ask_bar(window, cx);
+                                window.refresh();
+                            });
+                        }
+                    }
+
+                    // --- Pass 2: Explained webapp (Story explained + Layered Walkthroughs) ---
+                    let exp_path = explained_for_closure.clone();
+                    let _ = handle.update(cx, |view, _window, cx| {
+                        view.start_scan(exp_path.clone(), cx);
+                    });
+                    for _ in 0..120 {
+                        let loaded = handle
+                            .update(cx, |view, window, _cx| {
+                                let done = view.qa_project_ready(&exp_path);
+                                window.refresh();
+                                done
+                            })
+                            .unwrap_or(false);
+                        if loaded {
+                            break;
+                        }
+                        cx.background_executor()
+                            .timer(Duration::from_millis(40))
+                            .await;
+                    }
+                    let _ = handle.update(cx, |_view, window, cx| {
+                        window.dispatch_action(Box::new(CloseOverlay), cx);
+                        window.dispatch_action(Box::new(TabMap), cx);
+                        window.refresh();
+                    });
+                    cx.background_executor()
+                        .timer(Duration::from_millis(60))
+                        .await;
+
+                    for (w, h, size_tag) in &sizes_vec {
+                        let _ = handle.update(cx, |_view, window, _cx| {
+                            window.resize(size(px(*w), px(*h)));
+                            window.refresh();
+                        });
+                        cx.background_executor()
+                            .timer(Duration::from_millis(40))
+                            .await;
+
+                        for (theme_id, theme_tag) in &themes_vec {
+                            let _ = cx.update(|cx| set_theme(theme_id.clone(), cx));
+
+                            // 9. Explained full-canvas 3D Story
+                            let _ = handle.update(cx, |view, window, cx| {
+                                view.qa_stop_walk(cx);
+                                window.dispatch_action(Box::new(TabStory), cx);
+                                window.refresh();
+                            });
+                            cx.background_executor()
+                                .timer(Duration::from_millis(50))
+                                .await;
+                            snap(
+                                &handle,
+                                cx,
+                                *w,
+                                *h,
+                                out_for_closure
+                                    .join(format!("story_explained-{theme_tag}-{size_tag}.png")),
+                                &mut captured,
+                                &mut failures,
+                            );
+
+                            // 10. Layered Walkthrough — Conceptual Stage first
+                            let _ = handle.update(cx, |view, window, cx| {
+                                window.dispatch_action(Box::new(TabMap), cx);
+                                let _ = view.qa_start_feature_walk(cx);
+                                view.qa_set_walk_code(false, cx);
+                                window.refresh();
+                            });
+                            cx.background_executor()
+                                .timer(Duration::from_millis(50))
+                                .await;
+                            snap(
+                                &handle,
+                                cx,
+                                *w,
+                                *h,
+                                out_for_closure
+                                    .join(format!("walkthrough_stage-{theme_tag}-{size_tag}.png")),
+                                &mut captured,
+                                &mut failures,
+                            );
+
+                            // 11. Layered Walkthrough — Show code open
+                            let _ = handle.update(cx, |view, window, cx| {
+                                view.qa_set_walk_code(true, cx);
+                                window.refresh();
+                            });
+                            cx.background_executor()
+                                .timer(Duration::from_millis(40))
+                                .await;
+                            snap(
+                                &handle,
+                                cx,
+                                *w,
+                                *h,
+                                out_for_closure
+                                    .join(format!("walkthrough_code-{theme_tag}-{size_tag}.png")),
+                                &mut captured,
+                                &mut failures,
+                            );
+                            let _ = handle.update(cx, |view, window, cx| {
+                                view.qa_stop_walk(cx);
+                                window.refresh();
+                            });
+                        }
+                    }
+
+                    // --- Pass 3: Jupyter Notebook / Data Science (`fixtures/notebook-ds`) ---
+                    let nb_path = notebook_for_closure.clone();
+                    let _ = handle.update(cx, |view, _window, cx| {
+                        view.start_scan(nb_path.clone(), cx);
+                    });
+                    for _ in 0..120 {
+                        let loaded = handle
+                            .update(cx, |view, window, _cx| {
+                                let done = view.qa_project_ready(&nb_path);
+                                window.refresh();
+                                done
+                            })
+                            .unwrap_or(false);
+                        if loaded {
+                            break;
+                        }
+                        cx.background_executor()
+                            .timer(Duration::from_millis(40))
+                            .await;
+                    }
+                    let _ = handle.update(cx, |_view, window, cx| {
+                        window.dispatch_action(Box::new(CloseOverlay), cx);
+                        window.dispatch_action(Box::new(TabMap), cx);
+                        window.refresh();
+                    });
+                    cx.background_executor()
+                        .timer(Duration::from_millis(60))
+                        .await;
+
+                    for (w, h, size_tag) in &sizes_vec {
+                        let _ = handle.update(cx, |_view, window, _cx| {
+                            window.resize(size(px(*w), px(*h)));
+                            window.refresh();
+                        });
+                        cx.background_executor()
+                            .timer(Duration::from_millis(40))
+                            .await;
+
+                        for (theme_id, theme_tag) in &themes_vec {
+                            let _ = cx.update(|cx| set_theme(theme_id.clone(), cx));
+
+                            // 12. Notebook 3D pipeline map (real PNG plot + native DataFrame table)
+                            let _ = handle.update(cx, |view, window, cx| {
+                                view.qa_close_visual_lightbox(cx);
+                                window.dispatch_action(Box::new(TabMap), cx);
+                                window.refresh();
+                            });
+                            cx.background_executor()
+                                .timer(Duration::from_millis(50))
+                                .await;
+                            snap(
+                                &handle,
+                                cx,
+                                *w,
+                                *h,
+                                out_for_closure
+                                    .join(format!("notebook_map-{theme_tag}-{size_tag}.png")),
+                                &mut captured,
+                                &mut failures,
+                            );
+
+                            // 13. Visual Inspector Lightbox — Native DataFrame Table + Cell Code
+                            let opened_table = handle
+                                .update(cx, |view, window, cx| {
+                                    let ok = view.qa_open_visual_lightbox(true, cx);
+                                    window.refresh();
+                                    ok
+                                })
+                                .unwrap_or(false);
+                            if !opened_table {
+                                failures.push(format!(
+                                    "failed to open native DataFrame table lightbox ({theme_tag}-{size_tag})"
+                                ));
+                            } else {
+                                cx.background_executor()
+                                    .timer(Duration::from_millis(40))
+                                    .await;
+                                snap(
+                                    &handle,
+                                    cx,
+                                    *w,
+                                    *h,
+                                    out_for_closure.join(format!(
+                                        "visual_lightbox_table-{theme_tag}-{size_tag}.png"
+                                    )),
+                                    &mut captured,
+                                    &mut failures,
+                                );
+                            }
+
+                            // 14. Visual Inspector Lightbox — Notebook PNG Plot + Cell Code
+                            let opened_plot = handle
+                                .update(cx, |view, window, cx| {
+                                    let ok = view.qa_open_visual_lightbox(false, cx);
+                                    window.refresh();
+                                    ok
+                                })
+                                .unwrap_or(false);
+                            if !opened_plot {
+                                failures.push(format!(
+                                    "failed to open notebook plot lightbox ({theme_tag}-{size_tag})"
+                                ));
+                            } else {
+                                cx.background_executor()
+                                    .timer(Duration::from_millis(40))
+                                    .await;
+                                snap(
+                                    &handle,
+                                    cx,
+                                    *w,
+                                    *h,
+                                    out_for_closure.join(format!(
+                                        "visual_lightbox_plot-{theme_tag}-{size_tag}.png"
+                                    )),
+                                    &mut captured,
+                                    &mut failures,
+                                );
+                            }
+                            let _ = handle.update(cx, |view, window, cx| {
+                                view.qa_close_visual_lightbox(cx);
+                                window.refresh();
+                            });
                         }
                     }
 
@@ -1074,6 +1383,13 @@ mod tests {
                 "welcome",
                 "ways_in",
                 "map",
+                "ask_bar",
+                "story_explained",
+                "walkthrough_stage",
+                "walkthrough_code",
+                "notebook_map",
+                "visual_lightbox_table",
+                "visual_lightbox_plot",
                 "settings_themes",
                 "settings_agents",
                 "settings_general_top",
@@ -1086,8 +1402,15 @@ mod tests {
                 "map",
                 "story_step1",
                 "story_step4",
+                "story_explained",
                 "quiz",
                 "changes",
+                "ask_bar",
+                "walkthrough_stage",
+                "walkthrough_code",
+                "notebook_map",
+                "visual_lightbox_table",
+                "visual_lightbox_plot",
                 "settings_themes",
                 "settings_agents",
                 "settings_general_top",
