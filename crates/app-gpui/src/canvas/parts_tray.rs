@@ -1704,6 +1704,9 @@ pub struct TrayMode<'a> {
     /// How far the active walk stop's code is scrolled in rows (for long
     /// lesson parts).
     pub scroll: usize,
+    /// When `true`, hides the bottom code tray during a conceptual feature walk
+    /// until the user toggles `"Show code"`, keeping only the `< > Got it` row.
+    pub hide_walk_tray: bool,
 }
 
 // ---------------------------------------------------------------------------

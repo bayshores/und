@@ -4131,6 +4131,9 @@ fn tray_now<'a>(
     if following.is_none() && mode.leaving.is_none() {
         return block_tray(mode, room, row_top, rm, colors, measure);
     }
+    if mode.hide_walk_tray && following.is_some() {
+        return None;
+    }
     let (way, stop, leaving, since) = match (following, mode.leaving) {
         (Some(f), _) => (f.way, f.stop, false, mode.since_begin.unwrap_or(f32::MAX)),
         (None, Some((way, stop, since))) => (way, stop, true, since),

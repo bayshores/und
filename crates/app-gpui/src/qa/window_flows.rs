@@ -1455,20 +1455,29 @@ fn gate5_multi_project_comprehension_matrix(cx: &mut TestAppContext) {
         window.update(cx, |w, cx| w.qa_close_visual_lightbox(cx));
         tick(cx);
 
-        // Layered How it works: conceptual stages first, code well hidden until Show code clicked.
+        // Layered How it works: conceptual stages first (bottom code tray hidden),
+        // then Show code reveals the single full wrapped canvas code tray (no duplicate well).
         assert!(window.update(cx, |w, cx| w.qa_start_feature_walk(cx)));
         tick(cx);
         assert!(wait_for_selector(cx, "walk-stage-card").size.width > px(200.0));
         assert!(
+            !window.read_with(cx, |w, _| w.qa_has_walk_tray()),
+            "Gate5 webapp: walkthrough must hide bottom code tray until Show code is clicked"
+        );
+        assert!(
             cx.debug_bounds("walk-stage-code-well").is_none(),
-            "Gate5 webapp: walkthrough must lead with conceptual stage, not code well"
+            "Gate5 webapp: must never render a duplicate clipped code well inside walk-stage-card"
         );
         let toggle_code = wait_for_selector(cx, "walk-toggle-code-btn").center();
         cx.simulate_click(toggle_code, gpui::Modifiers::none());
         tick(cx);
         assert!(
-            cx.debug_bounds("walk-stage-code-well").is_some(),
-            "Gate5 webapp: clicking Show code must reveal walk-stage-code-well"
+            window.read_with(cx, |w, _| w.qa_has_walk_tray()),
+            "Gate5 webapp: clicking Show code must reveal the full wrapped bottom code tray"
+        );
+        assert!(
+            cx.debug_bounds("walk-stage-code-well").is_none(),
+            "Gate5 webapp: Show code must reveal the canvas tray, never a second code preview"
         );
         window.update(cx, |w, cx| w.qa_stop_walk(cx));
         tick(cx);

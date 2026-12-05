@@ -1060,7 +1060,7 @@ pub fn feature_name_ops(
             gpui::Bounds {
                 origin: corner,
                 size: gpui::size(
-                    measure.width(&name, size, FontWeight::BOLD, false),
+                    measure.width(&name, size, FontWeight::MEDIUM, false),
                     name_line(size),
                 ),
             },
@@ -1071,7 +1071,7 @@ pub fn feature_name_ops(
             size,
             line_height: name_line(size),
             color: color.opacity(opacity),
-            weight: FontWeight::BOLD,
+            weight: FontWeight::MEDIUM,
             mono: false,
             halo: None,
             what: Thing::FeatureName(g),

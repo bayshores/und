@@ -53,6 +53,7 @@ pub const PENDING_HINT: &str = "pick another block if it comes from somewhere el
 pub const OUT_OF_DATE_NOTE: &str = "this screenshot is older than the code, it may be out of date";
 /// Local-only privacy line at the bottom right of the picture.
 pub const LOCAL_NOTE: &str = "screenshots stay on your computer";
+pub const VISUALS_LOCAL_NOTE: &str = "visuals stay on your computer";
 
 /// The screenshot shelf for the running app.
 ///
@@ -1109,7 +1110,12 @@ pub(crate) fn emit_screens(
 
     // 1. Place the bottom-right local-only line first (on Map) so visuals and
     //    callouts keep clear of it.
-    let local_w = measure.width(LOCAL_NOTE, NOTE_SIZE, FontWeight::NORMAL, false);
+    let local_note = if active.iter().all(|(s, _)| s.kind == ArtifactKind::UiScreen) {
+        LOCAL_NOTE
+    } else {
+        VISUALS_LOCAL_NOTE
+    };
+    let local_w = measure.width(local_note, NOTE_SIZE, FontWeight::NORMAL, false);
     let local_h = NOTE_HEIGHT;
     let local_x = (room.0 - LOCAL_MARGIN - local_w).max(SCREEN_EDGE);
     let local_y = (row_bounds.origin.y - local_h - 10.0)
@@ -1892,7 +1898,7 @@ pub(crate) fn emit_screens(
         };
         if local_alpha > 0.0 {
             ops.push(DrawOp::Text {
-                text: LOCAL_NOTE.to_string(),
+                text: local_note.to_string(),
                 at: local_bounds.origin,
                 size: NOTE_SIZE,
                 line_height: local_h,

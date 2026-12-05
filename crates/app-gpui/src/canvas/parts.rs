@@ -755,6 +755,9 @@ pub struct ModeNow {
     /// How far the followed stop's code is scrolled in rows (for long lesson
     /// parts).
     pub follow_scroll: usize,
+    /// Hides the bottom walk code tray during conceptual feature walkthroughs
+    /// until `"Show code"` is toggled on.
+    pub hide_walk_tray: bool,
     /// The file lesson way being walked (`WayAt::Lesson`), when active.
     pub lesson_way: Option<Rc<Way>>,
     /// The change way being walked (`WayAt::Change`), when active.
@@ -1099,6 +1102,7 @@ impl ModeNow {
                     }),
                 sequence: if self.in_sequence { &picture.ways } else { &[] },
                 scroll: self.follow_scroll,
+                hide_walk_tray: self.hide_walk_tray,
             },
             has_lit: self
                 .lights
@@ -1775,6 +1779,10 @@ pub struct PartsState {
     pub just_saved: bool,
     /// Bumped each time `open` loads a project, so delayed timers from an
     /// earlier project or session cancel cleanly.
+    /// When `true`, hides the bottom canvas code tray during a staged feature
+    /// walk so conceptual stages appear first and `"Show code"` reveals the
+    /// single full wrapped code tray on demand.
+    pub hide_walk_tray: bool,
     generation: u64,
 }
 
@@ -1854,6 +1862,7 @@ impl PartsState {
             candidate_picker: None,
             screen_warning: None,
             just_saved: false,
+            hide_walk_tray: false,
             generation: 0,
         }
     }
@@ -4616,6 +4625,7 @@ impl PartsState {
             } else {
                 self.follow.map_or(0, |follow| follow.scroll)
             },
+            hide_walk_tray: !has_tab_focus && self.hide_walk_tray,
             lesson_way: (!has_tab_focus)
                 .then(|| self.lesson.as_ref().map(|walk| walk.way.clone()))
                 .flatten(),

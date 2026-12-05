@@ -140,10 +140,9 @@ impl StorySheet {
             .stops
             .iter()
             .enumerate()
-            .map(|(idx, stop)| {
+            .map(|(idx, _stop)| {
                 let is_active = idx == state.current_step;
                 let row_id = SharedString::from(format!("story-stop-row-{idx}"));
-                let short_title = truncate_chip_label(&stop.title, 20);
 
                 let mut pill = div()
                     .id(row_id)
@@ -210,11 +209,7 @@ impl StorySheet {
                         } else {
                             rgb(theme.text_secondary)
                         })
-                        .child(if is_active {
-                            short_title
-                        } else {
-                            format!("{}", idx + 1)
-                        }),
+                        .child(format!("{}", idx + 1)),
                 )
                 .into_any_element()
             })

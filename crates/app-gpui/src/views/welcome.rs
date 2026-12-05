@@ -2636,10 +2636,19 @@ impl ShellWindow {
                 let total_stages = way.stages.len();
                 let show_code = self.show_walk_code;
                 let weak_toggle = cx.weak_entity();
-                let weak_open_editor = cx.weak_entity();
                 let active_stop = way.stops.get(follow.stop);
-                let stop_path = active_stop.map(|s| s.path.clone());
-                let stop_line = active_stop.map_or(1, |s| s.line.max(1));
+                let top_headline = active_stop
+                    .and_then(|s| s.said.as_deref())
+                    .map(str::trim)
+                    .unwrap_or("");
+                let show_stage_title = !stage.title.trim().is_empty()
+                    && !stage.title.trim().eq_ignore_ascii_case(top_headline);
+                let show_stage_summary = !stage.summary.trim().is_empty()
+                    && !stage.summary.trim().eq_ignore_ascii_case(top_headline)
+                    && !stage
+                        .summary
+                        .trim()
+                        .eq_ignore_ascii_case(stage.title.trim());
 
                 let stage_pills: Vec<AnyElement> = way
                     .stages
@@ -2667,9 +2676,9 @@ impl ShellWindow {
                             .font_family(FONT_UI_FAMILY)
                             .text_size(px(11.0))
                             .font_weight(if active {
-                                FontWeight::BOLD
-                            } else {
                                 FontWeight::MEDIUM
+                            } else {
+                                FontWeight::NORMAL
                             })
                             .text_color(if active {
                                 rgb(theme.text_primary)
@@ -2693,65 +2702,6 @@ impl ShellWindow {
                     })
                     .collect();
 
-                let code_preview = (show_code && active_stop.is_some()).then(|| {
-                    let stop = active_stop.unwrap();
-                    let lines: Vec<AnyElement> = stop
-                        .code
-                        .iter()
-                        .take(6)
-                        .map(|(num, text)| {
-                            let is_lit = *num == stop.line;
-                            div()
-                                .w_full()
-                                .px(px(6.0))
-                                .py(px(1.0))
-                                .rounded(px(4.0))
-                                .bg(if is_lit {
-                                    rgba(theme.control_active_bg)
-                                } else {
-                                    rgba(0x0000_0000)
-                                })
-                                .flex()
-                                .items_center()
-                                .gap(px(8.0))
-                                .child(
-                                    div()
-                                        .w(px(26.0))
-                                        .flex_shrink_0()
-                                        .font_family(FONT_MONO_FAMILY)
-                                        .text_size(px(10.5))
-                                        .text_color(rgb(theme.text_muted))
-                                        .child(format!("{num}")),
-                                )
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .flex_1()
-                                        .truncate()
-                                        .font_family(FONT_MONO_FAMILY)
-                                        .text_size(px(11.0))
-                                        .text_color(if is_lit {
-                                            rgb(theme.text_primary)
-                                        } else {
-                                            rgb(theme.text_secondary)
-                                        })
-                                        .child(text.trim_start().to_string()),
-                                )
-                                .into_any_element()
-                        })
-                        .collect();
-                    div()
-                        .debug_selector(|| "walk-stage-code-well".to_string())
-                        .w_full()
-                        .p(px(6.0))
-                        .rounded(px(8.0))
-                        .bg(rgb(theme.surface_primary))
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.0))
-                        .children(lines)
-                });
-
                 let toggle_label = if show_code { "Hide code" } else { "Show code" };
                 let toggle_btn = glass_pill(
                     "walk-toggle-code-btn",
@@ -2763,31 +2713,13 @@ impl ShellWindow {
                 )
                 .debug_selector(|| "walk-toggle-code-btn".to_string())
                 .px(px(11.0))
-                .font_weight(FontWeight::BOLD)
+                .font_weight(FontWeight::MEDIUM)
                 .on_click(move |_: &ClickEvent, _window, cx| {
                     let _ = weak_toggle.update(cx, |this, cx| {
                         this.show_walk_code = !this.show_walk_code;
                         sound::play(Moment::Select);
                         cx.notify();
                     });
-                });
-
-                let open_btn = (show_code && stop_path.is_some()).then(|| {
-                    let path = stop_path.unwrap();
-                    glass_pill(
-                        "walk-open-editor-btn",
-                        "Open file",
-                        GlassPillStyle::Quiet,
-                        28.0,
-                        theme.surface_sheet,
-                        theme,
-                    )
-                    .px(px(10.0))
-                    .on_click(move |_: &ClickEvent, _window, cx| {
-                        let _ = weak_open_editor.update(cx, |this, cx| {
-                            this.open_project_file(&path, stop_line, cx);
-                        });
-                    })
                 });
 
                 return Some(
@@ -2830,7 +2762,7 @@ impl ShellWindow {
                                             div()
                                                 .font_family(FONT_UI_FAMILY)
                                                 .text_size(px(11.5))
-                                                .font_weight(FontWeight::BOLD)
+                                                .font_weight(FontWeight::MEDIUM)
                                                 .text_color(rgb(theme.accent_outgoing))
                                                 .child(format!(
                                                     "stage {} of {total_stages}",
@@ -2845,43 +2777,41 @@ impl ShellWindow {
                                                 .children(stage_pills),
                                         ),
                                 )
-                                .child(
+                                .children(show_stage_title.then(|| {
                                     div()
                                         .font_family(FONT_UI_FAMILY)
                                         .text_size(px(13.5))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(rgb(theme.text_primary))
-                                        .child(stage.title.clone()),
-                                )
-                                .child(
+                                        .child(stage.title.clone())
+                                }))
+                                .children(show_stage_summary.then(|| {
                                     div()
                                         .font_family(FONT_UI_FAMILY)
                                         .text_size(px(12.0))
                                         .line_height(px(17.5))
                                         .text_color(rgb(theme.text_secondary))
-                                        .child(stage.summary.clone()),
-                                )
+                                        .child(stage.summary.clone())
+                                }))
                                 .children(
                                     (follow.stop == 0).then(|| way.about.clone()).flatten().map(
                                         |about| {
                                             div()
                                                 .font_family(FONT_UI_FAMILY)
-                                                .text_size(px(11.5))
-                                                .line_height(px(16.5))
-                                                .text_color(rgb(theme.text_muted))
+                                                .text_size(px(12.0))
+                                                .line_height(px(17.5))
+                                                .text_color(rgb(theme.text_secondary))
                                                 .child(about)
                                         },
                                     ),
                                 )
-                                .children(code_preview)
                                 .child(
                                     div()
                                         .pt(px(2.0))
                                         .flex()
                                         .items_center()
                                         .gap(px(6.0))
-                                        .child(toggle_btn)
-                                        .children(open_btn),
+                                        .child(toggle_btn),
                                 ),
                         )
                         .into_any_element(),
@@ -4881,6 +4811,14 @@ impl ShellWindow {
         if let Some(screen) = self.ways_in_element(theme, window, cx) {
             return workspace(theme, screen, None);
         }
+        // Keep the bottom canvas code tray synced with the layered Stage HUD's
+        // `Show code` / `Hide code` toggle during staged feature walkthroughs.
+        let staged_feature_walk = self.parts.follow.is_some()
+            && self.parts.way().is_some_and(|w| {
+                matches!(w.source, crate::canvas::parts_follow::WaySource::Feature(_))
+                    && w.has_stages()
+            });
+        self.parts.hide_walk_tray = staged_feature_walk && !self.show_walk_code;
         let parts = self.parts_element(theme, window, cx);
         let shows_parts = parts.is_some();
         if !shows_parts {
@@ -8064,6 +8002,7 @@ impl ShellWindow {
     pub(crate) fn qa_stop_walk(&mut self, cx: &mut Context<Self>) {
         self.parts.leave(false);
         self.show_walk_code = false;
+        self.parts.hide_walk_tray = false;
         cx.notify();
     }
 
@@ -8219,21 +8158,48 @@ impl ShellWindow {
         self.ask_bar.open
     }
 
+    /// Returns `true` when the bottom 3D canvas code tray is currently drawn.
+    pub(crate) fn qa_has_walk_tray(&self) -> bool {
+        let Some(proj) = self.project.as_ref() else {
+            return false;
+        };
+        let frame = crate::canvas::parts_explain::tests_frame_for_window(&self.parts, &proj.root);
+        frame.ops.iter().any(|op| {
+            matches!(
+                op,
+                crate::canvas::parts_frame::DrawOp::Rect {
+                    what: crate::canvas::parts_frame::Thing::Tray,
+                    ..
+                }
+            )
+        })
+    }
+
     /// Returns whether a 3D frame draw op dims `key` as disabled (`cannot`).
+    /// `button_ink` dims disabled labels toward `colors.canvas` (reducing
+    /// lightness contrast well below enabled ink on both dark and light themes).
     pub(crate) fn qa_action_is_dimmed(&self, key: crate::canvas::parts_frame::ActionKey) -> bool {
         let Some(proj) = self.project.as_ref() else {
             return false;
         };
         let frame = crate::canvas::parts_explain::tests_frame_for_window(&self.parts, &proj.root);
-        let target_alpha = frame.ops.iter().find_map(|op| match op {
-            crate::canvas::parts_frame::DrawOp::Text { color, what, .. }
-                if *what == crate::canvas::parts_frame::Thing::KeyWords(key) =>
-            {
-                Some(color.a)
-            }
-            _ => None,
-        });
-        target_alpha.is_some_and(|a| a < 0.7)
+        let canvas_l = crate::canvas::parts_frame::PartsColors::of(
+            &crate::theme::ThemeTokens::builtin(&crate::theme::ThemeId::StaticNoir).unwrap(),
+        )
+        .canvas
+        .l;
+        frame
+            .ops
+            .iter()
+            .find_map(|op| match op {
+                crate::canvas::parts_frame::DrawOp::Text { color, what, .. }
+                    if *what == crate::canvas::parts_frame::Thing::KeyWords(key) =>
+                {
+                    Some((color.l - canvas_l).abs() < 0.45 || color.a < 0.7)
+                }
+                _ => None,
+            })
+            .unwrap_or(false)
     }
 }
 
