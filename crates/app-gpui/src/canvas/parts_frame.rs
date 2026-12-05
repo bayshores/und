@@ -1196,7 +1196,7 @@ impl PartsWords {
 }
 
 /// The colors of the picture, from the theme.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PartsColors {
     pub canvas: Hsla,
     pub text: Hsla,
@@ -2225,34 +2225,36 @@ impl PartsColors {
 /// The outline of box `a` on the screen: the convex hull of its eight
 /// corners, in order around it.
 pub(crate) fn box_outline(view: &FrameView, a: &Box3) -> Vec<Pt> {
-    let mut points: Vec<Pt> = Vec::with_capacity(8);
-    for x in [a.x, a.x + a.width] {
-        for y in [a.y, a.y + a.height] {
-            for z in [a.z, a.z + a.depth] {
-                points.push(view.at(x, y, z));
-            }
-        }
-    }
+    let mut points = [
+        view.at(a.x, a.y, a.z),
+        view.at(a.x, a.y, a.z + a.depth),
+        view.at(a.x, a.y + a.height, a.z),
+        view.at(a.x, a.y + a.height, a.z + a.depth),
+        view.at(a.x + a.width, a.y, a.z),
+        view.at(a.x + a.width, a.y, a.z + a.depth),
+        view.at(a.x + a.width, a.y + a.height, a.z),
+        view.at(a.x + a.width, a.y + a.height, a.z + a.depth),
+    ];
     points.sort_by(|p, q| p.x.total_cmp(&q.x).then(p.y.total_cmp(&q.y)));
     let cross = |o: Pt, a: Pt, b: Pt| (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
-    let mut hull: Vec<Pt> = Vec::new();
-    for pass in 0..2 {
-        let start = hull.len();
-        let list: Vec<Pt> = if pass == 0 {
-            points.clone()
-        } else {
-            points.iter().rev().copied().collect()
-        };
-        for p in list {
-            while hull.len() >= start + 2
-                && cross(hull[hull.len() - 2], hull[hull.len() - 1], p) <= 0.0
-            {
-                hull.pop();
-            }
-            hull.push(p);
+    let mut hull: Vec<Pt> = Vec::with_capacity(8);
+    for &p in &points {
+        while hull.len() >= 2 && cross(hull[hull.len() - 2], hull[hull.len() - 1], p) <= 0.0 {
+            hull.pop();
         }
-        hull.pop();
+        hull.push(p);
     }
+    hull.pop();
+    let upper_start = hull.len();
+    for &p in points.iter().rev() {
+        while hull.len() >= upper_start + 2
+            && cross(hull[hull.len() - 2], hull[hull.len() - 1], p) <= 0.0
+        {
+            hull.pop();
+        }
+        hull.push(p);
+    }
+    hull.pop();
     hull
 }
 
@@ -2287,6 +2289,7 @@ pub(crate) fn flag_foot(view: &FrameView, a: &Box3) -> Pt {
 /// edge (#506) or drawn over a block it does not belong to (#507), as a
 /// name that would cover another name is; its blocks still say what they
 /// are.
+#[cfg(test)]
 fn file_name_place(
     corners: &[Pt; 4],
     width: f32,
@@ -2299,6 +2302,7 @@ fn file_name_place(
 /// Like `file_name_place`, also requiring `extra_free` to hold for the
 /// full name box (so a file name moved off a tray's leader stays off the
 /// leader and off every other name, #512).
+#[cfg(test)]
 fn file_name_place_if(
     corners: &[Pt; 4],
     width: f32,
@@ -2353,31 +2357,120 @@ fn file_name_place_if(
     None
 }
 
-/// `true` when the rectangle `r` and the convex outline `outline` share
-/// more than an edge.
-pub(crate) fn rect_meets_outline(r: &Bounds<f32>, outline: &[Pt]) -> bool {
-    if outline.len() < 3 {
-        return false;
-    }
-    let corners = [
-        r.origin,
-        point(r.origin.x + r.size.width, r.origin.y),
-        point(r.origin.x + r.size.width, r.origin.y + r.size.height),
-        point(r.origin.x, r.origin.y + r.size.height),
-    ];
-    let mut axes: Vec<Pt> = vec![point(1.0, 0.0), point(0.0, 1.0)];
-    for (k, p) in outline.iter().enumerate() {
-        let q = outline[(k + 1) % outline.len()];
-        axes.push(point(q.y - p.y, p.x - q.x));
-    }
-    for axis in axes {
-        let span = |list: &[Pt]| {
-            list.iter()
-                .map(|p| p.x * axis.x + p.y * axis.y)
-                .fold((f32::MAX, f32::MIN), |(lo, hi), v| (lo.min(v), hi.max(v)))
+/// A convex 2D hull paired with its precomputed axis-aligned bounding box and
+/// centroid so collision and segment-clipping checks reject non-overlapping
+/// pairs in O(1) without heap allocation.
+#[derive(Clone, Debug)]
+pub(crate) struct BoundedHull {
+    pub bounds: Bounds<f32>,
+    pub hull: Vec<Pt>,
+    pub center: Pt,
+}
+
+impl BoundedHull {
+    pub(crate) fn of(hull: Vec<Pt>) -> Self {
+        let bounds = if hull.is_empty() {
+            Bounds {
+                origin: point(0.0, 0.0),
+                size: size(0.0, 0.0),
+            }
+        } else {
+            bounds_of(&hull)
         };
-        let (a0, a1) = span(&corners);
-        let (b0, b1) = span(outline);
+        let center = hull_center(&hull);
+        Self {
+            bounds,
+            hull,
+            center,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn meets_rect(&self, r: &Bounds<f32>) -> bool {
+        if self.hull.len() < 3 {
+            return false;
+        }
+        let rx0 = r.origin.x;
+        let rx1 = rx0 + r.size.width;
+        let ry0 = r.origin.y;
+        let ry1 = ry0 + r.size.height;
+        let ox0 = self.bounds.origin.x;
+        let ox1 = ox0 + self.bounds.size.width;
+        let oy0 = self.bounds.origin.y;
+        let oy1 = oy0 + self.bounds.size.height;
+        if rx1 <= ox0 + 0.01 || ox1 <= rx0 + 0.01 || ry1 <= oy0 + 0.01 || oy1 <= ry0 + 0.01 {
+            return false;
+        }
+        rect_meets_outline_edges(rx0, rx1, ry0, ry1, &self.hull)
+    }
+
+    #[inline]
+    pub(crate) fn length_inside(&self, from: Pt, to: Pt) -> f32 {
+        if self.hull.len() < 3 {
+            return 0.0;
+        }
+        let sx0 = from.x.min(to.x);
+        let sx1 = from.x.max(to.x);
+        let sy0 = from.y.min(to.y);
+        let sy1 = from.y.max(to.y);
+        let bx0 = self.bounds.origin.x;
+        let bx1 = bx0 + self.bounds.size.width;
+        let by0 = self.bounds.origin.y;
+        let by1 = by0 + self.bounds.size.height;
+        if sx1 < bx0 || sx0 > bx1 || sy1 < by0 || sy0 > by1 {
+            return 0.0;
+        }
+        length_inside_with_center(&self.hull, self.center, from, to)
+    }
+}
+
+#[inline]
+fn hull_center(hull: &[Pt]) -> Pt {
+    if hull.is_empty() {
+        return point(0.0, 0.0);
+    }
+    let inv = 1.0 / hull.len() as f32;
+    let mut sx = 0.0f32;
+    let mut sy = 0.0f32;
+    for p in hull {
+        sx += p.x;
+        sy += p.y;
+    }
+    point(sx * inv, sy * inv)
+}
+
+#[inline]
+fn rect_meets_outline_edges(rx0: f32, rx1: f32, ry0: f32, ry1: f32, outline: &[Pt]) -> bool {
+    let n = outline.len();
+    for k in 0..n {
+        let p = outline[k];
+        let q = outline[(k + 1) % n];
+        let ax = q.y - p.y;
+        let ay = p.x - q.x;
+        let (ax_lo, ax_hi) = if ax >= 0.0 {
+            (rx0 * ax, rx1 * ax)
+        } else {
+            (rx1 * ax, rx0 * ax)
+        };
+        let (ay_lo, ay_hi) = if ay >= 0.0 {
+            (ry0 * ay, ry1 * ay)
+        } else {
+            (ry1 * ay, ry0 * ay)
+        };
+        let a0 = ax_lo + ay_lo;
+        let a1 = ax_hi + ay_hi;
+
+        let mut b0 = f32::MAX;
+        let mut b1 = f32::MIN;
+        for pt in outline {
+            let v = pt.x * ax + pt.y * ay;
+            if v < b0 {
+                b0 = v;
+            }
+            if v > b1 {
+                b1 = v;
+            }
+        }
         if a1 <= b0 + 0.01 || b1 <= a0 + 0.01 {
             return false;
         }
@@ -2385,7 +2478,172 @@ pub(crate) fn rect_meets_outline(r: &Bounds<f32>, outline: &[Pt]) -> bool {
     true
 }
 
+/// Fast zero-allocation Liang-Barsky clip returning the pixel length of the
+/// segment `from..to` that lies inside axis-aligned rectangle `r`.
+#[inline]
+pub(crate) fn rect_length_inside(r: &Bounds<f32>, from: Pt, to: Pt) -> f32 {
+    let x0 = r.origin.x;
+    let x1 = x0 + r.size.width;
+    let y0 = r.origin.y;
+    let y1 = y0 + r.size.height;
+    let sx0 = from.x.min(to.x);
+    let sx1 = from.x.max(to.x);
+    let sy0 = from.y.min(to.y);
+    let sy1 = from.y.max(to.y);
+    if sx1 < x0 || sx0 > x1 || sy1 < y0 || sy0 > y1 {
+        return 0.0;
+    }
+    let dx = to.x - from.x;
+    let dy = to.y - from.y;
+    let (mut t0, mut t1) = (0.0f32, 1.0f32);
+    for (p, q) in [
+        (-dx, from.x - x0),
+        (dx, x1 - from.x),
+        (-dy, from.y - y0),
+        (dy, y1 - from.y),
+    ] {
+        if p == 0.0 {
+            if q < 0.0 {
+                return 0.0;
+            }
+        } else {
+            let t = q / p;
+            if p < 0.0 {
+                if t > t1 {
+                    return 0.0;
+                }
+                if t > t0 {
+                    t0 = t;
+                }
+            } else {
+                if t < t0 {
+                    return 0.0;
+                }
+                if t < t1 {
+                    t1 = t;
+                }
+            }
+        }
+    }
+    (t1 - t0).max(0.0) * dx.hypot(dy)
+}
+
+/// `true` when the rectangle `r` and the convex outline `outline` share
+/// more than an edge.
+#[cfg(test)]
+pub(crate) fn rect_meets_outline(r: &Bounds<f32>, outline: &[Pt]) -> bool {
+    if outline.len() < 3 {
+        return false;
+    }
+    let rx0 = r.origin.x;
+    let rx1 = rx0 + r.size.width;
+    let ry0 = r.origin.y;
+    let ry1 = ry0 + r.size.height;
+    let (mut ox0, mut ox1) = (f32::MAX, f32::MIN);
+    let (mut oy0, mut oy1) = (f32::MAX, f32::MIN);
+    for pt in outline {
+        if pt.x < ox0 {
+            ox0 = pt.x;
+        }
+        if pt.x > ox1 {
+            ox1 = pt.x;
+        }
+        if pt.y < oy0 {
+            oy0 = pt.y;
+        }
+        if pt.y > oy1 {
+            oy1 = pt.y;
+        }
+    }
+    if rx1 <= ox0 + 0.01 || ox1 <= rx0 + 0.01 || ry1 <= oy0 + 0.01 || oy1 <= ry0 + 0.01 {
+        return false;
+    }
+    rect_meets_outline_edges(rx0, rx1, ry0, ry1, outline)
+}
+
+/// Bounded outlines of all blocks and all bridges separately, computed once per frame.
+fn scene_bounded_hulls(
+    scene: &PartsScene,
+    view: &FrameView,
+) -> (Vec<BoundedHull>, Vec<BoundedHull>) {
+    let blocks: Vec<BoundedHull> = scene
+        .grounds
+        .iter()
+        .flat_map(|ground| ground.slabs.iter())
+        .flat_map(|slab| slab.blocks.iter())
+        .map(|block| BoundedHull::of(box_outline(view, &block.area)))
+        .collect();
+    let bridges: Vec<BoundedHull> = scene
+        .bridges
+        .iter()
+        .map(|bridge| BoundedHull::of(box_outline(view, &bridge.area)))
+        .collect();
+    (blocks, bridges)
+}
+
+fn file_name_place_bounded(
+    corners: &[Pt; 4],
+    width: f32,
+    blocks: &[BoundedHull],
+    bridges: &[BoundedHull],
+    sides: (f32, f32),
+) -> Option<Pt> {
+    file_name_place_if_bounded(corners, width, blocks, bridges, sides, |_| true)
+}
+
+fn file_name_place_if_bounded(
+    corners: &[Pt; 4],
+    width: f32,
+    blocks: &[BoundedHull],
+    bridges: &[BoundedHull],
+    sides: (f32, f32),
+    extra_free: impl Fn(&Bounds<f32>) -> bool,
+) -> Option<Pt> {
+    let place = |corner: Pt| point(corner.x - width / 2.0, corner.y + 14.0 - 9.0);
+    let free = |at: Pt| {
+        let r = Bounds {
+            origin: point(at.x, at.y + 3.0),
+            size: size(width, 12.0),
+        };
+        let full = Bounds {
+            origin: at,
+            size: size(width, 18.0),
+        };
+        at.x >= sides.0
+            && at.x + width <= sides.1
+            && !blocks.iter().any(|h| h.meets_rect(&r))
+            && !bridges.iter().any(|h| h.meets_rect(&r))
+            && extra_free(&full)
+    };
+    let mut order = *corners;
+    order.sort_by(|p, q| {
+        p.x.round()
+            .total_cmp(&q.x.round())
+            .then(q.y.total_cmp(&p.y))
+    });
+    let center = point(
+        (corners[0].x + corners[1].x + corners[2].x + corners[3].x) * 0.25,
+        (corners[0].y + corners[1].y + corners[2].y + corners[3].y) * 0.25,
+    );
+    for step in 0..=8 {
+        for corner in &order {
+            let (dx, dy) = (corner.x - center.x, corner.y - center.y);
+            let length = (dx * dx + dy * dy).sqrt().max(1.0);
+            let out = 8.0 * step as f32;
+            let nudged = point(corner.x + dx / length * out, corner.y + dy / length * out);
+            for side in [0.0, -1.0, 1.0] {
+                let at = place(point(nudged.x + side * (width / 2.0 + 4.0), nudged.y));
+                if free(at) {
+                    return Some(at);
+                }
+            }
+        }
+    }
+    None
+}
+
 /// The outlines of every block and bridge of `scene` at rest.
+#[cfg(test)]
 pub(crate) fn box_outlines(scene: &PartsScene, view: &FrameView) -> Vec<Vec<Pt>> {
     let blocks = scene
         .grounds
@@ -2574,6 +2832,7 @@ fn keep_inside(text_at: Pt, on_left: bool, laid: (f32, f32), room: (f32, f32)) -
 struct Busy {
     hull: Vec<Pt>,
     bounds: Bounds<f32>,
+    center: Pt,
     hard: bool,
     /// What a note's line pays for each pixel it runs across this shape.
     line_cost: f32,
@@ -2587,23 +2846,23 @@ fn hull_of(mut points: Vec<Pt>) -> Vec<Pt> {
     points.sort_by(|a, b| a.x.total_cmp(&b.x).then(a.y.total_cmp(&b.y)));
     let cross = |o: Pt, a: Pt, b: Pt| (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
     let mut hull: Vec<Pt> = Vec::with_capacity(points.len() + 1);
-    for pass in 0..2 {
-        let start = hull.len();
-        let ordered: Box<dyn Iterator<Item = &Pt>> = if pass == 0 {
-            Box::new(points.iter())
-        } else {
-            Box::new(points.iter().rev())
-        };
-        for &p in ordered {
-            while hull.len() >= start + 2
-                && cross(hull[hull.len() - 2], hull[hull.len() - 1], p) <= 0.0
-            {
-                hull.pop();
-            }
-            hull.push(p);
+    for &p in &points {
+        while hull.len() >= 2 && cross(hull[hull.len() - 2], hull[hull.len() - 1], p) <= 0.0 {
+            hull.pop();
         }
-        hull.pop();
+        hull.push(p);
     }
+    hull.pop();
+    let upper_start = hull.len();
+    for &p in points.iter().rev() {
+        while hull.len() >= upper_start + 2
+            && cross(hull[hull.len() - 2], hull[hull.len() - 1], p) <= 0.0
+        {
+            hull.pop();
+        }
+        hull.push(p);
+    }
+    hull.pop();
     hull
 }
 
@@ -2621,11 +2880,56 @@ pub(crate) fn bounds_of(points: &[Pt]) -> Bounds<f32> {
 
 /// How many square pixels of `rect` the convex `hull` covers.
 fn covered_area(hull: &[Pt], rect: &Bounds<f32>) -> f32 {
+    if hull.len() < 3 {
+        return 0.0;
+    }
     let (x0, y0) = (rect.origin.x, rect.origin.y);
     let (x1, y1) = (x0 + rect.size.width, y0 + rect.size.height);
+    if hull.len() <= 12 {
+        let mut poly = [point(0.0, 0.0); 16];
+        let mut next = [point(0.0, 0.0); 16];
+        let mut plen = hull.len();
+        poly[..plen].copy_from_slice(hull);
+        for (across_x, way, value) in [
+            (true, 1.0, x0),
+            (true, -1.0, x1),
+            (false, 1.0, y0),
+            (false, -1.0, y1),
+        ] {
+            if plen == 0 {
+                return 0.0;
+            }
+            let mut nlen = 0usize;
+            for k in 0..plen {
+                let a = poly[k];
+                let b = poly[(k + 1) % plen];
+                let da = way * (if across_x { a.x } else { a.y } - value);
+                let db = way * (if across_x { b.x } else { b.y } - value);
+                if da >= 0.0 {
+                    next[nlen] = a;
+                    nlen += 1;
+                }
+                if (da >= 0.0) != (db >= 0.0) {
+                    let t = da / (da - db);
+                    next[nlen] = point(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t);
+                    nlen += 1;
+                }
+            }
+            poly[..nlen].copy_from_slice(&next[..nlen]);
+            plen = nlen;
+        }
+        if plen < 3 {
+            return 0.0;
+        }
+        let mut sum = 0.0f32;
+        for k in 0..plen {
+            let a = poly[k];
+            let b = poly[(k + 1) % plen];
+            sum += a.x * b.y - b.x * a.y;
+        }
+        return sum.abs() * 0.5;
+    }
     let mut poly: Vec<Pt> = hull.to_vec();
-    // Cut the outline by each side of the rectangle in turn: a side is
-    // across x or y, which way is inside, and where it is.
     for (across_x, way, value) in [
         (true, 1.0, x0),
         (true, -1.0, x1),
@@ -2663,23 +2967,15 @@ fn covered_area(hull: &[Pt], rect: &Bounds<f32>) -> f32 {
         / 2.0
 }
 
-/// How long a stretch of the line from `from` to `to` runs inside the
-/// convex `hull`, in pixels.
-pub(crate) fn length_inside(hull: &[Pt], from: Pt, to: Pt) -> f32 {
-    if hull.len() < 3 {
-        return 0.0;
-    }
-    let n = hull.len() as f32;
-    let middle = hull.iter().fold(point(0.0, 0.0), |sum, p| {
-        point(sum.x + p.x / n, sum.y + p.y / n)
-    });
+#[inline]
+fn length_inside_with_center(hull: &[Pt], middle: Pt, from: Pt, to: Pt) -> f32 {
     let cross = |a: Pt, b: Pt, p: Pt| (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x);
     let (mut low, mut high) = (0.0f32, 1.0f32);
-    for k in 0..hull.len() {
-        let (a, b) = (hull[k], hull[(k + 1) % hull.len()]);
+    let n = hull.len();
+    for k in 0..n {
+        let a = hull[k];
+        let b = hull[(k + 1) % n];
         let side = cross(a, b, middle).signum();
-        // Inside where `side * cross` is not below 0; it changes linearly
-        // along the line.
         let start = side * cross(a, b, from);
         let end = side * cross(a, b, to);
         if start < 0.0 && end < 0.0 {
@@ -2690,8 +2986,47 @@ pub(crate) fn length_inside(hull: &[Pt], from: Pt, to: Pt) -> f32 {
         } else if end < 0.0 {
             high = high.min(start / (start - end));
         }
+        if high <= low {
+            return 0.0;
+        }
     }
     (high - low).max(0.0) * (to.x - from.x).hypot(to.y - from.y)
+}
+
+/// How long a stretch of the line from `from` to `to` runs inside the
+/// convex `hull`, in pixels.
+pub(crate) fn length_inside(hull: &[Pt], from: Pt, to: Pt) -> f32 {
+    if hull.len() < 3 {
+        return 0.0;
+    }
+    let sx0 = from.x.min(to.x);
+    let sx1 = from.x.max(to.x);
+    let sy0 = from.y.min(to.y);
+    let sy1 = from.y.max(to.y);
+    let (mut hx0, mut hx1) = (f32::MAX, f32::MIN);
+    let (mut hy0, mut hy1) = (f32::MAX, f32::MIN);
+    let (mut cx, mut cy) = (0.0f32, 0.0f32);
+    for p in hull {
+        if p.x < hx0 {
+            hx0 = p.x;
+        }
+        if p.x > hx1 {
+            hx1 = p.x;
+        }
+        if p.y < hy0 {
+            hy0 = p.y;
+        }
+        if p.y > hy1 {
+            hy1 = p.y;
+        }
+        cx += p.x;
+        cy += p.y;
+    }
+    if sx1 < hx0 || sx0 > hx1 || sy1 < hy0 || sy0 > hy1 {
+        return 0.0;
+    }
+    let inv = 1.0 / hull.len() as f32;
+    length_inside_with_center(hull, point(cx * inv, cy * inv), from, to)
 }
 
 /// How far a block's leader to the tray keeps from a name it passes.
@@ -2791,29 +3126,32 @@ fn leader_end_avoiding(
 }
 
 /// The shapes of the picture at rest, as the first view puts them.
+#[allow(clippy::too_many_arguments)]
 fn busy_shapes(
     scene: &PartsScene,
     view: &FrameView,
     words: &PartsWords,
     measure: &dyn Measure,
     sides: (f32, f32),
+    rest_names: &[Bounds<f32>],
+    rest_tags: &[Option<TagPlace>],
+    block_hulls: &[BoundedHull],
+    bridge_hulls: &[BoundedHull],
 ) -> Vec<Busy> {
     let mut busy = Vec::new();
     // Each bridge's tag, where it lies at rest.
-    for place in tag_places_at_rest(scene, view, words, &[], Some(sides), measure)
-        .into_iter()
-        .flatten()
-    {
+    for place in rest_tags.iter().flatten() {
         let tag = place.bounds;
         let (o, z) = (tag.origin, tag.size);
-        let hull = hull_of(vec![
+        let hull = vec![
             o,
             point(o.x + z.width, o.y),
             point(o.x + z.width, o.y + z.height),
             point(o.x, o.y + z.height),
-        ]);
+        ];
         // A line through a tag's words reads as crossed out.
         busy.push(Busy {
+            center: point(o.x + z.width * 0.5, o.y + z.height * 0.5),
             bounds: tag,
             hull,
             hard: true,
@@ -2824,8 +3162,7 @@ fn busy_shapes(
     // On the picture by feature, a note's line through the name of a
     // block or a file reads as crossing it out, as through a tag.
     if features::by_feature(scene) {
-        let mut names = rest_block_names(scene, view, words, measure);
-        let outlines = box_outlines(scene, view);
+        let mut names = rest_names.to_vec();
         for (g, ground) in scene.grounds.iter().enumerate() {
             for (s, slab) in ground.slabs.iter().enumerate() {
                 if matches!(slab.blocks.as_slice(), [only] if only.node == slab.file) || !slab.drawn
@@ -2841,7 +3178,9 @@ fn busy_shapes(
                 ];
                 let name = &words.files[g][s];
                 let width = measure.width(name, FILE_NAME_SIZE, FontWeight::NORMAL, true);
-                if let Some(origin) = file_name_place(&corners, width, &outlines, sides) {
+                if let Some(origin) =
+                    file_name_place_bounded(&corners, width, block_hulls, bridge_hulls, sides)
+                {
                     names.push(Bounds {
                         origin,
                         size: size(width, 18.0),
@@ -2851,6 +3190,10 @@ fn busy_shapes(
         }
         for bounds in names {
             busy.push(Busy {
+                center: point(
+                    bounds.origin.x + bounds.size.width * 0.5,
+                    bounds.origin.y + bounds.size.height * 0.5,
+                ),
                 bounds,
                 hull: rect_hull(&bounds),
                 hard: true,
@@ -2862,25 +3205,35 @@ fn busy_shapes(
     // On the picture by feature the grounds are full of names and lanes: a
     // note keeps off them as off a block, in the free room around them.
     let grounds_count = features::by_feature(scene);
-    for item in scene.items() {
-        let hard = match item {
-            PartsItem::Block(_) | PartsItem::Bridge(_) => true,
-            PartsItem::Ground(_) => grounds_count,
-            PartsItem::Slab(_) => continue,
-        };
-        let points: Vec<Pt> = scene
-            .area(item)
-            .corners()
-            .iter()
-            .map(|&(x, y, z)| view.at(x, y, z))
-            .collect();
-        let hull = hull_of(points);
+    for h in block_hulls {
         busy.push(Busy {
-            bounds: bounds_of(&hull),
-            hull,
-            hard,
+            bounds: h.bounds,
+            center: h.center,
+            hull: h.hull.clone(),
+            hard: true,
             line_cost: 12.0,
-            no_line: !matches!(item, PartsItem::Ground(_)),
+            no_line: true,
+        });
+    }
+    for h in bridge_hulls {
+        busy.push(Busy {
+            bounds: h.bounds,
+            center: h.center,
+            hull: h.hull.clone(),
+            hard: true,
+            line_cost: 12.0,
+            no_line: true,
+        });
+    }
+    for ground in &scene.grounds {
+        let bh = BoundedHull::of(box_outline(view, &ground.area));
+        busy.push(Busy {
+            bounds: bh.bounds,
+            center: bh.center,
+            hull: bh.hull,
+            hard: grounds_count,
+            line_cost: 12.0,
+            no_line: false,
         });
     }
     busy
@@ -2910,7 +3263,28 @@ fn choose_note_place(
     let (width, height) = laid;
     let (preferred_left, offset) = preferred;
     let is_warning = cluster.is_some();
-    let score = |text_at: Pt, on_left: bool| -> Option<f32> {
+    let wanted = point(anchor.x + offset.x, anchor.y + offset.y);
+    let mut from_pts: Vec<Pt> = Vec::with_capacity(1 + more.len());
+    from_pts.push(anchor);
+    from_pts.extend_from_slice(more);
+    // Hoist ring_contains out of the ~150-candidate loop: it depends only on
+    // the fixed anchor/more dots, never on candidate `text_at`.
+    let stride = from_pts.len();
+    let mut shape_contains_from = vec![false; busy.len() * stride];
+    for (si, shape) in busy.iter().enumerate() {
+        for (fi, &from) in from_pts.iter().enumerate() {
+            let b = &shape.bounds;
+            if from.x >= b.origin.x
+                && from.x <= b.origin.x + b.size.width
+                && from.y >= b.origin.y
+                && from.y <= b.origin.y + b.size.height
+                && ring_contains(&shape.hull, from)
+            {
+                shape_contains_from[si * stride + fi] = true;
+            }
+        }
+    }
+    let score = |text_at: Pt, on_left: bool, best_cost: f32| -> Option<f32> {
         // Freeze callout side during active 3D orbit so labels never snap
         // across blocks while rotating the scene.
         if orbiting {
@@ -2933,11 +3307,20 @@ fn choose_note_place(
         {
             return None;
         }
+        let mut cost = 0.6 * (text_at.x - wanted.x).hypot(text_at.y - wanted.y);
+        if let Some(was) = was {
+            cost += stay * (text_at.x - was.x).hypot(text_at.y - was.y);
+        }
+        if !orbiting && prev_on_left.is_some_and(|prev| prev != on_left) {
+            cost += 90.0;
+        }
+        if cost >= best_cost {
+            return None;
+        }
         let padded = Bounds {
             origin: point(origin.x - NOTE_PAD, origin.y - NOTE_PAD),
             size: size(width + 2.0 * NOTE_PAD, height + 2.0 * NOTE_PAD),
         };
-        let mut cost = 0.0;
         if let Some(cluster_rect) = cluster {
             if overlaps(&padded, &cluster_rect, 10.0) {
                 let x0 = padded.origin.x.max(cluster_rect.origin.x - 10.0);
@@ -2948,10 +3331,33 @@ fn choose_note_place(
                     .min(cluster_rect.origin.y + cluster_rect.size.height + 10.0);
                 let overlap_area = (x1 - x0).max(0.0) * (y1 - y0).max(0.0);
                 cost += overlap_area * 6.0;
+                if cost >= best_cost {
+                    return None;
+                }
             }
         }
-        for shape in busy {
-            if overlaps(&padded, &shape.bounds, 0.0) {
+        // Nor across the lines of the notes placed before it.
+        for &from in &from_pts {
+            for &(a, b) in lines {
+                if segments_cross(from, text_at, a, b) {
+                    cost += LINE_CROSSING;
+                }
+            }
+        }
+        if cost >= best_cost {
+            return None;
+        }
+        let anchor_sx0 = anchor.x.min(text_at.x);
+        let anchor_sx1 = anchor.x.max(text_at.x);
+        let anchor_sy0 = anchor.y.min(text_at.y);
+        let anchor_sy1 = anchor.y.max(text_at.y);
+        for (si, shape) in busy.iter().enumerate() {
+            let sb = &shape.bounds;
+            let bx0 = sb.origin.x;
+            let bx1 = bx0 + sb.size.width;
+            let by0 = sb.origin.y;
+            let by1 = by0 + sb.size.height;
+            if overlaps(&padded, sb, 0.0) {
                 let area = covered_area(&shape.hull, &padded);
                 cost += if shape.hard {
                     if is_warning {
@@ -2966,9 +3372,31 @@ fn choose_note_place(
             // The line should not run across other blocks and bridges
             // either; it starts on its own thing. So for each line of a
             // note with more than one dot.
-            for &from in std::iter::once(&anchor).chain(more) {
-                if shape.hard && !ring_contains(&shape.hull, from) {
-                    cost += shape.line_cost * length_inside(&shape.hull, from, text_at);
+            let mut anchor_len: Option<f32> = None;
+            if shape.hard && shape.hull.len() >= 3 {
+                for (fi, &from) in from_pts.iter().enumerate() {
+                    if !shape_contains_from[si * stride + fi] {
+                        let (sx0, sx1, sy0, sy1) = if fi == 0 {
+                            (anchor_sx0, anchor_sx1, anchor_sy0, anchor_sy1)
+                        } else {
+                            (
+                                from.x.min(text_at.x),
+                                from.x.max(text_at.x),
+                                from.y.min(text_at.y),
+                                from.y.max(text_at.y),
+                            )
+                        };
+                        if sx1 >= bx0 && sx0 <= bx1 && sy1 >= by0 && sy0 <= by1 {
+                            let len =
+                                length_inside_with_center(&shape.hull, shape.center, from, text_at);
+                            if fi == 0 {
+                                anchor_len = Some(len);
+                            }
+                            cost += shape.line_cost * len;
+                        } else if fi == 0 {
+                            anchor_len = Some(0.0);
+                        }
+                    }
                 }
             }
             // On board B6 the line from its own dot never runs across a
@@ -2976,33 +3404,33 @@ fn choose_note_place(
             // warning notes also avoid running their leader over names.
             if (strict || (is_warning && shape.line_cost >= 200.0))
                 && shape.no_line
-                && !ring_contains(&shape.hull, anchor)
-                && length_inside(&shape.hull, anchor, text_at) > 0.5
+                && !shape_contains_from[si * stride]
+                && anchor_sx1 >= bx0
+                && anchor_sx0 <= bx1
+                && anchor_sy1 >= by0
+                && anchor_sy0 <= by1
             {
-                cost += LINE_BLOCKED;
-            }
-        }
-        // Nor across the lines of the notes placed before it.
-        for &from in std::iter::once(&anchor).chain(more) {
-            for &(a, b) in lines {
-                if segments_cross(from, text_at, a, b) {
-                    cost += LINE_CROSSING;
+                let len = anchor_len.unwrap_or_else(|| {
+                    if shape.hull.len() >= 3 {
+                        length_inside_with_center(&shape.hull, shape.center, anchor, text_at)
+                    } else {
+                        0.0
+                    }
+                });
+                if len > 0.5 {
+                    cost += LINE_BLOCKED;
                 }
             }
-        }
-        let wanted = point(anchor.x + offset.x, anchor.y + offset.y);
-        cost += 0.6 * (text_at.x - wanted.x).hypot(text_at.y - wanted.y);
-        if let Some(was) = was {
-            cost += stay * (text_at.x - was.x).hypot(text_at.y - was.y);
-        }
-        if !orbiting && prev_on_left.is_some_and(|prev| prev != on_left) {
-            cost += 90.0;
+            if cost >= best_cost {
+                return None;
+            }
         }
         Some(cost)
     };
     let mut best: Option<(f32, Pt, bool)> = None;
     let consider = |best: &mut Option<(f32, Pt, bool)>, text_at: Pt, on_left: bool| {
-        if let Some(cost) = score(text_at, on_left) {
+        let limit = best.map_or(f32::INFINITY, |(least, _, _)| least);
+        if let Some(cost) = score(text_at, on_left, limit) {
             if best.is_none_or(|(least, _, _)| cost < least) {
                 *best = Some((cost, text_at, on_left));
             }
@@ -3398,15 +3826,9 @@ fn place_tags(
     order: &[usize],
     lit: impl Fn(usize) -> bool,
     lift_of: impl Fn(usize) -> f32,
+    block_hulls: &[BoundedHull],
     measure: &dyn Measure,
 ) -> Vec<Option<TagPlace>> {
-    let block_hulls: Vec<Vec<Pt>> = scene
-        .grounds
-        .iter()
-        .flat_map(|ground| &ground.slabs)
-        .flat_map(|slab| &slab.blocks)
-        .map(|block| box_outline(view, &block.area))
-        .collect();
     let island = features::by_feature(scene) && !looks::shows_part_names(scene);
     let mut placed: Vec<Option<TagPlace>> = vec![None; scene.bridges.len()];
     let mut kept: Vec<Bounds<f32>> = Vec::new();
@@ -3453,9 +3875,7 @@ fn place_tags(
                     mine.size.height + 2.0 * TAG_BLOCK_CLEAR,
                 ),
             };
-            !block_hulls
-                .iter()
-                .any(|hull| rect_meets_outline(&padded, hull))
+            !block_hulls.iter().any(|hull| hull.meets_rect(&padded))
         };
         let offsets_for = |width: f32| -> Vec<Pt> {
             if island {
@@ -3580,15 +4000,21 @@ fn place_tags(
 }
 
 /// Where each bridge's tag sits when the picture is at rest.
-fn tag_places_at_rest(
+#[allow(clippy::too_many_arguments)]
+fn tag_places_at_rest_with(
     scene: &PartsScene,
     view: &FrameView,
     words: &PartsWords,
+    rest_names: &[Bounds<f32>],
     avoid: &[Bounds<f32>],
     sides: Option<(f32, f32)>,
+    block_hulls: &[BoundedHull],
     measure: &dyn Measure,
 ) -> Vec<Option<TagPlace>> {
-    let mut names = rest_block_names(scene, view, words, measure);
+    if scene.bridges.is_empty() {
+        return Vec::new();
+    }
+    let mut names = rest_names.to_vec();
     names.extend_from_slice(avoid);
     let order: Vec<usize> = (0..scene.bridges.len()).collect();
     place_tags(
@@ -3600,6 +4026,7 @@ fn tag_places_at_rest(
         &order,
         |_| false,
         |_| 0.0,
+        block_hulls,
         measure,
     )
 }
@@ -4433,6 +4860,8 @@ impl Measure for FrameMeasureCache<'_> {
 
 /// Builds the whole frame.
 pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
+    #[cfg(test)]
+    crate::perf_counters::record_build_frame();
     let cached = FrameMeasureCache::new(measure);
     build_frame_inner(input, &cached)
 }
@@ -5641,6 +6070,32 @@ fn build_frame_inner(input: &FrameInput, measure: &dyn Measure) -> Frame {
         (pieces, laid, point(x, y))
     });
 
+    // Precompute projected convex hulls (with AABBs & centroids) once per frame
+    // and reuse them across note placement, file names, bridge tags, and visuals.
+    let (block_hulls, bridge_hulls) = match &view {
+        Some(v) => scene_bounded_hulls(scene, v),
+        None => (Vec::new(), Vec::new()),
+    };
+    let rest_names: Vec<Bounds<f32>> = match &view {
+        Some(v) if !scene.bridges.is_empty() || features::by_feature(scene) => {
+            rest_block_names(scene, v, words, measure)
+        }
+        _ => Vec::new(),
+    };
+    let rest_tags: Vec<Option<TagPlace>> = match &view {
+        Some(v) if !scene.bridges.is_empty() => tag_places_at_rest_with(
+            scene,
+            v,
+            words,
+            &rest_names,
+            &[],
+            Some(name_sides),
+            &block_hulls,
+            measure,
+        ),
+        _ => Vec::new(),
+    };
+
     // The notes: their dots, sentences and places. While a request is
     // followed the reading panel speaks instead.
     struct NotePlan {
@@ -5751,7 +6206,17 @@ fn build_frame_inner(input: &FrameInput, measure: &dyn Measure) -> Frame {
                     .map(|place| place.bounds),
             );
         }
-        let mut busy = busy_shapes(scene, view, words, measure, name_sides);
+        let mut busy = busy_shapes(
+            scene,
+            view,
+            words,
+            measure,
+            name_sides,
+            &rest_names,
+            &rest_tags,
+            &block_hulls,
+            &bridge_hulls,
+        );
         let kinds: Vec<NoteKind> = match (found, explained) {
             // While a feature is walked, the panel speaks.
             (None, Some(_)) if walking => Vec::new(),
@@ -5842,6 +6307,7 @@ fn build_frame_inner(input: &FrameInput, measure: &dyn Measure) -> Frame {
             for hull in &name_rects {
                 busy.push(Busy {
                     bounds: bounds_of(hull),
+                    center: hull_center(hull),
                     hull: hull.clone(),
                     hard: true,
                     line_cost: 60.0,
@@ -6098,11 +6564,11 @@ fn build_frame_inner(input: &FrameInput, measure: &dyn Measure) -> Frame {
             // pointing at it lights its bridge as pointing at the bridge
             // does.
             let at = pointer?;
-            let view = view.as_ref()?;
+            let _view = view.as_ref()?;
             if signed.is_some() {
                 return None;
             }
-            tag_places_at_rest(scene, view, words, &[], Some(name_sides), measure)
+            rest_tags
                 .iter()
                 .position(|place| place.as_ref().is_some_and(|p| contains(&p.bounds, at)))
                 .map(Target::Bridge)
@@ -6907,7 +7373,6 @@ fn build_frame_inner(input: &FrameInput, measure: &dyn Measure) -> Frame {
     // where no block or bridge covers them. On a crowded ground a name
     // that would cover a name already there, or the ground's own name, is
     // left out (its blocks still say what they are).
-    let outlines = box_outlines(scene, &view);
     let mut name_room: Vec<Bounds<f32>> = ops
         .iter()
         .filter(|op| matches!(op.what(), Thing::BlockName(_)))
@@ -6953,7 +7418,9 @@ fn build_frame_inner(input: &FrameInput, measure: &dyn Measure) -> Frame {
             ];
             let name = &words.files[g][s];
             let width = measure.width(name, FILE_NAME_SIZE, FontWeight::NORMAL, true);
-            let Some(place) = file_name_place(&corners, width, &outlines, name_sides) else {
+            let Some(place) =
+                file_name_place_bounded(&corners, width, &block_hulls, &bridge_hulls, name_sides)
+            else {
                 continue;
             };
             let bounds = Bounds {
@@ -7301,6 +7768,7 @@ fn build_frame_inner(input: &FrameInput, measure: &dyn Measure) -> Frame {
         &tag_order,
         must_show_tag,
         |b| if lit_bridge(b) { BRIDGE_LIFT_PX } else { 0.0 },
+        &block_hulls,
         measure,
     );
     for b in tag_order {
@@ -7790,6 +8258,8 @@ fn build_frame_inner(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 suppress_callouts: has_tab_focus || following.is_some(),
                 suppress_local_note: has_tab_focus || following.is_some(),
                 active: &active_screens,
+                block_hulls: Some(&block_hulls),
+                bridge_hulls: Some(&bridge_hulls),
             },
             measure,
         ) {
@@ -8025,10 +8495,11 @@ fn build_frame_inner(input: &FrameInput, measure: &dyn Measure) -> Frame {
                                 }
                                 _ => continue,
                             };
-                            let moved = file_name_place_if(
+                            let moved = file_name_place_if_bounded(
                                 &corners,
                                 width,
-                                &outlines,
+                                &block_hulls,
+                                &bridge_hulls,
                                 name_sides,
                                 |cand| {
                                     !line_meets_box(origin, to, cand, LEADER_CLEAR)

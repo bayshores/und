@@ -813,3 +813,405 @@ fn perf_virtualized_outline_and_changes_list_row_budget(cx: &mut TestAppContext)
         "Changes scrolled render must build < 80 rows for {changes_total} entries (got {changes_scrolled:?})"
     );
 }
+
+/// Builds a synthetic `PartsPicture` populated with both a PNG plot and a
+/// realistic `40 x 16` DataFrame `TableSnapshot` visual anchored to its blocks.
+fn synthetic_notebook_picture(with_large_table: bool) -> PartsPicture {
+    use crate::canvas::screens::{LoadedScreen, ScreenImage};
+    use und_core::screens::{ArtifactKind, Source, TableSnapshot};
+
+    let mut pic = synthetic_parts_picture(false);
+    let mut rgba = vec![0u8; 160 * 100 * 4];
+    for chunk in rgba.as_chunks_mut::<4>().0 {
+        *chunk = [55, 130, 210, 255];
+    }
+    let img = ScreenImage::from_rgba(160, 100, rgba).expect("sample plot rgba");
+
+    let cols = if with_large_table { 16 } else { 6 };
+    let rows = if with_large_table { 40 } else { 8 };
+    let headers: Vec<String> = (0..cols).map(|c| format!("metric_{c}")).collect();
+    let table_rows: Vec<Vec<String>> = (0..rows)
+        .map(|r| {
+            (0..cols)
+                .map(|c| {
+                    if c == 0 {
+                        format!("group_{r:02}")
+                    } else {
+                        format!("{:.2}", (r * cols + c) as f32 * 1.37)
+                    }
+                })
+                .collect()
+        })
+        .collect();
+    let table = TableSnapshot {
+        headers,
+        rows: table_rows,
+        total_rows: 1200,
+        total_cols: cols,
+        caption: Some("cleaned cohort metrics".to_string()),
+    };
+
+    pic.screens = vec![
+        LoadedScreen {
+            id: 101,
+            node: 2,
+            fallback_node: Some(1),
+            target_id: "src/app/app.ts#load".to_string(),
+            file: "src/app/app.ts".to_string(),
+            start_line: Some(1),
+            end_line: Some(20),
+            function_name: "load".to_string(),
+            place: "analysis.ipynb · cell 2".to_string(),
+            kind: ArtifactKind::Plot,
+            source: Source::NotebookOutput,
+            caption: Some("distribution of cohort scores".to_string()),
+            cell_ref: Some("cell:1:0".to_string()),
+            label: None,
+            out_of_date: false,
+            image: Some(img),
+            table: None,
+        },
+        LoadedScreen {
+            id: 102,
+            node: 5,
+            fallback_node: Some(4),
+            target_id: "src/core/api.rs#create_item".to_string(),
+            file: "src/core/api.rs".to_string(),
+            start_line: Some(1),
+            end_line: Some(20),
+            function_name: "create_item".to_string(),
+            place: "analysis.ipynb · cell 5".to_string(),
+            kind: ArtifactKind::Table,
+            source: Source::NotebookOutput,
+            caption: Some("summary dataframe table".to_string()),
+            cell_ref: Some("cell:4:0".to_string()),
+            label: None,
+            out_of_date: false,
+            image: None,
+            table: Some(table),
+        },
+    ];
+    pic
+}
+
+/// Gate 3 Test 4: Zero idle ticks and zero idle root renders across Map, Story,
+/// Quiz, Settings (Themes / Agents / General), Notebook (with plots & tables),
+/// and the Agent chooser screen.
+#[gpui::test]
+fn perf_zero_idle_ticks_across_story_quiz_settings_notebook_and_agent(cx: &mut TestAppContext) {
+    let _config = TestConfigFolder::new();
+    let (window, cx) = open_shell_window(false, cx);
+
+    // 1. Notebook Map with active plots + DataFrame tables (settled idle).
+    attach_synthetic_project(
+        &window,
+        cx,
+        "idle-views",
+        12,
+        Some(synthetic_notebook_picture(false)),
+        false,
+        ActiveTab::Map,
+    );
+    window.update(cx, |view, cx| {
+        if let Some(proj) = view.project.take() {
+            view.attach_story_views(&proj, cx);
+            view.project = Some(proj);
+        }
+        cx.notify();
+    });
+    settle_entrance_animations(cx);
+    assert_zero_idle_for_2s(cx, "Notebook Map with visuals (active idle)");
+
+    // 2. Full-canvas Story tab (settled idle).
+    window.update(cx, |view, cx| {
+        view.select_tab(ActiveTab::Story, cx);
+    });
+    settle_entrance_animations(cx);
+    assert_zero_idle_for_2s(cx, "Story tab (active idle)");
+
+    // 3. Quiz tab (settled idle).
+    window.update(cx, |view, cx| {
+        view.select_tab(ActiveTab::Quiz, cx);
+    });
+    settle_entrance_animations(cx);
+    assert_zero_idle_for_2s(cx, "Quiz tab (active idle)");
+
+    // 4. Settings overlay across Themes, Agents, and General sections (settled idle).
+    for (section, name) in [
+        (SettingsSection::Themes, "Settings Themes (active idle)"),
+        (SettingsSection::Agents, "Settings Agents (active idle)"),
+        (SettingsSection::General, "Settings General (active idle)"),
+    ] {
+        window.update(cx, |view, cx| {
+            if !view.themes_open {
+                view.open_settings(section, cx);
+            } else {
+                view.themes_popover.update(cx, |panel, cx| {
+                    panel.set_section(section, cx);
+                });
+                cx.notify();
+            }
+        });
+        settle_entrance_animations(cx);
+        assert_zero_idle_for_2s(cx, name);
+    }
+    window.update(cx, |view, cx| {
+        view.themes_open = false;
+        view.themes_closing = false;
+        cx.notify();
+    });
+    settle_entrance_animations(cx);
+
+    // 5. Agent chooser screen (active settled idle — previously looped forever at 120Hz!).
+    window.update(cx, |view, cx| {
+        view.open_agent_screen(cx);
+    });
+    settle_entrance_animations(cx);
+    assert!(window.read_with(cx, |view, _| view.agent_screen.is_some()));
+    assert_zero_idle_for_2s(cx, "Agent screen (active idle)");
+}
+
+/// Gate 3 Test 5: Sweeping mouse hover across toolbar, Settings, and canvas
+/// must NOT trigger unbounded render storms or redundant 3D `build_frame`
+/// rebuilds, and Quiz repaints must NEVER re-read disk or re-run tree-sitter.
+#[gpui::test]
+fn perf_hover_sweep_frame_cache_and_quiz_proof_no_storm(cx: &mut TestAppContext) {
+    let _config = TestConfigFolder::new();
+    let (window, cx) = open_shell_window(false, cx);
+
+    // Create a tiny real temp source file so Quiz proof highlighting actually runs once.
+    let tmp = std::env::temp_dir().join(format!("und-perf-quiz-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(tmp.join("src/app")).unwrap();
+    std::fs::write(
+        tmp.join("src/app/hover_000.rs"),
+        "pub fn entry_point() {\n    let x = 42;\n    println!(\"{x}\");\n}\n",
+    )
+    .unwrap();
+
+    attach_synthetic_project(
+        &window,
+        cx,
+        "hover",
+        12,
+        Some(synthetic_notebook_picture(false)),
+        false,
+        ActiveTab::Map,
+    );
+    window.update(cx, |view, cx| {
+        if let Some(proj) = view.project.as_mut() {
+            proj.root = tmp.clone();
+        }
+        cx.notify();
+    });
+    settle_entrance_animations(cx);
+
+    // Warm one settled frame so `PartsMemo::cached_frame` is populated.
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+
+    // --- A. Toolbar & Settings hover sweep: 0 redundant 3D `build_frame` rebuilds ---
+    perf_counters::reset();
+    for x in [1120.0_f32, 1210.0, 1295.0, 1380.0, 1295.0, 1210.0, 720.0] {
+        cx.simulate_mouse_move(point(px(x), px(26.0)), None, Modifiers::none());
+        cx.run_until_parked();
+    }
+    window.update(cx, |view, cx| {
+        view.open_settings(SettingsSection::Themes, cx);
+    });
+    settle_entrance_animations(cx);
+    perf_counters::reset();
+    for y in [140.0_f32, 190.0, 240.0, 290.0, 340.0, 390.0] {
+        cx.simulate_mouse_move(point(px(1180.0), px(y)), None, Modifiers::none());
+        cx.run_until_parked();
+    }
+    let settings_hover = perf_counters::snapshot();
+    assert_eq!(
+        settings_hover.build_frame_calls, 0,
+        "hovering Settings overlay must hit 3D Frame cache (0 build_frame calls), got {settings_hover:?}"
+    );
+    assert!(
+        settings_hover.root_renders <= 12,
+        "hovering 6 Settings positions must not trigger render storm, got {settings_hover:?}"
+    );
+
+    window.update(cx, |view, cx| {
+        view.themes_open = false;
+        view.themes_closing = false;
+        cx.notify();
+    });
+    settle_entrance_animations(cx);
+
+    // --- B. Canvas mouse sweep: bounded renders, no 100-frame glass trail storm ---
+    perf_counters::reset();
+    for i in 0..25 {
+        let x = 220.0 + i as f32 * 10.0;
+        let y = 260.0 + (i % 3) as f32 * 6.0;
+        cx.simulate_mouse_move(point(px(x), px(y)), None, Modifiers::none());
+        cx.run_until_parked();
+    }
+    let sweep = perf_counters::snapshot();
+    assert!(
+        sweep.root_renders <= 30,
+        "25-step canvas hover sweep must stay bounded (<= 30 renders), got {sweep:?}"
+    );
+    assert!(
+        sweep.next_frame_requests <= 40,
+        "25-step canvas hover sweep must not trigger unbounded next_frame storm, got {sweep:?}"
+    );
+
+    // --- C. Answered Quiz repaints: 0 disk I/O / tree-sitter re-parses ---
+    window.update(cx, |view, cx| {
+        view.select_tab(ActiveTab::Quiz, cx);
+    });
+    settle_entrance_animations(cx);
+    window.update(cx, |view, cx| {
+        if let Some(proj) = view.project.as_mut() {
+            // Answer the first question (if available) to show code proof.
+            if let Some(q) = proj.quiz.current_question().cloned() {
+                proj.quiz.pick_choice(&proj.index, q.answer);
+            }
+        }
+        cx.notify();
+    });
+    cx.run_until_parked();
+
+    // First answered render populates the bounded quiz proof cache; subsequent
+    // repaints must perform ZERO disk reads and ZERO tree-sitter re-parses.
+    perf_counters::reset();
+    for _ in 0..5 {
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+    }
+    let quiz_repaints = perf_counters::snapshot();
+    assert_eq!(
+        quiz_repaints.quiz_proof_builds, 0,
+        "answered Quiz repaints must hit proof cache (0 disk reads / tree-sitter parses), got {quiz_repaints:?}"
+    );
+    assert_eq!(
+        quiz_repaints.build_frame_calls, 0,
+        "settled Quiz repaints must hit 3D Frame cache (0 build_frame calls), got {quiz_repaints:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// Gate 3 Test 6: Opening & rendering a 40x16 Visual Lightbox DataFrame table
+/// (+ code snippet) and full-canvas `story_explained` stay under strict frame-count,
+/// latency, cache-hit, and zero-idle budgets.
+#[gpui::test]
+fn perf_visual_lightbox_table_and_story_explained_budget(cx: &mut TestAppContext) {
+    use std::time::Instant;
+
+    let _config = TestConfigFolder::new();
+    let (window, cx) = open_shell_window(true, cx);
+
+    let tmp = std::env::temp_dir().join(format!("und-perf-lightbox-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(tmp.join("src/core")).unwrap();
+    std::fs::write(
+        tmp.join("src/core/api.rs"),
+        "pub fn create_item(rows: usize) -> Vec<f64> {\n    (0..rows).map(|i| i as f64 * 1.5).collect()\n}\n",
+    )
+    .unwrap();
+
+    attach_synthetic_project(
+        &window,
+        cx,
+        "lightbox",
+        12,
+        Some(synthetic_notebook_picture(true)),
+        false,
+        ActiveTab::Map,
+    );
+    window.update(cx, |view, cx| {
+        if let Some(mut proj) = view.project.take() {
+            proj.root = tmp.clone();
+            view.attach_story_views(&proj, cx);
+            view.project = Some(proj);
+        }
+        cx.notify();
+    });
+    settle_entrance_animations(cx);
+
+    // --- A. Visual Lightbox (40 x 16 DataFrame table + generating code) ---
+    let open_t0 = Instant::now();
+    window.update(cx, |view, cx| {
+        view.parts.selected = Some(crate::canvas::parts_frame::Target::Screen(102));
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let open_ms = open_t0.elapsed().as_secs_f64() * 1000.0;
+    let open_budget = if cfg!(debug_assertions) { 150.0 } else { 20.0 };
+    assert!(
+        open_ms < open_budget,
+        "opening 40x16 visual_lightbox_table took {open_ms:.2}ms (budget < {open_budget:.1}ms)"
+    );
+
+    // Steady repaints while Lightbox is open must be fast and reuse the cached 3D frame.
+    perf_counters::reset();
+    let repaint_t0 = Instant::now();
+    for _ in 0..5 {
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+    }
+    let avg_repaint_ms = repaint_t0.elapsed().as_secs_f64() * 1000.0 / 5.0;
+    let lb_snap = perf_counters::snapshot();
+    assert_eq!(
+        lb_snap.build_frame_calls, 0,
+        "40x16 Visual Lightbox repaints must reuse cached 3D frame (0 build_frame calls), got {lb_snap:?}"
+    );
+    let repaint_budget = if cfg!(debug_assertions) { 60.0 } else { 8.0 };
+    assert!(
+        avg_repaint_ms < repaint_budget,
+        "40x16 Visual Lightbox avg repaint took {avg_repaint_ms:.2}ms (budget < {repaint_budget:.1}ms)"
+    );
+    assert_zero_idle_for_2s(cx, "Visual Lightbox 40x16 table (idle)");
+
+    // Close Lightbox and verify full-canvas Story (`story_explained`) beat stepping.
+    window.update(cx, |view, cx| {
+        view.parts.selected = None;
+        view.select_tab(ActiveTab::Story, cx);
+    });
+    settle_entrance_animations(cx);
+
+    let story_steps = window
+        .read_with(cx, |view, cx| {
+            view.story_state
+                .as_ref()
+                .map_or(0, |s| s.read(cx).total_steps())
+        })
+        .min(5);
+    assert!(
+        story_steps >= 2,
+        "expected multi-beat Story for perf budget test"
+    );
+
+    perf_counters::reset();
+    let story_t0 = Instant::now();
+    for step in 0..story_steps {
+        window.update(cx, |view, cx| {
+            if let Some(story) = view.story_state.as_ref() {
+                story.update(cx, |s, cx| {
+                    s.go_to_step(step);
+                    cx.notify();
+                });
+            }
+        });
+        cx.run_until_parked();
+    }
+    let avg_story_ms = story_t0.elapsed().as_secs_f64() * 1000.0 / story_steps as f64;
+    let story_snap = perf_counters::snapshot();
+    assert!(
+        story_snap.root_renders <= story_steps * 3,
+        "Story beat stepping triggered too many root renders: {story_snap:?} for {story_steps} beats"
+    );
+    let story_budget = if cfg!(debug_assertions) { 60.0 } else { 8.0 };
+    assert!(
+        avg_story_ms < story_budget,
+        "Story beat step avg latency {avg_story_ms:.2}ms exceeded budget < {story_budget:.1}ms"
+    );
+    assert_zero_idle_for_2s(cx, "Full-canvas Story (idle)");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

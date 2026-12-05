@@ -586,3 +586,524 @@ fn conservative_viewport_culling_reduces_painted_ops_when_zoomed_in() {
         zoomed_frame.ops.len()
     );
 }
+
+fn synthetic_heavy_visuals(
+    scene: &PartsScene,
+    plot_count: usize,
+    table_count: usize,
+) -> Vec<crate::canvas::screens::LoadedScreen> {
+    use crate::canvas::screens::{LoadedScreen, ScreenImage};
+    use und_core::screens::{ArtifactKind, Source, TableSnapshot};
+
+    let mut nodes: Vec<usize> = Vec::new();
+    for g in &scene.grounds {
+        for s in &g.slabs {
+            for b in &s.blocks {
+                nodes.push(b.node);
+            }
+        }
+    }
+    let mut rgba = vec![0u8; 160 * 100 * 4];
+    for chunk in rgba.as_chunks_mut::<4>().0 {
+        *chunk = [60, 120, 200, 255];
+    }
+    let sample_img = ScreenImage::from_rgba(160, 100, rgba).expect("sample img");
+    let sample_table = TableSnapshot {
+        headers: vec![
+            "city".to_string(),
+            "population".to_string(),
+            "median_age".to_string(),
+            "avg_income".to_string(),
+            "growth_pct".to_string(),
+            "region".to_string(),
+        ],
+        rows: (0..12)
+            .map(|r| {
+                vec![
+                    format!("San Diego Sector {r}"),
+                    format!("{}", 125_000 + r * 4321),
+                    format!("{:.1}", 31.2 + r as f32 * 0.7),
+                    format!("${}", 78_000 + r * 1900),
+                    format!("{:.2}%", 2.1 + r as f32 * 0.35),
+                    format!("West-{r}"),
+                ]
+            })
+            .collect(),
+        total_rows: 1200,
+        total_cols: 6,
+        caption: Some("summary stats".to_string()),
+    };
+
+    let mut out = Vec::with_capacity(plot_count + table_count);
+    let mut id = 1i64;
+    for i in 0..plot_count {
+        let node = nodes[i % nodes.len()];
+        out.push(LoadedScreen {
+            id,
+            node,
+            fallback_node: None,
+            target_id: format!("notebooks/analysis.ipynb#plot_cell_{i}"),
+            file: "notebooks/analysis.ipynb".to_string(),
+            function_name: format!("plot_cell_{i}"),
+            place: format!("analysis.ipynb · cell {}", i + 1),
+            label: Some(format!("plot {i}")),
+            source: Source::Project,
+            kind: ArtifactKind::Plot,
+            caption: Some(format!("distribution chart for metric {i}")),
+            cell_ref: Some(format!("cell:{i}")),
+            start_line: None,
+            end_line: None,
+            out_of_date: false,
+            image: Some(sample_img.clone()),
+            table: None,
+        });
+        id += 1;
+    }
+    for i in 0..table_count {
+        let node = nodes[(plot_count + i) % nodes.len()];
+        out.push(LoadedScreen {
+            id,
+            node,
+            fallback_node: None,
+            target_id: format!("notebooks/analysis.ipynb#table_cell_{i}"),
+            file: "notebooks/analysis.ipynb".to_string(),
+            function_name: format!("table_cell_{i}"),
+            place: format!("analysis.ipynb · cell {}", plot_count + i + 1),
+            label: Some(format!("table {i}")),
+            source: Source::Project,
+            kind: ArtifactKind::Table,
+            caption: Some(format!("summary dataframe table {i}")),
+            cell_ref: Some(format!("cell:{}", plot_count + i)),
+            start_line: None,
+            end_line: None,
+            out_of_date: false,
+            image: None,
+            table: Some(sample_table.clone()),
+        });
+        id += 1;
+    }
+    out
+}
+
+fn p95_ms(mut samples: Vec<f64>) -> (f64, f64, f64) {
+    samples.sort_by(|a, b| a.total_cmp(b));
+    let p50 = samples[samples.len() / 2];
+    let p95 = samples[((samples.len() - 1) as f64 * 0.95).round() as usize];
+    let max = *samples.last().unwrap_or(&0.0);
+    (p50, p95, max)
+}
+
+/// Gate 2A: Permanent CI frame-build budget on a heavy 300-block codebase
+/// across 30 simulated 3D camera orbit-drag frames (zero disk I/O).
+#[test]
+fn heavy_300_block_orbit_drag_frame_budget() {
+    use std::time::Instant;
+
+    let (scene, words) = synthetic_scene(4, 15, 5);
+    let block_count: usize = scene
+        .grounds
+        .iter()
+        .flat_map(|g| &g.slabs)
+        .map(|s| s.blocks.len())
+        .sum();
+    assert_eq!(block_count, 300);
+
+    let theme = ThemeTokens::static_noir();
+    let colors = PartsColors::of(&theme);
+    let measure = CountingMeasure::new();
+    let room = (1424.0_f32, 838.0_f32);
+
+    // Warm 1 frame so allocator/caches settle.
+    let _ = build_frame(
+        &FrameInput {
+            scene: &scene,
+            words: &words,
+            camera: FIRST_CAMERA,
+            colors: &colors,
+            size: room,
+            t: 30.0,
+            reduce_motion: true,
+            pointer: Some(point(500.0, 400.0)),
+            press: None,
+            follow: [None; 3],
+            mode: PartsMode {
+                orbiting: true,
+                ..PartsMode::default()
+            },
+        },
+        &measure,
+    );
+
+    let mut times_ms = Vec::with_capacity(30);
+    for step in 0..30 {
+        let camera = StackCamera {
+            turn: FIRST_CAMERA.turn + step as f32 * 0.04,
+            tilt: FIRST_CAMERA.tilt + (step as f32 * 0.1).sin() * 0.03,
+            ..FIRST_CAMERA
+        };
+        measure.reset();
+        let started = Instant::now();
+        let frame = build_frame(
+            &FrameInput {
+                scene: &scene,
+                words: &words,
+                camera,
+                colors: &colors,
+                size: room,
+                t: 30.0,
+                reduce_motion: true,
+                pointer: Some(point(500.0 + step as f32 * 4.0, 400.0)),
+                press: None,
+                follow: [None; 3],
+                mode: PartsMode {
+                    orbiting: true,
+                    ..PartsMode::default()
+                },
+            },
+            &measure,
+        );
+        times_ms.push(started.elapsed().as_secs_f64() * 1000.0);
+        assert!(
+            frame.ops.len() > 300,
+            "300-block scene must emit full geometry"
+        );
+    }
+
+    let (p50, p95, max) = p95_ms(times_ms);
+    let budget_ms = if cfg!(debug_assertions) { 80.0 } else { 4.0 };
+    assert!(
+        p95 < budget_ms,
+        "300-block 30-frame orbit p95={p95:.2}ms (p50={p50:.2}ms max={max:.2}ms) exceeded budget < {budget_ms:.1}ms"
+    );
+}
+
+/// Gate 2B: Permanent CI frame-build budget on a multi-visual data-science
+/// notebook scene (57 visuals: 24 PNG plots + 33 DataFrame tables, matching
+/// real `cogs108`) across 30 simulated 3D orbit-drag frames.
+#[test]
+fn heavy_multi_visual_notebook_orbit_drag_frame_budget() {
+    use std::time::Instant;
+
+    let (scene, words) = synthetic_scene(4, 5, 5);
+    let visuals = synthetic_heavy_visuals(&scene, 24, 33);
+    assert_eq!(visuals.len(), 57);
+
+    let theme = ThemeTokens::static_noir();
+    let colors = PartsColors::of(&theme);
+    let measure = CountingMeasure::new();
+    let room = (1424.0_f32, 838.0_f32);
+
+    // Warm 1 frame.
+    let warm = build_frame(
+        &FrameInput {
+            scene: &scene,
+            words: &words,
+            camera: FIRST_CAMERA,
+            colors: &colors,
+            size: room,
+            t: 30.0,
+            reduce_motion: true,
+            pointer: Some(point(500.0, 400.0)),
+            press: None,
+            follow: [None; 3],
+            mode: PartsMode {
+                orbiting: true,
+                screens: &visuals,
+                ..PartsMode::default()
+            },
+        },
+        &measure,
+    );
+    let screen_hits = warm
+        .hits
+        .iter()
+        .filter(|h| matches!(h.target, Target::Screen(_)))
+        .count();
+    assert!(
+        screen_hits >= 4,
+        "expected multiple placed visual cards on 57-visual scene, got {screen_hits}"
+    );
+
+    let mut times_ms = Vec::with_capacity(30);
+    for step in 0..30 {
+        let camera = StackCamera {
+            turn: FIRST_CAMERA.turn + step as f32 * 0.04,
+            tilt: FIRST_CAMERA.tilt + (step as f32 * 0.1).sin() * 0.03,
+            ..FIRST_CAMERA
+        };
+        measure.reset();
+        let started = Instant::now();
+        let frame = build_frame(
+            &FrameInput {
+                scene: &scene,
+                words: &words,
+                camera,
+                colors: &colors,
+                size: room,
+                t: 30.0,
+                reduce_motion: true,
+                pointer: Some(point(500.0 + step as f32 * 4.0, 400.0)),
+                press: None,
+                follow: [None; 3],
+                mode: PartsMode {
+                    orbiting: true,
+                    screens: &visuals,
+                    ..PartsMode::default()
+                },
+            },
+            &measure,
+        );
+        times_ms.push(started.elapsed().as_secs_f64() * 1000.0);
+        assert!(!frame.ops.is_empty());
+    }
+
+    let (p50, p95, max) = p95_ms(times_ms);
+    let budget_ms = if cfg!(debug_assertions) { 80.0 } else { 4.0 };
+    assert!(
+        p95 < budget_ms,
+        "57-visual notebook 30-frame orbit p95={p95:.2}ms (p50={p50:.2}ms max={max:.2}ms) exceeded budget < {budget_ms:.1}ms"
+    );
+}
+
+#[test]
+#[ignore = "profiling report across real fixtures, synthetic heavy scenes, and local cogs108"]
+fn baseline_profile_heavy_scenes() {
+    use crate::canvas::parts::{PartsPicture, PartsState};
+    use std::path::PathBuf;
+    use std::time::Instant;
+    use und_core::scan::scan_with_shelf;
+    use und_core::screens::Shelf;
+    use und_core::store::Store;
+    use und_core::view::GraphIndex;
+    use und_core::ScanOptions;
+
+    let theme = ThemeTokens::static_noir();
+    let colors = PartsColors::of(&theme);
+    let measure = CountingMeasure::new();
+    let room = (1424.0_f32, 838.0_f32);
+    let rounds = 30usize;
+
+    // 1. Synthetic 400-block scene (4 grounds x 10 slabs x 10 blocks), 0 visuals, 30 orbit frames.
+    {
+        let (scene, words) = synthetic_scene(4, 10, 10);
+        let mut times = Vec::with_capacity(rounds);
+        let mut ops_len = 0;
+        for step in 0..rounds {
+            let camera = StackCamera {
+                turn: FIRST_CAMERA.turn + step as f32 * 0.04,
+                tilt: FIRST_CAMERA.tilt + (step as f32 * 0.1).sin() * 0.03,
+                ..FIRST_CAMERA
+            };
+            measure.reset();
+            let t0 = Instant::now();
+            let frame = build_frame(
+                &FrameInput {
+                    scene: &scene,
+                    words: &words,
+                    camera,
+                    colors: &colors,
+                    size: room,
+                    t: 30.0,
+                    reduce_motion: true,
+                    pointer: Some(point(500.0 + step as f32 * 5.0, 400.0)),
+                    press: None,
+                    follow: [None; 3],
+                    mode: PartsMode {
+                        orbiting: true,
+                        ..PartsMode::default()
+                    },
+                },
+                &measure,
+            );
+            times.push(t0.elapsed().as_secs_f64() * 1000.0);
+            ops_len = frame.ops.len();
+        }
+        let (p50, p95, max) = p95_ms(times);
+        eprintln!(
+            "[PROFILE] synth-400-blocks (0 visuals): p50={p50:.2}ms p95={p95:.2}ms max={max:.2}ms ops={ops_len} measure={}",
+            measure.total_calls()
+        );
+    }
+
+    // 2. Synthetic 100-block + 57 visuals (24 plots + 33 tables), 30 orbit frames.
+    {
+        let (scene, words) = synthetic_scene(4, 5, 5);
+        let visuals = synthetic_heavy_visuals(&scene, 24, 33);
+        let mut times = Vec::with_capacity(rounds);
+        let mut ops_len = 0;
+        for step in 0..rounds {
+            let camera = StackCamera {
+                turn: FIRST_CAMERA.turn + step as f32 * 0.04,
+                tilt: FIRST_CAMERA.tilt + (step as f32 * 0.1).sin() * 0.03,
+                ..FIRST_CAMERA
+            };
+            measure.reset();
+            let t0 = Instant::now();
+            let frame = build_frame(
+                &FrameInput {
+                    scene: &scene,
+                    words: &words,
+                    camera,
+                    colors: &colors,
+                    size: room,
+                    t: 30.0,
+                    reduce_motion: true,
+                    pointer: Some(point(500.0 + step as f32 * 5.0, 400.0)),
+                    press: None,
+                    follow: [None; 3],
+                    mode: PartsMode {
+                        orbiting: true,
+                        screens: &visuals,
+                        ..PartsMode::default()
+                    },
+                },
+                &measure,
+            );
+            times.push(t0.elapsed().as_secs_f64() * 1000.0);
+            ops_len = frame.ops.len();
+        }
+        let (p50, p95, max) = p95_ms(times);
+        eprintln!(
+            "[PROFILE] synth-100-blocks + 57 visuals (24 plots, 33 tables): p50={p50:.2}ms p95={p95:.2}ms max={max:.2}ms ops={ops_len} measure={}",
+            measure.total_calls()
+        );
+    }
+
+    // 3. Synthetic 300-block + 57 visuals across 15 distinct blocks, 30 orbit frames.
+    {
+        let (scene, words) = synthetic_scene(4, 15, 5);
+        let visuals = synthetic_heavy_visuals(&scene, 24, 33);
+        let mut times = Vec::with_capacity(rounds);
+        let mut ops_len = 0;
+        for step in 0..rounds {
+            let camera = StackCamera {
+                turn: FIRST_CAMERA.turn + step as f32 * 0.04,
+                ..FIRST_CAMERA
+            };
+            measure.reset();
+            let t0 = Instant::now();
+            let frame = build_frame(
+                &FrameInput {
+                    scene: &scene,
+                    words: &words,
+                    camera,
+                    colors: &colors,
+                    size: room,
+                    t: 30.0,
+                    reduce_motion: true,
+                    pointer: None,
+                    press: None,
+                    follow: [None; 3],
+                    mode: PartsMode {
+                        orbiting: true,
+                        screens: &visuals,
+                        ..PartsMode::default()
+                    },
+                },
+                &measure,
+            );
+            times.push(t0.elapsed().as_secs_f64() * 1000.0);
+            ops_len = frame.ops.len();
+        }
+        let (p50, p95, max) = p95_ms(times);
+        eprintln!(
+            "[PROFILE] synth-300-blocks + 57 visuals: p50={p50:.2}ms p95={p95:.2}ms max={max:.2}ms ops={ops_len} measure={}",
+            measure.total_calls()
+        );
+    }
+
+    // 4. Real fixtures + real cogs108 with Shelf::for_db (so auto-extracted visuals ACTUALLY LOAD!).
+    let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let tmp = std::env::temp_dir().join(format!("und-perf-profile-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let mut targets = vec![
+        ("webapp", repo.join("fixtures/webapp")),
+        ("notebook-ds", repo.join("fixtures/notebook-ds")),
+    ];
+    let cogs = PathBuf::from("/Users/seane/Code/cogs108/Group036_FA26");
+    if cogs.exists() {
+        targets.push(("cogs108", cogs));
+    }
+
+    for (name, root) in targets {
+        let dir = tmp.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("graph.db");
+        let shelf = Shelf::at(&dir.join("shelf"));
+        let t_scan = Instant::now();
+        let report = scan_with_shelf(
+            &ScanOptions {
+                root: root.clone(),
+                db_path: Some(db.clone()),
+                force: true,
+            },
+            &shelf,
+        )
+        .expect("scan succeeds");
+        let scan_ms = t_scan.elapsed().as_secs_f64() * 1000.0;
+        let store = Store::open(&report.db_path).unwrap();
+        let index = GraphIndex::new(store.load_graph().unwrap());
+        let t_load = Instant::now();
+        let Some(picture) =
+            PartsPicture::from_store_with_shelf(&index, &store, name, &root, Some(&shelf))
+        else {
+            eprintln!("[PROFILE] {name}: no parts picture");
+            continue;
+        };
+        let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
+        let active = crate::canvas::screens::active_screens(&picture.scene, &picture.screens);
+        let plots = picture.screens.iter().filter(|s| !s.is_table()).count();
+        let tables = picture.screens.iter().filter(|s| s.is_table()).count();
+        let blocks: usize = picture
+            .scene
+            .grounds
+            .iter()
+            .flat_map(|g| &g.slabs)
+            .map(|s| s.blocks.len())
+            .sum();
+
+        let mut state = PartsState::new();
+        state.open(&root, Some(picture.clone()));
+        let mode_now = state.mode_now();
+        let (scene, words) = mode_now.scene(&picture);
+        let mut times = Vec::with_capacity(rounds);
+        let mut ops_len = 0;
+        for step in 0..rounds {
+            let camera = StackCamera {
+                turn: FIRST_CAMERA.turn + step as f32 * 0.04,
+                ..FIRST_CAMERA
+            };
+            measure.reset();
+            let t0 = Instant::now();
+            let frame = build_frame(
+                &FrameInput {
+                    scene,
+                    words,
+                    camera,
+                    colors: &colors,
+                    size: room,
+                    t: 30.0,
+                    reduce_motion: true,
+                    pointer: Some(point(500.0, 400.0)),
+                    press: None,
+                    follow: [None; 3],
+                    mode: mode_now.with(&picture, room.0, true),
+                },
+                &measure,
+            );
+            times.push(t0.elapsed().as_secs_f64() * 1000.0);
+            ops_len = frame.ops.len();
+        }
+        let (p50, p95, max) = p95_ms(times);
+        eprintln!(
+            "[PROFILE] {name}: scan={scan_ms:.0}ms load={load_ms:.0}ms blocks={blocks} screens={} (plots={plots} tables={tables} active={}) | p50={p50:.2}ms p95={p95:.2}ms max={max:.2}ms ops={ops_len} measure={}",
+            picture.screens.len(),
+            active.len(),
+            measure.total_calls()
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

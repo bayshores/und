@@ -34,10 +34,11 @@ use crate::canvas::draw::note::{DOT_RADIUS, TEXT_GAP};
 use crate::canvas::draw::shape::Pt;
 use crate::canvas::parts::PartsPicture;
 use crate::canvas::parts_follow::StopOn;
+#[cfg(test)]
+use crate::canvas::parts_frame::rect_meets_outline;
 use crate::canvas::parts_frame::{
-    bounds_of, box_outline, lay_out, length_inside, mix, note_dot, op_bounds, overlaps,
-    rect_meets_outline, text_ops, DrawOp, FrameView, Hit, Measure, PartsColors, Piece, Target,
-    Thing,
+    bounds_of, box_outline, lay_out, mix, note_dot, op_bounds, overlaps, rect_length_inside,
+    text_ops, BoundedHull, DrawOp, FrameView, Hit, Measure, PartsColors, Piece, Target, Thing,
 };
 use crate::canvas::parts_looks as looks;
 
@@ -474,7 +475,7 @@ impl ScreenImage {
         if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > FILE_LIMIT {
             return None;
         }
-        let bytes = std::fs::read(path).ok()?;
+        let bytes = std::fs::read(path).ok()?; // perf-allow: background screen load, never called in render/paint
         Self::from_png(bytes)
     }
 
@@ -708,28 +709,53 @@ pub fn active_screens<'a>(
     scene: &PartsScene,
     screens: &'a [LoadedScreen],
 ) -> Vec<(&'a LoadedScreen, BlockRef)> {
+    if screens.is_empty() {
+        return Vec::new();
+    }
+    // Single O(blocks) index pass instead of 4 linear scene scans per visual.
+    let mut by_block_node: HashMap<usize, BlockRef> = HashMap::new();
+    let mut by_slab_file: HashMap<usize, BlockRef> = HashMap::new();
+    for (g, ground) in scene.grounds.iter().enumerate() {
+        for (s, slab) in ground.slabs.iter().enumerate() {
+            if !slab.blocks.is_empty() {
+                by_slab_file.entry(slab.file).or_insert(BlockRef {
+                    ground: g,
+                    slab: s,
+                    block: 0,
+                });
+            }
+            for (b, block) in slab.blocks.iter().enumerate() {
+                by_block_node.entry(block.node).or_insert(BlockRef {
+                    ground: g,
+                    slab: s,
+                    block: b,
+                });
+            }
+        }
+    }
     screens
         .iter()
-        .filter_map(|screen| Some((screen, resolve_block_for(scene, screen)?)))
+        .filter_map(|screen| {
+            let at = by_block_node
+                .get(&screen.node)
+                .copied()
+                .or_else(|| by_slab_file.get(&screen.node).copied())
+                .or_else(|| {
+                    screen
+                        .fallback_node
+                        .and_then(|fb| by_block_node.get(&fb).copied())
+                })
+                .or_else(|| {
+                    screen
+                        .fallback_node
+                        .and_then(|fb| by_slab_file.get(&fb).copied())
+                })?;
+            Some((screen, at))
+        })
         .collect()
 }
 
-fn resolve_block_for(scene: &PartsScene, screen: &LoadedScreen) -> Option<BlockRef> {
-    first_block_of(scene, screen.node)
-        .or_else(|| first_block_on_slab_of(scene, screen.node))
-        .or_else(|| {
-            screen
-                .fallback_node
-                .and_then(|fb| first_block_of(scene, fb))
-        })
-        .or_else(|| {
-            screen
-                .fallback_node
-                .and_then(|fb| first_block_on_slab_of(scene, fb))
-        })
-}
-
-/// First block in `scene` standing for `node`.
+#[cfg(test)]
 fn first_block_of(scene: &PartsScene, node: usize) -> Option<BlockRef> {
     for (g, ground) in scene.grounds.iter().enumerate() {
         for (s, slab) in ground.slabs.iter().enumerate() {
@@ -741,22 +767,6 @@ fn first_block_of(scene: &PartsScene, node: usize) -> Option<BlockRef> {
                         block: b,
                     });
                 }
-            }
-        }
-    }
-    None
-}
-
-/// First block on the slab whose `slab.file == file_node`.
-fn first_block_on_slab_of(scene: &PartsScene, file_node: usize) -> Option<BlockRef> {
-    for (g, ground) in scene.grounds.iter().enumerate() {
-        for (s, slab) in ground.slabs.iter().enumerate() {
-            if slab.file == file_node && !slab.blocks.is_empty() {
-                return Some(BlockRef {
-                    ground: g,
-                    slab: s,
-                    block: 0,
-                });
             }
         }
     }
@@ -861,6 +871,10 @@ pub(crate) struct ScreenEmit<'a> {
     /// Suppress bottom-right local privacy note when bottom chrome occupies that edge.
     pub suppress_local_note: bool,
     pub active: &'a [(&'a LoadedScreen, BlockRef)],
+    /// Precomputed bounded convex hulls for all scene blocks (optional; built once if `None`).
+    pub block_hulls: Option<&'a [BoundedHull]>,
+    /// Precomputed bounded convex hulls for all scene bridges (optional; built once if `None`).
+    pub bridge_hulls: Option<&'a [BoundedHull]>,
 }
 
 /// True when a cell string looks like a numeric value (for right alignment in
@@ -893,15 +907,23 @@ fn fit_mono_text(
     if measure.width(text, font_size, weight, true) <= max_w {
         return text.to_string();
     }
+    // Binary search over character length (O(log N) width queries instead of linear).
     let chars: Vec<char> = text.chars().collect();
-    for len in (1..chars.len()).rev() {
-        let mut cand: String = chars[..len].iter().collect();
+    let mut lo = 0usize;
+    let mut hi = chars.len().saturating_sub(1);
+    let mut best = String::new();
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        let mut cand: String = chars[..mid].iter().collect();
         cand.push('…');
         if measure.width(&cand, font_size, weight, true) <= max_w {
-            return cand;
+            best = cand;
+            lo = mid;
+        } else {
+            hi = mid - 1;
         }
     }
-    String::new()
+    best
 }
 
 /// Emits a crisp native vector/text DataFrame mini-table directly inside
@@ -1106,6 +1128,8 @@ pub(crate) fn emit_screens(
         suppress_callouts,
         suppress_local_note,
         active,
+        block_hulls: pre_block_hulls,
+        bridge_hulls: pre_bridge_hulls,
     } = *input;
 
     // 1. Place the bottom-right local-only line first (on Map) so visuals and
@@ -1127,20 +1151,34 @@ pub(crate) fn emit_screens(
     };
 
     // 2. Collect every obstacle already drawn in the frame: block & bridge
-    //    convex hulls, all drawn text names, tags, badges, tray, existing notes,
+    //    bounded convex hulls, all drawn text names, tags, badges, tray, existing notes,
     //    headline, action row, and bottom-right local line.
-    let block_hulls: Vec<Vec<Pt>> = scene
-        .grounds
-        .iter()
-        .flat_map(|g| g.slabs.iter())
-        .flat_map(|s| s.blocks.iter())
-        .map(|b| box_outline(view, &b.area))
-        .collect();
-    let bridge_hulls: Vec<Vec<Pt>> = scene
-        .bridges
-        .iter()
-        .map(|b| box_outline(view, &b.area))
-        .collect();
+    let owned_block_hulls;
+    let block_hulls: &[BoundedHull] = match pre_block_hulls {
+        Some(h) => h,
+        None => {
+            owned_block_hulls = scene
+                .grounds
+                .iter()
+                .flat_map(|g| g.slabs.iter())
+                .flat_map(|s| s.blocks.iter())
+                .map(|b| BoundedHull::of(box_outline(view, &b.area)))
+                .collect::<Vec<_>>();
+            &owned_block_hulls
+        }
+    };
+    let owned_bridge_hulls;
+    let bridge_hulls: &[BoundedHull] = match pre_bridge_hulls {
+        Some(h) => h,
+        None => {
+            owned_bridge_hulls = scene
+                .bridges
+                .iter()
+                .map(|b| BoundedHull::of(box_outline(view, &b.area)))
+                .collect::<Vec<_>>();
+            &owned_bridge_hulls
+        }
+    };
 
     let mut forbidden_rects: Vec<Bounds<f32>> =
         vec![inflated(&line_bounds, 10.0), inflated(&row_bounds, 8.0)];
@@ -1180,6 +1218,11 @@ pub(crate) fn emit_screens(
     let max_x = (room.0 - SCREEN_EDGE).max(min_x + 40.0);
     let building = looks::is_building(scene);
 
+    // Build a 2D spatial index + conservative O(1) interior-blocked prefix grid
+    // so placement queries touch only nearby obstacles instead of all N blocks/labels.
+    let mut obstacle_index =
+        ScreenObstacleIndex::new(room, block_hulls, bridge_hulls, &forbidden_rects);
+
     // 3. Group multiple visuals anchored to the same BlockRef into crisp stacks.
     struct StackGroup<'a> {
         at: BlockRef,
@@ -1198,13 +1241,16 @@ pub(crate) fn emit_screens(
     };
 
     let mut groups: Vec<StackGroup<'_>> = Vec::new();
+    let mut group_by_block: HashMap<BlockRef, usize> = HashMap::new();
     for &(screen, at) in active {
-        if let Some(existing) = groups.iter_mut().find(|g| g.at == at) {
-            existing.members.push(screen);
+        if let Some(&idx) = group_by_block.get(&at) {
+            groups[idx].members.push(screen);
         } else {
             let hull = box_outline(view, &scene.block(at).area);
             let rect = bounds_of(&hull);
             let anchor = block_anchor(scene, view, at);
+            let idx = groups.len();
+            group_by_block.insert(at, idx);
             groups.push(StackGroup {
                 at,
                 block_rect: rect,
@@ -1255,6 +1301,9 @@ pub(crate) fn emit_screens(
     }
     let mut placed: Vec<PlacedScreen<'_>> = Vec::with_capacity(groups.len());
     let mut taken_stands: Vec<Bounds<f32>> = Vec::new();
+    // Remember `(stand_w, stand_h)` footprints that could not fit anywhere on
+    // the full canvas; any subsequent card needing >= width AND >= height cannot fit.
+    let mut full_footprints: Vec<(f32, f32)> = Vec::new();
 
     for (rank, group) in groups.iter().enumerate() {
         let screen = group.members[group.lead_idx];
@@ -1276,6 +1325,14 @@ pub(crate) fn emit_screens(
         };
         let stack_pad_right = stack_back_off;
         let stand_h = fh + POST_HEIGHT + FOOT_RY + FOOT_H;
+        let total_w = fw + stack_pad_right;
+        let total_h = stand_h + stack_pad_top;
+        if full_footprints
+            .iter()
+            .any(|&(w, h)| total_w >= w - 0.5 && total_h >= h - 0.5)
+        {
+            continue;
+        }
         let block_cx = group.block_rect.origin.x + group.block_rect.size.width / 2.0;
         let block_top = group.block_rect.origin.y;
 
@@ -1302,17 +1359,7 @@ pub(crate) fn emit_screens(
             if strict_above && frame.origin.y + frame.size.height > block_top - 4.0 {
                 return false;
             }
-            let padded_stand = inflated(&stand, BLOCK_PAD);
-            if block_hulls
-                .iter()
-                .any(|h| rect_meets_outline(&padded_stand, h))
-            {
-                return false;
-            }
-            if bridge_hulls.iter().any(|h| rect_meets_outline(&stand, h)) {
-                return false;
-            }
-            if forbidden_rects.iter().any(|obs| overlaps(&stand, obs, 0.0)) {
+            if obstacle_index.definitely_blocked(&stand) {
                 return false;
             }
             if taken_stands
@@ -1321,63 +1368,85 @@ pub(crate) fn emit_screens(
             {
                 return false;
             }
-            true
+            let padded_stand = inflated(&stand, BLOCK_PAD);
+            obstacle_index.is_clear(
+                &stand,
+                &padded_stand,
+                block_hulls,
+                bridge_hulls,
+                &forbidden_rects,
+            )
         };
 
-        let score = |frame: Bounds<f32>| -> f32 {
-            let cx = frame.origin.x + fw / 2.0;
-            let cy = frame.origin.y + fh / 2.0;
-            let dx = cx - pref_x;
-            let dy = cy - (pref_y + fh / 2.0);
-            let dist = dx.hypot(dy);
-            let from = frame_edge_toward(frame, group.anchor);
-            let crossed: f32 = block_hulls
-                .iter()
-                .map(|h| length_inside(h, from, group.anchor))
-                .sum();
-            dist + (cx - block_cx).abs() * 0.25 + crossed * 1.5
+        let score_lower_bound = |x: f32, y: f32, pref_cy: f32| -> f32 {
+            let cx = x + fw * 0.5;
+            let cy = y + fh * 0.5;
+            (cx - pref_x).hypot(cy - pref_cy) + (cx - block_cx).abs() * 0.25
         };
+
+        let score = |frame: Bounds<f32>, lb: f32| -> f32 {
+            let from = frame_edge_toward(frame, group.anchor);
+            let crossed = obstacle_index.crossed_blocks_length(from, group.anchor, block_hulls);
+            lb + crossed * 1.5
+        };
+
+        let y_min = top_limit + stack_pad_top;
+        let pass1_max_y = (block_top - 4.0 - fh).min(bottom_limit - stand_h);
+        let block_cy = group.block_rect.origin.y + group.block_rect.size.height / 2.0;
+        let pass2_max_y = (block_cy - fh / 2.0).min(bottom_limit - stand_h);
+        let pass3_max_y = bottom_limit - stand_h;
+        let pref_cy = pref_y + fh * 0.5;
 
         let best = search_frame_place(
             fw,
             fh,
             (min_x, max_x - stack_pad_right),
-            (
-                top_limit + stack_pad_top,
-                (block_top - 4.0 - fh).min(bottom_limit - stand_h),
-            ),
+            (y_min, pass1_max_y),
             (pref_x - fw / 2.0, pref_y),
+            |x, y| score_lower_bound(x, y, pref_cy),
             |f| is_clear(f, true),
             score,
         )
         .or_else(|| {
-            let block_cy = group.block_rect.origin.y + group.block_rect.size.height / 2.0;
+            // Disjoint y-range below Pass 1: every point above pass1_max_y already failed.
+            let y_lo = if pass1_max_y >= y_min {
+                (pass1_max_y + 1.0).max(y_min)
+            } else {
+                y_min
+            };
             search_frame_place(
                 fw,
                 fh,
                 (min_x, max_x - stack_pad_right),
-                (
-                    top_limit + stack_pad_top,
-                    (block_cy - fh / 2.0).min(bottom_limit - stand_h),
-                ),
-                (pref_x - fw / 2.0, top_limit + stack_pad_top),
+                (y_lo, pass2_max_y),
+                (pref_x - fw / 2.0, y_lo),
+                |x, y| score_lower_bound(x, y, pref_cy),
                 |f| is_clear(f, false),
                 score,
             )
         })
         .or_else(|| {
+            // Disjoint y-range below Pass 2.
+            let prev_max = pass1_max_y.max(pass2_max_y);
+            let y_lo = if prev_max >= y_min {
+                (prev_max + 1.0).max(y_min)
+            } else {
+                y_min
+            };
             search_frame_place(
                 fw,
                 fh,
                 (min_x, max_x - stack_pad_right),
-                (top_limit + stack_pad_top, bottom_limit - stand_h),
-                (pref_x - fw / 2.0, top_limit + stack_pad_top),
+                (y_lo, pass3_max_y),
+                (pref_x - fw / 2.0, y_lo),
+                |x, y| score_lower_bound(x, y, pref_cy),
                 |f| is_clear(f, false),
                 score,
             )
         });
 
         let Some(frame) = best else {
+            full_footprints.push((total_w, total_h));
             continue;
         };
         let mut taken = stand_bounds(frame);
@@ -1386,6 +1455,7 @@ pub(crate) fn emit_screens(
             taken.size.height += stack_pad_top;
             taken.size.width += stack_pad_right;
         }
+        obstacle_index.add_blocked_rect(&inflated(&taken, SCREEN_GAP));
         taken_stands.push(taken);
         placed.push(PlacedScreen {
             rank,
@@ -1458,14 +1528,7 @@ pub(crate) fn emit_screens(
             if !rect_inside(&r, min_x, top_limit, max_x, bottom_limit) {
                 return false;
             }
-            let padded = inflated(&r, BLOCK_PAD);
-            if block_hulls.iter().any(|h| rect_meets_outline(&padded, h)) {
-                return false;
-            }
-            if bridge_hulls.iter().any(|h| rect_meets_outline(&r, h)) {
-                return false;
-            }
-            if forbidden_rects.iter().any(|obs| overlaps(&r, obs, 0.0)) {
+            if obstacle_index.definitely_blocked(&r) {
                 return false;
             }
             if taken_stands.iter().any(|s| overlaps(&r, s, SCREEN_GAP)) {
@@ -1474,7 +1537,8 @@ pub(crate) fn emit_screens(
             if callout_rects.iter().any(|c| overlaps(&r, c, 10.0)) {
                 return false;
             }
-            true
+            let padded = inflated(&r, BLOCK_PAD);
+            obstacle_index.is_clear(&r, &padded, block_hulls, bridge_hulls, &forbidden_rects)
         };
 
         let found = find_callout_place(
@@ -1482,7 +1546,7 @@ pub(crate) fn emit_screens(
             (cw, ch),
             (min_x, top_limit, max_x, bottom_limit),
             &callout_clear,
-            &block_hulls,
+            block_hulls,
             &taken_stands,
         );
         if let Some((bounds, on_left)) = found {
@@ -1956,17 +2020,17 @@ pub(crate) fn emit_pending_screen(
     let mut laid = lay_out(&pieces, CALLOUT_MAX_W + 40.0, NOTE_HEIGHT, measure);
     let (cw, ch) = laid.size();
 
-    let block_hulls: Vec<Vec<Pt>> = scene
+    let block_hulls: Vec<BoundedHull> = scene
         .grounds
         .iter()
         .flat_map(|g| g.slabs.iter())
         .flat_map(|s| s.blocks.iter())
-        .map(|b| box_outline(view, &b.area))
+        .map(|b| BoundedHull::of(box_outline(view, &b.area)))
         .collect();
-    let bridge_hulls: Vec<Vec<Pt>> = scene
+    let bridge_hulls: Vec<BoundedHull> = scene
         .bridges
         .iter()
-        .map(|b| box_outline(view, &b.area))
+        .map(|b| BoundedHull::of(box_outline(view, &b.area)))
         .collect();
 
     let mut forbidden: Vec<Bounds<f32>> =
@@ -1999,10 +2063,10 @@ pub(crate) fn emit_pending_screen(
             return false;
         }
         let padded = inflated(&r, BLOCK_PAD);
-        if block_hulls.iter().any(|h| rect_meets_outline(&padded, h)) {
+        if block_hulls.iter().any(|h| h.meets_rect(&padded)) {
             return false;
         }
-        if bridge_hulls.iter().any(|h| rect_meets_outline(&r, h)) {
+        if bridge_hulls.iter().any(|h| h.meets_rect(&r)) {
             return false;
         }
         if forbidden.iter().any(|obs| overlaps(&r, obs, 0.0)) {
@@ -2313,16 +2377,270 @@ fn frame_edge_toward(frame: Bounds<f32>, target: Pt) -> Pt {
     point(cx + dx * k, cy + dy * k)
 }
 
+/// Spatial acceleration structure for `emit_screens`:
+/// 1. A 64px coarse cell grid indexing `block_hulls`, `bridge_hulls`, and `forbidden_rects`
+///    so `is_clear` tests only overlapping nearby obstacles.
+/// 2. A conservative 8px interior-blocked 2D prefix-sum grid so any candidate
+///    overlapping the interior of a `forbidden_rect` or placed `taken_stand`
+///    is rejected in O(1) (4 array lookups) with zero false negatives.
+struct ScreenObstacleIndex {
+    grid_w: usize,
+    grid_h: usize,
+    block_cells: Vec<Vec<u32>>,
+    bridge_cells: Vec<Vec<u32>>,
+    forbidden_cells: Vec<Vec<u32>>,
+    // 8px conservative interior-blocked occupancy + prefix sum.
+    occ_w: usize,
+    occ_h: usize,
+    occ: Vec<u8>,
+    prefix: Vec<u32>,
+    // Deduplication stamp array for spatial segment-crossing queries.
+    seen_block: std::cell::RefCell<(u32, Vec<u32>)>,
+}
+
+impl ScreenObstacleIndex {
+    const CELL: f32 = 64.0;
+    const OCC_CELL: f32 = 8.0;
+
+    fn new(
+        room: (f32, f32),
+        block_hulls: &[BoundedHull],
+        bridge_hulls: &[BoundedHull],
+        forbidden_rects: &[Bounds<f32>],
+    ) -> Self {
+        let grid_w = ((room.0 / Self::CELL).ceil() as usize).clamp(1, 128);
+        let grid_h = ((room.1 / Self::CELL).ceil() as usize).clamp(1, 128);
+        let total = grid_w * grid_h;
+        let mut block_cells = vec![Vec::new(); total];
+        let mut bridge_cells = vec![Vec::new(); total];
+        let mut forbidden_cells = vec![Vec::new(); total];
+
+        let insert = |cells: &mut [Vec<u32>], bounds: &Bounds<f32>, idx: u32| {
+            let x0 = ((bounds.origin.x / Self::CELL).floor() as isize).clamp(0, grid_w as isize - 1)
+                as usize;
+            let x1 = (((bounds.origin.x + bounds.size.width) / Self::CELL).floor() as isize)
+                .clamp(0, grid_w as isize - 1) as usize;
+            let y0 = ((bounds.origin.y / Self::CELL).floor() as isize).clamp(0, grid_h as isize - 1)
+                as usize;
+            let y1 = (((bounds.origin.y + bounds.size.height) / Self::CELL).floor() as isize)
+                .clamp(0, grid_h as isize - 1) as usize;
+            for cy in y0..=y1 {
+                let row = cy * grid_w;
+                for cx in x0..=x1 {
+                    cells[row + cx].push(idx);
+                }
+            }
+        };
+
+        for (i, h) in block_hulls.iter().enumerate() {
+            insert(&mut block_cells, &h.bounds, i as u32);
+        }
+        for (i, h) in bridge_hulls.iter().enumerate() {
+            insert(&mut bridge_cells, &h.bounds, i as u32);
+        }
+        for (i, r) in forbidden_rects.iter().enumerate() {
+            insert(&mut forbidden_cells, r, i as u32);
+        }
+
+        let occ_w = ((room.0 / Self::OCC_CELL).ceil() as usize).clamp(1, 512);
+        let occ_h = ((room.1 / Self::OCC_CELL).ceil() as usize).clamp(1, 512);
+        let mut this = Self {
+            grid_w,
+            grid_h,
+            block_cells,
+            bridge_cells,
+            forbidden_cells,
+            occ_w,
+            occ_h,
+            occ: vec![0u8; occ_w * occ_h],
+            prefix: vec![0u32; (occ_w + 1) * (occ_h + 1)],
+            seen_block: std::cell::RefCell::new((0, vec![0u32; block_hulls.len()])),
+        };
+        for r in forbidden_rects {
+            this.mark_interior_rect(r);
+        }
+        this.rebuild_prefix();
+        this
+    }
+
+    fn mark_interior_rect(&mut self, r: &Bounds<f32>) {
+        // Mark cell `(cx, cy)` ONLY if its entire `[cx*8, (cx+1)*8] x [cy*8, (cy+1)*8]`
+        // square lies strictly inside `r` — guaranteeing zero false positives.
+        let x0 = (r.origin.x / Self::OCC_CELL).ceil().max(0.0) as usize;
+        let x1 = (((r.origin.x + r.size.width) / Self::OCC_CELL)
+            .floor()
+            .max(0.0) as usize)
+            .min(self.occ_w);
+        let y0 = (r.origin.y / Self::OCC_CELL).ceil().max(0.0) as usize;
+        let y1 = (((r.origin.y + r.size.height) / Self::OCC_CELL)
+            .floor()
+            .max(0.0) as usize)
+            .min(self.occ_h);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        for cy in y0..y1 {
+            let row = cy * self.occ_w;
+            for cx in x0..x1 {
+                self.occ[row + cx] = 1;
+            }
+        }
+    }
+
+    fn rebuild_prefix(&mut self) {
+        let stride = self.occ_w + 1;
+        for v in &mut self.prefix[..stride] {
+            *v = 0;
+        }
+        for y in 0..self.occ_h {
+            let mut row_sum = 0u32;
+            let occ_row = y * self.occ_w;
+            let prev_row = y * stride;
+            let cur_row = (y + 1) * stride;
+            self.prefix[cur_row] = 0;
+            for x in 0..self.occ_w {
+                row_sum += self.occ[occ_row + x] as u32;
+                self.prefix[cur_row + x + 1] = self.prefix[prev_row + x + 1] + row_sum;
+            }
+        }
+    }
+
+    fn add_blocked_rect(&mut self, r: &Bounds<f32>) {
+        self.mark_interior_rect(r);
+        self.rebuild_prefix();
+    }
+
+    #[inline]
+    fn definitely_blocked(&self, r: &Bounds<f32>) -> bool {
+        let x0 = (r.origin.x / Self::OCC_CELL).ceil().max(0.0) as usize;
+        let x1 = (((r.origin.x + r.size.width) / Self::OCC_CELL)
+            .floor()
+            .max(0.0) as usize)
+            .min(self.occ_w);
+        let y0 = (r.origin.y / Self::OCC_CELL).ceil().max(0.0) as usize;
+        let y1 = (((r.origin.y + r.size.height) / Self::OCC_CELL)
+            .floor()
+            .max(0.0) as usize)
+            .min(self.occ_h);
+        if x0 >= x1 || y0 >= y1 {
+            return false;
+        }
+        let stride = self.occ_w + 1;
+        let count = self.prefix[y1 * stride + x1] + self.prefix[y0 * stride + x0]
+            - self.prefix[y0 * stride + x1]
+            - self.prefix[y1 * stride + x0];
+        count > 0
+    }
+
+    #[inline]
+    fn cell_range(&self, r: &Bounds<f32>) -> (usize, usize, usize, usize) {
+        let x0 = ((r.origin.x / Self::CELL).floor() as isize).clamp(0, self.grid_w as isize - 1)
+            as usize;
+        let x1 = (((r.origin.x + r.size.width) / Self::CELL).floor() as isize)
+            .clamp(0, self.grid_w as isize - 1) as usize;
+        let y0 = ((r.origin.y / Self::CELL).floor() as isize).clamp(0, self.grid_h as isize - 1)
+            as usize;
+        let y1 = (((r.origin.y + r.size.height) / Self::CELL).floor() as isize)
+            .clamp(0, self.grid_h as isize - 1) as usize;
+        (x0, x1, y0, y1)
+    }
+
+    fn is_clear(
+        &self,
+        stand: &Bounds<f32>,
+        padded_stand: &Bounds<f32>,
+        block_hulls: &[BoundedHull],
+        bridge_hulls: &[BoundedHull],
+        forbidden_rects: &[Bounds<f32>],
+    ) -> bool {
+        let (fx0, fx1, fy0, fy1) = self.cell_range(stand);
+        for cy in fy0..=fy1 {
+            let row = cy * self.grid_w;
+            for cx in fx0..=fx1 {
+                for &idx in &self.forbidden_cells[row + cx] {
+                    if overlaps(stand, &forbidden_rects[idx as usize], 0.0) {
+                        return false;
+                    }
+                }
+            }
+        }
+        let (bx0, bx1, by0, by1) = self.cell_range(padded_stand);
+        for cy in by0..=by1 {
+            let row = cy * self.grid_w;
+            for cx in bx0..=bx1 {
+                for &idx in &self.block_cells[row + cx] {
+                    if block_hulls[idx as usize].meets_rect(padded_stand) {
+                        return false;
+                    }
+                }
+            }
+        }
+        if !bridge_hulls.is_empty() {
+            for cy in fy0..=fy1 {
+                let row = cy * self.grid_w;
+                for cx in fx0..=fx1 {
+                    for &idx in &self.bridge_cells[row + cx] {
+                        if bridge_hulls[idx as usize].meets_rect(stand) {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// Computes total length of `from..to` passing through `block_hulls` by
+    /// visiting only the 64px cells intersecting the segment's AABB.
+    fn crossed_blocks_length(&self, from: Pt, to: Pt, block_hulls: &[BoundedHull]) -> f32 {
+        if block_hulls.is_empty() {
+            return 0.0;
+        }
+        let seg_bounds = Bounds {
+            origin: point(from.x.min(to.x), from.y.min(to.y)),
+            size: size((from.x - to.x).abs(), (from.y - to.y).abs()),
+        };
+        let (x0, x1, y0, y1) = self.cell_range(&seg_bounds);
+        let mut seen = self.seen_block.borrow_mut();
+        seen.0 = seen.0.wrapping_add(1);
+        if seen.0 == 0 {
+            seen.1.fill(0);
+            seen.0 = 1;
+        }
+        let stamp = seen.0;
+        let marks = &mut seen.1;
+        let mut total = 0.0f32;
+        for cy in y0..=y1 {
+            let row = cy * self.grid_w;
+            for cx in x0..=x1 {
+                for &idx in &self.block_cells[row + cx] {
+                    let i = idx as usize;
+                    if marks[i] == stamp {
+                        continue;
+                    }
+                    marks[i] = stamp;
+                    total += block_hulls[i].length_inside(from, to);
+                }
+            }
+        }
+        total
+    }
+}
+
 /// Grid search for the best overlap-free frame position within the allowed
 /// rectangle `[x_range.0..x_range.1] x [y_range.0..y_range.1]`.
+/// Uses exact branch-and-bound pruning (`lower_bound(x, y) >= best_s`) so once
+/// a valid spot near `preferred` is found, distant grid cells are skipped in O(1).
+#[allow(clippy::too_many_arguments)]
 fn search_frame_place(
     fw: f32,
     fh: f32,
     x_range: (f32, f32),
     y_range: (f32, f32),
     preferred: (f32, f32),
+    lower_bound: impl Fn(f32, f32) -> f32,
     is_clear: impl Fn(Bounds<f32>) -> bool,
-    score: impl Fn(Bounds<f32>) -> f32,
+    score: impl Fn(Bounds<f32>, f32) -> f32,
 ) -> Option<Bounds<f32>> {
     let max_x = x_range.1 - fw;
     let max_y = y_range.1;
@@ -2331,6 +2649,10 @@ fn search_frame_place(
     }
     let mut best: Option<(f32, Bounds<f32>)> = None;
     let mut consider = |x: f32, y: f32| {
+        let lb = lower_bound(x, y);
+        if best.is_some_and(|(best_s, _)| lb >= best_s) {
+            return;
+        }
         let candidate = Bounds {
             origin: point(x, y),
             size: size(fw, fh),
@@ -2338,17 +2660,23 @@ fn search_frame_place(
         if !is_clear(candidate) {
             return;
         }
-        let s = score(candidate);
+        let s = score(candidate, lb);
         if best.is_none_or(|(best_s, _)| s < best_s) {
             best = Some((s, candidate));
         }
     };
 
-    // Try the exact preferred point first.
-    consider(
-        preferred.0.clamp(x_range.0, max_x),
-        preferred.1.clamp(y_range.0, max_y),
-    );
+    // Try the exact preferred point and a tight local neighborhood first so
+    // branch-and-bound immediately gets a strong upper bound when sky is open.
+    let px = preferred.0.clamp(x_range.0, max_x);
+    let py = preferred.1.clamp(y_range.0, max_y);
+    consider(px, py);
+    for dy in [0.0_f32, -14.0, 14.0, -28.0, 28.0, -42.0] {
+        let y = (py + dy).clamp(y_range.0, max_y);
+        for dx in [0.0_f32, -20.0, 20.0, -40.0, 40.0, -60.0, 60.0] {
+            consider((px + dx).clamp(x_range.0, max_x), y);
+        }
+    }
 
     // Scan from the bottom of y_range upward (closest above block first) across
     // x_range so we never miss an available sky pocket.
@@ -2379,7 +2707,7 @@ fn find_callout_place(
     callout_size: (f32, f32),
     limits: (f32, f32, f32, f32),
     is_clear: &impl Fn(Bounds<f32>) -> bool,
-    block_hulls: &[Vec<Pt>],
+    block_hulls: &[BoundedHull],
     taken_stands: &[Bounds<f32>],
 ) -> Option<(Bounds<f32>, bool)> {
     let (cw, ch) = callout_size;
@@ -2388,6 +2716,20 @@ fn find_callout_place(
 
     let mut best: Option<(f32, Bounds<f32>, bool)> = None;
     let consider = |best: &mut Option<(f32, Bounds<f32>, bool)>, x: f32, y: f32, on_left: bool| {
+        let from = if on_left {
+            point(frame.origin.x, frame_mid_y)
+        } else {
+            point(frame.origin.x + frame.size.width, frame_mid_y)
+        };
+        let to = if on_left {
+            point(x + cw + TEXT_GAP, y + NOTE_HEIGHT / 2.0)
+        } else {
+            point(x - TEXT_GAP, y + NOTE_HEIGHT / 2.0)
+        };
+        let dist = (to.x - from.x).hypot(to.y - from.y);
+        if best.is_some_and(|(best_cost, _, _)| dist >= best_cost) {
+            return;
+        }
         let bounds = Bounds {
             origin: point(x, y),
             size: size(cw, ch),
@@ -2395,39 +2737,14 @@ fn find_callout_place(
         if !is_clear(bounds) {
             return;
         }
-        let from = if on_left {
-            point(frame.origin.x, frame_mid_y)
-        } else {
-            point(frame.origin.x + frame.size.width, frame_mid_y)
-        };
-        let to = if on_left {
-            point(
-                bounds.origin.x + cw + TEXT_GAP,
-                bounds.origin.y + NOTE_HEIGHT / 2.0,
-            )
-        } else {
-            point(
-                bounds.origin.x - TEXT_GAP,
-                bounds.origin.y + NOTE_HEIGHT / 2.0,
-            )
-        };
-        let dist = (to.x - from.x).hypot(to.y - from.y);
-        let crossed_blocks: f32 = block_hulls.iter().map(|h| length_inside(h, from, to)).sum();
+        let crossed_blocks: f32 = block_hulls.iter().map(|h| h.length_inside(from, to)).sum();
         let crossed_screens: f32 = taken_stands
             .iter()
             .filter(|s| {
                 (s.origin.x - frame.origin.x).abs() > 1.0
                     || (s.origin.y - frame.origin.y).abs() > 1.0
             })
-            .map(|s| {
-                let hull = vec![
-                    s.origin,
-                    point(s.origin.x + s.size.width, s.origin.y),
-                    point(s.origin.x + s.size.width, s.origin.y + s.size.height),
-                    point(s.origin.x, s.origin.y + s.size.height),
-                ];
-                length_inside(&hull, from, to)
-            })
+            .map(|s| rect_length_inside(s, from, to))
             .sum();
         let cost = dist + crossed_blocks * 4.0 + crossed_screens * 8.0;
         if best.is_none_or(|(best_cost, _, _)| cost < best_cost) {

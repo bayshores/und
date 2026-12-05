@@ -9,6 +9,7 @@
 //! Glass actions (`Prev`, `Next`, `Jump to code`, `Remove`, `Close`).
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::fs;
 use std::ops::Range;
 use std::path::Path;
@@ -94,7 +95,7 @@ pub struct VisualLightboxActions {
     pub on_close: LightboxAction,
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 struct SnippetCacheKey {
     root: std::path::PathBuf,
     screen_id: i64,
@@ -104,14 +105,17 @@ struct SnippetCacheKey {
     cell_ref: Option<String>,
 }
 
+const MAX_SNIPPET_CACHE: usize = 16;
+
 thread_local! {
-    static SNIPPET_CACHE: RefCell<Option<(SnippetCacheKey, Option<CodeSnippet>)>> =
-        const { RefCell::new(None) };
+    static SNIPPET_CACHE: RefCell<HashMap<SnippetCacheKey, Option<CodeSnippet>>> =
+        RefCell::new(HashMap::new());
 }
 
 /// Extracts the exact generating notebook cell (for `.ipynb` visuals with
 /// `cell_ref`) or source function/file lines from disk and runs tree-sitter
-/// syntax highlighting (memoized for the active visual so repaints do zero I/O).
+/// syntax highlighting (memoized in a bounded per-thread cache so repaints and
+/// Prev/Next lightbox navigation do zero I/O).
 pub fn extract_code_snippet(project_root: &Path, screen: &LoadedScreen) -> Option<CodeSnippet> {
     let key = SnippetCacheKey {
         root: project_root.to_path_buf(),
@@ -121,18 +125,16 @@ pub fn extract_code_snippet(project_root: &Path, screen: &LoadedScreen) -> Optio
         end_line: screen.end_line,
         cell_ref: screen.cell_ref.clone(),
     };
-    if let Some(hit) = SNIPPET_CACHE.with(|cache| {
-        cache
-            .borrow()
-            .as_ref()
-            .filter(|(k, _)| *k == key)
-            .map(|(_, v)| v.clone())
-    }) {
+    if let Some(hit) = SNIPPET_CACHE.with(|cache| cache.borrow().get(&key).cloned()) {
         return hit;
     }
     let computed = extract_code_snippet_uncached(project_root, screen);
     SNIPPET_CACHE.with(|cache| {
-        *cache.borrow_mut() = Some((key, computed.clone()));
+        let mut c = cache.borrow_mut();
+        if c.len() >= MAX_SNIPPET_CACHE {
+            c.clear();
+        }
+        c.insert(key, computed.clone());
     });
     computed
 }
@@ -142,7 +144,7 @@ fn extract_code_snippet_uncached(
     screen: &LoadedScreen,
 ) -> Option<CodeSnippet> {
     let full_path = project_root.join(&screen.file);
-    let raw = fs::read_to_string(&full_path).ok()?;
+    let raw = fs::read_to_string(&full_path).ok()?; // perf-allow: runs only on bounded snippet cache miss
 
     if screen.file.ends_with(".ipynb") {
         if let Some(code) = extract_notebook_cell_source(&raw, screen.cell_index()) {
@@ -154,7 +156,7 @@ fn extract_code_snippet_uncached(
             if !trimmed.trim().is_empty() {
                 return Some(CodeSnippet {
                     first_line: 1,
-                    document: Rc::new(highlight_source("cell.py", &trimmed)),
+                    document: Rc::new(highlight_source("cell.py", &trimmed)), // perf-allow: runs only on bounded snippet cache miss
                 });
             }
         }
@@ -179,7 +181,7 @@ fn extract_code_snippet_uncached(
     }
     Some(CodeSnippet {
         first_line: (start_idx + 1) as u32,
-        document: Rc::new(highlight_source(&screen.file, &slice)),
+        document: Rc::new(highlight_source(&screen.file, &slice)), // perf-allow: runs only on bounded snippet cache miss
     })
 }
 

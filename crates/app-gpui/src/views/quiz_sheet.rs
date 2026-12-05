@@ -9,9 +9,10 @@
 //! A wrong first pick does not show the answer at once: the person chooses
 //! between "Try again" (the wrong choice is left out) and "Show the answer".
 
-use std::collections::BTreeMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use gpui::prelude::FluentBuilder;
@@ -1175,12 +1176,59 @@ fn render_inline_mark(is_correct: bool, color: u32) -> AnyElement {
     .into_any_element()
 }
 
-/// Loads and highlights the proving source file and line for a `Question`.
+/// Loads and highlights the proving source file and line for a `Question`,
+/// memoized in a bounded per-thread cache so repaints do zero disk I/O and
+/// zero tree-sitter re-parsing.
 pub fn build_quiz_code_proof(
     project_root: &Path,
     index: &GraphIndex,
     question: &Question,
 ) -> Option<QuizCodeProof> {
+    #[derive(Clone, PartialEq, Eq, Hash)]
+    struct QuizProofKey {
+        root: PathBuf,
+        kind: &'static str,
+        node: String,
+        answer: usize,
+        explanation: String,
+    }
+
+    const MAX_CACHED_PROOFS: usize = 16;
+    thread_local! {
+        static QUIZ_PROOF_CACHE: RefCell<HashMap<QuizProofKey, Option<QuizCodeProof>>> =
+            RefCell::new(HashMap::new());
+    }
+
+    let key = QuizProofKey {
+        root: project_root.to_path_buf(),
+        kind: question.kind,
+        node: question.node.clone(),
+        answer: question.answer,
+        explanation: question.explanation.clone(),
+    };
+    if let Some(hit) = QUIZ_PROOF_CACHE.with(|cache| cache.borrow().get(&key).cloned()) {
+        return hit;
+    }
+
+    let computed = build_quiz_code_proof_uncached(project_root, index, question);
+    QUIZ_PROOF_CACHE.with(|cache| {
+        let mut c = cache.borrow_mut();
+        if c.len() >= MAX_CACHED_PROOFS {
+            c.clear();
+        }
+        c.insert(key, computed.clone());
+    });
+    computed
+}
+
+fn build_quiz_code_proof_uncached(
+    project_root: &Path,
+    index: &GraphIndex,
+    question: &Question,
+) -> Option<QuizCodeProof> {
+    #[cfg(test)]
+    crate::perf_counters::record_quiz_proof_build();
+
     let right_choice = question.choices.get(question.answer)?;
     let subject_file = resolve_node_file_id(index, &question.node);
     let right_file = right_choice
@@ -1195,8 +1243,8 @@ pub fn build_quiz_code_proof(
         _ => right_file.or(subject_file)?,
     };
 
-    let source = fs::read_to_string(project_root.join(&target_file)).ok()?;
-    let document = highlight_source(&target_file, &source);
+    let source = fs::read_to_string(project_root.join(&target_file)).ok()?; // perf-allow: runs only on bounded quiz proof cache miss
+    let document = highlight_source(&target_file, &source); // perf-allow: runs only on bounded quiz proof cache miss
     if document.lines.is_empty() {
         return None;
     }

@@ -92,7 +92,9 @@ impl ShellWindow {
         // Ask for the next frame only while something actively moves; sleep on
         // a one-shot timer across quiet bridge-light pauses and caret edges,
         // and stop completely while the window is inactive.
-        if self.parts.keeps_moving(reduce_motion, window_active) {
+        let scene_moving = self.parts.keeps_moving(reduce_motion, true);
+        let keeps_moving = window_active && scene_moving;
+        if keeps_moving {
             self.parts.clear_wake();
             crate::anim::request_next_frame(window, cx, "parts");
         } else if let Some(delay) = self.parts.next_wake_delay(reduce_motion, window_active) {
@@ -130,6 +132,7 @@ impl ShellWindow {
             over_button: self.parts.over_button(),
             mode,
             fading: self.parts.fading(),
+            cache_settled: !scene_moving,
             memo: self.parts.memo.clone(),
             painted_at: self.parts.painted_at.clone(),
             actions: PartsActions {

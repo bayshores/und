@@ -35,10 +35,8 @@ const TEST_ONLY_FILES: &[&str] = &[
     "views/welcome/window_tests.rs",
 ];
 
-/// Files still allowlisted for direct `on_next_frame`.
-const ALLOW_DIRECT_NEXT_FRAME: &[&str] = &[
-    "views/welcome/agent_view.rs", // tracked separately while settings/sheets UX overhaul lands
-];
+/// Files still allowlisted for direct `on_next_frame` (empty: 100% routed through `crate::anim::request_next_frame`).
+const ALLOW_DIRECT_NEXT_FRAME: &[&str] = &[];
 
 /// Files allowlisted for `.repeat()` animations (empty: all infinite `.repeat()` loops removed).
 const ALLOW_REPEAT_ANIMATION: &[&str] = &[];
@@ -51,10 +49,12 @@ const RENDER_AND_PAINT_MODULES: &[&str] = &[
     "canvas/parts_frame.rs",
     "canvas/parts_paint.rs",
     "canvas/parts_tray.rs",
+    "canvas/screens.rs",
     "canvas/stack.rs",
     "canvas/territory.rs",
     "canvas/ways_in.rs",
     "canvas/ways_lines.rs",
+    "views/ask_bar.rs",
     "views/catchup_sheet.rs",
     "views/changes.rs",
     "views/diff_sheet.rs",
@@ -70,6 +70,7 @@ const RENDER_AND_PAINT_MODULES: &[&str] = &[
     "views/story_sheet.rs",
     "views/themes_popover.rs",
     "views/toolbar.rs",
+    "views/visual_lightbox.rs",
     "views/welcome/agent_view.rs",
     "views/welcome/explain_view.rs",
     "views/welcome/make_yours_view.rs",
@@ -77,11 +78,26 @@ const RENDER_AND_PAINT_MODULES: &[&str] = &[
     "views/welcome/ways_view.rs",
 ];
 
-/// Files still allowlisted for sync I/O / tree-sitter parsing in render or
-/// paint paths.
-const ALLOW_SYNC_IO_OR_PARSE: &[&str] = &[
-    "views/quiz_sheet.rs", // tracked separately while settings/sheets UX overhaul lands
+/// Pure render/paint modules that must never open SQLite, scan project visual
+/// candidates, read files synchronously, or parse TableSnapshot JSON anywhere
+/// in production code.
+const PURE_RENDER_MODULES: &[&str] = &[
+    "canvas/parts_frame.rs",
+    "canvas/parts_paint.rs",
+    "canvas/parts_tray.rs",
+    "canvas/screens.rs",
+    "views/ask_bar.rs",
+    "views/glass.rs",
+    "views/glass_button.rs",
+    "views/quiz_sheet.rs",
+    "views/story_sheet.rs",
+    "views/toolbar.rs",
+    "views/visual_lightbox.rs",
 ];
+
+/// Files still allowlisted for sync I/O / tree-sitter parsing in render or
+/// paint paths (empty: all render/paint paths cache disk I/O and syntax parsing).
+const ALLOW_SYNC_IO_OR_PARSE: &[&str] = &[];
 
 /// Files allowlisted for `.overflow_y_scroll()` because their content is
 /// strictly small/capped or tracked separately during the UX overhaul.
@@ -100,10 +116,20 @@ const ALLOW_OVERFLOW_Y_SCROLL: &[&str] = &[
 
 const SYNC_IO_AND_PARSE_PATTERNS: &[&str] = &[
     "fs::read_to_string",
+    "fs::read(",
     "fs::write",
     "canonicalize(",
     "highlight_source(",
     "Parser::new(",
+];
+
+/// Heavy SQLite / visual-discovery / JSON-parsing patterns forbidden inside
+/// `render*` / `paint*` / `impl Render` functions across ALL files, and
+/// anywhere in `PURE_RENDER_MODULES`.
+const HEAVY_HOT_PATH_PATTERNS: &[&str] = &[
+    "Store::open",
+    "screens::candidates(",
+    "TableSnapshot::from_json",
 ];
 
 fn src_root() -> PathBuf {
@@ -276,6 +302,7 @@ fn scan_sync_io_or_parse(file: &str, source: &str) -> Vec<String> {
         return Vec::new();
     }
     let whole_file_forbidden = RENDER_AND_PAINT_MODULES.contains(&file);
+    let pure_render_file = PURE_RENDER_MODULES.contains(&file);
     let mut violations = Vec::new();
     let mut pending_scope = false;
     let mut scope_depth: i32 = 0;
@@ -288,12 +315,23 @@ fn scan_sync_io_or_parse(file: &str, source: &str) -> Vec<String> {
             pending_scope = true;
         }
 
-        let in_scope = whole_file_forbidden || scope_depth > 0 || pending_scope;
+        let in_fn_scope = scope_depth > 0 || pending_scope;
+        let in_scope = whole_file_forbidden || in_fn_scope;
         if in_scope && !has_perf_allow(line) {
             for pat in SYNC_IO_AND_PARSE_PATTERNS {
                 if clean.contains(pat) {
                     violations.push(format!(
                         "{file}:{}: `{pat}` is forbidden in render/paint paths",
+                        idx + 1
+                    ));
+                }
+            }
+        }
+        if (pure_render_file || in_fn_scope) && !has_perf_allow(line) {
+            for pat in HEAVY_HOT_PATH_PATTERNS {
+                if clean.contains(pat) {
+                    violations.push(format!(
+                        "{file}:{}: `{pat}` is forbidden in render/paint hot paths",
                         idx + 1
                     ));
                 }
@@ -494,10 +532,10 @@ fn guards_catch_regressions_and_honor_opt_outs() {
     assert_eq!(
         scan_sync_io_or_parse(
             "views/example.rs",
-            "fn render_panel() {\n    let _ = fs::read_to_string(p);\n}\n"
+            "fn render_panel() {\n    let _ = fs::read_to_string(p);\n    let _ = Store::open(p);\n    let _ = screens::candidates(r, i);\n    let _ = TableSnapshot::from_json(s);\n    let _ = fs::read(p);\n}\n"
         )
         .len(),
-        1
+        5
     );
     assert!(scan_sync_io_or_parse(
         "views/example.rs",

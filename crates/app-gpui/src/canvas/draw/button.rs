@@ -18,7 +18,7 @@
 use gpui::{fill, point, px, size, Background, Bounds, Hsla, Window};
 
 use super::marks::{mark_polygons, MarkId};
-use super::shape::{fill_polygon, Pt};
+use super::shape::{fill_polygon_at, paint_triangles_at, triangulate, Pt};
 use crate::anim::button::{cannot_dip, cannot_shake_dx, ButtonBeat};
 use crate::canvas::parts_frame::mix;
 use crate::theme::ThemeMode;
@@ -67,7 +67,7 @@ impl ButtonLight {
 pub const CHOSEN_TINT: f32 = 0.74;
 
 /// The colors of the buttons, from the screen's own.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ButtonColors {
     pub canvas: Hsla,
     /// The tint of the glass: the color, and how much of it a plain button
@@ -698,19 +698,39 @@ pub fn paint_button(window: &mut Window, origin: Pt, drawing: &ButtonDrawing) {
         };
         window.paint_quad(fill(bounds, shape.top).corner_radii(px(shape.radius)));
     }
-    for (piece, color) in drawing.rim.iter().chain(&drawing.glints) {
-        let moved: Vec<Pt> = piece
-            .iter()
-            .map(|p| point(p.x + origin.x, p.y + origin.y))
-            .collect();
-        fill_polygon(window, &moved, *color);
+    // Batch consecutive rim quads with nearly identical color/alpha into a
+    // single GPU path so each glass pill submits ~10 paths instead of 38,
+    // without allocating shifted point Vecs per segment.
+    let mut batch_tris: Vec<[Pt; 3]> = Vec::with_capacity(16);
+    let mut batch_color: Option<Hsla> = None;
+    let flush = |window: &mut Window, tris: &mut Vec<[Pt; 3]>, col: &mut Option<Hsla>| {
+        if let Some(c) = col.take() {
+            if !tris.is_empty() {
+                paint_triangles_at(window, origin, tris, c);
+                tris.clear();
+            }
+        }
+    };
+    for (piece, color) in &drawing.rim {
+        let same_band = batch_color.is_some_and(|c| {
+            (c.a - color.a).abs() < 0.025
+                && (c.h - color.h).abs() < 0.01
+                && (c.s - color.s).abs() < 0.01
+                && (c.l - color.l).abs() < 0.01
+        });
+        if !same_band {
+            flush(window, &mut batch_tris, &mut batch_color);
+            batch_color = Some(*color);
+        }
+        batch_tris.extend(triangulate(piece));
+    }
+    flush(window, &mut batch_tris, &mut batch_color);
+
+    for (piece, color) in &drawing.glints {
+        fill_polygon_at(window, origin, piece, *color);
     }
     for piece in &drawing.marks {
-        let moved: Vec<Pt> = piece
-            .iter()
-            .map(|p| point(p.x + origin.x, p.y + origin.y))
-            .collect();
-        fill_polygon(window, &moved, drawing.ink);
+        fill_polygon_at(window, origin, piece, drawing.ink);
     }
 }
 

@@ -21,7 +21,7 @@ use crate::canvas::draw::button::paint_button;
 use crate::canvas::draw::shape::{
     fill_ellipse_at, fill_polygon_at, stroke_line, stroke_rings_at, Pt,
 };
-use crate::canvas::parts::{ModeNow, PartsMemo, PartsPicture};
+use crate::canvas::parts::{CachedFrameKey, ModeNow, PartsMemo, PartsPicture};
 use crate::canvas::parts_frame::{
     build_frame, ActionKey, DrawOp, FrameInput, Measure, PartsColors,
 };
@@ -580,6 +580,10 @@ pub struct PartsCanvasProps {
     /// While the picture by feature changes its look: the old picture and
     /// seconds since the change began (`PartsState::fading`).
     pub fading: Option<(Rc<PartsPicture>, f32)>,
+    /// `true` when `PartsState` is completely settled (no active animations or
+    /// entrance/bridge-light motion), so the built `Frame` can be cached and
+    /// reused across non-canvas repaints.
+    pub cache_settled: bool,
     pub memo: Rc<RefCell<PartsMemo>>,
     pub painted_at: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub actions: PartsActions,
@@ -598,6 +602,7 @@ pub fn render_parts_canvas(props: PartsCanvasProps) -> AnyElement {
         over_button,
         mode,
         fading,
+        cache_settled,
         memo,
         painted_at,
         actions,
@@ -652,7 +657,50 @@ pub fn render_parts_canvas(props: PartsCanvasProps) -> AnyElement {
                     painted_at.set(Some(bounds));
                     let origin = point(f32::from(bounds.origin.x), f32::from(bounds.origin.y));
                     let room = (f32::from(bounds.size.width), f32::from(bounds.size.height));
-                    let follow = memo.borrow().follow();
+                    let local_pointer = pointer
+                        .map(|p| point(f32::from(p.x) - origin.x, f32::from(p.y) - origin.y));
+                    let (follow, memo_following) = {
+                        let m = memo.borrow();
+                        (m.follow(), m.following)
+                    };
+                    let can_cache = cache_settled
+                        && fading.is_none()
+                        && press.is_none()
+                        && !memo_following
+                        && (reduce_motion || t >= 4.0)
+                        && mode.is_settled_for_cache();
+                    let cache_key = can_cache.then(|| CachedFrameKey {
+                        picture_ptr: Rc::as_ptr(&picture) as usize,
+                        camera_bits: [
+                            camera.turn.to_bits(),
+                            camera.tilt.to_bits(),
+                            camera.pan_x.to_bits(),
+                            camera.pan_y.to_bits(),
+                            camera.zoom.to_bits(),
+                        ],
+                        room_bits: [room.0.to_bits(), room.1.to_bits()],
+                        scale_bits: window.scale_factor().to_bits(),
+                        reduce_motion,
+                        colors,
+                        pointer_bits: local_pointer.map(|p| [p.x.to_bits(), p.y.to_bits()]),
+                        follow_bits: follow.map(|opt| opt.map(|p| [p.x.to_bits(), p.y.to_bits()])),
+                        mode_fp: mode.cache_fingerprint(),
+                    });
+                    if let Some(ref key) = cache_key {
+                        let hit = {
+                            let m = memo.borrow();
+                            m.cached_frame.as_ref().is_some_and(|(k, _)| k == key)
+                        };
+                        if hit {
+                            let mut m = memo.borrow_mut();
+                            m.origin = Some(origin);
+                            if let Some((_, ops)) = m.cached_frame.as_ref() {
+                                paint_ops_on(ops, origin, colors.canvas, window, cx);
+                            }
+                            return;
+                        }
+                    }
+
                     let (scene, words) = mode.scene(&picture);
                     let input = FrameInput {
                         scene,
@@ -662,8 +710,7 @@ pub fn render_parts_canvas(props: PartsCanvasProps) -> AnyElement {
                         size: room,
                         t,
                         reduce_motion,
-                        pointer: pointer
-                            .map(|p| point(f32::from(p.x) - origin.x, f32::from(p.y) - origin.y)),
+                        pointer: local_pointer,
                         press,
                         follow,
                         mode: mode.with(&picture, room.0, reduce_motion),
@@ -715,6 +762,15 @@ pub fn render_parts_canvas(props: PartsCanvasProps) -> AnyElement {
                         reduce_motion,
                         room,
                     );
+                    if let Some(key) = cache_key {
+                        if !memo.following {
+                            memo.cached_frame = Some((key, frame.ops));
+                        } else {
+                            memo.cached_frame = None;
+                        }
+                    } else {
+                        memo.cached_frame = None;
+                    }
                 },
             )
             .absolute()

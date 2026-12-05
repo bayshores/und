@@ -62,7 +62,7 @@ const OTHER_LINES: f32 = 0.55;
 pub const LEAST_ROWS: usize = 3;
 
 /// The colors of code in the tray.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CodeColors {
     pub keyword: Hsla,
     pub string: Hsla,
@@ -1580,8 +1580,34 @@ pub(crate) fn paint_glass_surface_rim(
     };
     let outline = rounded_outline(inset, (clamped_r - 0.5).max(0.0));
     let n = outline.len();
+    // Batch consecutive rim segments in the same smooth opacity band into a
+    // single GPU path so each glass surface submits ~8-12 paths instead of 36-54.
+    let mut primary_tris: Vec<[Pt; 3]> = Vec::with_capacity(16);
+    let mut primary_alpha: Option<f32> = None;
+    let primary_base = match mode {
+        crate::theme::ThemeMode::Dark => white,
+        crate::theme::ThemeMode::Light => black,
+    };
+    let mut glint_tris: Vec<[Pt; 3]> = Vec::new();
+    let mut glint_alpha: Option<f32> = None;
+
+    let flush = |window: &mut gpui::Window,
+                 tris: &mut Vec<[Pt; 3]>,
+                 alpha: &mut Option<f32>,
+                 base: Hsla| {
+        if let Some(a) = alpha.take() {
+            if !tris.is_empty() {
+                crate::canvas::draw::shape::paint_triangles(window, tris, base.opacity(a));
+                tris.clear();
+            }
+        }
+    };
+
     for k in 0..n {
         let (a, b) = (outline[k], outline[(k + 1) % n]);
+        let Some(pair) = crate::canvas::draw::shape::line_triangles(a, b, 1.0) else {
+            continue;
+        };
         let (nx, ny) = (b.y - a.y, -(b.x - a.x));
         let len = nx.hypot(ny).max(0.001);
         let toward = (nx / len) * -0.6 + (ny / len) * -0.8;
@@ -1589,38 +1615,38 @@ pub(crate) fn paint_glass_surface_rim(
             crate::theme::ThemeMode::Dark => {
                 let light =
                     0.10 + 0.55 * toward.max(0.0).powf(1.6) + 0.18 * (-toward).max(0.0).powf(2.2);
-                crate::canvas::draw::shape::stroke_line(
-                    window,
-                    a,
-                    b,
-                    1.0,
-                    white.opacity((light * rim_strength).clamp(0.0, 1.0)),
-                );
+                let alpha = (light * rim_strength).clamp(0.0, 1.0);
+                if primary_alpha.is_none_or(|cur| (cur - alpha).abs() >= 0.025) {
+                    flush(window, &mut primary_tris, &mut primary_alpha, primary_base);
+                    primary_alpha = Some(alpha);
+                }
+                primary_tris.extend(pair);
             }
             crate::theme::ThemeMode::Light => {
                 // Crisp subtle dark hairline around the edge (stronger on bottom-right)
                 // plus bright top-left specular catchlight so light-mode glass reads cleanly.
                 let shade = 0.08 + 0.14 * (-toward).max(0.0).powf(1.5);
-                crate::canvas::draw::shape::stroke_line(
-                    window,
-                    a,
-                    b,
-                    1.0,
-                    black.opacity((shade * rim_strength).clamp(0.0, 0.32)),
-                );
+                let alpha = (shade * rim_strength).clamp(0.0, 0.32);
+                if primary_alpha.is_none_or(|cur| (cur - alpha).abs() >= 0.02) {
+                    flush(window, &mut primary_tris, &mut primary_alpha, primary_base);
+                    primary_alpha = Some(alpha);
+                }
+                primary_tris.extend(pair);
+
                 let glint = toward.max(0.0).powf(1.5);
                 if glint > 0.05 {
-                    crate::canvas::draw::shape::stroke_line(
-                        window,
-                        a,
-                        b,
-                        1.0,
-                        white.opacity((0.78 * glint * rim_strength).clamp(0.0, 0.92)),
-                    );
+                    let ga = (0.78 * glint * rim_strength).clamp(0.0, 0.92);
+                    if glint_alpha.is_none_or(|cur| (cur - ga).abs() >= 0.03) {
+                        flush(window, &mut glint_tris, &mut glint_alpha, white);
+                        glint_alpha = Some(ga);
+                    }
+                    glint_tris.extend(pair);
                 }
             }
         }
     }
+    flush(window, &mut primary_tris, &mut primary_alpha, primary_base);
+    flush(window, &mut glint_tris, &mut glint_alpha, white);
 }
 
 /// The tray's glass over what is drawn so far (`ops`), as the buttons'

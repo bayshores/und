@@ -48,9 +48,13 @@ const CLICK_SLACK: f32 = 3.0;
 /// Slightly wider slack on buttons (`Target::Key(_)`) so tiny pointer jitter
 /// while clicking never turns a button click into a camera drag.
 const BUTTON_CLICK_SLACK: f32 = 8.0;
-/// Minimum pointer travel (Manhattan px) before triggering a glass-parallax
-/// redraw over empty canvas while buttons or a code tray are visible.
-const GLASS_POINTER_THRESHOLD_PX: f32 = 3.0;
+/// Minimum pointer travel (Manhattan px) near a visible glass button/tray
+/// before triggering a directional specular lighting update.
+const GLASS_POINTER_NEAR_THRESHOLD_PX: f32 = 8.0;
+/// Minimum pointer travel (Manhattan px) far from any glass button/tray
+/// before updating subtle foreground parallax (at 18px across 1440px, parallax
+/// shifts by ~0.1px — smooth without 120Hz full-tree rebuild storms).
+const GLASS_POINTER_THRESHOLD_PX: f32 = 18.0;
 
 /// The picture of one project: its layout, its words, and the way of
 /// each bridge's request.
@@ -503,7 +507,7 @@ impl PartsPicture {
 
 /// Which way is followed: a request's, by bridge, a feature's, by its
 /// place in `Explained::features`, a file's stored lesson, or a git change.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum WayAt {
     Request(usize),
     Feature(usize),
@@ -869,6 +873,133 @@ pub struct ModeNow {
     pub note_sides: [Option<bool>; 3],
     /// True while the user is actively orbiting/dragging the 3D scene.
     pub orbiting: bool,
+}
+
+impl ModeNow {
+    /// `true` when no time-dependent animation inside `ModeNow` is in flight,
+    /// so the built `DrawOp` list can be safely reused across non-canvas repaints
+    /// (toolbar hover, Settings/Search/Lightbox overlays, agent shine, etc.).
+    pub fn is_settled_for_cache(&self) -> bool {
+        self.reframe.is_none()
+            && self.hiding.is_none()
+            && self.closing.is_none()
+            && self.transition.is_none()
+            && self.hover_morph.is_none()
+            && self.walk_explain.is_none()
+            && self.edit.as_ref().is_none_or(|e| e.typing.is_none())
+            && self.lift_times.0.is_none()
+            && self.lift_times.1.is_none()
+            && self
+                .follow
+                .is_none_or(|(_, _, since, came)| came.is_none() && since >= 1.0)
+            && self.tray.0.is_none_or(|since| since >= 1.0)
+            && self.tray.1.is_none()
+            && self
+                .block_code
+                .as_ref()
+                .is_none_or(|(_, _, since, closing)| !closing && *since >= 1.0)
+            && self
+                .walk_view
+                .is_none_or(|(_, _, share)| share >= 1.0 || share <= 0.0)
+            && self.lights_since.is_none()
+    }
+
+    /// 128-bit double-seeded fingerprint covering every visual field of `ModeNow`
+    /// so any state change deterministically invalidates the cached frame.
+    pub fn cache_fingerprint(&self) -> (u64, u64) {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        fn hash_with_seed(mode: &ModeNow, seed: u64) -> u64 {
+            let mut h = DefaultHasher::new();
+            seed.hash(&mut h);
+            format!("{:?}", mode.selected).hash(&mut h);
+            mode.follow.map(|(w, s, _, c)| (w, s, c)).hash(&mut h);
+            mode.follow_scroll.hash(&mut h);
+            mode.hide_walk_tray.hash(&mut h);
+            mode.lesson_way
+                .as_ref()
+                .map(|r| Rc::as_ptr(r) as usize)
+                .hash(&mut h);
+            mode.change_way
+                .as_ref()
+                .map(|r| Rc::as_ptr(r) as usize)
+                .hash(&mut h);
+            mode.file_key.hash(&mut h);
+            mode.walk_changed.hash(&mut h);
+            mode.by_feature.hash(&mut h);
+            mode.next_request.hash(&mut h);
+            mode.prev_request.hash(&mut h);
+            mode.in_sequence.hash(&mut h);
+            mode.found
+                .as_ref()
+                .map(|r| Rc::as_ptr(r) as usize)
+                .hash(&mut h);
+            mode.walk_view
+                .map(|(w, s, sh)| (w, s, sh.to_bits()))
+                .hash(&mut h);
+            mode.run.as_ref().map(|r| format!("{r:?}")).hash(&mut h);
+            mode.edit.as_ref().map(|e| format!("{e:?}")).hash(&mut h);
+            mode.hid.hash(&mut h);
+            mode.held.as_ref().map(Vec::len).hash(&mut h);
+            mode.carrying.hash(&mut h);
+            mode.buttons.len().hash(&mut h);
+            for (k, b) in &mode.buttons {
+                k.hash(&mut h);
+                b.lit.to_bits().hash(&mut h);
+                b.sink.to_bits().hash(&mut h);
+                b.cannot_since.map(f32::to_bits).hash(&mut h);
+            }
+            mode.items.len().hash(&mut h);
+            for (t, b) in &mode.items {
+                format!("{t:?}").hash(&mut h);
+                b.lit.to_bits().hash(&mut h);
+                b.sink.to_bits().hash(&mut h);
+                b.cannot_since.map(f32::to_bits).hash(&mut h);
+            }
+            mode.walkless_grounds.hash(&mut h);
+            mode.hover_feature.hash(&mut h);
+            mode.pointed_inert.hash(&mut h);
+            mode.block_code
+                .as_ref()
+                .map(|(c, sc, _, cl)| (Rc::as_ptr(c) as usize, *sc, *cl))
+                .hash(&mut h);
+            mode.glass.at.x.to_bits().hash(&mut h);
+            mode.glass.at.y.to_bits().hash(&mut h);
+            mode.glass.presence.to_bits().hash(&mut h);
+            mode.glass.parallax.x.to_bits().hash(&mut h);
+            mode.glass.parallax.y.to_bits().hash(&mut h);
+            mode.offer_back.hash(&mut h);
+            mode.fresh_asked.hash(&mut h);
+            mode.lights_on.hash(&mut h);
+            mode.lights
+                .as_ref()
+                .map(|r| Rc::as_ptr(r) as usize)
+                .hash(&mut h);
+            mode.pending_screen
+                .as_ref()
+                .map(|p| format!("{p:?}"))
+                .hash(&mut h);
+            mode.candidate_picker
+                .as_ref()
+                .map(|p| (p.chosen, p.candidates.len()))
+                .hash(&mut h);
+            mode.screen_warning.hash(&mut h);
+            mode.stopped_missing.hash(&mut h);
+            mode.can_continue.hash(&mut h);
+            mode.just_saved.hash(&mut h);
+            mode.tab_focus
+                .as_ref()
+                .map(|r| Rc::as_ptr(r) as usize)
+                .hash(&mut h);
+            mode.walk_warning_expanded.hash(&mut h);
+            mode.note_sides.hash(&mut h);
+            mode.orbiting.hash(&mut h);
+            h.finish()
+        }
+        (
+            hash_with_seed(self, 0x9E37_79B9_7F4A_7C15),
+            hash_with_seed(self, 0xBF58_476D_1CE4_E5B9),
+        )
+    }
 }
 
 /// How high a selected block stands, as a share of a lifted one's
@@ -1482,6 +1613,22 @@ struct ViewTransition {
 }
 
 /// What the last painted frame left for the next one and for the mouse.
+/// Exact cache key for reusing a settled 3D `Frame`'s `DrawOp`s across
+/// non-canvas window repaints (toolbar hover, Settings/Search/Lightbox overlays,
+/// caret blinks, metallic shine).
+#[derive(Clone, PartialEq)]
+pub(crate) struct CachedFrameKey {
+    pub picture_ptr: usize,
+    pub camera_bits: [u32; 5],
+    pub room_bits: [u32; 2],
+    pub scale_bits: u32,
+    pub reduce_motion: bool,
+    pub colors: crate::canvas::parts_frame::PartsColors,
+    pub pointer_bits: Option<[u32; 2]>,
+    pub follow_bits: [Option<[u32; 2]>; 3],
+    pub mode_fp: (u64, u64),
+}
+
 #[derive(Default)]
 pub struct PartsMemo {
     pub view: Option<FrameView>,
@@ -1507,6 +1654,8 @@ pub struct PartsMemo {
     pub tray_well: Option<Bounds<f32>>,
     /// What the last frame lit as pointed at.
     pub pointed: Option<Target>,
+    /// Cached `DrawOp`s from the last settled `build_frame` + `ways_lines` pass.
+    pub(crate) cached_frame: Option<(CachedFrameKey, Vec<crate::canvas::parts_frame::DrawOp>)>,
 }
 
 impl PartsMemo {
@@ -2430,7 +2579,9 @@ impl PartsState {
                 self.move_camera(FIRST_CAMERA, glides);
             }
         }
-        self.tab_focus = focus.map(Rc::new);
+        if self.tab_focus.as_deref() != focus.as_ref() {
+            self.tab_focus = focus.map(Rc::new);
+        }
     }
 
     /// Returns the active scene and words currently rendered by `Parts`.
@@ -2763,6 +2914,34 @@ impl PartsState {
         } else {
             picture.scene.bridges.len()
         }
+    }
+
+    /// `true` when `canvas_pt` (in canvas-local coords) is within `LIGHT_REACH`
+    /// of any currently drawn glass button or code tray.
+    fn pointer_near_glass(&self, canvas_pt: Pt) -> bool {
+        let reach = crate::canvas::parts_buttons::LIGHT_REACH + 32.0;
+        let memo = self.memo.borrow();
+        if let Some(tray) = memo.tray {
+            let dx = (tray.origin.x - canvas_pt.x)
+                .max(0.0)
+                .max(canvas_pt.x - (tray.origin.x + tray.size.width));
+            let dy = (tray.origin.y - canvas_pt.y)
+                .max(0.0)
+                .max(canvas_pt.y - (tray.origin.y + tray.size.height));
+            if dx.hypot(dy) <= reach {
+                return true;
+            }
+        }
+        for h in &memo.hits {
+            if matches!(h.target, Target::Key(_)) {
+                let cx = h.area.origin.x + h.area.size.width * 0.5;
+                let cy = h.area.origin.y + h.area.size.height * 0.5;
+                if (canvas_pt.x - cx).hypot(canvas_pt.y - cy) <= reach {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// `true` when glass buttons or a code tray are currently visible on the
@@ -4795,6 +4974,9 @@ impl PartsState {
             };
         }
         st.presence += (want - st.presence) * k(LIGHT_TRAIL_SECS);
+        if (st.presence - want).abs() <= 0.03 {
+            st.presence = want;
+        }
         let aim = match target {
             Some(t) if !reduce => point(
                 -((t.x - room.0 / 2.0) / (room.0 / 2.0)).clamp(-1.0, 1.0),
@@ -4806,12 +4988,28 @@ impl PartsState {
             st.parallax.x + (aim.x - st.parallax.x) * k(PARALLAX_TRAIL_SECS),
             st.parallax.y + (aim.y - st.parallax.y) * k(PARALLAX_TRAIL_SECS),
         );
+        // Converge cleanly once sub-0.12px of parallax remains (avoids 100-frame tails).
+        if (st.parallax.x - aim.x).abs() <= 0.03 {
+            st.parallax.x = aim.x;
+        }
+        if (st.parallax.y - aim.y).abs() <= 0.03 {
+            st.parallax.y = aim.y;
+        }
+        let near_glass =
+            target.is_some_and(|t| self.pointer_near_glass(t)) || self.pointer_near_glass(st.at);
+        if let Some(t) = target {
+            if !near_glass || (t.x - st.at.x).abs() + (t.y - st.at.y).abs() <= 4.0 {
+                st.at = t;
+            }
+        }
         let moving = !reduce
             && self.has_visible_glass()
-            && ((st.presence - want).abs() > 0.01
-                || (st.parallax.x - aim.x).abs() > 0.002
-                || (st.parallax.y - aim.y).abs() > 0.002
-                || target.is_some_and(|t| (t.x - st.at.x).abs() + (t.y - st.at.y).abs() > 0.3));
+            && ((st.presence - want).abs() > 0.03
+                || (st.parallax.x - aim.x).abs() > 0.03
+                || (st.parallax.y - aim.y).abs() > 0.03
+                || (near_glass
+                    && target
+                        .is_some_and(|t| (t.x - st.at.x).abs() + (t.y - st.at.y).abs() > 4.0)));
         self.glass_moves.set(moving);
         Glass {
             at: st.at,
@@ -5397,11 +5595,22 @@ impl PartsState {
             });
             let item_lights = !self.items.pointer_moved(item_over, now, rm).is_empty();
             // Only redraw for glass light/parallax when glass buttons or tray
-            // are visible and the pointer has moved past a tiny threshold.
+            // are visible and the pointer has moved past a meaningful threshold
+            // (finer near buttons within LIGHT_REACH, coarser over open sky).
             let glass_moved = if !rm && self.has_visible_glass() {
+                let origin = self.memo.borrow().origin.unwrap_or(point(0.0, 0.0));
+                let local = point(
+                    f32::from(position.x) - origin.x,
+                    f32::from(position.y) - origin.y,
+                );
+                let threshold = if self.pointer_near_glass(local) {
+                    GLASS_POINTER_NEAR_THRESHOLD_PX
+                } else {
+                    GLASS_POINTER_THRESHOLD_PX
+                };
                 let moved_far = self.last_glass_pointer.is_none_or(|last| {
                     f32::from(position.x - last.x).abs() + f32::from(position.y - last.y).abs()
-                        >= GLASS_POINTER_THRESHOLD_PX
+                        >= threshold
                 });
                 if moved_far {
                     self.last_glass_pointer = Some(position);
