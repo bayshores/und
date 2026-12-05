@@ -6767,10 +6767,10 @@ fn add_screenshot_choose_path_arrows_click_keep_and_exact_suggestion(cx: &mut Te
             ..
         } if *id == screen_id
     )));
-    // Once a screenshot exists, B3 drops the "Add a screenshot" 4th button.
+    // "Add visual" stays discoverable on non-foreign projects even after adding a visual.
     step(cx);
     assert!(window.read_with(cx, |w, _| {
-        !w.parts
+        w.parts
             .memo
             .borrow()
             .hits
