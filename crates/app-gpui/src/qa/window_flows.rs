@@ -1660,3 +1660,293 @@ fn gate5_multi_project_comprehension_matrix(cx: &mut TestAppContext) {
         assert_eq!(focus, sheet);
     }
 }
+
+/// Gate 6: Zero-button-shift Story footer + smart Ask prefill & canvas-click
+/// persistence across BOTH unexplained (notebook) and explained repos.
+#[gpui::test]
+fn gate6_story_zero_button_shift_and_smart_ask_prefill(cx: &mut TestAppContext) {
+    let _config = TestConfigFolder::new();
+
+    for (label, explained) in [("unexplained-notebook", false), ("explained-webapp", true)] {
+        let project = if explained {
+            make_explained_webapp("gate6-exp", false)
+        } else {
+            QaFixtureProject::from_fixture("notebook-ds", "gate6-nb")
+        };
+        let (window, cx) = open_project_window(project.path(), true, cx);
+
+        cx.update(|w, cx| w.dispatch_action(Box::new(TabStory), cx));
+        tick(cx);
+        tick(cx);
+
+        let total_steps = window.read_with(cx, |w, cx| w.qa_story_step_count(cx));
+        assert!(
+            total_steps >= 3,
+            "Gate6 {label}: expected >= 3 Story beats, got {total_steps}"
+        );
+
+        let back_0 = wait_for_selector(cx, "story-prev-btn");
+        let next_0 = wait_for_selector(cx, "story-next-btn");
+        assert!(
+            cx.debug_bounds("story-copy-summary-btn").is_none()
+                && cx.debug_bounds("story-explore-map-btn").is_none(),
+            "Gate6 {label}: final-beat buttons must not appear on beat 0"
+        );
+        assert!(
+            (f32::from(back_0.size.width) - crate::views::story_sheet::STORY_BACK_BTN_W).abs()
+                <= 1.0,
+            "Gate6 {label}: Back button width must be fixed at 76px, got {back_0:?}"
+        );
+        assert!(
+            (f32::from(next_0.size.width) - crate::views::story_sheet::STORY_NEXT_BTN_W).abs()
+                <= 1.0,
+            "Gate6 {label}: Next/Quiz button width must be fixed at 92px, got {next_0:?}"
+        );
+
+        let mut last_ask_center: Option<gpui::Point<Pixels>> = None;
+
+        for step_idx in 0..total_steps {
+            window.update(cx, |w, cx| w.qa_story_go_to_step(step_idx, cx));
+            tick(cx);
+            tick(cx);
+
+            let back_now = wait_for_selector(cx, "story-prev-btn");
+            let next_now = wait_for_selector(cx, "story-next-btn");
+            assert!(
+                (f32::from(back_now.origin.x) - f32::from(back_0.origin.x)).abs() <= 1.0
+                    && (f32::from(back_now.origin.y) - f32::from(back_0.origin.y)).abs() <= 1.0
+                    && (f32::from(back_now.size.width) - f32::from(back_0.size.width)).abs() <= 1.0,
+                "Gate6 {label} beat {step_idx}: Back shifted from {back_0:?} to {back_now:?}"
+            );
+            assert!(
+                (f32::from(next_now.origin.x) - f32::from(next_0.origin.x)).abs() <= 1.0
+                    && (f32::from(next_now.origin.y) - f32::from(next_0.origin.y)).abs() <= 1.0
+                    && (f32::from(next_now.size.width) - f32::from(next_0.size.width)).abs() <= 1.0,
+                "Gate6 {label} beat {step_idx}: Next/Quiz shifted from {next_0:?} to {next_now:?}"
+            );
+
+            let is_last = step_idx + 1 == total_steps;
+            let right_slots = crate::views::story_sheet::story_right_footer_buttons(
+                is_last, explained, explained, true, true, true, true,
+            );
+            assert!(
+                right_slots.len() <= 2,
+                "Gate6 {label} beat {step_idx}: expected <= 2 right footer buttons, got {right_slots:?}"
+            );
+
+            if is_last {
+                let copy_btn = wait_for_selector(cx, "story-copy-summary-btn");
+                let explore_btn = wait_for_selector(cx, "story-explore-map-btn");
+                let bar = wait_for_selector(cx, "story-floating-bar");
+                assert_no_horizontal_overlap(
+                    next_now,
+                    copy_btn,
+                    "Gate6 final beat Quiz me / Copy summary",
+                );
+                assert_no_horizontal_overlap(
+                    copy_btn,
+                    explore_btn,
+                    "Gate6 final beat Copy summary / Explore map",
+                );
+                assert_no_right_overflow(
+                    bar,
+                    explore_btn,
+                    12.0,
+                    "Gate6 final beat Explore map inside bar",
+                );
+                assert!(
+                    (f32::from(copy_btn.origin.y) - f32::from(back_now.origin.y)).abs() <= 1.0
+                        && (f32::from(explore_btn.origin.y) - f32::from(back_now.origin.y)).abs()
+                            <= 1.0,
+                    "Gate6 {label} final beat: Copy summary and Explore map must sit on the single footer row"
+                );
+                // Verify via real hitbox that clicking `story-copy-summary-btn` works
+                // and does NOT open Ask (confirming `story-ask-btn` is gone on beat N-1).
+                if let Some(old_ask_pt) = last_ask_center {
+                    if !explore_btn.contains(&old_ask_pt) {
+                        cx.simulate_click(old_ask_pt, gpui::Modifiers::none());
+                        tick(cx);
+                        assert!(
+                            !window.read_with(cx, |w, _| w.qa_ask_bar_open()),
+                            "Gate6 {label} final beat: old story-ask-btn slot must not open Ask"
+                        );
+                    }
+                }
+
+                // Opening Ask via top-right trigger on Beat N-1 ("explain it in 30 seconds")
+                // must open with empty input + quick chips (NEVER nonsense prefill).
+                let ask_trigger = wait_for_selector(cx, "ask-bar-trigger-btn").center();
+                cx.simulate_click(ask_trigger, gpui::Modifiers::none());
+                tick(cx);
+                let query = window.read_with(cx, |w, _| w.qa_ask_bar_query());
+                let q_lower = query.to_ascii_lowercase();
+                assert!(
+                    query.is_empty(),
+                    "Gate6 {label} final beat: Ask must open empty, got {query:?}"
+                );
+                assert!(
+                    !q_lower.contains("how does explain it in 30 seconds")
+                        && !q_lower.contains("how does what this project is"),
+                    "Gate6 {label} final beat: nonsense Ask prefill {query:?}"
+                );
+                assert!(
+                    cx.debug_bounds("ask-quick-chip-0").is_some()
+                        && cx.debug_bounds("ask-quick-chip-1").is_some(),
+                    "Gate6 {label} final beat: expected clickable quick-question chips"
+                );
+                let close_btn = wait_for_selector(cx, "ask-bar-close-btn").center();
+                cx.simulate_click(close_btn, gpui::Modifiers::none());
+                tick(cx);
+                assert!(!window.read_with(cx, |w, _| w.qa_ask_bar_open()));
+            } else {
+                // Click footer `Ask` button on every non-final beat and verify smart prefill.
+                let ask_btn = wait_for_selector(cx, "story-ask-btn").center();
+                last_ask_center = Some(ask_btn);
+                cx.simulate_click(ask_btn, gpui::Modifiers::none());
+                tick(cx);
+                assert!(
+                    window.read_with(cx, |w, _| w.qa_ask_bar_open()),
+                    "Gate6 {label} beat {step_idx}: clicking story-ask-btn must open Ask"
+                );
+                let query = window.read_with(cx, |w, _| w.qa_ask_bar_query());
+                let q_lower = query.to_ascii_lowercase();
+                assert!(
+                    !q_lower.contains("how does explain it in 30 seconds")
+                        && !q_lower.contains("how does what this project is")
+                        && !q_lower.contains("how does what it's made of"),
+                    "Gate6 {label} beat {step_idx}: nonsense Ask prefill {query:?}"
+                );
+                if step_idx == 0 || !explained {
+                    assert!(
+                        query.is_empty(),
+                        "Gate6 {label} beat {step_idx}: overview/structural beat must open Ask empty, got {query:?}"
+                    );
+                    assert!(
+                        cx.debug_bounds("ask-quick-chip-0").is_some()
+                            && cx.debug_bounds("ask-quick-chip-1").is_some(),
+                        "Gate6 {label} beat {step_idx}: expected quick-question chips on empty Ask"
+                    );
+                } else if step_idx == 1 {
+                    assert!(
+                        q_lower.starts_with("how does ") && q_lower.ends_with(" work?"),
+                        "Gate6 {label} beat {step_idx}: real explained feature chapter must pre-fill contextual question, got {query:?}"
+                    );
+                }
+
+                // Hovering and gently clicking the 3D scene MUST NOT auto-dismiss Ask.
+                if step_idx == 0 {
+                    let canvas = wait_for_selector(cx, "canvas-mode-parts");
+                    let scene_pt =
+                        gpui::point(canvas.origin.x + px(260.0), canvas.origin.y + px(240.0));
+                    cx.simulate_mouse_move(scene_pt, None, gpui::Modifiers::none());
+                    tick(cx);
+                    cx.simulate_click(scene_pt, gpui::Modifiers::none());
+                    tick(cx);
+                    assert!(
+                        window.read_with(cx, |w, _| w.qa_ask_bar_open()),
+                        "Gate6 {label}: moving/clicking on the 3D scene must NOT auto-dismiss Ask"
+                    );
+                }
+
+                // Closing via Close button dismisses cleanly.
+                let close_btn = wait_for_selector(cx, "ask-bar-close-btn").center();
+                cx.simulate_click(close_btn, gpui::Modifiers::none());
+                tick(cx);
+                assert!(!window.read_with(cx, |w, _| w.qa_ask_bar_open()));
+            }
+        }
+    }
+}
+
+/// Gate 7: Story gliding Liquid Glass beat pill + content reveal under Full
+/// motion (`less_motion: false`), plus zero idle frame ticks at rest.
+#[gpui::test]
+fn gate7_story_gliding_pill_reveal_and_zero_idle_ticks(cx: &mut TestAppContext) {
+    let _config = TestConfigFolder::new();
+    let project = QaFixtureProject::from_fixture("webapp", "gate7-story-glide");
+    let (window, cx) = open_project_window(project.path(), false, cx);
+
+    cx.update(|w, cx| w.dispatch_action(Box::new(TabStory), cx));
+    // Wait for the 180ms Story bar entrance rise animation (`SHEET_TRANSITION_MS`)
+    // to finish settling in real wall-clock time before sampling resting geometry.
+    std::thread::sleep(Duration::from_millis(220));
+    for _ in 0..6 {
+        tick_ms(cx, 40);
+    }
+
+    let _track = wait_for_selector(cx, "story-beat-switch");
+    let ind_0 = wait_for_selector(cx, "story-beat-switch-indicator");
+    let x0 = f32::from(ind_0.origin.x);
+    let back_before = wait_for_selector(cx, "story-prev-btn");
+    let next_before = wait_for_selector(cx, "story-next-btn");
+
+    // Click Beat 5 (`story-stop-row-4`) to trigger the gliding pill + beat reveal.
+    let target_pill = wait_for_selector(cx, "story-stop-row-4").center();
+    cx.simulate_click(target_pill, gpui::Modifiers::none());
+
+    // Sample mid-glide (35ms) and settled (280ms).
+    std::thread::sleep(Duration::from_millis(35));
+    tick_ms(cx, 35);
+    let x_mid = f32::from(
+        wait_for_selector(cx, "story-beat-switch-indicator")
+            .origin
+            .x,
+    );
+
+    std::thread::sleep(Duration::from_millis(260));
+    for _ in 0..6 {
+        tick_ms(cx, 50);
+    }
+    let x_end = f32::from(
+        wait_for_selector(cx, "story-beat-switch-indicator")
+            .origin
+            .x,
+    );
+    assert!(
+        (x_end - x0).abs() > 60.0,
+        "Gate7: Story beat indicator failed to move from beat 1 to beat 5 (x0={x0:.1}, x_end={x_end:.1})"
+    );
+    if !crate::platform::system_reduce_motion() {
+        assert!(
+            x_mid >= x0 - 0.5 && x_mid <= x_end + 0.5 && (x_mid - x0).abs() > 0.5,
+            "Gate7: Story beat indicator must glide smoothly under Full motion (x0={x0:.1}, x_mid={x_mid:.1}, x_end={x_end:.1})"
+        );
+    }
+
+    // Even after animated beat-content reveal, Back & Next stay pixel-locked.
+    let back_after = wait_for_selector(cx, "story-prev-btn");
+    let next_after = wait_for_selector(cx, "story-next-btn");
+    assert!(
+        (f32::from(back_after.origin.x) - f32::from(back_before.origin.x)).abs() <= 1.0
+            && (f32::from(back_after.origin.y) - f32::from(back_before.origin.y)).abs() <= 1.0,
+        "Gate7: Back shifted during Full-motion reveal ({back_before:?} -> {back_after:?})"
+    );
+    assert!(
+        (f32::from(next_after.origin.x) - f32::from(next_before.origin.x)).abs() <= 1.0
+            && (f32::from(next_after.origin.y) - f32::from(next_before.origin.y)).abs() <= 1.0,
+        "Gate7: Next shifted during Full-motion reveal ({next_before:?} -> {next_after:?})"
+    );
+
+    // Zero idle frame ticks and zero idle root renders at rest (2s with no refresh).
+    for _ in 0..4 {
+        cx.executor().advance_clock(Duration::from_millis(50));
+        crate::clock::advance(Duration::from_millis(50));
+        cx.run_until_parked();
+    }
+    crate::perf_counters::reset();
+    for _ in 0..40 {
+        cx.executor().advance_clock(Duration::from_millis(50));
+        crate::clock::advance(Duration::from_millis(50));
+        cx.run_until_parked();
+    }
+    let idle = crate::perf_counters::snapshot();
+    assert_eq!(
+        idle.next_frame_requests, 0,
+        "Gate7: Story at rest must have 0 idle next_frame_requests, got {idle:?}"
+    );
+    assert_eq!(
+        idle.root_renders, 0,
+        "Gate7: Story at rest must have 0 idle root_renders, got {idle:?}"
+    );
+    let _ = window;
+}

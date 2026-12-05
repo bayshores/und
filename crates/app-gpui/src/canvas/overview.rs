@@ -717,7 +717,7 @@ fn build_six_stops(
 
     // Stop 3: Where each part starts.
     let step3_text = find_page("starts")
-        .map(|s| sanitize_plain_text(&s.text))
+        .map(|s| strip_robotic_folder_filler(&sanitize_plain_text(&s.text), project_name, parts))
         .unwrap_or_else(|| {
             "a starting file is where the code begins when you launch that part".to_string()
         });
@@ -951,23 +951,23 @@ fn build_30s_summary(
 
     let bullet3 = sentences.get(2).cloned().unwrap_or_else(|| {
         if let Some(first_start) = overview.starts.first() {
-            format!(
-                "it starts in {}, in {}",
-                sanitize_plain_text(&first_start.id),
-                with_the(&sanitize_plain_text(&strip_trailing_parens(
-                    &spoken_part_name(&first_start.part)
-                )))
-            )
+            let file_name = first_start.id.rsplit('/').next().unwrap_or(&first_start.id);
+            let part_clean =
+                sanitize_plain_text(&strip_trailing_parens(&spoken_part_name(&first_start.part)));
+            if let Some(folder) = part_clean.strip_suffix('/') {
+                format!("the {folder} code starts in {file_name}")
+            } else {
+                format!("it starts in {file_name}, in {}", with_the(&part_clean))
+            }
         } else {
             "every file and link here is read from the code".to_string()
         }
     });
 
-    // Each line ends without a period, as every text of the app, and never
-    // emits robotic `"it has code in X/"` filler on manifest-less repos.
-    let bullets = [bullet1, bullet2, bullet3].map(|bullet| {
-        strip_robotic_folder_filler(bullet.trim_end_matches('.'), project_name, parts)
-    });
+    // Each line uses clean lowercase plain English, ends without a period,
+    // and never emits robotic `"code in X/"` or `"X/ starts in X/file"` filler.
+    let bullets =
+        [bullet1, bullet2, bullet3].map(|bullet| clean_story_bullet(&bullet, project_name, parts));
     let clipboard_text = format!(
         "{project_name} in 30 seconds\n- {}\n- {}\n- {}",
         bullets[0], bullets[1], bullets[2]
@@ -1128,7 +1128,12 @@ fn concise_two_sentences(text: &str) -> String {
     }
     // The app's texts end without a period: the last sentence of the two
     // may still have the one that stood between it and the next.
-    let joined = sentences.into_iter().take(2).collect::<Vec<_>>().join(" ");
+    let joined = sentences
+        .into_iter()
+        .take(2)
+        .map(|s| lowercase_sentence_start(&s))
+        .collect::<Vec<_>>()
+        .join(" ");
     let joined = joined.trim_end_matches('.');
     let clipped = if joined.chars().count() <= 240 {
         joined.to_string()
@@ -1142,16 +1147,54 @@ fn concise_two_sentences(text: &str) -> String {
     lowercase_sentence_start(&clipped)
 }
 
-/// Replaces robotic `"it has code in X/"` filler when no AI explanation exists
-/// yet with plain conversational phrasing grounded in real project parts.
+/// Cleans a single Story 30-second summary bullet into plain lowercase prose,
+/// stripping trailing periods, parenthetical paths, and robotic folder phrasing.
+fn clean_story_bullet(text: &str, project_name: &str, parts: &[OverviewPartCard]) -> String {
+    let sanitized = strip_inline_path_parens(&sanitize_plain_text(text));
+    let trimmed = sanitized.trim().trim_end_matches('.');
+    let natural = strip_robotic_folder_filler(trimmed, project_name, parts);
+    lowercase_sentence_start(natural.trim().trim_end_matches('.'))
+}
+
+/// Replaces robotic `"code in X/"` and `"X/ starts in X/file"` boilerplate with
+/// plain conversational English grounded in the project's real parts.
 fn strip_robotic_folder_filler(
     text: &str,
     project_name: &str,
     parts: &[OverviewPartCard],
 ) -> String {
-    let lower = text.to_ascii_lowercase();
+    let mut result = text.trim().to_string();
+
+    // 1. `"modules/ starts in modules/superstar_moves.py"` ->
+    //    `"the modules code starts in superstar_moves.py"`.
+    if let Some(starts_pos) = result.to_ascii_lowercase().find("/ starts in ") {
+        let folder = result[..starts_pos]
+            .trim()
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .unwrap_or("")
+            .trim();
+        let after = result[starts_pos + "/ starts in ".len()..].trim();
+        let clean_path = after.trim_end_matches('.');
+        if !folder.is_empty() && !clean_path.is_empty() {
+            let file_name = clean_path.rsplit('/').next().unwrap_or(clean_path);
+            let folder_prefix = format!("{folder}/");
+            if clean_path.starts_with(&folder_prefix) || clean_path.contains('/') {
+                return format!("the {folder} code starts in {file_name}");
+            }
+            return format!("the {folder} code starts in {clean_path}");
+        }
+    }
+
+    // 2. Pure `"It has code in modules/"` manifest-less filler.
+    let lower = result.to_ascii_lowercase();
     if lower.contains("has code in ") && lower.contains('/') {
-        let names: Vec<&str> = parts.iter().map(|p| p.name.as_str()).collect();
+        let names: Vec<String> = parts
+            .iter()
+            .map(|p| p.name.trim_end_matches('/').to_string())
+            .filter(|n| !n.is_empty())
+            .collect();
         if !names.is_empty() {
             return format!(
                 "{project_name} brings together {} mapped straight from the code",
@@ -1160,7 +1203,28 @@ fn strip_robotic_folder_filler(
         }
         return format!("{project_name} is mapped straight from its source files and connections");
     }
-    text.to_string()
+
+    // 3. Inline `"and code in modules/"` / `"code in modules/"` inside mixed sentences
+    //    like `"It has a notebook made with Jupyter and code in modules/"`.
+    while let Some(pos) = result.to_ascii_lowercase().find("code in ") {
+        let after_start = pos + "code in ".len();
+        let after = &result[after_start..];
+        let token_len = after
+            .find(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '.'))
+            .unwrap_or(after.len());
+        let token = &after[..token_len];
+        if !token.ends_with('/') {
+            break;
+        }
+        let folder = token.trim_end_matches('/');
+        if folder.is_empty() {
+            break;
+        }
+        let replacement = format!("supporting code in {folder}");
+        result.replace_range(pos..after_start + token_len, &replacement);
+    }
+
+    lowercase_sentence_start(&result)
 }
 
 /// Builds dynamic full-canvas beats from a verified `ProjectStory` + `Explained`
@@ -1271,7 +1335,7 @@ fn build_explained_story(
     // Final beat: Explain it in 30 seconds (merging `pitch_30s` with user's own words).
     let mut pitch_lines: Vec<String> = Vec::new();
     for (feat_name, said) in own_words {
-        let clean = sanitize_plain_text(said);
+        let clean = clean_story_bullet(said, project_name, parts);
         if !clean.is_empty() {
             let line = if clean
                 .to_ascii_lowercase()
@@ -1279,27 +1343,25 @@ fn build_explained_story(
             {
                 clean
             } else {
-                format!("{feat_name}: {clean}")
+                format!("{} {}", feat_name.to_lowercase(), clean)
             };
-            pitch_lines.push(line.trim_end_matches('.').to_string());
+            pitch_lines.push(line);
         }
     }
     for line in &story.pitch_30s {
-        let clean = sanitize_plain_text(line).trim_end_matches('.').to_string();
+        let clean = clean_story_bullet(line, project_name, parts);
         if !clean.is_empty() && !pitch_lines.contains(&clean) {
             pitch_lines.push(clean);
         }
     }
     if pitch_lines.is_empty() {
-        pitch_lines.push(what_it_is.trim_end_matches('.').to_string());
+        pitch_lines.push(clean_story_bullet(&what_it_is, project_name, parts));
     }
     for feat in explained.features.iter().filter(|f| !f.hidden && !f.gone) {
         if pitch_lines.len() >= 3 {
             break;
         }
-        let clean = sanitize_plain_text(&feat.about)
-            .trim_end_matches('.')
-            .to_string();
+        let clean = clean_story_bullet(&feat.about, project_name, parts);
         if !clean.is_empty() && !pitch_lines.contains(&clean) {
             pitch_lines.push(clean);
         }
@@ -1636,5 +1698,50 @@ mod tests {
             "When it runs, main.rs reads the graph in 0.07s."
         );
         assert_eq!(sentences[1], "Then App.tsx renders the screen.");
+    }
+
+    #[test]
+    fn cleans_robotic_notebook_and_folder_boilerplate_into_plain_lowercase_copy() {
+        let parts = vec![
+            OverviewPartCard {
+                id: "layer:notebook".to_string(),
+                name: "notebook".to_string(),
+                preview_files: Vec::new(),
+            },
+            OverviewPartCard {
+                id: "layer:modules".to_string(),
+                name: "modules/".to_string(),
+                preview_files: Vec::new(),
+            },
+        ];
+
+        assert_eq!(
+            clean_story_bullet(
+                "This is your group repo for your final project for COGS108.",
+                "Group036_FA26",
+                &parts
+            ),
+            "this is your group repo for your final project for COGS108"
+        );
+        let b2 = clean_story_bullet(
+            "It has a notebook made with Jupyter and code in modules/.",
+            "Group036_FA26",
+            &parts,
+        );
+        assert!(
+            !b2.contains("code in modules/"),
+            "must strip robotic `code in modules/` phrasing: {b2:?}"
+        );
+        assert!(
+            b2.starts_with("it "),
+            "must lowercase sentence start: {b2:?}"
+        );
+
+        let b3 = clean_story_bullet(
+            "modules/ starts in modules/superstar_moves.py.",
+            "Group036_FA26",
+            &parts,
+        );
+        assert_eq!(b3, "the modules code starts in superstar_moves.py");
     }
 }

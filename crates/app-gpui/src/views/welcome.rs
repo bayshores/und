@@ -27,7 +27,7 @@ use und_core::{scan, ScanOptions, ScanProgress, ScanStopped};
 
 use crate::agent::{self, AgentDid, AgentMark, AgentTrail};
 use crate::anim::{
-    ease_out_anim, CameraTween, CAMERA_GLIDE_MS, PAGE_TRANSITION_MS, POPOVER_CLOSE_MS,
+    ease_out_anim, lerp, CameraTween, CAMERA_GLIDE_MS, PAGE_TRANSITION_MS, POPOVER_CLOSE_MS,
     POPOVER_TRANSITION_MS, SHEET_TRANSITION_MS,
 };
 use crate::assets::{FONT_MONO_FAMILY, FONT_UI_FAMILY, UND_WORDMARK};
@@ -73,8 +73,9 @@ use crate::views::diff_sheet::{
 };
 use crate::views::frame::workspace;
 use crate::views::glass::{
-    glass_card, glass_panel, glass_pill, glass_surface_layer, GlassPillStyle, GlassSurfaceTone,
-    PILL_HEIGHT_ACTION, PILL_HEIGHT_SWITCH, POPOVER_RADIUS,
+    animated_glass_switch, glass_card, glass_panel, glass_pill, glass_surface_layer,
+    AnimatedSwitchOption, GlassPillStyle, GlassSurfaceTone, SwitchGlideState, PILL_HEIGHT_ACTION,
+    PILL_HEIGHT_SWITCH, POPOVER_RADIUS,
 };
 use crate::views::glass_button::glass_button;
 use crate::views::outline_sheet::{
@@ -225,11 +226,22 @@ pub struct ShellWindow {
     ask_focus: FocusHandle,
     /// Floating code-verified Ask bar state (Map & Story).
     ask_bar: AskBarState,
+    ask_closing: bool,
+    ask_open_gen: u64,
+    ask_close_gen: u64,
+    story_enter_gen: u64,
     /// Clicked 3D block/feature popover inside full-canvas Story mode.
     story_picked_block: Option<StoryBlockPopover>,
     /// Layered `How it works` toggle: starts `false` (conceptual stages first)
     /// and reveals verified code on demand via `"Show code"`.
     show_walk_code: bool,
+    walk_card_enter_gen: u64,
+    walk_stage_switch: SwitchGlideState,
+    walk_stage_glide_prev: Option<usize>,
+    walk_stage_glide_gen: u64,
+    last_walk_stage: Option<(String, usize)>,
+    walk_stage_gen: u64,
+    walk_stage_slide_dir: f32,
     launch_overrides: LaunchOverrides,
     /// The Stack: the 3D picture of the Map tab.
     stack: StackState,
@@ -429,8 +441,19 @@ impl ShellWindow {
             search_focus,
             ask_focus,
             ask_bar: AskBarState::default(),
+            ask_closing: false,
+            ask_open_gen: 0,
+            ask_close_gen: 0,
+            story_enter_gen: 0,
             story_picked_block: None,
             show_walk_code: false,
+            walk_card_enter_gen: 0,
+            walk_stage_switch: SwitchGlideState::default(),
+            walk_stage_glide_prev: None,
+            walk_stage_glide_gen: 0,
+            last_walk_stage: None,
+            walk_stage_gen: 0,
+            walk_stage_slide_dir: 1.0,
             launch_overrides,
             stack: StackState::new(StackSettings::from_env()),
             map_flat: false,
@@ -2135,8 +2158,12 @@ impl ShellWindow {
             .and_then(|store| und_core::explain::ask_answers_of(&store).ok())
             .unwrap_or_default();
         self.ask_bar.reset_for_project(ask_history);
+        self.ask_closing = false;
+        self.ask_close_gen = self.ask_close_gen.wrapping_add(1);
+        self.story_enter_gen = self.story_enter_gen.wrapping_add(1);
         self.story_picked_block = None;
         self.show_walk_code = false;
+        self.last_walk_stage = None;
 
         let story = cx.new(|_| initial_state);
         let story_sub = cx.observe(&story, |this, _, cx| {
@@ -2179,7 +2206,18 @@ impl ShellWindow {
         let shell_for_ask = cx.entity().downgrade();
         let on_ask_about = Rc::new(move |prompt: String, window: &mut Window, cx: &mut App| {
             let _ = shell_for_ask.update(cx, |this, cx| {
-                this.open_ask_bar(Some(&prompt), window, cx);
+                let seed = (!prompt.trim().is_empty()).then_some(prompt.as_str());
+                if this.ask_bar.open && !this.ask_closing {
+                    if let Some(p) = seed {
+                        if this.ask_bar.query.trim() != p.trim() {
+                            this.open_ask_bar(Some(p), window, cx);
+                            return;
+                        }
+                    }
+                    this.close_ask_bar(window, cx);
+                } else {
+                    this.open_ask_bar(seed, window, cx);
+                }
             });
         });
 
@@ -2254,19 +2292,51 @@ impl ShellWindow {
 
     /// Opens the floating code-verified Ask bar, optionally pre-seeding a question.
     fn open_ask_bar(&mut self, seed: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
+        let was_open = self.ask_bar.open && !self.ask_closing;
+        self.ask_closing = false;
+        self.ask_close_gen = self.ask_close_gen.wrapping_add(1);
+        if !was_open {
+            self.ask_open_gen = self.ask_open_gen.wrapping_add(1);
+        }
         self.ask_bar.open_with_seed(seed);
         window.focus(&self.ask_focus);
         sound::play(Moment::Select);
         cx.notify();
     }
 
-    /// Closes the floating Ask bar and restores window focus.
+    /// Closes the floating Ask bar with a smooth exit transition (instant under
+    /// Motion: Less) and restores window focus.
     fn close_ask_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.ask_bar.open = false;
-        self.ask_bar.error = None;
+        if !self.ask_bar.open || self.ask_closing {
+            return;
+        }
         window.focus(&self.root_focus);
         sound::play(Moment::View);
+        if platform::reduce_motion_enabled() {
+            self.ask_bar.open = false;
+            self.ask_closing = false;
+            self.ask_bar.error = None;
+            cx.notify();
+            return;
+        }
+        self.ask_closing = true;
+        self.ask_close_gen = self.ask_close_gen.wrapping_add(1);
+        let gen = self.ask_close_gen;
         cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(POPOVER_CLOSE_MS))
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if view.ask_closing && view.ask_close_gen == gen {
+                    view.ask_bar.open = false;
+                    view.ask_closing = false;
+                    view.ask_bar.error = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// Handles typing, Backspace, Enter (submit), and Escape (close) inside the Ask input.
@@ -2529,8 +2599,10 @@ impl ShellWindow {
             weak_walk,
             weak_code,
             weak_hist,
+            weak_suggest,
             weak_settings,
         ) = (
+            cx.weak_entity(),
             cx.weak_entity(),
             cx.weak_entity(),
             cx.weak_entity(),
@@ -2548,6 +2620,9 @@ impl ShellWindow {
                 focus_handle: &self.ask_focus,
                 index: &proj.index,
                 explained: explained.as_ref(),
+                project_name: &proj.name,
+                open_gen: self.ask_open_gen,
+                closing: self.ask_closing,
                 theme,
             },
             AskBarActions {
@@ -2605,6 +2680,13 @@ impl ShellWindow {
                         cx.notify();
                     });
                 }),
+                on_pick_suggestion: Rc::new(move |prompt, window, cx| {
+                    let _ = weak_suggest.update(cx, |this, cx| {
+                        this.ask_bar.query = prompt;
+                        window.focus(&this.ask_focus);
+                        this.submit_ask_question(cx);
+                    });
+                }),
                 on_open_agent_settings: Rc::new(move |window, cx| {
                     let _ = weak_settings.update(cx, |this, cx| {
                         this.close_ask_bar(window, cx);
@@ -2615,13 +2697,64 @@ impl ShellWindow {
         ))
     }
 
+    /// Synchronizes Walkthrough stage card entrance and gliding stage switch
+    /// animation state before `render_map_workspace` borrows `self.project`.
+    fn sync_walk_stage_anim(&mut self) {
+        if let (Some(way), Some(follow)) = (self.parts.way(), self.parts.follow) {
+            if let crate::canvas::parts_follow::WaySource::Feature(feat_id) = &way.source {
+                if way.has_stages() {
+                    if let Some((stage_idx, _)) = way.stage_for_stop(follow.stop) {
+                        match self.last_walk_stage.as_ref() {
+                            None => {
+                                self.walk_card_enter_gen = self.walk_card_enter_gen.wrapping_add(1);
+                                self.walk_stage_gen = 0;
+                                self.last_walk_stage = Some((feat_id.clone(), stage_idx));
+                            }
+                            Some((prev_feat, _)) if prev_feat != feat_id => {
+                                self.walk_card_enter_gen = self.walk_card_enter_gen.wrapping_add(1);
+                                self.walk_stage_gen = 0;
+                                self.last_walk_stage = Some((feat_id.clone(), stage_idx));
+                            }
+                            Some((_, prev_stage)) if *prev_stage != stage_idx => {
+                                self.walk_stage_slide_dir =
+                                    if stage_idx > *prev_stage { 1.0 } else { -1.0 };
+                                self.walk_stage_gen = self.walk_stage_gen.wrapping_add(1);
+                                self.last_walk_stage = Some((feat_id.clone(), stage_idx));
+                            }
+                            _ => {}
+                        }
+                        let (prev_idx, change_gen) = self
+                            .walk_stage_switch
+                            .sync("walk-stage-switch", Some(stage_idx));
+                        self.walk_stage_glide_prev = prev_idx;
+                        self.walk_stage_glide_gen = change_gen;
+                        return;
+                    }
+                }
+            }
+        }
+        self.last_walk_stage = None;
+    }
+
     /// Renders the layered `How it works` conceptual Stage HUD + `Show code` toggle
     /// when walking a feature, or a compact `feature.about` hover card on Map.
     fn render_walk_stage_or_about_hud(
         &self,
         theme: &ThemeTokens,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
+        const WALK_STAGE_SELECTORS: [&str; 8] = [
+            "walk-stage-pill-0",
+            "walk-stage-pill-1",
+            "walk-stage-pill-2",
+            "walk-stage-pill-3",
+            "walk-stage-pill-4",
+            "walk-stage-pill-5",
+            "walk-stage-pill-6",
+            "walk-stage-pill-7",
+        ];
+
         let proj = self.project.as_ref()?;
         let picture = self.parts.picture(&proj.root)?;
 
@@ -2634,6 +2767,7 @@ impl ShellWindow {
             {
                 let (stage_idx, stage) = way.stage_for_stop(follow.stop)?;
                 let total_stages = way.stages.len();
+
                 let show_code = self.show_walk_code;
                 let weak_toggle = cx.weak_entity();
                 let active_stop = way.stops.get(follow.stop);
@@ -2650,43 +2784,22 @@ impl ShellWindow {
                         .trim()
                         .eq_ignore_ascii_case(stage.title.trim());
 
-                let stage_pills: Vec<AnyElement> = way
+                let prev_stage_idx = self.walk_stage_glide_prev;
+                let stage_switch_gen = self.walk_stage_glide_gen;
+                let stage_options: Vec<AnimatedSwitchOption> = way
                     .stages
                     .iter()
                     .enumerate()
                     .map(|(idx, st)| {
-                        let active = idx == stage_idx;
                         let target_stop = st.stop_range.0;
                         let weak_jump = cx.weak_entity();
-                        div()
-                            .id(SharedString::from(format!("walk-stage-pill-{idx}")))
-                            .debug_selector(|| format!("walk-stage-pill-{idx}"))
-                            .h(px(22.0))
-                            .px(px(8.0))
-                            .rounded_full()
-                            .cursor_pointer()
-                            .bg(if active {
-                                rgba(theme.control_active_bg)
-                            } else {
-                                rgb(theme.surface_primary)
-                            })
-                            .hover(|s| s.bg(rgba(theme.control_hover_bg)))
-                            .flex()
-                            .items_center()
-                            .font_family(FONT_UI_FAMILY)
-                            .text_size(px(11.0))
-                            .font_weight(if active {
-                                FontWeight::MEDIUM
-                            } else {
-                                FontWeight::NORMAL
-                            })
-                            .text_color(if active {
-                                rgb(theme.text_primary)
-                            } else {
-                                rgb(theme.text_secondary)
-                            })
-                            .child(format!("{}", idx + 1))
-                            .on_click(move |_: &ClickEvent, _window, cx| {
+                        AnimatedSwitchOption {
+                            id: SharedString::from(format!("walk-stage-pill-{idx}")),
+                            label: SharedString::from(format!("{}", idx + 1)),
+                            locked: false,
+                            debug_selector: WALK_STAGE_SELECTORS.get(idx).copied(),
+                            focus_ring: Vec::new(),
+                            on_click: Some(Box::new(move |_: &ClickEvent, _window, cx| {
                                 let _ = weak_jump.update(cx, |this, cx| {
                                     if let Some(cur) = this.parts.follow.map(|f| f.stop) {
                                         let delta = target_stop as isize - cur as isize;
@@ -2697,10 +2810,21 @@ impl ShellWindow {
                                         }
                                     }
                                 });
-                            })
-                            .into_any_element()
+                            })),
+                        }
                     })
                     .collect();
+                let stage_switch = animated_glass_switch(
+                    "walk-stage-switch",
+                    stage_options,
+                    Some(stage_idx),
+                    prev_stage_idx,
+                    stage_switch_gen,
+                    9.0,
+                    theme.surface_sheet,
+                    theme,
+                    window,
+                );
 
                 let toggle_label = if show_code { "Hide code" } else { "Show code" };
                 let toggle_btn = glass_pill(
@@ -2722,99 +2846,122 @@ impl ShellWindow {
                     });
                 });
 
-                return Some(
-                    div()
-                        .id("walk-stage-card")
-                        .debug_selector(|| "walk-stage-card".to_string())
-                        .relative()
-                        .occlude()
-                        .w(px(330.0))
-                        .rounded(px(14.0))
-                        .overflow_hidden()
-                        .bg(rgb(theme.surface_sheet))
-                        .shadow(vec![BoxShadow {
-                            color: rgba(0x0000_0038).into(),
-                            offset: point(px(0.0), px(8.0)),
-                            blur_radius: px(20.0),
-                            spread_radius: px(-4.0),
-                        }])
-                        .child(glass_surface_layer(
-                            14.0,
-                            theme.mode,
-                            GlassSurfaceTone::Card,
-                        ))
-                        .child(
+                let stage_copy = div()
+                    .relative()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.0))
+                    .children(show_stage_title.then(|| {
+                        div()
+                            .font_family(FONT_UI_FAMILY)
+                            .text_size(px(13.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(theme.text_primary))
+                            .child(stage.title.clone())
+                    }))
+                    .children(show_stage_summary.then(|| {
+                        div()
+                            .font_family(FONT_UI_FAMILY)
+                            .text_size(px(12.0))
+                            .line_height(px(17.5))
+                            .text_color(rgb(theme.text_secondary))
+                            .child(stage.summary.clone())
+                    }))
+                    .children((follow.stop == 0).then(|| way.about.clone()).flatten().map(
+                        |about| {
                             div()
-                                .relative()
-                                .w_full()
-                                .p(px(12.0))
-                                .flex()
-                                .flex_col()
-                                .gap(px(7.0))
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap(px(6.0))
-                                        .child(
-                                            div()
-                                                .font_family(FONT_UI_FAMILY)
-                                                .text_size(px(11.5))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(rgb(theme.accent_outgoing))
-                                                .child(format!(
-                                                    "stage {} of {total_stages}",
-                                                    stage_idx + 1
-                                                )),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(4.0))
-                                                .children(stage_pills),
-                                        ),
-                                )
-                                .children(show_stage_title.then(|| {
-                                    div()
-                                        .font_family(FONT_UI_FAMILY)
-                                        .text_size(px(13.5))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(rgb(theme.text_primary))
-                                        .child(stage.title.clone())
-                                }))
-                                .children(show_stage_summary.then(|| {
-                                    div()
-                                        .font_family(FONT_UI_FAMILY)
-                                        .text_size(px(12.0))
-                                        .line_height(px(17.5))
-                                        .text_color(rgb(theme.text_secondary))
-                                        .child(stage.summary.clone())
-                                }))
-                                .children(
-                                    (follow.stop == 0).then(|| way.about.clone()).flatten().map(
-                                        |about| {
-                                            div()
-                                                .font_family(FONT_UI_FAMILY)
-                                                .text_size(px(12.0))
-                                                .line_height(px(17.5))
-                                                .text_color(rgb(theme.text_secondary))
-                                                .child(about)
-                                        },
-                                    ),
-                                )
-                                .child(
-                                    div()
-                                        .pt(px(2.0))
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(6.0))
-                                        .child(toggle_btn),
-                                ),
-                        )
-                        .into_any_element(),
+                                .font_family(FONT_UI_FAMILY)
+                                .text_size(px(12.0))
+                                .line_height(px(17.5))
+                                .text_color(rgb(theme.text_secondary))
+                                .child(about)
+                        },
+                    ));
+
+                let stage_copy_el = if self.walk_stage_gen > 0 && !platform::reduce_motion_enabled()
+                {
+                    let slide_x = self.walk_stage_slide_dir * 5.0;
+                    let anim_id =
+                        SharedString::from(format!("walk-stage-reveal-{}", self.walk_stage_gen));
+                    stage_copy
+                        .with_animation(anim_id, ease_out_anim(160), move |el, t| {
+                            el.left(px(lerp(slide_x, 0.0, t))).opacity(0.25 + 0.75 * t)
+                        })
+                        .into_any_element()
+                } else {
+                    stage_copy.into_any_element()
+                };
+
+                let card = div()
+                    .id("walk-stage-card")
+                    .debug_selector(|| "walk-stage-card".to_string())
+                    .relative()
+                    .occlude()
+                    .w(px(340.0))
+                    .rounded(px(14.0))
+                    .overflow_hidden()
+                    .bg(rgb(theme.surface_sheet))
+                    .shadow(vec![BoxShadow {
+                        color: rgba(0x0000_0038).into(),
+                        offset: point(px(0.0), px(8.0)),
+                        blur_radius: px(20.0),
+                        spread_radius: px(-4.0),
+                    }])
+                    .child(glass_surface_layer(
+                        14.0,
+                        theme.mode,
+                        GlassSurfaceTone::Card,
+                    ))
+                    .child(
+                        div()
+                            .relative()
+                            .w_full()
+                            .p(px(12.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .font_family(FONT_UI_FAMILY)
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(theme.accent_outgoing))
+                                            .child(format!(
+                                                "stage {} of {total_stages}",
+                                                stage_idx + 1
+                                            )),
+                                    )
+                                    .child(stage_switch),
+                            )
+                            .child(stage_copy_el)
+                            .child(
+                                div()
+                                    .pt(px(2.0))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(toggle_btn),
+                            ),
+                    );
+
+                if platform::reduce_motion_enabled() {
+                    return Some(card.into_any_element());
+                }
+                let enter_id =
+                    SharedString::from(format!("walk-stage-enter-{}", self.walk_card_enter_gen));
+                return Some(
+                    card.with_animation(enter_id, ease_out_anim(SHEET_TRANSITION_MS), |el, t| {
+                        el.top(px(lerp(10.0, 0.0, t))).opacity(t)
+                    })
+                    .into_any_element(),
                 );
             }
         }
@@ -2909,7 +3056,10 @@ impl ShellWindow {
         self._story_sub = None;
         self.story_picked_block = None;
         self.ask_bar.reset_for_project(Vec::new());
+        self.ask_closing = false;
+        self.ask_close_gen = self.ask_close_gen.wrapping_add(1);
         self.show_walk_code = false;
+        self.last_walk_stage = None;
         self.cached_proof = None;
         self.cached_diff_proof = None;
         self.changes_list_cache.invalidate();
@@ -3350,6 +3500,9 @@ impl ShellWindow {
             sound::play(Moment::View);
             self.prev_tab = old_tab;
             self.tab_change_gen = self.tab_change_gen.wrapping_add(1);
+            if tab == ActiveTab::Story {
+                self.story_enter_gen = self.story_enter_gen.wrapping_add(1);
+            }
         }
         // The question of the first screen is not asked again after a
         // switch of tabs.
@@ -4819,6 +4972,7 @@ impl ShellWindow {
                     && w.has_stages()
             });
         self.parts.hide_walk_tray = staged_feature_walk && !self.show_walk_code;
+        self.sync_walk_stage_anim();
         let parts = self.parts_element(theme, window, cx);
         let shows_parts = parts.is_some();
         if !shows_parts {
@@ -5192,11 +5346,11 @@ impl ShellWindow {
                     .text_color(rgb(theme.text_primary))
                     .child(msg)
             });
-        let ask_overlay = (!has_code_sheet)
+        let ask_overlay = (!has_code_sheet || self.ask_bar.open)
             .then(|| self.render_ask_overlay(theme, cx))
             .flatten();
         let walk_hud = (!has_code_sheet)
-            .then(|| self.render_walk_stage_or_about_hud(theme, cx))
+            .then(|| self.render_walk_stage_or_about_hud(theme, window, cx))
             .flatten();
         let top_right_hud = (ask_overlay.is_some() || walk_hud.is_some()).then(|| {
             div()
@@ -5842,11 +5996,9 @@ impl ShellWindow {
         // Top-left full-canvas conversational headline over the 3D scene.
         // Keep it a crisp single-line beat title so it never overlaps the 3D
         // blocks or repeats the prose inside the floating Story bar below.
-        let top_headline = div()
+        let headline_inner = div()
             .debug_selector(|| "story-canvas-headline".to_string())
-            .absolute()
-            .top(px(18.0))
-            .left(px(24.0))
+            .relative()
             .max_w(px(520.0))
             .flex()
             .flex_col()
@@ -5867,6 +6019,26 @@ impl ShellWindow {
                     .text_color(rgb(theme.text_secondary))
                     .child(stop.short_subtitle.clone())
             }));
+
+        let top_headline_body = if platform::reduce_motion_enabled() {
+            headline_inner.into_any_element()
+        } else {
+            let headline_id = SharedString::from(format!(
+                "story-headline-{}-{}",
+                self.story_enter_gen, stop.index
+            ));
+            headline_inner
+                .with_animation(headline_id, ease_out_anim(160), |el, t| {
+                    el.top(px(lerp(4.0, 0.0, t))).opacity(0.25 + 0.75 * t)
+                })
+                .into_any_element()
+        };
+
+        let top_headline = div()
+            .absolute()
+            .top(px(18.0))
+            .left(px(24.0))
+            .child(top_headline_body);
 
         // Interactive 3D block popover when the user clicks a block/feature in Story.
         let picked_card = self.story_picked_block.as_ref().map(|picked| {
@@ -5997,6 +6169,18 @@ impl ShellWindow {
             .children(ask_overlay)
             .children(picked_card);
 
+        let sheet_box = div().relative().w_full().max_w(px(760.0)).child(sheet);
+        let sheet_el = if platform::reduce_motion_enabled() {
+            sheet_box.into_any_element()
+        } else {
+            let enter_id = SharedString::from(format!("story-bar-enter-{}", self.story_enter_gen));
+            sheet_box
+                .with_animation(enter_id, ease_out_anim(SHEET_TRANSITION_MS), |el, t| {
+                    el.top(px(lerp(10.0, 0.0, t))).opacity(t)
+                })
+                .into_any_element()
+        };
+
         let bottom_bar = div()
             .absolute()
             .bottom(px(16.0))
@@ -6005,7 +6189,7 @@ impl ShellWindow {
             .px(px(20.0))
             .flex()
             .justify_center()
-            .child(sheet);
+            .child(sheet_el);
 
         // Full-canvas bespoke 3D scene — no 440px side panel!
         workspace(
@@ -6699,7 +6883,7 @@ impl Render for ShellWindow {
                     this.parts.selected = None;
                     sound::play(Moment::Select);
                     cx.notify();
-                } else if this.ask_bar.open {
+                } else if this.ask_bar.open && !this.ask_closing {
                     this.close_ask_bar(window, cx);
                 } else {
                     this.go_back_one_level(cx);
@@ -8155,7 +8339,29 @@ impl ShellWindow {
 
     /// Returns `true` when the floating Ask bar is currently open.
     pub(crate) fn qa_ask_bar_open(&self) -> bool {
-        self.ask_bar.open
+        self.ask_bar.open && !self.ask_closing
+    }
+
+    /// Returns the current text inside the floating Ask input.
+    pub(crate) fn qa_ask_bar_query(&self) -> String {
+        self.ask_bar.query.clone()
+    }
+
+    /// Returns the number of Story beats in the active project.
+    pub(crate) fn qa_story_step_count(&self, cx: &App) -> usize {
+        self.story_state
+            .as_ref()
+            .map_or(0, |s| s.read(cx).total_steps())
+    }
+
+    /// Jumps directly to a 0-based Story beat for headless QA verification.
+    pub(crate) fn qa_story_go_to_step(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if let Some(story) = self.story_state.as_ref() {
+            story.update(cx, |s, cx| {
+                s.go_to_step(idx);
+                cx.notify();
+            });
+        }
     }
 
     /// Returns `true` when the bottom 3D canvas code tray is currently drawn.

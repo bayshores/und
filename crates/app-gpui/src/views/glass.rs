@@ -131,25 +131,34 @@ impl GlassPillStyle {
         );
         match (self, theme.mode) {
             (Self::Main, ThemeMode::Dark) => {
-                colors.tint_main = 0.22;
+                colors.tint_main = 0.27;
             }
-            (Self::Chosen, ThemeMode::Dark) => {
-                colors.tint_main = 0.25;
-            }
-            (Self::Chosen, ThemeMode::Light) => {
+            (Self::Main, ThemeMode::Light) => {
                 colors.tint_main = 0.72;
             }
+            (Self::Quiet, ThemeMode::Dark) => {
+                colors.tint_plain = 0.105;
+            }
+            (Self::Quiet, ThemeMode::Light) => {
+                colors.tint_plain = 0.42;
+            }
+            (Self::Chosen, ThemeMode::Dark) => {
+                colors.tint_main = 0.28;
+            }
+            (Self::Chosen, ThemeMode::Light) => {
+                colors.tint_main = 0.76;
+            }
             (Self::ToolbarSubtle, ThemeMode::Dark) => {
-                colors.tint_plain = 0.055;
+                colors.tint_plain = 0.065;
             }
             (Self::ToolbarSubtle, ThemeMode::Light) => {
-                colors.tint_plain = 0.30;
+                colors.tint_plain = 0.32;
             }
             (Self::ToolbarActive, ThemeMode::Dark) => {
-                colors.tint_main = 0.16;
+                colors.tint_main = 0.18;
             }
             (Self::ToolbarActive, ThemeMode::Light) => {
-                colors.tint_main = 0.60;
+                colors.tint_main = 0.62;
             }
             _ => {}
         }
@@ -390,10 +399,51 @@ pub fn glass_pill(
         .child(div().relative().whitespace_nowrap().child(label.into()));
 
     if style.is_enabled() {
+        let reduce_motion = platform::reduce_motion_enabled();
+        let has_hard_edge = matches!(
+            style,
+            GlassPillStyle::Main | GlassPillStyle::Quiet | GlassPillStyle::Chosen
+        );
+        let edge_color: Hsla = match theme.mode {
+            ThemeMode::Dark => rgba(0x0000_0058).into(),
+            ThemeMode::Light => rgba(0x0000_001e).into(),
+        };
+        let rest_edge = has_hard_edge.then(|| {
+            vec![BoxShadow {
+                color: edge_color,
+                offset: point(px(0.0), px(2.0)),
+                blur_radius: px(0.0),
+                spread_radius: px(0.0),
+            }]
+        });
+        let hover_edge = has_hard_edge.then(|| {
+            vec![BoxShadow {
+                color: edge_color,
+                offset: point(px(0.0), px(3.0)),
+                blur_radius: px(0.0),
+                spread_radius: px(0.0),
+            }]
+        });
+        if let Some(edge) = rest_edge {
+            el = el.shadow(edge);
+        }
         el = el
             .cursor_pointer()
-            .on_hover(|_, window, _| window.refresh())
-            .active(|s| s.opacity(0.86));
+            .on_hover(|_, window, _| window.refresh());
+        if !reduce_motion {
+            el = el
+                .hover(move |s| {
+                    let s = s.top(px(-1.0));
+                    if let Some(edge) = hover_edge.clone() {
+                        s.shadow(edge)
+                    } else {
+                        s
+                    }
+                })
+                .active(|s| s.top(px(1.5)).shadow(Vec::new()).opacity(0.92));
+        } else {
+            el = el.active(|s| s.opacity(0.88));
+        }
     }
     el
 }
@@ -412,15 +462,15 @@ pub(crate) fn cursor_button_light(
     if len < 1.0 {
         return ButtonLight {
             dir: ButtonLight::REST.dir,
-            boost: 1.2,
+            boost: 1.32,
         };
     }
-    let rx = ButtonLight::REST.dir.0 * 0.45 + (dx / len) * 0.55;
-    let ry = ButtonLight::REST.dir.1 * 0.45 + (dy / len) * 0.55;
+    let rx = ButtonLight::REST.dir.0 * 0.42 + (dx / len) * 0.58;
+    let ry = ButtonLight::REST.dir.1 * 0.42 + (dy / len) * 0.58;
     let rlen = rx.hypot(ry).max(1e-4);
     ButtonLight {
         dir: (rx / rlen, ry / rlen),
-        boost: 1.24,
+        boost: 1.38,
     }
 }
 

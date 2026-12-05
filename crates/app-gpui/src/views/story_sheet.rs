@@ -17,19 +17,41 @@ use gpui::{
     SharedString, StatefulInteractiveElement, Styled, Subscription, Window,
 };
 
-use crate::anim::{ease_out_anim, SHEET_TRANSITION_MS};
+use crate::anim::{ease_out_anim, lerp};
 use crate::assets::FONT_UI_FAMILY;
 #[allow(unused_imports)]
 pub use crate::canvas::overview::{
     FileOpenCallback, StoryKeyFile, StoryState, StoryStop, StorySummary,
 };
+use crate::platform;
 use crate::theme::{ThemeStore, ThemeTokens};
-use crate::views::frame::{actions_row, idle_pill, main_pill, quiet_pill};
+use crate::views::ask_bar::smart_story_ask_seed;
+use crate::views::frame::{idle_pill, main_pill, quiet_pill};
 use crate::views::glass::{
-    glass_card, glass_pill, glass_surface_layer, GlassPillStyle, GlassSurfaceTone, CARD_RADIUS,
+    animated_glass_switch, glass_pill, glass_surface_layer, AnimatedSwitchOption, GlassPillStyle,
+    GlassSurfaceTone, SwitchGlideState, PILL_HEIGHT_ACTION,
 };
 
 const MAX_KEY_FILE_CHIP_CHARS: usize = 28;
+/// Fixed width of the Story `Back` button across every beat (zero shift).
+pub const STORY_BACK_BTN_W: f32 = 76.0;
+/// Fixed width of the Story `Next` / `Quiz me` button across every beat (zero shift).
+pub const STORY_NEXT_BTN_W: f32 = 92.0;
+
+const STORY_STOP_ROW_SELECTORS: [&str; 8] = [
+    "story-stop-row-0",
+    "story-stop-row-1",
+    "story-stop-row-2",
+    "story-stop-row-3",
+    "story-stop-row-4",
+    "story-stop-row-5",
+    "story-stop-row-6",
+    "story-stop-row-7",
+];
+
+fn story_stop_row_selector(idx: usize) -> Option<&'static str> {
+    STORY_STOP_ROW_SELECTORS.get(idx).copied()
+}
 
 /// Callback invoked when the user clicks `Jump to Map`, `Exit story`, or `Explore map`.
 pub type JumpToMapCallback = Rc<dyn Fn(&mut Window, &mut gpui::App)>;
@@ -58,6 +80,10 @@ pub struct StorySheet {
     on_ask_about: Option<StoryActionCallback>,
     on_explain_project: Option<JumpToMapCallback>,
     explain_agent_label: Option<String>,
+    switch_glide: SwitchGlideState,
+    last_step: usize,
+    story_step_gen: u64,
+    step_slide_dir: f32,
     _story_sub: Subscription,
 }
 
@@ -88,6 +114,7 @@ impl StorySheet {
         extra: StoryExtraActions,
         cx: &mut Context<Self>,
     ) -> Self {
+        let initial_step = story.read(cx).current_step;
         let story_sub = cx.observe(&story, |_, _, cx| cx.notify());
         Self {
             story,
@@ -98,6 +125,10 @@ impl StorySheet {
             on_ask_about: extra.on_ask_about,
             on_explain_project: extra.on_explain_project,
             explain_agent_label: extra.explain_agent_label,
+            switch_glide: SwitchGlideState::default(),
+            last_step: initial_step,
+            story_step_gen: 0,
+            step_slide_dir: 1.0,
             _story_sub: story_sub,
         }
     }
@@ -128,103 +159,63 @@ impl StorySheet {
     }
 
     fn render_beat_strip(
-        &self,
+        &mut self,
         state: &StoryState,
         theme: &ThemeTokens,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let show_jump = show_header_jump_button(state.current_step, state.total_steps());
         let on_jump = self.on_jump_to_map.clone();
 
-        let pills: Vec<AnyElement> = state
-            .stops
-            .iter()
-            .enumerate()
-            .map(|(idx, _stop)| {
-                let is_active = idx == state.current_step;
-                let row_id = SharedString::from(format!("story-stop-row-{idx}"));
+        let (prev_idx, change_gen) = self
+            .switch_glide
+            .sync("story-beats", Some(state.current_step));
 
-                let mut pill = div()
-                    .id(row_id)
-                    .debug_selector(|| format!("story-stop-row-{idx}"))
-                    .relative()
-                    .overflow_hidden()
-                    .h(px(26.0))
-                    .px(px(9.0))
-                    .rounded_full()
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .gap(px(5.0))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.story.update(cx, |s, cx| {
+        let options: Vec<AnimatedSwitchOption> = (0..state.stops.len())
+            .map(|idx| {
+                let story_handle = self.story.clone();
+                AnimatedSwitchOption {
+                    id: SharedString::from(format!("story-stop-row-{idx}")),
+                    label: SharedString::from(format!("{}", idx + 1)),
+                    locked: false,
+                    debug_selector: story_stop_row_selector(idx),
+                    focus_ring: Vec::new(),
+                    on_click: Some(Box::new(move |_: &ClickEvent, _window, cx| {
+                        story_handle.update(cx, |s, cx| {
                             if s.step_number() != idx + 1 {
                                 crate::sound::play(crate::sound::Moment::WalkStep);
                             }
                             s.go_to_step(idx);
                             cx.notify();
                         });
-                    }));
-
-                if is_active {
-                    pill = pill
-                        .bg(rgba(theme.control_active_bg))
-                        .child(glass_surface_layer(
-                            999.0,
-                            theme.mode,
-                            GlassSurfaceTone::ToolbarCapsule,
-                        ));
-                } else {
-                    pill = pill.hover(|s| s.bg(rgba(theme.control_hover_bg)));
+                    })),
                 }
-
-                pill.child(
-                    div()
-                        .relative()
-                        .w(px(6.0))
-                        .h(px(6.0))
-                        .flex_shrink_0()
-                        .rounded_full()
-                        .bg(if is_active {
-                            rgb(theme.accent_outgoing)
-                        } else if idx < state.current_step {
-                            rgb(theme.accent_primary)
-                        } else {
-                            rgba(theme.border_subtle)
-                        }),
-                )
-                .child(
-                    div()
-                        .relative()
-                        .whitespace_nowrap()
-                        .font_family(FONT_UI_FAMILY)
-                        .text_size(px(11.5))
-                        .font_weight(if is_active {
-                            FontWeight::MEDIUM
-                        } else {
-                            FontWeight::NORMAL
-                        })
-                        .text_color(if is_active {
-                            rgb(theme.text_primary)
-                        } else {
-                            rgb(theme.text_secondary)
-                        })
-                        .child(format!("{}", idx + 1)),
-                )
-                .into_any_element()
             })
             .collect();
+
+        let beat_switch = animated_glass_switch(
+            "story-beat-switch",
+            options,
+            Some(state.current_step),
+            prev_idx,
+            change_gen,
+            11.0,
+            theme.surface_sheet,
+            theme,
+            window,
+        );
 
         let jump_btn = show_jump.then(|| {
             glass_pill(
                 "story-jump-to-map-btn",
                 "Just the map",
                 GlassPillStyle::Quiet,
-                26.0,
+                28.0,
                 theme.surface_sheet,
                 theme,
             )
-            .px(px(11.0))
+            .px(px(12.0))
             .on_click(cx.listener(move |_, _: &ClickEvent, window, cx| {
                 if let Some(cb) = &on_jump {
                     cb(window, cx);
@@ -234,54 +225,42 @@ impl StorySheet {
 
         div()
             .w_full()
-            .h(px(28.0))
+            .h(px(32.0))
             .flex_shrink_0()
             .flex()
             .items_center()
             .justify_between()
             .gap(px(8.0))
-            .child(
-                div()
-                    .min_w_0()
-                    .flex_1()
-                    .flex()
-                    .items_center()
-                    .gap(px(4.0))
-                    .children(pills),
-            )
+            .child(beat_switch)
             .children(jump_btn)
             .into_any_element()
     }
 
-    fn render_step_six_summary(
-        &self,
-        state: &StoryState,
-        theme: &ThemeTokens,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    fn render_step_six_summary(&self, state: &StoryState, theme: &ThemeTokens) -> AnyElement {
         let bullet_rows: Vec<AnyElement> = state
             .summary
             .bullets
             .iter()
-            .map(|line| {
+            .enumerate()
+            .map(|(idx, line)| {
                 div()
+                    .debug_selector(move || format!("story-summary-row-{idx}"))
+                    .relative()
                     .w_full()
-                    .flex()
-                    .items_start()
-                    .gap(px(9.0))
+                    .rounded(px(9.0))
+                    .overflow_hidden()
+                    .bg(rgba(theme.control_bg))
+                    .px(px(12.0))
+                    .py(px(7.0))
+                    .child(glass_surface_layer(
+                        9.0,
+                        theme.mode,
+                        GlassSurfaceTone::ToolbarCapsule,
+                    ))
                     .child(
                         div()
-                            .mt(px(3.0))
-                            .w(px(3.0))
-                            .h(px(13.0))
-                            .flex_shrink_0()
-                            .rounded_full()
-                            .bg(rgb(theme.accent_outgoing)),
-                    )
-                    .child(
-                        div()
-                            .min_w_0()
-                            .flex_1()
+                            .relative()
+                            .w_full()
                             .font_family(FONT_UI_FAMILY)
                             .text_size(px(12.5))
                             .line_height(px(18.0))
@@ -292,36 +271,13 @@ impl StorySheet {
             })
             .collect();
 
-        let copy_label = if state.copied_feedback {
-            "Copied"
-        } else {
-            "Copy summary"
-        };
-
-        glass_card(theme, theme.surface_primary, CARD_RADIUS)
+        div()
+            .debug_selector(|| "story-summary-list".to_string())
             .w_full()
-            .p(px(10.0))
             .flex()
             .flex_col()
-            .gap(px(6.0))
+            .gap(px(5.0))
             .children(bullet_rows)
-            .child(
-                div().pt(px(2.0)).flex().items_center().justify_end().child(
-                    glass_pill(
-                        "story-copy-summary-btn",
-                        copy_label,
-                        GlassPillStyle::Quiet,
-                        28.0,
-                        theme.surface_primary,
-                        theme,
-                    )
-                    .px(px(12.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.copy_summary(cx);
-                    })),
-                ),
-            )
             .into_any_element()
     }
 
@@ -417,14 +373,20 @@ impl StorySheet {
         let on_jump = self.on_jump_to_map.clone();
         let on_quiz = self.on_take_quiz.clone();
 
+        // Fixed-width left navigation pair: Back (76px) + Next/Quiz me (92px)
+        // never shift horizontally or vertically across any beat.
         let left_buttons = story_footer_buttons(is_first, is_last)
             .into_iter()
             .map(|button| match button {
                 StoryFooterButton::BackIdle => idle_pill("story-prev-btn", "Back", theme)
                     .debug_selector(|| "story-prev-btn".to_string())
+                    .w(px(STORY_BACK_BTN_W))
+                    .px(px(0.0))
                     .into_any_element(),
                 StoryFooterButton::Back => quiet_pill("story-prev-btn", "Back", theme)
                     .debug_selector(|| "story-prev-btn".to_string())
+                    .w(px(STORY_BACK_BTN_W))
+                    .px(px(0.0))
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.story.update(cx, |s, cx| {
                             s.prev_step();
@@ -441,6 +403,8 @@ impl StorySheet {
                     };
                     main_pill("story-next-btn", label, theme)
                         .debug_selector(|| "story-next-btn".to_string())
+                        .w(px(STORY_NEXT_BTN_W))
+                        .px(px(0.0))
                         .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                             if is_last {
                                 if let Some(cb) = &on_quiz {
@@ -455,76 +419,103 @@ impl StorySheet {
                         }))
                         .into_any_element()
                 }
-                StoryFooterButton::GoToMap => {
-                    let on_jump = on_jump.clone();
-                    quiet_pill("story-explore-map-btn", "Explore map", theme)
-                        .debug_selector(|| "story-explore-map-btn".to_string())
-                        .on_click(move |_: &ClickEvent, window, cx| {
-                            if let Some(cb) = &on_jump {
-                                cb(window, cx);
-                            }
-                        })
-                        .into_any_element()
-                }
             });
 
-        let mut right_buttons: Vec<AnyElement> = Vec::new();
-        if let (Some(feature_key), Some(on_walk)) = (
-            stop.feature_keys.first().cloned(),
-            self.on_walk_feature.clone(),
-        ) {
-            right_buttons.push(
-                quiet_pill("story-walk-feature-btn", "See how it works", theme)
-                    .debug_selector(|| "story-walk-feature-btn".to_string())
-                    .on_click(move |_: &ClickEvent, window, cx| {
-                        on_walk(feature_key.clone(), window, cx);
-                    })
-                    .into_any_element(),
-            );
-        }
-        if let Some(on_ask) = self.on_ask_about.clone() {
-            let prompt = if stop.title.is_empty() {
-                String::new()
-            } else {
-                format!("how does {} work?", stop.title)
-            };
-            right_buttons.push(
-                quiet_pill("story-ask-btn", "Ask about this", theme)
-                    .debug_selector(|| "story-ask-btn".to_string())
-                    .on_click(move |_: &ClickEvent, window, cx| {
-                        on_ask(prompt.clone(), window, cx);
-                    })
-                    .into_any_element(),
-            );
-        }
-        if !state.is_explained {
-            if let Some(on_explain) = self.on_explain_project.clone() {
-                let label = match self.explain_agent_label.as_deref() {
-                    Some(name) if !name.is_empty() => format!("Explain with {name}"),
-                    _ => "Explain this project".to_string(),
-                };
-                right_buttons.push(
-                    glass_pill(
-                        "story-explain-btn",
-                        label,
-                        GlassPillStyle::Chosen,
-                        32.0,
-                        theme.surface_sheet,
-                        theme,
+        // Right action pair: at most 2 clean buttons, balanced across every beat.
+        // Beats 1..N-1: (`See how it works` OR `Explain with <agent>`) + `Ask`
+        // Final beat:   `Copy summary` + `Explore map`
+        let right_slots = story_right_footer_buttons(
+            is_last,
+            state.is_explained,
+            !stop.feature_keys.is_empty(),
+            self.on_walk_feature.is_some(),
+            self.on_explain_project.is_some(),
+            self.on_ask_about.is_some(),
+            on_jump.is_some(),
+        );
+        let right_buttons: Vec<AnyElement> = right_slots
+            .into_iter()
+            .filter_map(|slot| match slot {
+                StoryRightFooterButton::CopySummary => {
+                    let copy_label = if state.copied_feedback {
+                        "Copied"
+                    } else {
+                        "Copy summary"
+                    };
+                    Some(
+                        quiet_pill("story-copy-summary-btn", copy_label, theme)
+                            .debug_selector(|| "story-copy-summary-btn".to_string())
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.copy_summary(cx);
+                            }))
+                            .into_any_element(),
                     )
-                    .debug_selector(|| "story-explain-btn".to_string())
-                    .px(px(13.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .on_click(move |_: &ClickEvent, window, cx| {
-                        on_explain(window, cx);
-                    })
-                    .into_any_element(),
-                );
-            }
-        }
+                }
+                StoryRightFooterButton::ExploreMap => {
+                    let on_jump = on_jump.clone()?;
+                    Some(
+                        quiet_pill("story-explore-map-btn", "Explore map", theme)
+                            .debug_selector(|| "story-explore-map-btn".to_string())
+                            .on_click(move |_: &ClickEvent, window, cx| {
+                                on_jump(window, cx);
+                            })
+                            .into_any_element(),
+                    )
+                }
+                StoryRightFooterButton::WalkFeature => {
+                    let feature_key = stop.feature_keys.first()?.clone();
+                    let on_walk = self.on_walk_feature.clone()?;
+                    Some(
+                        quiet_pill("story-walk-feature-btn", "See how it works", theme)
+                            .debug_selector(|| "story-walk-feature-btn".to_string())
+                            .on_click(move |_: &ClickEvent, window, cx| {
+                                on_walk(feature_key.clone(), window, cx);
+                            })
+                            .into_any_element(),
+                    )
+                }
+                StoryRightFooterButton::ExplainProject => {
+                    let on_explain = self.on_explain_project.clone()?;
+                    let label = match self.explain_agent_label.as_deref() {
+                        Some(name) if !name.is_empty() => format!("Explain with {name}"),
+                        _ => "Explain this project".to_string(),
+                    };
+                    Some(
+                        glass_pill(
+                            "story-explain-btn",
+                            label,
+                            GlassPillStyle::Chosen,
+                            PILL_HEIGHT_ACTION,
+                            theme.surface_sheet,
+                            theme,
+                        )
+                        .debug_selector(|| "story-explain-btn".to_string())
+                        .px(px(13.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .on_click(move |_: &ClickEvent, window, cx| {
+                            on_explain(window, cx);
+                        })
+                        .into_any_element(),
+                    )
+                }
+                StoryRightFooterButton::Ask => {
+                    let on_ask = self.on_ask_about.clone()?;
+                    let prompt = smart_story_ask_seed(stop, is_last).unwrap_or_default();
+                    Some(
+                        quiet_pill("story-ask-btn", "Ask", theme)
+                            .debug_selector(|| "story-ask-btn".to_string())
+                            .on_click(move |_: &ClickEvent, window, cx| {
+                                on_ask(prompt.clone(), window, cx);
+                            })
+                            .into_any_element(),
+                    )
+                }
+            })
+            .collect();
 
         div()
             .w_full()
+            .h(px(PILL_HEIGHT_ACTION + 8.0))
             .flex_shrink_0()
             .pt(px(8.0))
             .border_t_1()
@@ -533,9 +524,17 @@ impl StorySheet {
             .items_center()
             .justify_between()
             .gap(px(8.0))
-            .child(actions_row().children(left_buttons))
             .child(
                 div()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .children(left_buttons),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
                     .gap(px(6.0))
@@ -546,18 +545,29 @@ impl StorySheet {
 }
 
 impl Render for StorySheet {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.global::<ThemeStore>().active.clone();
         let state = self.story.read(cx).clone();
         let stop = state.current_stop().clone();
         let is_last_step = state.current_step + 1 == state.total_steps();
 
-        let summary_card = is_last_step.then(|| self.render_step_six_summary(&state, &theme, cx));
-        let key_files_section = self.render_key_files(&stop.key_files, &theme, cx);
-        let step_num = state.step_number();
+        if state.current_step != self.last_step {
+            self.step_slide_dir = if state.current_step > self.last_step {
+                1.0
+            } else {
+                -1.0
+            };
+            self.last_step = state.current_step;
+            self.story_step_gen = self.story_step_gen.wrapping_add(1);
+        }
 
-        let stop_in_full = div()
+        let summary_card = is_last_step.then(|| self.render_step_six_summary(&state, &theme));
+        let key_files_section = self.render_key_files(&stop.key_files, &theme, cx);
+        let beat_strip = self.render_beat_strip(&state, &theme, window, cx);
+
+        let stop_body = div()
             .debug_selector(|| "story-stop-in-full".to_string())
+            .relative()
             .w_full()
             .flex()
             .flex_col()
@@ -571,12 +581,19 @@ impl Render for StorySheet {
                     .child(stop.explanation.clone()),
             )
             .children(summary_card)
-            .children(key_files_section)
-            .with_animation(
-                SharedString::from(format!("story-stop-in-full-{step_num}")),
-                ease_out_anim(SHEET_TRANSITION_MS),
-                |el, t| el.opacity(0.35 + 0.65 * t),
-            );
+            .children(key_files_section);
+
+        let stop_in_full = if self.story_step_gen > 0 && !platform::reduce_motion_enabled() {
+            let slide_x = self.step_slide_dir * 6.0;
+            let anim_id = SharedString::from(format!("story-stop-reveal-{}", self.story_step_gen));
+            stop_body
+                .with_animation(anim_id, ease_out_anim(160), move |el, t| {
+                    el.left(px(lerp(slide_x, 0.0, t))).opacity(0.25 + 0.75 * t)
+                })
+                .into_any_element()
+        } else {
+            stop_body.into_any_element()
+        };
 
         div()
             .id("story-sheet-panel")
@@ -608,7 +625,7 @@ impl Render for StorySheet {
                     .flex()
                     .flex_col()
                     .gap(px(10.0))
-                    .child(self.render_beat_strip(&state, &theme, cx))
+                    .child(beat_strip)
                     .child(stop_in_full)
                     .child(self.render_footer(&state, &stop, &theme, cx)),
             )
@@ -804,32 +821,71 @@ pub(crate) fn truncate_chip_label(label: &str, max_chars: usize) -> String {
     format!("{}…", label[..cut].trim_end())
 }
 
-/// Buttons shown in the Story footer, in left-to-right slot order.
+/// Left navigation buttons shown in the Story footer, in fixed left-to-right slot order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StoryFooterButton {
     BackIdle,
     Back,
     Next,
     QuizMe,
-    GoToMap,
 }
 
-/// Returns the Story footer buttons in steady left-to-right order:
-/// "Back" always holds slot 0 to the left of the forward action ("Next" / "Quiz me")
-/// in slot 1, and "Go to the map" appends in slot 2 on the last stop.
-pub(crate) fn story_footer_buttons(is_first: bool, is_last: bool) -> Vec<StoryFooterButton> {
-    let mut buttons = vec![if is_first {
+/// Returns the fixed 2-slot left Story navigation pair:
+/// Slot 0 is always `Back` (`76px`), Slot 1 is always `Next` / `Quiz me` (`92px`),
+/// so primary navigation buttons NEVER shift across beats.
+pub(crate) fn story_footer_buttons(is_first: bool, is_last: bool) -> [StoryFooterButton; 2] {
+    let back = if is_first {
         StoryFooterButton::BackIdle
     } else {
         StoryFooterButton::Back
-    }];
-    if is_last {
-        buttons.push(StoryFooterButton::QuizMe);
-        buttons.push(StoryFooterButton::GoToMap);
+    };
+    let forward = if is_last {
+        StoryFooterButton::QuizMe
     } else {
-        buttons.push(StoryFooterButton::Next);
+        StoryFooterButton::Next
+    };
+    [back, forward]
+}
+
+/// Right-side action buttons in the Story footer (strictly `<= 2` buttons per beat).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StoryRightFooterButton {
+    WalkFeature,
+    ExplainProject,
+    Ask,
+    CopySummary,
+    ExploreMap,
+}
+
+/// Computes the right-side Story footer action slots (always `<= 2` buttons):
+/// - Non-final beats: (`See how it works` OR `Explain with <agent>`) + `Ask`
+/// - Final beat: `Copy summary` + `Explore map`
+pub(crate) fn story_right_footer_buttons(
+    is_last: bool,
+    is_explained: bool,
+    has_feature_key: bool,
+    has_walk_cb: bool,
+    has_explain_cb: bool,
+    has_ask_cb: bool,
+    has_jump_cb: bool,
+) -> Vec<StoryRightFooterButton> {
+    let mut out = Vec::with_capacity(2);
+    if is_last {
+        out.push(StoryRightFooterButton::CopySummary);
+        if has_jump_cb {
+            out.push(StoryRightFooterButton::ExploreMap);
+        }
+    } else {
+        if has_feature_key && has_walk_cb {
+            out.push(StoryRightFooterButton::WalkFeature);
+        } else if !is_explained && has_explain_cb {
+            out.push(StoryRightFooterButton::ExplainProject);
+        }
+        if has_ask_cb {
+            out.push(StoryRightFooterButton::Ask);
+        }
     }
-    buttons
+    out
 }
 
 #[cfg(test)]
@@ -854,18 +910,31 @@ mod tests {
 
         assert_eq!(
             first,
-            vec![StoryFooterButton::BackIdle, StoryFooterButton::Next]
+            [StoryFooterButton::BackIdle, StoryFooterButton::Next]
         );
+        assert_eq!(middle, [StoryFooterButton::Back, StoryFooterButton::Next]);
+        assert_eq!(last, [StoryFooterButton::Back, StoryFooterButton::QuizMe]);
+
+        // Right footer slots stay strictly <= 2 on every beat combination.
         assert_eq!(
-            middle,
-            vec![StoryFooterButton::Back, StoryFooterButton::Next]
-        );
-        assert_eq!(
-            last,
+            story_right_footer_buttons(false, false, false, true, true, true, true),
             vec![
-                StoryFooterButton::Back,
-                StoryFooterButton::QuizMe,
-                StoryFooterButton::GoToMap,
+                StoryRightFooterButton::ExplainProject,
+                StoryRightFooterButton::Ask,
+            ]
+        );
+        assert_eq!(
+            story_right_footer_buttons(false, true, true, true, true, true, true),
+            vec![
+                StoryRightFooterButton::WalkFeature,
+                StoryRightFooterButton::Ask,
+            ]
+        );
+        assert_eq!(
+            story_right_footer_buttons(true, false, true, true, true, true, true),
+            vec![
+                StoryRightFooterButton::CopySummary,
+                StoryRightFooterButton::ExploreMap,
             ]
         );
     }

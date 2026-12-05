@@ -11,14 +11,17 @@ use std::sync::Arc;
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    div, point, px, rgb, rgba, AnyElement, BoxShadow, ClickEvent, FocusHandle, FontWeight,
-    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window,
+    div, point, px, rgb, rgba, AnimationExt, AnyElement, BoxShadow, ClickEvent, FocusHandle,
+    FontWeight, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement,
+    SharedString, StatefulInteractiveElement, Styled, Window,
 };
 use und_core::explain::{AskAnchor, AskAnswer, Explained};
 use und_core::view::GraphIndex;
 
+use crate::anim::{ease_out_anim, lerp, POPOVER_CLOSE_MS, POPOVER_TRANSITION_MS};
 use crate::assets::{FONT_MONO_FAMILY, FONT_UI_FAMILY};
+use crate::canvas::overview::StoryStop;
+use crate::platform;
 use crate::theme::ThemeTokens;
 use crate::views::glass::{glass_pill, glass_surface_layer, GlassPillStyle, GlassSurfaceTone};
 
@@ -26,6 +29,45 @@ pub type AskSimpleAction = Rc<dyn Fn(&mut Window, &mut gpui::App)>;
 pub type AskKeyAction = Rc<dyn Fn(&KeyDownEvent, &mut Window, &mut gpui::App)>;
 pub type AskAnchorAction = Rc<dyn Fn(AskAnchor, &mut Window, &mut gpui::App)>;
 pub type AskIndexAction = Rc<dyn Fn(usize, &mut Window, &mut gpui::App)>;
+pub type AskStringAction = Rc<dyn Fn(String, &mut Window, &mut gpui::App)>;
+
+/// Clickable starter questions shown when Ask opens with an empty input.
+pub const ASK_QUICK_SUGGESTIONS: [&str; 2] = [
+    "what does this project do?",
+    "walk me through the main flow",
+];
+
+/// Returns a sensible pre-filled Ask question ONLY for real explained feature
+/// chapters; returns `None` (empty input + contextual placeholder & quick chips)
+/// on structural, overview, or summary beats so Ask never asks nonsense like
+/// `"how does explain it in 30 seconds work?"`.
+pub fn smart_story_ask_seed(stop: &StoryStop, is_last_step: bool) -> Option<String> {
+    if is_last_step || stop.index == 0 || !stop.is_explained || stop.feature_keys.is_empty() {
+        return None;
+    }
+    let clean = stop.title.trim();
+    if clean.is_empty() {
+        return None;
+    }
+    let lower = clean.to_ascii_lowercase();
+    let is_structural = matches!(
+        lower.as_str(),
+        "what this project is"
+            | "what it's made of"
+            | "where each part starts"
+            | "what happens when it runs"
+            | "what most of the code uses"
+            | "explain it in 30 seconds"
+    ) || lower.starts_with("explain it ")
+        || lower.starts_with("what this ")
+        || lower.starts_with("what it's ")
+        || (lower.starts_with("how ") && lower.contains(" talks to "))
+        || (lower.starts_with("part ") && lower[5..].chars().all(|c| c.is_ascii_digit()));
+    if is_structural {
+        return None;
+    }
+    Some(format!("how does {lower} work?"))
+}
 
 /// Per-window state for the floating code-verified Ask bar.
 #[derive(Clone, Debug)]
@@ -83,15 +125,15 @@ impl AskBarState {
     }
 
     /// Opens the Ask bar, optionally pre-seeding a question prompt.
+    /// Passing `None` or an empty seed clears any stale query so structural
+    /// overview beats open cleanly with contextual placeholder + quick chips.
     pub fn open_with_seed(&mut self, seed: Option<&str>) {
         self.open = true;
         self.error = None;
         self.no_agent_notice = false;
-        if let Some(prompt) = seed {
-            let trimmed = prompt.trim();
-            if !trimmed.is_empty() {
-                self.query = trimmed.to_string();
-            }
+        match seed.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(prompt) => self.query = prompt.to_string(),
+            None => self.query.clear(),
         }
     }
 
@@ -141,6 +183,9 @@ pub struct AskBarProps<'a> {
     pub focus_handle: &'a FocusHandle,
     pub index: &'a GraphIndex,
     pub explained: Option<&'a Explained>,
+    pub project_name: &'a str,
+    pub open_gen: u64,
+    pub closing: bool,
     pub theme: &'a ThemeTokens,
 }
 
@@ -153,6 +198,7 @@ pub struct AskBarActions {
     pub on_walk_answer: AskSimpleAction,
     pub on_show_code: AskSimpleAction,
     pub on_select_history: AskIndexAction,
+    pub on_pick_suggestion: AskStringAction,
     pub on_open_agent_settings: AskSimpleAction,
 }
 
@@ -235,6 +281,15 @@ pub fn render_ask_bar(props: AskBarProps<'_>, actions: AskBarActions) -> AnyElem
     let on_stop = actions.on_stop.clone();
     let on_key_down = actions.on_key_down.clone();
 
+    let placeholder = {
+        let proj = props.project_name.trim();
+        if proj.is_empty() {
+            "ask anything about this project…".to_string()
+        } else {
+            format!("ask anything about {proj}…")
+        }
+    };
+
     let input_box = div()
         .id("ask-bar-input")
         .debug_selector(|| "ask-bar-input".to_string())
@@ -268,7 +323,7 @@ pub fn render_ask_bar(props: AskBarProps<'_>, actions: AskBarActions) -> AnyElem
                 .font_family(FONT_UI_FAMILY)
                 .text_size(px(12.5))
                 .text_color(rgb(theme.text_muted))
-                .child("ask anything about this codebase…")
+                .child(placeholder)
         } else {
             div()
                 .min_w_0()
@@ -615,11 +670,63 @@ pub fn render_ask_bar(props: AskBarProps<'_>, actions: AskBarActions) -> AnyElem
             .children(chips)
     });
 
-    div()
+    let quick_chips_row = (state.query.is_empty()
+        && state.active_answer.is_none()
+        && !state.loading
+        && !state.no_agent_notice)
+        .then(|| {
+            let chips: Vec<AnyElement> = ASK_QUICK_SUGGESTIONS
+                .iter()
+                .enumerate()
+                .map(|(idx, &prompt)| {
+                    let on_pick = actions.on_pick_suggestion.clone();
+                    div()
+                        .id(SharedString::from(format!("ask-quick-chip-{idx}")))
+                        .debug_selector(move || format!("ask-quick-chip-{idx}"))
+                        .relative()
+                        .overflow_hidden()
+                        .h(px(26.0))
+                        .px(px(10.0))
+                        .rounded_full()
+                        .bg(rgba(theme.control_bg))
+                        .hover(|s| {
+                            s.bg(rgba(theme.control_hover_bg))
+                                .text_color(rgb(theme.text_primary))
+                        })
+                        .active(|s| s.opacity(0.86))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .font_family(FONT_UI_FAMILY)
+                        .text_size(px(11.5))
+                        .text_color(rgb(theme.text_secondary))
+                        .child(glass_surface_layer(
+                            999.0,
+                            theme.mode,
+                            GlassSurfaceTone::ToolbarCapsule,
+                        ))
+                        .child(div().relative().whitespace_nowrap().child(prompt))
+                        .on_click(move |_: &ClickEvent, window, cx| {
+                            on_pick(prompt.to_string(), window, cx);
+                        })
+                        .into_any_element()
+                })
+                .collect();
+            div()
+                .debug_selector(|| "ask-quick-chips".to_string())
+                .w_full()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.0))
+                .children(chips)
+        });
+
+    let card = div()
         .id("ask-bar-card")
         .debug_selector(|| "ask-bar-card".to_string())
         .relative()
-        .w(px(400.0))
+        .w(px(460.0))
         .max_w_full()
         .rounded(px(14.0))
         .overflow_hidden()
@@ -631,6 +738,9 @@ pub fn render_ask_bar(props: AskBarProps<'_>, actions: AskBarActions) -> AnyElem
             spread_radius: px(-4.0),
         }])
         .occlude()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+        })
         .child(glass_surface_layer(
             14.0,
             theme.mode,
@@ -645,13 +755,35 @@ pub fn render_ask_bar(props: AskBarProps<'_>, actions: AskBarActions) -> AnyElem
                 .flex_col()
                 .gap(px(8.0))
                 .child(input_row)
+                .children(quick_chips_row)
                 .children(thinking_row)
                 .children(no_agent_row)
                 .children(error_row)
                 .children(answer_section)
                 .children(history_strip),
-        )
+        );
+
+    if platform::reduce_motion_enabled() {
+        return card.into_any_element();
+    }
+
+    if props.closing {
+        let anim_id = SharedString::from(format!("ask-bar-close-{}", props.open_gen));
+        card.with_animation(anim_id, ease_out_anim(POPOVER_CLOSE_MS), |el, t| {
+            el.left(px(lerp(0.0, 14.0, t)))
+                .top(px(lerp(0.0, -6.0, t)))
+                .opacity((1.0 - t).max(0.0))
+        })
         .into_any_element()
+    } else {
+        let anim_id = SharedString::from(format!("ask-bar-open-{}", props.open_gen));
+        card.with_animation(anim_id, ease_out_anim(POPOVER_TRANSITION_MS), |el, t| {
+            el.left(px(lerp(14.0, 0.0, t)))
+                .top(px(lerp(-6.0, 0.0, t)))
+                .opacity(t)
+        })
+        .into_any_element()
+    }
 }
 
 #[cfg(test)]
@@ -693,6 +825,59 @@ mod tests {
         assert_eq!(
             state.active_answer.as_ref().unwrap().answer,
             "updated verified answer"
+        );
+
+        // Opening with None clears any previous seed cleanly.
+        state.open_with_seed(None);
+        assert!(state.open);
+        assert!(state.query.is_empty());
+    }
+
+    #[test]
+    fn smart_story_ask_seed_skips_structural_beats_and_seeds_real_feature_chapters() {
+        let make_stop = |index: usize, title: &str, explained: bool, feats: &[&str]| StoryStop {
+            index,
+            title: title.to_string(),
+            short_subtitle: String::new(),
+            explanation: String::new(),
+            highlighted_files: Vec::new(),
+            key_files: Vec::new(),
+            feature_keys: feats.iter().map(|s| (*s).to_string()).collect(),
+            is_explained: explained,
+        };
+
+        // Beat 0 overview beat must open empty even when explained has a lead feature key.
+        assert_eq!(
+            smart_story_ask_seed(
+                &make_stop(0, "what this project is", true, &["upload"]),
+                false
+            ),
+            None
+        );
+        // Final summary beat must NEVER pre-fill "how does explain it in 30 seconds work?".
+        assert_eq!(
+            smart_story_ask_seed(
+                &make_stop(5, "explain it in 30 seconds", true, &["upload"]),
+                true
+            ),
+            None
+        );
+        assert_eq!(
+            smart_story_ask_seed(&make_stop(5, "explain it in 30 seconds", false, &[]), true),
+            None
+        );
+        // Unexplained structural beats open empty.
+        assert_eq!(
+            smart_story_ask_seed(&make_stop(1, "what it's made of", false, &[]), false),
+            None
+        );
+        // Real explained feature chapter gets a crisp contextual seed.
+        assert_eq!(
+            smart_story_ask_seed(
+                &make_stop(2, "uploading a video", true, &["upload-video"]),
+                false
+            ),
+            Some("how does uploading a video work?".to_string())
         );
     }
 }
