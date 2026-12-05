@@ -447,6 +447,14 @@ impl ShellWindow {
             || before != after;
         if polled.stored || polled.ended.is_some() {
             self.sync_recent_explain_progress(cx);
+            self.refresh_story_from_store(cx);
+            // If Quiz hasn't had any user answers yet, mark it uninitialized so
+            // opening Quiz picks up concept-aware explained questions.
+            if let Some(proj) = self.project.as_mut() {
+                if proj.quiz.outcomes.iter().all(Option::is_none) {
+                    proj.quiz.initialized = false;
+                }
+            }
         }
         let mut recipe_error = None;
         if was_recipe {
@@ -885,5 +893,104 @@ impl ShellWindow {
         }
 
         vec![top, row.into_any_element()]
+    }
+
+    /// Runs the current Ask bar question asynchronously through the configured
+    /// coding agent, verifies every referenced anchor against the exact map,
+    /// saves it to `.und`, and focuses the 3D scene onto the verified anchors.
+    pub(super) fn submit_ask_question(&mut self, cx: &mut Context<Self>) {
+        let question = self.ask_bar.query.trim().to_string();
+        if question.is_empty() {
+            self.ask_bar.error = Some("type a question about this codebase first".to_string());
+            sound::play(Moment::Cannot);
+            cx.notify();
+            return;
+        }
+        let Some(proj) = self.project.as_ref() else {
+            return;
+        };
+        let found = agent_view::found_agents(cx).unwrap_or(&[]).to_vec();
+        let chosen = crate::theme::chosen_agent(&cx.global::<ThemeStore>().settings, &found);
+        let Some(agent) = chosen else {
+            self.ask_bar.no_agent_notice = true;
+            self.ask_bar.error = None;
+            sound::play(Moment::Cannot);
+            cx.notify();
+            return;
+        };
+
+        let root = proj.root.clone();
+        let index = Arc::clone(&proj.index);
+        let explained = self
+            .parts
+            .picture(&root)
+            .and_then(|pic| pic.features.as_ref().map(|f| f.said.explained.clone()));
+
+        self.ask_bar.cancel_running();
+        let gen = self.ask_bar.generation;
+        let cancel = Arc::clone(&self.ask_bar.cancel);
+        self.ask_bar.loading = true;
+        self.ask_bar.error = None;
+        self.ask_bar.no_agent_notice = false;
+        self.ask_bar.agent_name = Some(agent.name());
+        sound::play(Moment::Press);
+        cx.notify();
+
+        let weak = cx.weak_entity();
+        cx.spawn(async move |_, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    let store = und_core::store::Store::open_for_project(&root).ok();
+                    let task = und_core::explain::ask_task_with_root(
+                        &index,
+                        explained.as_ref(),
+                        Some(&root),
+                        store.as_ref(),
+                        &question,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    let output = und_core::agents::run(
+                        &agent,
+                        &task.text,
+                        und_core::agents::Limits::with_timeout(Duration::from_secs(90)),
+                        &cancel,
+                        |_| {},
+                    )
+                    .map_err(|e| e.to_string())?;
+                    let answer = und_core::explain::parse_and_check_ask(
+                        &index,
+                        explained.as_ref(),
+                        &question,
+                        &output.text,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    if let Ok(rw_store) = und_core::store::Store::open_for_project(&root) {
+                        let _ = und_core::explain::save_ask_answer(&rw_store, answer.clone());
+                    }
+                    Ok::<und_core::explain::AskAnswer, String>(answer)
+                })
+                .await;
+
+            let _ = weak.update(cx, |this, cx| {
+                if this.ask_bar.generation != gen {
+                    return;
+                }
+                match outcome {
+                    Ok(answer) => {
+                        this.ask_bar.set_answer(answer.clone());
+                        this.focus_ask_answer(&answer, cx);
+                        sound::play(Moment::AgentDone);
+                    }
+                    Err(err) => {
+                        this.ask_bar.loading = false;
+                        this.ask_bar.error = Some(err.to_lowercase());
+                        sound::play(Moment::Error);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 }

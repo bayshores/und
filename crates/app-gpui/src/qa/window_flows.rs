@@ -453,9 +453,26 @@ fn walk_full_user_journey(project: &QaFixtureProject, cx: &mut TestAppContext) {
             .collect();
             assert!(
                 story_rows.len() >= 2,
-                "expected Story stop rows to draw at {w}x{h}"
+                "expected Story beat pills to draw at {w}x{h}"
             );
-            assert_equal_row_heights_and_left_edge(&story_rows, 20.0, 4.0, 0.5, "Story stop rows");
+            // Full-canvas Story beat pills sit on one horizontal baseline with equal height.
+            let first_y = f32::from(story_rows[0].1.origin.y);
+            let first_h = f32::from(story_rows[0].1.size.height);
+            for pair in story_rows.windows(2) {
+                assert_no_horizontal_overlap(pair[0].1, pair[1].1, "Story beat pills");
+            }
+            for &(name, bounds) in &story_rows {
+                let y = f32::from(bounds.origin.y);
+                let h = f32::from(bounds.size.height);
+                assert!(
+                    h >= 20.0 && (h - first_h).abs() <= 4.0,
+                    "Story beat pill `{name}` height {h:.1}px misaligned from {first_h:.1}px"
+                );
+                assert!(
+                    (y - first_y).abs() <= 0.5,
+                    "Story beat pill `{name}` y={y:.1}px misaligned from baseline {first_y:.1}px"
+                );
+            }
             assert_bespoke_canvas(cx, &format!("Story step 1 {theme_id:?} {w}x{h}"));
 
             for step_idx in 1..6 {

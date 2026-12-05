@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use gpui::Window;
+use und_core::explain::{Explained, ProjectStory, StoryChapter};
 use und_core::model::{EdgeKind, NodeKind};
 use und_core::overview::{Overview, OverviewPart};
 use und_core::parts::spoken_part_name;
@@ -60,7 +61,8 @@ pub struct StoryKeyFile {
     pub icon_path: Option<&'static str>,
 }
 
-/// One stop of the 6-stop guided Story tour.
+/// One beat of the guided Story tour (dynamic AI chapters when explained,
+/// or clean structural beats offline).
 #[derive(Debug, Clone, PartialEq)]
 pub struct StoryStop {
     pub index: usize,
@@ -69,18 +71,20 @@ pub struct StoryStop {
     pub explanation: String,
     pub highlighted_files: Vec<String>,
     pub key_files: Vec<StoryKeyFile>,
+    /// Verified explained feature keys anchored to this beat (for `"See how it works"`).
+    pub feature_keys: Vec<String>,
+    /// `true` when this beat comes from an AI-explained `ProjectStory`.
+    pub is_explained: bool,
 }
 
-/// Step 6 ("Explain it in 30 seconds") plain-English summary content.
+/// Final beat ("Explain it in 30 seconds") plain-English summary content.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StorySummary {
     pub bullets: [String; 3],
     pub clipboard_text: String,
 }
 
-/// The state of the Story tab: its 6 stops and the one you are at. The
-/// panel (`StorySheet`) reads it, and so does the Stack, to mark the
-/// files of the stop.
+/// The state of the Story tab: its beats and the one you are at.
 #[derive(Debug, Clone)]
 pub struct StoryState {
     #[allow(dead_code)]
@@ -91,15 +95,37 @@ pub struct StoryState {
     pub summary: StorySummary,
     pub current_step: usize,
     pub copied_feedback: bool,
+    /// `true` when built from an explained `ProjectStory` / `Explained` map.
+    pub is_explained: bool,
+    /// Top-of-canvas big-picture conversational summary (kept for callers & tests).
+    #[allow(dead_code)]
+    pub what_it_is: String,
 }
 
 impl StoryState {
-    /// Builds the 6-stop Story narrative from real `und_core` graph,
+    /// Builds the offline structural Story narrative from real `und_core` graph,
     /// overview, and tour data.
+    #[allow(dead_code)]
     pub fn from_project(
         project_name: &str,
         index: &GraphIndex,
         overview: &Overview,
+        elapsed_ms: u128,
+    ) -> Self {
+        Self::from_project_with_story(project_name, index, overview, None, None, &[], elapsed_ms)
+    }
+
+    /// Builds the full-canvas 3D Story narrative, preferring `ProjectStory` and
+    /// `Explained` chapters (plus any features the user already put in their own
+    /// words) when available, and falling back to clean structural beats offline.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_project_with_story(
+        project_name: &str,
+        index: &GraphIndex,
+        overview: &Overview,
+        story: Option<&ProjectStory>,
+        explained: Option<&Explained>,
+        own_words: &[(String, String)],
         elapsed_ms: u128,
     ) -> Self {
         let clean_project_name = sanitize_plain_text(project_name);
@@ -158,6 +184,28 @@ impl StoryState {
             })
             .collect();
 
+        if let (Some(ps), Some(ex)) = (story, explained) {
+            let (stops, summary, what_it_is) = build_explained_story(
+                &clean_project_name,
+                index,
+                overview,
+                ps,
+                ex,
+                own_words,
+                &part_cards,
+            );
+            return Self {
+                project_name: clean_project_name,
+                elapsed_ms,
+                stops,
+                summary,
+                current_step: 0,
+                copied_feedback: false,
+                is_explained: true,
+                what_it_is,
+            };
+        }
+
         let summary = build_30s_summary(&clean_project_name, overview, &tour.explain, &part_cards);
         let stops = build_six_stops(
             &clean_project_name,
@@ -170,6 +218,11 @@ impl StoryState {
             &incoming_counts,
             elapsed_ms,
         );
+        let what_it_is = stops
+            .first()
+            .map(|s| s.explanation.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("{clean_project_name} mapped straight from its code"));
 
         Self {
             project_name: clean_project_name,
@@ -178,6 +231,8 @@ impl StoryState {
             summary,
             current_step: 0,
             copied_feedback: false,
+            is_explained: false,
+            what_it_is,
         }
     }
 
@@ -611,8 +666,14 @@ fn build_six_stops(
 
     // Stop 1: What this project is.
     let step1_text = find_page("about")
-        .map(|s| sanitize_plain_text(&s.text))
-        .unwrap_or_else(|| sanitize_plain_text(&index.summary_in(Voice::Spoken)));
+        .map(|s| strip_robotic_folder_filler(&sanitize_plain_text(&s.text), project_name, parts))
+        .unwrap_or_else(|| {
+            strip_robotic_folder_filler(
+                &sanitize_plain_text(&index.summary_in(Voice::Spoken)),
+                project_name,
+                parts,
+            )
+        });
     let step1_files = collect_entry_key_files(index, overview, 2);
     let stop1 = StoryStop {
         index: 0,
@@ -621,14 +682,16 @@ fn build_six_stops(
         explanation: concise_two_sentences(&step1_text),
         highlighted_files: Vec::new(),
         key_files: step1_files,
+        feature_keys: Vec::new(),
+        is_explained: false,
     };
 
     // Stop 2: Its N parts.
     // The list of the parts' names under it says how many there are.
     let parts_heading = "what it's made of".to_string();
     let step2_text = find_page("parts")
-        .map(|s| sanitize_plain_text(&s.text))
-        .unwrap_or_else(|| format!("{project_name} has {part_names_list}"));
+        .map(|s| strip_robotic_folder_filler(&sanitize_plain_text(&s.text), project_name, parts))
+        .unwrap_or_else(|| format!("{project_name} is organized into {part_names_list}"));
     let stop2 = StoryStop {
         index: 1,
         title: parts_heading,
@@ -648,6 +711,8 @@ fn build_six_stops(
         .to_string(),
         highlighted_files: Vec::new(),
         key_files: collect_part_lead_files(parts, 3),
+        feature_keys: Vec::new(),
+        is_explained: false,
     };
 
     // Stop 3: Where each part starts.
@@ -673,6 +738,8 @@ fn build_six_stops(
         explanation: concise_two_sentences(&step3_text),
         highlighted_files: start_file_ids,
         key_files: start_files,
+        feature_keys: Vec::new(),
+        is_explained: false,
     };
 
     // Stop 4: How the main parts talk to each other.
@@ -752,6 +819,8 @@ fn build_six_stops(
         explanation: step4_text,
         highlighted_files: step4_files,
         key_files: step4_keys,
+        feature_keys: Vec::new(),
+        is_explained: false,
     };
 
     // Stop 5: What most code relies on.
@@ -782,6 +851,8 @@ fn build_six_stops(
         explanation: step5_text,
         highlighted_files: hub_file_ids,
         key_files: hub_files,
+        feature_keys: Vec::new(),
+        is_explained: false,
     };
 
     // Stop 6: Explain it in 30 seconds.
@@ -794,6 +865,8 @@ fn build_six_stops(
         ),
         highlighted_files: Vec::new(),
         key_files: Vec::new(),
+        feature_keys: Vec::new(),
+        is_explained: false,
     };
 
     let mut stops = vec![stop1, stop2, stop3, stop4, stop5, stop6];
@@ -1020,16 +1093,42 @@ fn split_clean_sentences(text: &str) -> Vec<String> {
     out
 }
 
+fn lowercase_sentence_start(text: &str) -> String {
+    let trimmed = text.trim();
+    let mut chars = trimmed.chars();
+    let Some(first) = chars.next() else {
+        return String::new();
+    };
+    if !first.is_uppercase() {
+        return trimmed.to_string();
+    }
+    let first_word = trimmed.split_whitespace().next().unwrap_or("");
+    // Preserve acronyms (API, HTTP, CLI) and code paths/identifiers (App.tsx, FastAPI).
+    let rest_has_upper_or_code = first_word
+        .chars()
+        .skip(1)
+        .any(|c| c.is_uppercase() || matches!(c, '.' | '/' | '_' | '-'));
+    if rest_has_upper_or_code {
+        return trimmed.to_string();
+    }
+    let mut out = String::with_capacity(trimmed.len());
+    for ch in first.to_lowercase() {
+        out.push(ch);
+    }
+    out.push_str(chars.as_str());
+    out
+}
+
 fn concise_two_sentences(text: &str) -> String {
     let sentences = split_clean_sentences(text);
     if sentences.is_empty() {
-        return text.trim().to_string();
+        return lowercase_sentence_start(text);
     }
     // The app's texts end without a period: the last sentence of the two
     // may still have the one that stood between it and the next.
     let joined = sentences.into_iter().take(2).collect::<Vec<_>>().join(" ");
     let joined = joined.trim_end_matches('.');
-    if joined.chars().count() <= 240 {
+    let clipped = if joined.chars().count() <= 240 {
         joined.to_string()
     } else {
         let mut clipped: String = joined.chars().take(236).collect();
@@ -1037,7 +1136,247 @@ fn concise_two_sentences(text: &str) -> String {
             clipped.truncate(space);
         }
         clipped.trim_end_matches([',', '.']).to_string()
+    };
+    lowercase_sentence_start(&clipped)
+}
+
+/// Replaces robotic `"it has code in X/"` filler when no AI explanation exists
+/// yet with plain conversational phrasing grounded in real project parts.
+fn strip_robotic_folder_filler(
+    text: &str,
+    project_name: &str,
+    parts: &[OverviewPartCard],
+) -> String {
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("has code in ") && lower.contains('/') {
+        let names: Vec<&str> = parts.iter().map(|p| p.name.as_str()).collect();
+        if !names.is_empty() {
+            return format!(
+                "{project_name} brings together {} mapped straight from the code",
+                names.join(", ")
+            );
+        }
+        return format!("{project_name} is mapped straight from its source files and connections");
     }
+    text.to_string()
+}
+
+/// Builds dynamic full-canvas beats from a verified `ProjectStory` + `Explained`
+/// map, merging any features the user already put in their own words into the
+/// final 30-second pitch.
+#[allow(clippy::too_many_arguments)]
+fn build_explained_story(
+    project_name: &str,
+    index: &GraphIndex,
+    overview: &Overview,
+    story: &ProjectStory,
+    explained: &Explained,
+    own_words: &[(String, String)],
+    parts: &[OverviewPartCard],
+) -> (Vec<StoryStop>, StorySummary, String) {
+    let what_it_is = {
+        let raw = if !story.what_it_is.trim().is_empty() {
+            story.what_it_is.as_str()
+        } else if !explained.summary.trim().is_empty() {
+            explained.summary.as_str()
+        } else {
+            ""
+        };
+        let clean = lowercase_sentence_start(&sanitize_plain_text(raw));
+        if clean.is_empty() {
+            format!("{project_name} explained from its code")
+        } else {
+            clean
+        }
+    };
+
+    let mut stops: Vec<StoryStop> = Vec::new();
+
+    // Beat 1: Big picture.
+    let beat1_keys = collect_entry_key_files(index, overview, 3);
+    stops.push(StoryStop {
+        index: 0,
+        title: "what this project is".to_string(),
+        short_subtitle: "the big picture".to_string(),
+        explanation: what_it_is.clone(),
+        highlighted_files: Vec::new(),
+        key_files: beat1_keys,
+        feature_keys: explained
+            .features
+            .iter()
+            .filter(|f| !f.hidden && !f.gone)
+            .take(1)
+            .map(|f| f.key.clone())
+            .collect(),
+        is_explained: true,
+    });
+
+    // Beats 2..N: Verified Story chapters.
+    let chapters: Vec<StoryChapter> = if !story.chapters.is_empty() {
+        story.chapters.clone()
+    } else {
+        explained.synthesize_story().chapters
+    };
+
+    for chapter in chapters.into_iter().take(5) {
+        let idx = stops.len();
+        let mut highlighted_files: Vec<String> = Vec::new();
+        let mut push_file = |f: String| {
+            if !highlighted_files.contains(&f) {
+                highlighted_files.push(f);
+            }
+        };
+        for file in &chapter.files {
+            push_file(file.clone());
+        }
+        for key in &chapter.features {
+            if let Some(feat) = explained.features.iter().find(|f| f.key == *key) {
+                for func_id in &feat.body.functions {
+                    if let Some(file_path) = func_id.split('#').next() {
+                        push_file(file_path.to_string());
+                    }
+                }
+                for stop in &feat.body.way {
+                    if let Some(file_path) = stop.at.split('#').next() {
+                        push_file(file_path.to_string());
+                    }
+                }
+            }
+        }
+        let key_files = key_files_from_paths(index, &highlighted_files, parts, 3);
+        let title = sanitize_plain_text(&chapter.title).to_lowercase();
+        let explanation = lowercase_sentence_start(&sanitize_plain_text(&chapter.summary));
+        stops.push(StoryStop {
+            index: idx,
+            title: if title.is_empty() {
+                format!("part {idx}")
+            } else {
+                title
+            },
+            short_subtitle: chapter
+                .visual_hint
+                .as_deref()
+                .map(sanitize_plain_text)
+                .unwrap_or_default(),
+            explanation,
+            highlighted_files,
+            key_files,
+            feature_keys: chapter.features,
+            is_explained: true,
+        });
+    }
+
+    // Final beat: Explain it in 30 seconds (merging `pitch_30s` with user's own words).
+    let mut pitch_lines: Vec<String> = Vec::new();
+    for (feat_name, said) in own_words {
+        let clean = sanitize_plain_text(said);
+        if !clean.is_empty() {
+            let line = if clean
+                .to_ascii_lowercase()
+                .contains(&feat_name.to_ascii_lowercase())
+            {
+                clean
+            } else {
+                format!("{feat_name}: {clean}")
+            };
+            pitch_lines.push(line.trim_end_matches('.').to_string());
+        }
+    }
+    for line in &story.pitch_30s {
+        let clean = sanitize_plain_text(line).trim_end_matches('.').to_string();
+        if !clean.is_empty() && !pitch_lines.contains(&clean) {
+            pitch_lines.push(clean);
+        }
+    }
+    if pitch_lines.is_empty() {
+        pitch_lines.push(what_it_is.trim_end_matches('.').to_string());
+    }
+    for feat in explained.features.iter().filter(|f| !f.hidden && !f.gone) {
+        if pitch_lines.len() >= 3 {
+            break;
+        }
+        let clean = sanitize_plain_text(&feat.about)
+            .trim_end_matches('.')
+            .to_string();
+        if !clean.is_empty() && !pitch_lines.contains(&clean) {
+            pitch_lines.push(clean);
+        }
+    }
+    while pitch_lines.len() < 3 {
+        pitch_lines.push("every piece here is verified directly from the code".to_string());
+    }
+    let bullets = [
+        pitch_lines[0].clone(),
+        pitch_lines[1].clone(),
+        pitch_lines[2].clone(),
+    ];
+    let clipboard_text = format!(
+        "{project_name} in 30 seconds\n- {}\n- {}\n- {}",
+        bullets[0], bullets[1], bullets[2]
+    );
+    let summary = StorySummary {
+        bullets,
+        clipboard_text,
+    };
+
+    let final_idx = stops.len();
+    let final_explanation = if own_words.is_empty() {
+        format!("this is {project_name} in plain words. copy it when someone asks what it does")
+    } else {
+        format!("this blends your own words with {project_name}'s story. copy it or test yourself")
+    };
+    stops.push(StoryStop {
+        index: final_idx,
+        title: "explain it in 30 seconds".to_string(),
+        short_subtitle: "something you can say out loud".to_string(),
+        explanation: final_explanation,
+        highlighted_files: Vec::new(),
+        key_files: Vec::new(),
+        feature_keys: Vec::new(),
+        is_explained: true,
+    });
+
+    for stop in &mut stops {
+        tell_same_names_apart(&mut stop.key_files);
+    }
+
+    (stops, summary, what_it_is)
+}
+
+fn key_files_from_paths(
+    index: &GraphIndex,
+    paths: &[String],
+    parts: &[OverviewPartCard],
+    limit: usize,
+) -> Vec<StoryKeyFile> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for path in paths {
+        if out.len() >= limit {
+            break;
+        }
+        let Some(node_idx) = index.node_index(path) else {
+            continue;
+        };
+        let file_idx = index.file_of(node_idx).unwrap_or(node_idx);
+        let node = &index.nodes()[file_idx];
+        if !seen.insert(node.id.clone()) {
+            continue;
+        }
+        let file_path = node.path.as_deref().unwrap_or(&node.id);
+        let part_name = part_id_for_node(index, &node.id)
+            .and_then(|pid| parts.iter().find(|p| p.id == pid))
+            .map(|p| p.name.clone())
+            .unwrap_or_default();
+        out.push(StoryKeyFile {
+            id: node.id.clone(),
+            plain_role: sanitize_plain_text(&plain_role_for_file(node)),
+            file_name: node.name.clone(),
+            part_name,
+            icon_path: icon_path_for_file(file_path),
+        });
+    }
+    out
 }
 
 /// Removes backticks and any banned UI glyphs (em-dash, middot, dots, squares, arrows).

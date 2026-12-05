@@ -1,6 +1,7 @@
 //! Top-level GPUI views for the application shell.
 
 pub mod agent_logo;
+pub mod ask_bar;
 pub mod catchup_sheet;
 pub mod changes;
 pub mod code_sheet;

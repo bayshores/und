@@ -5046,6 +5046,7 @@ impl PartsState {
                         FocusTarget::Ground(g) => g == block.ground,
                     })
                 }
+                (TabFocus::Story(_), Target::Block(_) | Target::Feature(_)) => true,
                 _ => false,
             };
         }

@@ -274,7 +274,10 @@ impl ShellWindow {
                         }
                     }
                 }
-                TabFocus::Story(_) | TabFocus::CatchUp(_) => {}
+                TabFocus::Story(_) => {
+                    self.inspect_story_target(target, cx);
+                }
+                TabFocus::CatchUp(_) => {}
             }
             return;
         }

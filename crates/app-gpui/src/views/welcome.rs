@@ -57,6 +57,9 @@ use crate::views::agent_logo::{
     resolve_agent_snapshot, AgentBadgeState, AgentSnapshot, AgentStatusInputs,
     SHINE_CONNECTED_CADENCE_MS, SHINE_HOVER_COOLDOWN_MS,
 };
+use crate::views::ask_bar::{
+    render_ask_bar, render_ask_trigger, AskBarActions, AskBarProps, AskBarState,
+};
 use crate::views::catchup_sheet::{render_catch_up_sheet, CatchUpSheetActions, CatchUpSheetProps};
 use crate::views::changes::{
     load_recent_commits, render_changes_panel, ChangeKind, ChangesActions, ChangesCanvasProps,
@@ -70,8 +73,8 @@ use crate::views::diff_sheet::{
 };
 use crate::views::frame::workspace;
 use crate::views::glass::{
-    glass_card, glass_panel, glass_pill, GlassPillStyle, GlassSurfaceTone, PILL_HEIGHT_ACTION,
-    PILL_HEIGHT_SWITCH, POPOVER_RADIUS,
+    glass_card, glass_panel, glass_pill, glass_surface_layer, GlassPillStyle, GlassSurfaceTone,
+    PILL_HEIGHT_ACTION, PILL_HEIGHT_SWITCH, POPOVER_RADIUS,
 };
 use crate::views::glass_button::glass_button;
 use crate::views::outline_sheet::{
@@ -79,7 +82,7 @@ use crate::views::outline_sheet::{
 };
 use crate::views::quiz_sheet::{render_quiz_sheet, QuizSheetActions, QuizSheetProps};
 use crate::views::search_modal::{render_search_modal, SearchModalActions, SearchModalProps};
-use crate::views::story_sheet::StorySheet;
+use crate::views::story_sheet::{StoryExtraActions, StorySheet};
 use crate::views::themes_popover::{PanelKey, SettingsSection, ThemesPopover};
 use crate::views::toolbar::{render_toolbar, ToolbarActions, ToolbarProps};
 use crate::watch::SaveWatch;
@@ -90,6 +93,17 @@ use crate::{
 use futures::StreamExt;
 use gpui::prelude::FluentBuilder;
 use und_core::layout_stack::{build_stack, stress_scene, StackScene, StackStep};
+
+/// Inline Liquid Glass popover shown when a user clicks a 3D block or
+/// feature directly inside full-canvas Story mode.
+#[derive(Debug, Clone)]
+struct StoryBlockPopover {
+    title: String,
+    about: String,
+    file_path: Option<String>,
+    line: u32,
+    feature_key: Option<String>,
+}
 
 /// Live progress state shown while scanning a folder on the background executor.
 #[derive(Debug, Clone)]
@@ -208,6 +222,14 @@ pub struct ShellWindow {
     snap_territory_camera: bool,
     root_focus: FocusHandle,
     search_focus: FocusHandle,
+    ask_focus: FocusHandle,
+    /// Floating code-verified Ask bar state (Map & Story).
+    ask_bar: AskBarState,
+    /// Clicked 3D block/feature popover inside full-canvas Story mode.
+    story_picked_block: Option<StoryBlockPopover>,
+    /// Layered `How it works` toggle: starts `false` (conceptual stages first)
+    /// and reveals verified code on demand via `"Show code"`.
+    show_walk_code: bool,
     launch_overrides: LaunchOverrides,
     /// The Stack: the 3D picture of the Map tab.
     stack: StackState,
@@ -357,6 +379,7 @@ impl ShellWindow {
         agent_view::look_for_agents(cx);
         let root_focus = cx.focus_handle();
         let search_focus = cx.focus_handle();
+        let ask_focus = cx.focus_handle();
         window.focus(&root_focus);
 
         let mut this = Self {
@@ -404,6 +427,10 @@ impl ShellWindow {
             snap_territory_camera: false,
             root_focus,
             search_focus,
+            ask_focus,
+            ask_bar: AskBarState::default(),
+            story_picked_block: None,
+            show_walk_code: false,
             launch_overrides,
             stack: StackState::new(StackSettings::from_env()),
             map_flat: false,
@@ -2020,13 +2047,77 @@ impl ShellWindow {
         }
     }
 
-    fn attach_story_views(&mut self, project: &ProjectState, cx: &mut Context<Self>) {
-        let mut initial_state = StoryState::from_project(
+    /// Loads stored `ProjectStory`, `Explained`, and user own-words sentences
+    /// for `project` to build a rich full-canvas Story state.
+    fn build_story_state_for(&self, project: &ProjectState) -> StoryState {
+        let explained = self
+            .parts
+            .picture(&project.root)
+            .and_then(|pic| pic.features.as_ref().map(|f| f.said.explained.clone()));
+        let stored_story = und_core::store::Store::open_for_project(&project.root)
+            .ok()
+            .and_then(|store| und_core::explain::project_story_of(&store).ok().flatten())
+            .or_else(|| {
+                explained
+                    .as_ref()
+                    .map(und_core::explain::Explained::synthesize_story)
+            });
+        let own_words: Vec<(String, String)> = explained
+            .as_ref()
+            .map(|ex| {
+                ex.features
+                    .iter()
+                    .filter(|f| !f.hidden && !f.gone)
+                    .filter_map(|f| {
+                        let said = self.understood.explanations.get(&f.key)?;
+                        if said.sentence.trim().is_empty() {
+                            None
+                        } else {
+                            Some((f.name.to_lowercase(), said.sentence.clone()))
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        StoryState::from_project_with_story(
             &project.name,
             &project.index,
             &project.overview,
+            stored_story.as_ref(),
+            explained.as_ref(),
+            &own_words,
             project.elapsed_ms,
-        );
+        )
+    }
+
+    /// Rebuilds the active Story beats from the latest stored `ProjectStory`
+    /// and `Explained` data (called when an Explain run completes or saves).
+    pub(super) fn refresh_story_from_store(&mut self, cx: &mut Context<Self>) {
+        let Some(proj) = self.project.as_ref() else {
+            return;
+        };
+        let mut next_state = self.build_story_state_for(proj);
+        if let Some(story_entity) = self.story_state.as_ref() {
+            let prev_step = story_entity.read(cx).current_step;
+            next_state.go_to_step(prev_step);
+            story_entity.update(cx, |s, cx| {
+                *s = next_state;
+                cx.notify();
+            });
+        }
+        let found = agent_view::found_agents(cx).unwrap_or(&[]);
+        let agent_label = crate::theme::chosen_agent(&cx.global::<ThemeStore>().settings, found)
+            .map(|a| a.name());
+        if let Some(sheet) = self.story_sheet.as_ref() {
+            sheet.update(cx, |s, cx| {
+                s.set_explain_agent_label(agent_label);
+                cx.notify();
+            });
+        }
+    }
+
+    fn attach_story_views(&mut self, project: &ProjectState, cx: &mut Context<Self>) {
+        let mut initial_state = self.build_story_state_for(project);
         if let Ok(step_str) = std::env::var("UND_STORY_STEP") {
             if let Ok(step_num) = step_str.trim().parse::<usize>() {
                 if step_num >= 1 {
@@ -2034,9 +2125,19 @@ impl ShellWindow {
                 }
             }
         }
+        let ask_history = und_core::store::Store::open_for_project(&project.root)
+            .ok()
+            .and_then(|store| und_core::explain::ask_answers_of(&store).ok())
+            .unwrap_or_default();
+        self.ask_bar.reset_for_project(ask_history);
+        self.story_picked_block = None;
+        self.show_walk_code = false;
 
         let story = cx.new(|_| initial_state);
-        let story_sub = cx.observe(&story, |_, _, cx| cx.notify());
+        let story_sub = cx.observe(&story, |this, _, cx| {
+            this.story_picked_block = None;
+            cx.notify();
+        });
 
         let shell_for_sheet_file = cx.entity().downgrade();
         let on_sheet_file = Rc::new(move |file_id: String, window: &mut Window, cx: &mut App| {
@@ -2061,12 +2162,50 @@ impl ShellWindow {
             });
         });
 
+        let shell_for_walk = cx.entity().downgrade();
+        let on_walk_feature = Rc::new(
+            move |feature_key: String, window: &mut Window, cx: &mut App| {
+                let _ = shell_for_walk.update(cx, |this, cx| {
+                    this.walk_feature_by_key(&feature_key, window, cx);
+                });
+            },
+        );
+
+        let shell_for_ask = cx.entity().downgrade();
+        let on_ask_about = Rc::new(move |prompt: String, window: &mut Window, cx: &mut App| {
+            let _ = shell_for_ask.update(cx, |this, cx| {
+                this.open_ask_bar(Some(&prompt), window, cx);
+            });
+        });
+
+        let shell_for_explain = cx.entity().downgrade();
+        let on_explain_project = Rc::new(move |window: &mut Window, cx: &mut App| {
+            let _ = shell_for_explain.update(cx, |this, cx| {
+                this.select_tab(ActiveTab::Map, cx);
+                if !this.begin_explain(cx) {
+                    this.open_settings(SettingsSection::Agents, cx);
+                }
+                window.focus(&this.root_focus);
+            });
+        });
+
+        let found = agent_view::found_agents(cx).unwrap_or(&[]);
+        let explain_agent_label =
+            crate::theme::chosen_agent(&cx.global::<ThemeStore>().settings, found)
+                .map(|a| a.name());
+
         let story_sheet = cx.new(|cx| {
-            StorySheet::new(
+            StorySheet::new_with_actions(
                 story.clone(),
                 Some(on_jump_to_map),
                 Some(on_take_quiz),
                 Some(on_sheet_file),
+                StoryExtraActions {
+                    on_walk_feature: Some(on_walk_feature),
+                    on_ask_about: Some(on_ask_about),
+                    on_explain_project: Some(on_explain_project),
+                    explain_agent_label,
+                },
                 cx,
             )
         });
@@ -2074,6 +2213,750 @@ impl ShellWindow {
         self.story_state = Some(story);
         self.story_sheet = Some(story_sheet);
         self._story_sub = Some(story_sub);
+    }
+
+    /// Switches to the Map tab and starts walking `feature_key` in layered
+    /// conceptual stage mode (`show_walk_code = false`).
+    fn walk_feature_by_key(
+        &mut self,
+        feature_key: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(root) = self.project.as_ref().map(|p| p.root.clone()) else {
+            return;
+        };
+        let feat_idx = self.parts.picture(&root).and_then(|pic| {
+            pic.features
+                .as_ref()?
+                .said
+                .explained
+                .features
+                .iter()
+                .position(|feat| feat.key == feature_key)
+        });
+        self.select_tab(ActiveTab::Map, cx);
+        self.parts.show_by_feature();
+        self.show_walk_code = false;
+        if let Some(idx) = feat_idx {
+            if self.parts.start_walk(idx) {
+                sound::play(Moment::View);
+            }
+        }
+        window.focus(&self.root_focus);
+        cx.notify();
+    }
+
+    /// Opens the floating code-verified Ask bar, optionally pre-seeding a question.
+    fn open_ask_bar(&mut self, seed: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
+        self.ask_bar.open_with_seed(seed);
+        window.focus(&self.ask_focus);
+        sound::play(Moment::Select);
+        cx.notify();
+    }
+
+    /// Closes the floating Ask bar and restores window focus.
+    fn close_ask_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.ask_bar.open = false;
+        self.ask_bar.error = None;
+        window.focus(&self.root_focus);
+        sound::play(Moment::View);
+        cx.notify();
+    }
+
+    /// Handles typing, Backspace, Enter (submit), and Escape (close) inside the Ask input.
+    fn handle_ask_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.ask_bar.open {
+            return;
+        }
+        if event.keystroke.modifiers.platform || event.keystroke.modifiers.control {
+            return;
+        }
+        let key = event.keystroke.key.as_str();
+        match key {
+            "escape" => {
+                cx.stop_propagation();
+                self.close_ask_bar(window, cx);
+            }
+            "enter" => {
+                cx.stop_propagation();
+                self.submit_ask_question(cx);
+            }
+            "backspace" => {
+                cx.stop_propagation();
+                if self.ask_bar.pop_char() {
+                    cx.notify();
+                }
+            }
+            "space" => {
+                cx.stop_propagation();
+                self.ask_bar.push_char(' ');
+                cx.notify();
+            }
+            _ => {
+                if let Some(text) = &event.keystroke.key_char {
+                    let mut pushed = false;
+                    for ch in text.chars() {
+                        if !ch.is_control() {
+                            self.ask_bar.push_char(ch);
+                            pushed = true;
+                        }
+                    }
+                    if pushed {
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                }
+            }
+        }
+    }
+
+    /// Focuses the 3D scene onto the first verified anchor of an `AskAnswer`.
+    pub(super) fn focus_ask_answer(
+        &mut self,
+        answer: &und_core::explain::AskAnswer,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(proj) = self.project.as_ref() else {
+            return;
+        };
+        let Some(picture) = self.parts.picture(&proj.root) else {
+            return;
+        };
+        let (scene, words) = self.parts.active_scene_and_words(&picture);
+        for anchor in &answer.anchors {
+            if let Some(node_id) = anchor.node.as_deref() {
+                let file_id = node_id.split('#').next().unwrap_or(node_id);
+                if let Some(target) = focus_target_for_file(scene, words, &proj.index, file_id) {
+                    match target {
+                        FocusTarget::Block(b) => {
+                            self.parts.selected =
+                                Some(crate::canvas::parts_frame::Target::Block(b));
+                            cx.notify();
+                            return;
+                        }
+                        FocusTarget::Slab(s) => {
+                            if let Some(first_block) = scene
+                                .grounds
+                                .get(s.ground)
+                                .and_then(|g| g.slabs.get(s.slab))
+                                .and_then(|slab| (!slab.blocks.is_empty()).then_some(0))
+                            {
+                                self.parts.selected =
+                                    Some(crate::canvas::parts_frame::Target::Block(
+                                        und_core::layout_parts::BlockRef {
+                                            ground: s.ground,
+                                            slab: s.slab,
+                                            block: first_block,
+                                        },
+                                    ));
+                                cx.notify();
+                                return;
+                            }
+                        }
+                        FocusTarget::Ground(g) => {
+                            self.parts.selected =
+                                Some(crate::canvas::parts_frame::Target::Feature(g));
+                            cx.notify();
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Navigates to a clicked verified `AskAnchor` (walks its feature or opens its code).
+    fn activate_ask_anchor(
+        &mut self,
+        anchor: und_core::explain::AskAnchor,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(node_id) = anchor.node.as_deref() {
+            let file_id = node_id.split('#').next().unwrap_or(node_id).to_string();
+            self.jump_to_file(file_id, window, cx);
+            return;
+        }
+        if let Some(feature_key) = anchor.feature.as_deref() {
+            self.walk_feature_by_key(feature_key, window, cx);
+        }
+    }
+
+    /// Populates the inline Liquid Glass Story block popover when the user clicks
+    /// a 3D block or feature directly inside full-canvas Story mode.
+    pub(super) fn inspect_story_target(
+        &mut self,
+        target: Option<crate::canvas::parts_frame::Target>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(proj) = self.project.as_ref() else {
+            return;
+        };
+        let Some(picture) = self.parts.picture(&proj.root) else {
+            return;
+        };
+        let (scene, words) = self.parts.active_scene_and_words(&picture);
+        let explained = picture.features.as_ref().map(|f| &f.said.explained);
+
+        let popover = match target {
+            Some(crate::canvas::parts_frame::Target::Block(block)) => {
+                let name = words
+                    .blocks
+                    .get(block.ground)
+                    .and_then(|g| g.get(block.slab))
+                    .and_then(|s| s.get(block.block))
+                    .cloned()
+                    .unwrap_or_else(|| "code block".to_string());
+                let file_path = scene
+                    .grounds
+                    .get(block.ground)
+                    .and_then(|g| g.slabs.get(block.slab))
+                    .and_then(|slab| {
+                        proj.index
+                            .nodes()
+                            .get(slab.file)
+                            .map(|n| n.path.clone().unwrap_or_else(|| n.id.clone()))
+                    });
+                let feature = scene
+                    .grounds
+                    .get(block.ground)
+                    .and_then(|g| g.feature)
+                    .and_then(|fi| explained.and_then(|e| e.features.get(fi)));
+                let about = feature
+                    .map(|f| f.about.clone())
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| {
+                        file_path.as_deref().and_then(|fp| {
+                            let idx = proj.index.node_index(fp)?;
+                            Some(und_core::plain::plain_role_for_file(
+                                &proj.index.nodes()[idx],
+                            ))
+                        })
+                    })
+                    .unwrap_or_else(|| "part of this codebase".to_string());
+                Some(StoryBlockPopover {
+                    title: name,
+                    about,
+                    file_path,
+                    line: 1,
+                    feature_key: feature.map(|f| f.key.clone()),
+                })
+            }
+            Some(crate::canvas::parts_frame::Target::Feature(g)) => {
+                let feature = scene
+                    .grounds
+                    .get(g)
+                    .and_then(|ground| ground.feature)
+                    .and_then(|fi| explained.and_then(|e| e.features.get(fi)));
+                let title = feature
+                    .map(|f| f.name.to_lowercase())
+                    .or_else(|| words.grounds.get(g).cloned())
+                    .unwrap_or_else(|| "part".to_string());
+                let about = feature
+                    .map(|f| f.about.clone())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "part of this codebase".to_string());
+                let file_path = scene
+                    .grounds
+                    .get(g)
+                    .and_then(|ground| ground.slabs.first())
+                    .and_then(|slab| {
+                        proj.index
+                            .nodes()
+                            .get(slab.file)
+                            .map(|n| n.path.clone().unwrap_or_else(|| n.id.clone()))
+                    });
+                Some(StoryBlockPopover {
+                    title,
+                    about,
+                    file_path,
+                    line: 1,
+                    feature_key: feature.map(|f| f.key.clone()),
+                })
+            }
+            _ => None,
+        };
+
+        self.story_picked_block = popover;
+        sound::play(if self.story_picked_block.is_some() {
+            Moment::Select
+        } else {
+            Moment::View
+        });
+        cx.notify();
+    }
+
+    /// Renders the top-right floating Ask trigger pill or expanded Ask bar.
+    fn render_ask_overlay(
+        &self,
+        theme: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let proj = self.project.as_ref()?;
+        let explained = self
+            .parts
+            .picture(&proj.root)
+            .and_then(|pic| pic.features.as_ref().map(|f| f.said.explained.clone()));
+        if !self.ask_bar.open {
+            let weak_open = cx.weak_entity();
+            return Some(render_ask_trigger(
+                theme,
+                Rc::new(move |window, cx| {
+                    let _ = weak_open.update(cx, |this, cx| {
+                        this.open_ask_bar(None, window, cx);
+                    });
+                }),
+            ));
+        }
+
+        let (
+            weak_close,
+            weak_submit,
+            weak_stop,
+            weak_key,
+            weak_anchor,
+            weak_walk,
+            weak_code,
+            weak_hist,
+            weak_settings,
+        ) = (
+            cx.weak_entity(),
+            cx.weak_entity(),
+            cx.weak_entity(),
+            cx.weak_entity(),
+            cx.weak_entity(),
+            cx.weak_entity(),
+            cx.weak_entity(),
+            cx.weak_entity(),
+            cx.weak_entity(),
+        );
+
+        Some(render_ask_bar(
+            AskBarProps {
+                state: &self.ask_bar,
+                focus_handle: &self.ask_focus,
+                index: &proj.index,
+                explained: explained.as_ref(),
+                theme,
+            },
+            AskBarActions {
+                on_close: Rc::new(move |window, cx| {
+                    let _ = weak_close.update(cx, |this, cx| this.close_ask_bar(window, cx));
+                }),
+                on_submit: Rc::new(move |_window, cx| {
+                    let _ = weak_submit.update(cx, |this, cx| this.submit_ask_question(cx));
+                }),
+                on_stop: Rc::new(move |_window, cx| {
+                    let _ = weak_stop.update(cx, |this, cx| {
+                        this.ask_bar.cancel_running();
+                        cx.notify();
+                    });
+                }),
+                on_key_down: Rc::new(move |event, window, cx| {
+                    let _ = weak_key.update(cx, |this, cx| {
+                        this.handle_ask_key_down(event, window, cx);
+                    });
+                }),
+                on_click_anchor: Rc::new(move |anchor, window, cx| {
+                    let _ = weak_anchor.update(cx, |this, cx| {
+                        this.activate_ask_anchor(anchor.clone(), window, cx);
+                    });
+                }),
+                on_walk_answer: Rc::new(move |window, cx| {
+                    let _ = weak_walk.update(cx, |this, cx| {
+                        let feat_key = this
+                            .ask_bar
+                            .active_answer
+                            .as_ref()
+                            .and_then(|a| a.anchors.iter().find_map(|an| an.feature.clone()));
+                        if let Some(key) = feat_key {
+                            this.walk_feature_by_key(&key, window, cx);
+                        }
+                    });
+                }),
+                on_show_code: Rc::new(move |window, cx| {
+                    let _ = weak_code.update(cx, |this, cx| {
+                        let anchor =
+                            this.ask_bar.active_answer.as_ref().and_then(|a| {
+                                a.anchors.iter().find(|an| an.node.is_some()).cloned()
+                            });
+                        if let Some(anchor) = anchor {
+                            this.activate_ask_anchor(anchor, window, cx);
+                        }
+                    });
+                }),
+                on_select_history: Rc::new(move |idx, _window, cx| {
+                    let _ = weak_hist.update(cx, |this, cx| {
+                        this.ask_bar.select_history(idx);
+                        if let Some(ans) = this.ask_bar.active_answer.clone() {
+                            this.focus_ask_answer(&ans, cx);
+                        }
+                        cx.notify();
+                    });
+                }),
+                on_open_agent_settings: Rc::new(move |window, cx| {
+                    let _ = weak_settings.update(cx, |this, cx| {
+                        this.close_ask_bar(window, cx);
+                        this.open_settings(SettingsSection::Agents, cx);
+                    });
+                }),
+            },
+        ))
+    }
+
+    /// Renders the layered `How it works` conceptual Stage HUD + `Show code` toggle
+    /// when walking a feature, or a compact `feature.about` hover card on Map.
+    fn render_walk_stage_or_about_hud(
+        &self,
+        theme: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let proj = self.project.as_ref()?;
+        let picture = self.parts.picture(&proj.root)?;
+
+        // 1. Active feature walk: layered Conceptual Stages first -> Show code on demand.
+        if let (Some(way), Some(follow)) = (self.parts.way(), self.parts.follow) {
+            if matches!(
+                way.source,
+                crate::canvas::parts_follow::WaySource::Feature(_)
+            ) && way.has_stages()
+            {
+                let (stage_idx, stage) = way.stage_for_stop(follow.stop)?;
+                let total_stages = way.stages.len();
+                let show_code = self.show_walk_code;
+                let weak_toggle = cx.weak_entity();
+                let weak_open_editor = cx.weak_entity();
+                let active_stop = way.stops.get(follow.stop);
+                let stop_path = active_stop.map(|s| s.path.clone());
+                let stop_line = active_stop.map_or(1, |s| s.line.max(1));
+
+                let stage_pills: Vec<AnyElement> = way
+                    .stages
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, st)| {
+                        let active = idx == stage_idx;
+                        let target_stop = st.stop_range.0;
+                        let weak_jump = cx.weak_entity();
+                        div()
+                            .id(SharedString::from(format!("walk-stage-pill-{idx}")))
+                            .debug_selector(|| format!("walk-stage-pill-{idx}"))
+                            .h(px(22.0))
+                            .px(px(8.0))
+                            .rounded_full()
+                            .cursor_pointer()
+                            .bg(if active {
+                                rgba(theme.control_active_bg)
+                            } else {
+                                rgb(theme.surface_primary)
+                            })
+                            .hover(|s| s.bg(rgba(theme.control_hover_bg)))
+                            .flex()
+                            .items_center()
+                            .font_family(FONT_UI_FAMILY)
+                            .text_size(px(11.0))
+                            .font_weight(if active {
+                                FontWeight::BOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .text_color(if active {
+                                rgb(theme.text_primary)
+                            } else {
+                                rgb(theme.text_secondary)
+                            })
+                            .child(format!("{}", idx + 1))
+                            .on_click(move |_: &ClickEvent, _window, cx| {
+                                let _ = weak_jump.update(cx, |this, cx| {
+                                    if let Some(cur) = this.parts.follow.map(|f| f.stop) {
+                                        let delta = target_stop as isize - cur as isize;
+                                        if delta != 0 {
+                                            this.parts.step(delta);
+                                            sound::play(Moment::WalkStep);
+                                            cx.notify();
+                                        }
+                                    }
+                                });
+                            })
+                            .into_any_element()
+                    })
+                    .collect();
+
+                let code_preview = (show_code && active_stop.is_some()).then(|| {
+                    let stop = active_stop.unwrap();
+                    let lines: Vec<AnyElement> = stop
+                        .code
+                        .iter()
+                        .take(6)
+                        .map(|(num, text)| {
+                            let is_lit = *num == stop.line;
+                            div()
+                                .w_full()
+                                .px(px(6.0))
+                                .py(px(1.0))
+                                .rounded(px(4.0))
+                                .bg(if is_lit {
+                                    rgba(theme.control_active_bg)
+                                } else {
+                                    rgba(0x0000_0000)
+                                })
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .w(px(26.0))
+                                        .flex_shrink_0()
+                                        .font_family(FONT_MONO_FAMILY)
+                                        .text_size(px(10.5))
+                                        .text_color(rgb(theme.text_muted))
+                                        .child(format!("{num}")),
+                                )
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .truncate()
+                                        .font_family(FONT_MONO_FAMILY)
+                                        .text_size(px(11.0))
+                                        .text_color(if is_lit {
+                                            rgb(theme.text_primary)
+                                        } else {
+                                            rgb(theme.text_secondary)
+                                        })
+                                        .child(text.trim_start().to_string()),
+                                )
+                                .into_any_element()
+                        })
+                        .collect();
+                    div()
+                        .debug_selector(|| "walk-stage-code-well".to_string())
+                        .w_full()
+                        .p(px(6.0))
+                        .rounded(px(8.0))
+                        .bg(rgb(theme.surface_primary))
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .children(lines)
+                });
+
+                let toggle_label = if show_code { "Hide code" } else { "Show code" };
+                let toggle_btn = glass_pill(
+                    "walk-toggle-code-btn",
+                    toggle_label,
+                    GlassPillStyle::Quiet,
+                    28.0,
+                    theme.surface_sheet,
+                    theme,
+                )
+                .debug_selector(|| "walk-toggle-code-btn".to_string())
+                .px(px(11.0))
+                .font_weight(FontWeight::BOLD)
+                .on_click(move |_: &ClickEvent, _window, cx| {
+                    let _ = weak_toggle.update(cx, |this, cx| {
+                        this.show_walk_code = !this.show_walk_code;
+                        sound::play(Moment::Select);
+                        cx.notify();
+                    });
+                });
+
+                let open_btn = (show_code && stop_path.is_some()).then(|| {
+                    let path = stop_path.unwrap();
+                    glass_pill(
+                        "walk-open-editor-btn",
+                        "Open file",
+                        GlassPillStyle::Quiet,
+                        28.0,
+                        theme.surface_sheet,
+                        theme,
+                    )
+                    .px(px(10.0))
+                    .on_click(move |_: &ClickEvent, _window, cx| {
+                        let _ = weak_open_editor.update(cx, |this, cx| {
+                            this.open_project_file(&path, stop_line, cx);
+                        });
+                    })
+                });
+
+                return Some(
+                    div()
+                        .id("walk-stage-card")
+                        .debug_selector(|| "walk-stage-card".to_string())
+                        .relative()
+                        .occlude()
+                        .w(px(330.0))
+                        .rounded(px(14.0))
+                        .overflow_hidden()
+                        .bg(rgb(theme.surface_sheet))
+                        .shadow(vec![BoxShadow {
+                            color: rgba(0x0000_0038).into(),
+                            offset: point(px(0.0), px(8.0)),
+                            blur_radius: px(20.0),
+                            spread_radius: px(-4.0),
+                        }])
+                        .child(glass_surface_layer(
+                            14.0,
+                            theme.mode,
+                            GlassSurfaceTone::Card,
+                        ))
+                        .child(
+                            div()
+                                .relative()
+                                .w_full()
+                                .p(px(12.0))
+                                .flex()
+                                .flex_col()
+                                .gap(px(7.0))
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .font_family(FONT_UI_FAMILY)
+                                                .text_size(px(11.5))
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(rgb(theme.accent_outgoing))
+                                                .child(format!(
+                                                    "stage {} of {total_stages}",
+                                                    stage_idx + 1
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(4.0))
+                                                .children(stage_pills),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(FONT_UI_FAMILY)
+                                        .text_size(px(13.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(theme.text_primary))
+                                        .child(stage.title.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(FONT_UI_FAMILY)
+                                        .text_size(px(12.0))
+                                        .line_height(px(17.5))
+                                        .text_color(rgb(theme.text_secondary))
+                                        .child(stage.summary.clone()),
+                                )
+                                .children(
+                                    (follow.stop == 0).then(|| way.about.clone()).flatten().map(
+                                        |about| {
+                                            div()
+                                                .font_family(FONT_UI_FAMILY)
+                                                .text_size(px(11.5))
+                                                .line_height(px(16.5))
+                                                .text_color(rgb(theme.text_muted))
+                                                .child(about)
+                                        },
+                                    ),
+                                )
+                                .children(code_preview)
+                                .child(
+                                    div()
+                                        .pt(px(2.0))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(toggle_btn)
+                                        .children(open_btn),
+                                ),
+                        )
+                        .into_any_element(),
+                );
+            }
+        }
+
+        // 2. Map feature hover/selection: show verified `feature.about` in a crisp floating pill.
+        if self.parts.follow.is_none() && self.parts.shows_by_feature() && !self.ask_bar.open {
+            let ground_idx = self.parts.hover_feature.or_else(|| {
+                self.parts.edit.selected.as_ref().and_then(|key| {
+                    picture
+                        .features
+                        .as_ref()?
+                        .scene
+                        .grounds
+                        .iter()
+                        .position(|g| {
+                            g.feature
+                                .and_then(|fi| {
+                                    picture.features.as_ref()?.said.explained.features.get(fi)
+                                })
+                                .is_some_and(|f| f.key == *key)
+                        })
+                })
+            });
+            if let Some(g) = ground_idx {
+                if let Some(feat) = picture
+                    .features
+                    .as_ref()
+                    .and_then(|f| {
+                        let fi = f.scene.grounds.get(g)?.feature?;
+                        f.said.explained.features.get(fi)
+                    })
+                    .filter(|f| !f.about.trim().is_empty())
+                {
+                    return Some(
+                        div()
+                            .debug_selector(|| "map-feature-about-card".to_string())
+                            .relative()
+                            .max_w(px(330.0))
+                            .rounded(px(12.0))
+                            .overflow_hidden()
+                            .bg(rgb(theme.surface_sheet))
+                            .child(glass_surface_layer(
+                                12.0,
+                                theme.mode,
+                                GlassSurfaceTone::Card,
+                            ))
+                            .child(
+                                div()
+                                    .relative()
+                                    .px(px(12.0))
+                                    .py(px(9.0))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(3.0))
+                                    .child(
+                                        div()
+                                            .font_family(FONT_UI_FAMILY)
+                                            .text_size(px(12.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(theme.text_primary))
+                                            .child(feat.name.to_lowercase()),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family(FONT_UI_FAMILY)
+                                            .text_size(px(12.0))
+                                            .line_height(px(17.0))
+                                            .text_color(rgb(theme.text_secondary))
+                                            .child(feat.about.clone()),
+                                    ),
+                            )
+                            .into_any_element(),
+                    );
+                }
+            }
+        }
+        None
     }
 
     fn return_to_welcome(&mut self, cx: &mut Context<Self>) {
@@ -2089,6 +2972,9 @@ impl ShellWindow {
         self.story_state = None;
         self.story_sheet = None;
         self._story_sub = None;
+        self.story_picked_block = None;
+        self.ask_bar.reset_for_project(Vec::new());
+        self.show_walk_code = false;
         self.cached_proof = None;
         self.cached_diff_proof = None;
         self.changes_list_cache.invalidate();
@@ -2303,11 +3189,17 @@ impl ShellWindow {
     }
 
     fn ensure_quiz_ready(&mut self) {
+        let explained = self
+            .project
+            .as_ref()
+            .and_then(|p| self.parts.picture(&p.root))
+            .and_then(|pic| pic.features.as_ref().map(|f| f.said.explained.clone()));
         let Some(proj) = self.project.as_mut() else {
             return;
         };
         let was_initialized = proj.quiz.initialized;
-        proj.quiz.ensure_started(&proj.index, &proj.root);
+        proj.quiz
+            .ensure_started_with_explained(&proj.index, &proj.root, explained.as_ref());
         if !was_initialized && !proj.quiz.questions.is_empty() {
             let target_step = std::env::var("UND_QUIZ_STEP")
                 .ok()
@@ -2684,7 +3576,7 @@ impl ShellWindow {
             self.handle_welcome_key(key, cx);
             return;
         };
-        if proj.search_open {
+        if proj.search_open || self.ask_bar.open {
             return;
         }
         let tab = proj.active_tab;
@@ -2703,6 +3595,10 @@ impl ShellWindow {
         match key {
             "/" => {
                 self.open_search(window, cx);
+                return;
+            }
+            "?" if matches!(tab, ActiveTab::Map | ActiveTab::Story) => {
+                self.open_ask_bar(None, window, cx);
                 return;
             }
             // A quarter turn: to the next of the four corner views.
@@ -4353,7 +5249,25 @@ impl ShellWindow {
                     .text_color(rgb(theme.text_primary))
                     .child(msg)
             });
-        let territory_el = territory_el.children(map_notice);
+        let ask_overlay = (!has_code_sheet)
+            .then(|| self.render_ask_overlay(theme, cx))
+            .flatten();
+        let walk_hud = (!has_code_sheet)
+            .then(|| self.render_walk_stage_or_about_hud(theme, cx))
+            .flatten();
+        let top_right_hud = (ask_overlay.is_some() || walk_hud.is_some()).then(|| {
+            div()
+                .absolute()
+                .top(px(14.0))
+                .right(px(16.0))
+                .flex()
+                .flex_col()
+                .items_end()
+                .gap(px(8.0))
+                .children(ask_overlay)
+                .children(walk_hud)
+        });
+        let territory_el = territory_el.children(map_notice).children(top_right_hud);
 
         let panel = if shows_parts {
             if self.parts_code_sheet {
@@ -4406,7 +5320,12 @@ impl ShellWindow {
     }
 
     /// Builds the Story focus overlay for `stop` on the active bespoke 3D scene.
-    fn build_story_focus(&self, stop: &StoryStop, proj: &ProjectState) -> StoryFocus {
+    fn build_story_focus(
+        &self,
+        stop: &StoryStop,
+        proj: &ProjectState,
+        cx: &Context<Self>,
+    ) -> StoryFocus {
         let mut focus = StoryFocus {
             step: stop.index,
             ..StoryFocus::default()
@@ -4432,10 +5351,66 @@ impl ShellWindow {
                 }
             }
         };
+        let total_steps = self
+            .story_state
+            .as_ref()
+            .map_or(6, |s| s.read(cx).total_steps());
+        let is_last = total_steps > 0 && stop.index + 1 >= total_steps;
+        if stop.is_explained {
+            if stop.index > 0 && !is_last {
+                // Highlight explained chapter features & files and pulse their bridges.
+                if let Some(features) = picture.features.as_ref() {
+                    for key in &stop.feature_keys {
+                        if let Some(feat_idx) = features
+                            .said
+                            .explained
+                            .features
+                            .iter()
+                            .position(|f| f.key == *key)
+                        {
+                            for (g, ground) in scene.grounds.iter().enumerate() {
+                                if ground.feature == Some(feat_idx) {
+                                    push_target(FocusTarget::Ground(g), &mut focus);
+                                }
+                            }
+                        }
+                    }
+                }
+                for file in &stop.highlighted_files {
+                    if let Some(target) = focus_target_for_file(scene, words, &proj.index, file) {
+                        push_target(target, &mut focus);
+                    }
+                }
+                let mut touched_grounds: Vec<usize> = focus.grounds.clone();
+                for b in &focus.blocks {
+                    if !touched_grounds.contains(&b.ground) {
+                        touched_grounds.push(b.ground);
+                    }
+                }
+                for s in &focus.slabs {
+                    if !touched_grounds.contains(&s.ground) {
+                        touched_grounds.push(s.ground);
+                    }
+                }
+                for (idx, bridge) in scene.bridges.iter().enumerate() {
+                    let from_g = bridge.from_slab.ground;
+                    let to_g = bridge.to_block.ground;
+                    if touched_grounds.contains(&from_g) || touched_grounds.contains(&to_g) {
+                        focus.bridges.push(idx);
+                    }
+                }
+                focus.frame_targets = !focus.blocks.is_empty()
+                    || !focus.slabs.is_empty()
+                    || !focus.grounds.is_empty()
+                    || !focus.bridges.is_empty();
+            }
+            return focus;
+        }
         match stop.index {
-            // Stop 1 ("what this project is") & Stop 6 ("explain it in 30 seconds"):
+            // Stop 1 ("what this project is") & final beat ("explain it in 30 seconds"):
             // full bespoke 3D picture cleanly framed.
-            0 | 5 => {}
+            0 => {}
+            _ if is_last => {}
             // Stop 2 ("what it's made of"): illuminate every ground's rim cleanly.
             1 => {
                 focus.highlight_all_grounds = true;
@@ -4905,9 +5880,10 @@ impl ShellWindow {
         else {
             return div().flex_1().into_any_element();
         };
-        let stop = story.read(cx).current_stop().clone();
+        let story_snapshot = story.read(cx).clone();
+        let stop = story_snapshot.current_stop().clone();
         let sheet = sheet.clone();
-        let focus = self.build_story_focus(&stop, proj);
+        let focus = self.build_story_focus(&stop, proj, cx);
         let focus_key = 10_000 + stop.index as u64;
         let picture = self
             .parts_focus_element(theme, focus_key, TabFocus::Story(focus), window, cx)
@@ -4919,7 +5895,191 @@ impl ShellWindow {
                     .bg(rgb(theme.canvas_bg))
                     .into_any_element()
             });
-        workspace(theme, picture, Some(sheet.into_any_element()))
+
+        // Top-left full-canvas conversational headline over the 3D scene.
+        // Keep it a crisp single-line beat title so it never overlaps the 3D
+        // blocks or repeats the prose inside the floating Story bar below.
+        let top_headline = div()
+            .debug_selector(|| "story-canvas-headline".to_string())
+            .absolute()
+            .top(px(18.0))
+            .left(px(24.0))
+            .max_w(px(520.0))
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .child(
+                div()
+                    .font_family(FONT_UI_FAMILY)
+                    .text_size(px(20.0))
+                    .font_weight(FontWeight::NORMAL)
+                    .line_height(px(26.0))
+                    .text_color(rgb(theme.text_primary))
+                    .child(stop.title.clone()),
+            )
+            .children((!stop.short_subtitle.is_empty()).then(|| {
+                div()
+                    .font_family(FONT_UI_FAMILY)
+                    .text_size(px(13.0))
+                    .text_color(rgb(theme.text_secondary))
+                    .child(stop.short_subtitle.clone())
+            }));
+
+        // Interactive 3D block popover when the user clicks a block/feature in Story.
+        let picked_card = self.story_picked_block.as_ref().map(|picked| {
+            let weak_close = cx.weak_entity();
+            let weak_walk = cx.weak_entity();
+            let weak_open = cx.weak_entity();
+            let feat_key = picked.feature_key.clone();
+            let file_path = picked.file_path.clone();
+            let line = picked.line;
+
+            let walk_btn = feat_key.map(|key| {
+                glass_pill(
+                    "story-block-walk-btn",
+                    "How it works",
+                    GlassPillStyle::Chosen,
+                    28.0,
+                    theme.surface_sheet,
+                    theme,
+                )
+                .px(px(10.0))
+                .font_weight(FontWeight::MEDIUM)
+                .on_click(move |_: &ClickEvent, window, cx| {
+                    let _ = weak_walk.update(cx, |this, cx| {
+                        this.story_picked_block = None;
+                        this.walk_feature_by_key(&key, window, cx);
+                    });
+                })
+            });
+            let open_btn = file_path.map(|path| {
+                glass_pill(
+                    "story-block-open-btn",
+                    "Open code",
+                    GlassPillStyle::Quiet,
+                    28.0,
+                    theme.surface_sheet,
+                    theme,
+                )
+                .px(px(10.0))
+                .on_click(move |_: &ClickEvent, window, cx| {
+                    let _ = weak_open.update(cx, |this, cx| {
+                        this.story_picked_block = None;
+                        this.jump_to_file(path.clone(), window, cx);
+                    });
+                })
+            });
+            let _ = line;
+            let close_btn = glass_pill(
+                "story-block-close-btn",
+                "Close",
+                GlassPillStyle::Quiet,
+                28.0,
+                theme.surface_sheet,
+                theme,
+            )
+            .px(px(9.0))
+            .on_click(move |_: &ClickEvent, _window, cx| {
+                let _ = weak_close.update(cx, |this, cx| {
+                    this.story_picked_block = None;
+                    cx.notify();
+                });
+            });
+
+            div()
+                .id("story-block-popover")
+                .debug_selector(|| "story-block-popover".to_string())
+                .relative()
+                .w(px(310.0))
+                .rounded(px(14.0))
+                .overflow_hidden()
+                .bg(rgb(theme.surface_sheet))
+                .shadow(vec![BoxShadow {
+                    color: rgba(0x0000_0040).into(),
+                    offset: point(px(0.0), px(8.0)),
+                    blur_radius: px(20.0),
+                    spread_radius: px(-4.0),
+                }])
+                .occlude()
+                .child(glass_surface_layer(
+                    14.0,
+                    theme.mode,
+                    GlassSurfaceTone::Card,
+                ))
+                .child(
+                    div()
+                        .relative()
+                        .p(px(12.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .font_family(FONT_UI_FAMILY)
+                                .text_size(px(13.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(theme.text_primary))
+                                .child(picked.title.clone()),
+                        )
+                        .child(
+                            div()
+                                .font_family(FONT_UI_FAMILY)
+                                .text_size(px(12.0))
+                                .line_height(px(17.5))
+                                .text_color(rgb(theme.text_secondary))
+                                .child(picked.about.clone()),
+                        )
+                        .child(
+                            div()
+                                .pt(px(4.0))
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .children(walk_btn)
+                                .children(open_btn)
+                                .child(close_btn),
+                        ),
+                )
+        });
+
+        let ask_overlay = self.render_ask_overlay(theme, cx);
+        let top_right = div()
+            .absolute()
+            .top(px(14.0))
+            .right(px(16.0))
+            .flex()
+            .flex_col()
+            .items_end()
+            .gap(px(8.0))
+            .children(ask_overlay)
+            .children(picked_card);
+
+        let bottom_bar = div()
+            .absolute()
+            .bottom(px(16.0))
+            .left_0()
+            .right_0()
+            .px(px(20.0))
+            .flex()
+            .justify_center()
+            .child(sheet);
+
+        // Full-canvas bespoke 3D scene — no 440px side panel!
+        workspace(
+            theme,
+            div()
+                .relative()
+                .flex_1()
+                .size_full()
+                .overflow_hidden()
+                .bg(rgb(theme.canvas_bg))
+                .child(picture)
+                .child(top_headline)
+                .child(top_right)
+                .child(bottom_bar)
+                .into_any_element(),
+            None,
+        )
     }
 
     fn render_quiz_workspace(
@@ -5014,9 +6174,20 @@ impl ShellWindow {
                 }),
                 on_restart: Rc::new(move |_window, cx| {
                     let _ = weak_restart.update(cx, |this, cx| {
+                        let explained = this
+                            .project
+                            .as_ref()
+                            .and_then(|p| this.parts.picture(&p.root))
+                            .and_then(|pic| {
+                                pic.features.as_ref().map(|f| f.said.explained.clone())
+                            });
                         if let Some(proj) = this.project.as_mut() {
                             sound::play(Moment::Press);
-                            proj.quiz.restart_fresh(&proj.index, &proj.root);
+                            proj.quiz.restart_fresh_with_explained(
+                                &proj.index,
+                                &proj.root,
+                                explained.as_ref(),
+                            );
                         }
                         this.sync_stack_for_quiz();
                         cx.notify();
@@ -5577,6 +6748,8 @@ impl Render for ShellWindow {
                     this.close_themes(cx);
                 } else if this.projects_open && !this.projects_closing {
                     this.close_projects(cx);
+                } else if this.ask_bar.open {
+                    this.close_ask_bar(window, cx);
                 } else if this.project.as_ref().is_some_and(|p| p.search_open)
                     && !this.search_closing
                 {

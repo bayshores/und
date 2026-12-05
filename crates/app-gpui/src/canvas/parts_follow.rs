@@ -106,21 +106,49 @@ pub enum WaySource {
     Change,
 }
 
+/// One conceptual stage of a layered feature walkthrough (`How it works`),
+/// mapped onto its stop range inside `Way::stops`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WalkStage {
+    pub title: String,
+    pub summary: String,
+    pub functions: Vec<String>,
+    /// Inclusive `(first_stop, last_stop)` indices into `Way::stops`.
+    pub stop_range: (usize, usize),
+}
+
 /// The way of the request of one bridge, or through one feature.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Way {
     pub source: WaySource,
     /// "POST /scans", or the feature's name: "uploading a video".
     pub title: String,
+    /// Plain lowercase `feature.about` sentence explaining what this feature does.
+    pub about: Option<String>,
     /// `false` when no calls lead from where the web app starts to the
     /// sender: the way begins at the sender.
     pub from_start: bool,
     pub stops: Vec<WayStop>,
+    /// Layered conceptual stages (`feature.effective_stages()`), empty for non-feature ways.
+    pub stages: Vec<WalkStage>,
     /// The agent that wrote the sentences, for the mark line.
     pub agent: Option<String>,
 }
 
 impl Way {
+    /// Returns `(stage_index, stage)` owning `stop`, if layered stages exist.
+    pub fn stage_for_stop(&self, stop: usize) -> Option<(usize, &WalkStage)> {
+        self.stages
+            .iter()
+            .enumerate()
+            .find(|(_, s)| stop >= s.stop_range.0 && stop <= s.stop_range.1)
+            .or_else(|| self.stages.last().map(|s| (self.stages.len() - 1, s)))
+    }
+
+    /// `true` when this walk has conceptual stages (`How it works` layered view).
+    pub fn has_stages(&self) -> bool {
+        !self.stages.is_empty()
+    }
     /// The bridge of a request's way.
     pub fn bridge(&self) -> Option<usize> {
         match self.source {
@@ -302,8 +330,10 @@ pub fn ways_of(
             Some(Way {
                 source: WaySource::Request(b),
                 title: request_words(bridge.method.as_deref(), &bridge.path),
+                about: None,
                 from_start: chain.from_start,
                 stops,
+                stages: Vec::new(),
                 agent: None,
             })
         })
@@ -390,8 +420,10 @@ pub fn command_ways(
                     .get(slab)
                     .cloned()
                     .unwrap_or_else(|| command.name.clone()),
+                about: None,
                 from_start: true,
                 stops,
+                stages: Vec::new(),
                 agent: None,
             })
         })
@@ -497,11 +529,33 @@ pub fn walks_of(
                     .filter(|stop| stop.on != StopOn::Nowhere)
                     .collect();
             }
+            let max_stop = stops.len().saturating_sub(1);
+            let stages: Vec<WalkStage> = if stops.is_empty() {
+                Vec::new()
+            } else {
+                feature
+                    .effective_stages()
+                    .into_iter()
+                    .map(|stage| {
+                        let start = stage.stop_range.0.min(max_stop);
+                        let end = stage.stop_range.1.max(start).min(max_stop);
+                        WalkStage {
+                            title: stage.title,
+                            summary: stage.summary,
+                            functions: stage.functions,
+                            stop_range: (start, end),
+                        }
+                    })
+                    .collect()
+            };
+            let about = (!feature.about.trim().is_empty()).then(|| feature.about.clone());
             Way {
                 source: WaySource::Feature(feature.key.clone()),
                 title: feature.name.to_lowercase(),
+                about,
                 from_start: true,
                 stops,
+                stages,
                 agent: Some(feature.agent.clone()),
             }
         })
@@ -606,8 +660,10 @@ pub fn lesson_way(
     Way {
         source: WaySource::Lesson(path.to_string()),
         title: path.to_string(),
+        about: None,
         from_start: true,
         stops,
+        stages: Vec::new(),
         agent: None,
     }
 }
@@ -739,8 +795,10 @@ pub fn change_way(
     Way {
         source: WaySource::Change,
         title: "this change".to_string(),
+        about: None,
         from_start: true,
         stops,
+        stages: Vec::new(),
         agent: None,
     }
 }
