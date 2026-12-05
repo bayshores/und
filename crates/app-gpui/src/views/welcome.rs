@@ -6748,12 +6748,16 @@ impl Render for ShellWindow {
                     this.close_themes(cx);
                 } else if this.projects_open && !this.projects_closing {
                     this.close_projects(cx);
-                } else if this.ask_bar.open {
-                    this.close_ask_bar(window, cx);
                 } else if this.project.as_ref().is_some_and(|p| p.search_open)
                     && !this.search_closing
                 {
                     this.close_search(window, cx);
+                } else if this.parts.selected_screen_id().is_some() {
+                    this.parts.selected = None;
+                    sound::play(Moment::Select);
+                    cx.notify();
+                } else if this.ask_bar.open {
+                    this.close_ask_bar(window, cx);
                 } else {
                     this.go_back_one_level(cx);
                 }
@@ -7139,6 +7143,10 @@ impl Render for ShellWindow {
                             ),
                     ),
             );
+        }
+
+        if let Some(lightbox) = self.render_visual_lightbox(&theme, cx) {
+            root = root.child(lightbox);
         }
 
         root

@@ -7084,14 +7084,22 @@ fn select_screenshot_and_remove_by_button_and_delete_key(cx: &mut TestAppContext
         (pic.screens[0].id, pic.screens[1].id)
     });
 
-    // 1. Click screenshot 1 -> glass `Remove` button appears -> click `Remove`.
+    // 1. Click screenshot 1 -> Liquid Glass Lightbox opens with `Remove` button -> click `Remove`.
     let screen1_pt = target_place(&window, cx, Target::Screen(id1));
     cx.simulate_click(screen1_pt, Modifiers::none());
     wait_for(&window, cx, "screenshot 1 selected", |w| {
         w.parts.selected_screen_id() == Some(id1)
     });
-    let remove_btn = button_place(&window, cx, ActionKey::RemoveScreen);
-    cx.simulate_click(remove_btn, Modifiers::none());
+    cx.update(|w, _| w.refresh());
+    step(cx);
+    assert!(
+        cx.debug_bounds("visual-lightbox-panel").is_some(),
+        "clicking a 3D screenshot should mount the Liquid Glass Lightbox"
+    );
+    let remove_bounds = cx
+        .debug_bounds("visual-lightbox-remove")
+        .expect("user-added screenshot should expose Remove inside the lightbox");
+    cx.simulate_click(remove_bounds.center(), Modifiers::none());
     wait_for(&window, cx, "screenshot 1 removed", |w| {
         let root = &w.project.as_ref().unwrap().root;
         w.parts

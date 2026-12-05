@@ -317,10 +317,8 @@ impl CommandWords {
 /// command you can type", the project's name in the accent color.
 pub fn top_line_pieces(project: &str, colors: &PartsColors, size: f32) -> Vec<Piece> {
     vec![
-        Piece::plain(project, colors.accent, size)
-            .bold()
-            .naming(Names::Project),
-        Piece::plain(HEADLINE, colors.text, size).bold(),
+        Piece::plain(project, colors.accent, size).naming(Names::Project),
+        Piece::plain(HEADLINE, colors.text, size),
     ]
 }
 

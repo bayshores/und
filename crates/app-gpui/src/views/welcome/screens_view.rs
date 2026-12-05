@@ -5,8 +5,9 @@
 //! code block behind it and keep or cancel. Clicking any 3D visual anchor opens
 //! the Liquid Glass Visual Inspector Lightbox (`render_visual_lightbox`).
 
-#[path = "../visual_lightbox.rs"]
-pub mod visual_lightbox;
+use crate::views::visual_lightbox::{
+    self, render_visual_lightbox, VisualLightboxActions, VisualLightboxState,
+};
 
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -23,7 +24,6 @@ use crate::canvas::screens::{
 };
 use crate::sound::{self, Moment};
 use crate::theme::ThemeTokens;
-use visual_lightbox::{render_visual_lightbox, VisualLightboxActions, VisualLightboxState};
 
 /// True when a dropped path is an image file (never a directory) that should
 /// enter the add-screenshot flow while a project is open, instead of scanning
@@ -440,14 +440,6 @@ impl ShellWindow {
 
     /// Renders the Liquid Glass Visual Inspector Lightbox overlay whenever a 3D
     /// visual anchor is selected (`Target::Screen(id)`).
-    ///
-    /// Phase 3 merge hook in `welcome.rs` (`ShellWindow::render`):
-    /// ```ignore
-    /// if let Some(lightbox) = self.render_visual_lightbox(&theme, cx) {
-    ///     root = root.child(lightbox);
-    /// }
-    /// ```
-    #[allow(dead_code, reason = "mounted in welcome.rs during Phase 3 merge")]
     pub fn render_visual_lightbox(
         &self,
         theme: &ThemeTokens,

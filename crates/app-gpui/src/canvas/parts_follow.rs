@@ -1119,13 +1119,12 @@ fn side_color(side: Option<GroundSide>, colors: &PartsColors) -> Hsla {
 /// A code name in a sentence: the code font, in its part's color.
 fn name_piece(name: &str, side: Option<GroundSide>, colors: &PartsColors) -> Piece {
     Piece::plain(name, side_color(side, colors), SENTENCE_SIZE)
-        .bold()
         .mono()
         .whole()
 }
 
 fn words_piece(text: &str, colors: &PartsColors) -> Piece {
-    Piece::plain(text, colors.text, SENTENCE_SIZE).bold()
+    Piece::plain(text, colors.text, SENTENCE_SIZE)
 }
 
 /// The sentence of stop `number` of `way`, made from the code's own names.
@@ -1143,16 +1142,8 @@ pub(crate) fn sentence(way: &Way, number: usize, colors: &PartsColors) -> Vec<Pi
         return change_sentence(stop, colors);
     }
     let this = name_piece(&stop.name, stop.side, colors);
-    let request = || {
-        Piece::plain("request", colors.bridge_word, SENTENCE_SIZE)
-            .bold()
-            .whole()
-    };
-    let asked = || {
-        Piece::plain(&way.title, colors.bridge_word, SENTENCE_SIZE)
-            .bold()
-            .whole()
-    };
+    let request = || Piece::plain("request", colors.bridge_word, SENTENCE_SIZE).whole();
+    let asked = || Piece::plain(&way.title, colors.bridge_word, SENTENCE_SIZE).whole();
     let next = way.stops.get(number + 1);
     let before = number.checked_sub(1).and_then(|n| way.stops.get(n));
     match stop.leads {
@@ -1201,15 +1192,10 @@ fn command_sentence(way: &Way, number: usize, colors: &PartsColors) -> Vec<Piece
     let this = name_piece(&stop.name, stop.side, colors);
     let command = || {
         Piece::plain(&way.title, colors.bridge_word, SENTENCE_SIZE)
-            .bold()
             .mono()
             .whole()
     };
-    let library = || {
-        Piece::plain("library", colors.server, SENTENCE_SIZE)
-            .bold()
-            .whole()
-    };
+    let library = || Piece::plain("library", colors.server, SENTENCE_SIZE).whole();
     let next = way.stops.get(number + 1);
     let last = number + 1 == way.stops.len();
     let mut pieces = Vec::new();
@@ -1271,12 +1257,8 @@ fn change_sentence(stop: &WayStop, colors: &PartsColors) -> Vec<Piece> {
         added_lines: 0,
         deleted_lines: 0,
     });
-    let path_piece = |path: &str, color: Hsla| {
-        Piece::plain(path, color, SENTENCE_SIZE)
-            .bold()
-            .mono()
-            .whole()
-    };
+    let path_piece =
+        |path: &str, color: Hsla| Piece::plain(path, color, SENTENCE_SIZE).mono().whole();
     let mut pieces = if info.has_function {
         vec![
             name_piece(&stop.name, stop.side, colors),
@@ -1328,11 +1310,7 @@ fn said_pieces(said: &str, way: &Way, colors: &PartsColors) -> Vec<Piece> {
             .find(|stop| stop.name == bare)
             .map(|stop| name_piece(bare, stop.side, colors));
         let named = named.or_else(|| match bare {
-            "server" => Some(
-                Piece::plain(bare, colors.server, SENTENCE_SIZE)
-                    .bold()
-                    .whole(),
-            ),
+            "server" => Some(Piece::plain(bare, colors.server, SENTENCE_SIZE).whole()),
             _ => None,
         });
         match named {

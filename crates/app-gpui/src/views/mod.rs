@@ -16,4 +16,5 @@ pub mod settings;
 pub mod story_sheet;
 pub mod themes_popover;
 pub mod toolbar;
+pub mod visual_lightbox;
 pub mod welcome;

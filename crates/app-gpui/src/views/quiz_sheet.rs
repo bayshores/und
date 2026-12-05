@@ -303,7 +303,7 @@ pub fn render_quiz_sheet(props: QuizSheetProps<'_>, actions: QuizSheetActions) -
             div()
                 .font_family(FONT_UI_FAMILY)
                 .text_size(px(17.5))
-                .font_weight(FontWeight::BOLD)
+                .font_weight(FontWeight::NORMAL)
                 .line_height(px(24.0))
                 .text_color(rgb(theme.text_primary))
                 .child(prompt_clean),
