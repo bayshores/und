@@ -17,12 +17,14 @@ use std::rc::Rc;
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    canvas, div, fill, hsla, point, px, rgb, rgba, size, AnyElement, Bounds, ClickEvent, Corners,
-    FontWeight, HighlightStyle, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, StyledText, Window,
+    canvas, div, fill, hsla, point, px, rgb, rgba, size, AnimationExt, AnyElement, Bounds,
+    ClickEvent, Corners, ElementId, FontWeight, HighlightStyle, InteractiveElement, IntoElement,
+    MouseButton, ParentElement, SharedString, StatefulInteractiveElement, Styled, StyledText,
+    Window,
 };
 use und_core::screens::{ArtifactKind, TableSnapshot};
 
+use crate::anim::{ease_out_anim, POPOVER_TRANSITION_MS};
 use crate::assets::{FONT_MONO_FAMILY, FONT_UI_FAMILY};
 use crate::canvas::screens::{is_numeric_cell, LoadedScreen, ScreenImage};
 use crate::syntax::{highlight_source, HighlightedDocument, HighlightedLine, SyntaxToken};
@@ -222,6 +224,7 @@ pub fn render_visual_lightbox(
     };
 
     let backdrop_close = Rc::clone(&actions.on_close);
+    let screen_anim_key = state.screen.id as u64;
     let main_pane = if let Some(table) = state
         .screen
         .table
@@ -234,6 +237,11 @@ pub fn render_visual_lightbox(
     } else {
         render_empty_visual_fallback(theme)
     };
+    let animated_main_pane = div().flex_shrink_0().child(main_pane).with_animation(
+        ElementId::NamedInteger("visual-lightbox-main-step".into(), screen_anim_key),
+        ease_out_anim(140),
+        |el, t| el.opacity(0.3 + 0.7 * t).mt(px((1.0 - t) * 5.0)),
+    );
 
     let companion_pane = render_companion_pane(state, &actions, theme);
 
@@ -272,8 +280,18 @@ pub fn render_visual_lightbox(
             .gap(px(20.0))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
-            .child(main_pane)
-            .child(companion_pane),
+            .child(animated_main_pane)
+            .child(companion_pane)
+            .with_animation(
+                ElementId::Name("visual-lightbox-panel-in".into()),
+                ease_out_anim(POPOVER_TRANSITION_MS),
+                |el, t| el.opacity(t).mt(px((1.0 - t) * 8.0)),
+            ),
+        )
+        .with_animation(
+            ElementId::Name("visual-lightbox-backdrop-in".into()),
+            ease_out_anim(POPOVER_TRANSITION_MS),
+            |el, t| el.opacity(t),
         )
         .into_any_element()
 }
@@ -718,7 +736,12 @@ fn render_companion_pane(
     );
 
     footer = footer.child(action_row);
-    pane = pane.child(top).child(footer);
+    let animated_top = top.with_animation(
+        ElementId::NamedInteger("visual-lightbox-meta-step".into(), screen.id as u64),
+        ease_out_anim(140),
+        |el, t| el.opacity(0.35 + 0.65 * t).mt(px((1.0 - t) * 4.0)),
+    );
+    pane = pane.child(animated_top).child(footer);
     pane.into_any_element()
 }
 
@@ -1065,5 +1088,51 @@ mod tests {
             format_table_dimensions(40, 1200, 8),
             "showing 40 of 1200 rows, 8 columns"
         );
+    }
+
+    #[gpui::test]
+    fn lightbox_entrance_and_step_animations_honor_motion_setting(cx: &mut TestAppContext) {
+        let root = fixture_notebook_root();
+        let plot_state = VisualLightboxState::build(&root, &sample_plot_screen(), 0, 2, false);
+        let table_state = VisualLightboxState::build(&root, &sample_table_screen(), 1, 2, false);
+
+        for less_motion in [false, true] {
+            crate::platform::set_less_motion(less_motion);
+            let (window, cx) = cx.add_window_view({
+                let plot_state = plot_state.clone();
+                move |_, _| LightboxHost {
+                    state: plot_state,
+                    theme: ThemeTokens::static_noir(),
+                    next_clicks: Rc::new(Cell::new(0)),
+                    jump_clicks: Rc::new(Cell::new(0)),
+                    close_clicks: Rc::new(Cell::new(0)),
+                }
+            });
+            cx.run_until_parked();
+            assert!(
+                cx.debug_bounds("visual-lightbox-backdrop").is_some(),
+                "backdrop must mount (less_motion={less_motion})"
+            );
+            assert!(
+                cx.debug_bounds("visual-lightbox-panel").is_some(),
+                "panel must mount (less_motion={less_motion})"
+            );
+            assert!(
+                cx.debug_bounds("visual-lightbox-image").is_some(),
+                "image pane must mount (less_motion={less_motion})"
+            );
+
+            // Step to Next visual (table) and verify animated content swap mounts cleanly.
+            window.update(cx, |host, cx| {
+                host.state = table_state.clone();
+                cx.notify();
+            });
+            cx.run_until_parked();
+            assert!(
+                cx.debug_bounds("visual-lightbox-table").is_some(),
+                "table pane must mount after Prev/Next step (less_motion={less_motion})"
+            );
+        }
+        crate::platform::set_less_motion(false);
     }
 }

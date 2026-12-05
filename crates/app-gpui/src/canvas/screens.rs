@@ -848,6 +848,38 @@ fn inflated(r: &Bounds<f32>, pad: f32) -> Bounds<f32> {
     }
 }
 
+/// Maximum number of full expanded 3D preview cards shown simultaneously when
+/// a project has more than 2 visual stacks. All remaining stacks render as
+/// compact 3D visual pins above their blocks and expand smoothly on hover.
+pub const MAX_EXPANDED_CARDS: usize = 2;
+
+/// Centered bottom exclusion zone reserved for the floating Story bar when
+/// `TabFocus::Story` is active so no 3D visual card or pin ever draws behind
+/// or on top of it.
+pub const STORY_EXCLUSION_W: f32 = 780.0;
+pub const STORY_EXCLUSION_H: f32 = 230.0;
+
+/// Returns the hard bottom-centered Story bar exclusion rectangle for `room`.
+pub fn story_exclusion_bounds(room: (f32, f32)) -> Bounds<f32> {
+    let w = STORY_EXCLUSION_W.min(room.0);
+    let h = STORY_EXCLUSION_H.min(room.1);
+    Bounds {
+        origin: point(((room.0 - w) * 0.5).max(0.0), (room.1 - h).max(0.0)),
+        size: size(w, h),
+    }
+}
+
+/// Compact 3D visual pin dimensions (perched directly above each non-expanded
+/// visual block in dense multi-visual scenes).
+const PIN_HEIGHT: f32 = 22.0;
+const PIN_MIN_W: f32 = 54.0;
+const PIN_MAX_W: f32 = 98.0;
+const PIN_POST_H: f32 = 12.0;
+const PIN_RADIUS: f32 = 7.0;
+const PIN_GAP: f32 = 6.0;
+const PIN_FONT_SIZE: f32 = 9.5;
+const PIN_LINE_HEIGHT: f32 = 13.0;
+
 /// Inputs for placing and emitting visual artifacts into a frame.
 pub(crate) struct ScreenEmit<'a> {
     pub scene: &'a PartsScene,
@@ -862,6 +894,17 @@ pub(crate) struct ScreenEmit<'a> {
     pub pointed: Option<Target>,
     pub selected: Option<i64>,
     pub hovered_block: Option<BlockRef>,
+    /// Shared per-item hover/press beats (`ItemTracker`) driving smooth
+    /// pin-to-card reveal transitions.
+    pub items: &'a [(Target, crate::anim::button::ItemBeat)],
+    /// True while the user is actively orbiting/dragging the 3D scene.
+    pub orbiting: bool,
+    /// Optional hard exclusion rectangle (e.g. centered Story floating bar)
+    /// that NO visual card or compact pin may ever overlap.
+    pub story_exclusion: Option<Bounds<f32>>,
+    /// Spring-damped previous origins for expanded visual cards (`PartsMemo`),
+    /// preventing abrupt jumps across frames.
+    pub screen_anchors: &'a [(i64, Pt)],
     /// When `Some` and non-empty (e.g. focused Story chapter or Walkthrough stop),
     /// matching visuals stay full-strength while other scene visuals gently dim.
     pub emphasized_ids: Option<&'a [i64]>,
@@ -875,6 +918,13 @@ pub(crate) struct ScreenEmit<'a> {
     pub block_hulls: Option<&'a [BoundedHull]>,
     /// Precomputed bounded convex hulls for all scene bridges (optional; built once if `None`).
     pub bridge_hulls: Option<&'a [BoundedHull]>,
+}
+
+/// Output of `emit_screens`: hovered visual target (if any) and resting origins
+/// of expanded visual cards for smooth spring damping in `PartsMemo`.
+pub(crate) struct ScreenEmitOut {
+    pub hovered: Option<Target>,
+    pub goals: Vec<(i64, Pt)>,
 }
 
 /// True when a cell string looks like a numeric value (for right alignment in
@@ -1094,21 +1144,42 @@ fn emit_table_card(
     }
 }
 
+fn point_in_bounds(p: Pt, r: Bounds<f32>) -> bool {
+    p.x >= r.origin.x
+        && p.x < r.origin.x + r.size.width
+        && p.y >= r.origin.y
+        && p.y < r.origin.y + r.size.height
+}
+
+fn pin_label_for(lead: &LoadedScreen, stack_len: usize) -> String {
+    if stack_len > 1 {
+        format!("{} · {}", lead.kind_badge(), stack_len)
+    } else {
+        lead.kind_badge().to_string()
+    }
+}
+
 /// Places every active visual anchor (grouping multiple outputs on the same
-/// block into a crisp stack) above its block without overlapping blocks,
-/// names, tags, badges, headline, buttons, or other visuals, and appends their
-/// drawing commands and hit targets to `ops` and `hits`.
-///
-/// Returns `Some(Target::Screen(id))` if `pointer` rests over a drawn
-/// visual card (and `pointed` was `None`).
+/// block into a crisp stack) with a focused hierarchy:
+/// - `<= 2` stacks: all stacks show as full expanded 3D preview cards.
+/// - `> 2` stacks: at most 1–2 stacks expand at once (selected, hovered, or
+///   top-priority focused/lead stack), while every other stack renders as a
+///   compact Liquid Glass visual pin directly above its block.
+/// - During 3D orbit drag (`orbiting == true`), expanded cards and pins remain
+///   smoothly anchored to their projected 3D blocks without viewport-edge
+///   teleportation, while strictly honoring hard exclusion zones (Story bar,
+///   headline, action row, Quiz badges, and non-overlap between cards/pins).
 pub(crate) fn emit_screens(
     ops: &mut Vec<DrawOp>,
     hits: &mut Vec<Hit>,
     input: &ScreenEmit<'_>,
     measure: &dyn Measure,
-) -> Option<Target> {
+) -> ScreenEmitOut {
     if input.active.is_empty() {
-        return None;
+        return ScreenEmitOut {
+            hovered: None,
+            goals: Vec::new(),
+        };
     }
 
     let ScreenEmit {
@@ -1124,6 +1195,10 @@ pub(crate) fn emit_screens(
         pointed,
         selected,
         hovered_block,
+        items,
+        orbiting,
+        story_exclusion,
+        screen_anchors,
         emphasized_ids,
         suppress_callouts,
         suppress_local_note,
@@ -1150,9 +1225,9 @@ pub(crate) fn emit_screens(
         size: size(local_w, local_h),
     };
 
-    // 2. Collect every obstacle already drawn in the frame: block & bridge
-    //    bounded convex hulls, all drawn text names, tags, badges, tray, existing notes,
-    //    headline, action row, and bottom-right local line.
+    // 2. Collect obstacles: block & bridge hulls, hard UI exclusion zones
+    //    (headline, action row, centered Story bar, Quiz badges, code tray),
+    //    and all drawn text names/notes.
     let owned_block_hulls;
     let block_hulls: &[BoundedHull] = match pre_block_hulls {
         Some(h) => h,
@@ -1180,8 +1255,25 @@ pub(crate) fn emit_screens(
         }
     };
 
-    let mut forbidden_rects: Vec<Bounds<f32>> =
-        vec![inflated(&line_bounds, 10.0), inflated(&row_bounds, 8.0)];
+    let mut hard_exclusions: Vec<Bounds<f32>> = Vec::new();
+    if line_bounds.size.width > 0.0 && line_bounds.size.height > 0.0 {
+        hard_exclusions.push(inflated(&line_bounds, 10.0));
+    }
+    if row_bounds.size.width > 0.0 && row_bounds.size.height > 0.0 {
+        hard_exclusions.push(inflated(&row_bounds, 8.0));
+    }
+    if let Some(story_rect) = story_exclusion {
+        hard_exclusions.push(inflated(&story_rect, 6.0));
+    }
+    for op in ops.iter() {
+        if matches!(op.what(), Thing::QuizBadge(_) | Thing::Tray) {
+            if let Some(b) = op_bounds(op, measure) {
+                hard_exclusions.push(inflated(&b, NAME_PAD));
+            }
+        }
+    }
+
+    let mut forbidden_rects: Vec<Bounds<f32>> = hard_exclusions.clone();
     if !suppress_local_note {
         forbidden_rects.push(inflated(&local_bounds, 10.0));
     }
@@ -1200,8 +1292,6 @@ pub(crate) fn emit_screens(
                 | Thing::Gone
                 | Thing::Stub(_)
                 | Thing::Flag(_)
-                | Thing::QuizBadge(_)
-                | Thing::Tray
                 | Thing::WalkWarningPill
                 | Thing::WalkExplain
         );
@@ -1212,14 +1302,21 @@ pub(crate) fn emit_screens(
         }
     }
 
-    let top_limit = (line_bounds.origin.y + line_bounds.size.height + 12.0).max(SCREEN_EDGE);
-    let bottom_limit = (row_bounds.origin.y - 10.0).min(room.1 - SCREEN_EDGE);
+    let top_limit = if line_bounds.size.height > 0.0 {
+        (line_bounds.origin.y + line_bounds.size.height + 12.0).max(SCREEN_EDGE)
+    } else {
+        SCREEN_EDGE
+    };
+    let story_bottom_limit = story_exclusion.map(|r| r.origin.y - 8.0);
+    let mut bottom_limit = (row_bounds.origin.y - 10.0).min(room.1 - SCREEN_EDGE);
+    if let Some(sb) = story_bottom_limit {
+        bottom_limit = bottom_limit.min(sb);
+    }
+    bottom_limit = bottom_limit.max(top_limit + 40.0);
     let min_x = SCREEN_EDGE;
     let max_x = (room.0 - SCREEN_EDGE).max(min_x + 40.0);
     let building = looks::is_building(scene);
 
-    // Build a 2D spatial index + conservative O(1) interior-blocked prefix grid
-    // so placement queries touch only nearby obstacles instead of all N blocks/labels.
     let mut obstacle_index =
         ScreenObstacleIndex::new(room, block_hulls, bridge_hulls, &forbidden_rects);
 
@@ -1229,8 +1326,12 @@ pub(crate) fn emit_screens(
         block_rect: Bounds<f32>,
         anchor: Pt,
         members: Vec<&'a LoadedScreen>,
+        min_id: i64,
         lead_idx: usize,
         emphasized: bool,
+        pin_label: String,
+        pin_w: f32,
+        pin_pref: Bounds<f32>,
     }
     let has_emphasis_filter = emphasized_ids.is_some_and(|ids| !ids.is_empty());
     let is_id_emphasized = |id: i64| -> bool {
@@ -1239,12 +1340,19 @@ pub(crate) fn emit_screens(
             _ => true,
         }
     };
+    let item_lit_for = |target: Target| -> f32 {
+        items
+            .iter()
+            .find(|(t, _)| *t == target)
+            .map_or(0.0, |(_, beat)| beat.lit)
+    };
 
     let mut groups: Vec<StackGroup<'_>> = Vec::new();
     let mut group_by_block: HashMap<BlockRef, usize> = HashMap::new();
     for &(screen, at) in active {
         if let Some(&idx) = group_by_block.get(&at) {
             groups[idx].members.push(screen);
+            groups[idx].min_id = groups[idx].min_id.min(screen.id);
         } else {
             let hull = box_outline(view, &scene.block(at).area);
             let rect = bounds_of(&hull);
@@ -1256,8 +1364,15 @@ pub(crate) fn emit_screens(
                 block_rect: rect,
                 anchor,
                 members: vec![screen],
+                min_id: screen.id,
                 lead_idx: 0,
                 emphasized: true,
+                pin_label: String::new(),
+                pin_w: PIN_MIN_W,
+                pin_pref: Bounds {
+                    origin: point(0.0, 0.0),
+                    size: size(PIN_MIN_W, PIN_HEIGHT),
+                },
             });
         }
     }
@@ -1270,25 +1385,133 @@ pub(crate) fn emit_screens(
                 _ => None,
             })
             .or_else(|| {
+                group
+                    .members
+                    .iter()
+                    .position(|s| item_lit_for(Target::Screen(s.id)) > 0.01)
+            })
+            .or_else(|| {
                 has_emphasis_filter
                     .then(|| group.members.iter().position(|s| is_id_emphasized(s.id)))
                     .flatten()
             })
             .unwrap_or(0);
+        let lead = group.members[group.lead_idx];
+        group.pin_label = pin_label_for(lead, group.members.len());
+        let text_w = measure.width(&group.pin_label, PIN_FONT_SIZE, FontWeight::MEDIUM, true);
+        group.pin_w = (18.0 + text_w + 8.0).clamp(PIN_MIN_W, PIN_MAX_W);
+        let px =
+            (group.anchor.x - group.pin_w * 0.5).clamp(min_x, (max_x - group.pin_w).max(min_x));
+        let py = (group.block_rect.origin.y - PIN_POST_H - PIN_HEIGHT)
+            .clamp(top_limit, (bottom_limit - PIN_HEIGHT).max(top_limit));
+        group.pin_pref = Bounds {
+            origin: point(px, py),
+            size: size(group.pin_w, PIN_HEIGHT),
+        };
     }
 
-    // Order stacks deterministically: emphasized stacks first, then top-to-bottom,
-    // left-to-right by block so higher visuals claim higher sky cleanly.
+    // Order stacks by a 100% camera-invariant key (emphasized first, then
+    // richest visual stack, then deterministic lowest screen id) so rotating
+    // the 3D scene NEVER swaps which stack leads or flips placement priority!
     groups.sort_by(|a, b| {
         b.emphasized
             .cmp(&a.emphasized)
-            .then_with(|| a.block_rect.origin.y.total_cmp(&b.block_rect.origin.y))
-            .then_with(|| a.block_rect.origin.x.total_cmp(&b.block_rect.origin.x))
-            .then_with(|| a.members[a.lead_idx].id.cmp(&b.members[b.lead_idx].id))
+            .then_with(|| b.members.len().cmp(&a.members.len()))
+            .then_with(|| a.min_id.cmp(&b.min_id))
     });
 
-    // 4. First pass: place every visual stand strictly above its block,
-    //    completely clear of all blocks, bridges, names, tags, badges, and each other.
+    // 4. Focused 3D visual hierarchy:
+    //    - `<= 2` stacks: all expand as full 3D preview cards.
+    //    - `> 2` stacks: at most 1-2 stacks expand (selected, hovered/animating,
+    //      or the single top-priority focused/lead stack); all others render as
+    //      compact 3D visual pins directly above their blocks.
+    let dense = groups.len() > MAX_EXPANDED_CARDS;
+    let mut expand_plan: Vec<(usize, f32, bool)> = Vec::new(); // (group_idx, reveal, interactive)
+
+    if !dense {
+        for idx in 0..groups.len() {
+            expand_plan.push((idx, 1.0, false));
+        }
+    } else {
+        let selected_idx = selected.and_then(|sel| {
+            groups
+                .iter()
+                .position(|g| g.members.iter().any(|s| s.id == sel))
+        });
+        let hovered_idx = if orbiting {
+            None
+        } else {
+            match pointed {
+                Some(Target::Screen(pid)) => groups
+                    .iter()
+                    .position(|g| g.members.iter().any(|s| s.id == pid)),
+                _ => hovered_block
+                    .and_then(|hb| groups.iter().position(|g| g.at == hb))
+                    .or_else(|| {
+                        pointer.and_then(|p| {
+                            groups.iter().position(|g| point_in_bounds(p, g.pin_pref))
+                        })
+                    }),
+            }
+        };
+        let animating_idx = if orbiting || hovered_idx.is_some() {
+            None
+        } else {
+            groups.iter().enumerate().find_map(|(i, g)| {
+                let lit = g
+                    .members
+                    .iter()
+                    .map(|s| item_lit_for(Target::Screen(s.id)))
+                    .fold(item_lit_for(Target::Block(g.at)), f32::max);
+                (lit > 0.01).then_some((i, lit))
+            })
+        };
+
+        if let Some(i) = selected_idx {
+            expand_plan.push((i, 1.0, true));
+        }
+        if let Some(i) = hovered_idx {
+            if !expand_plan.iter().any(|&(idx, _, _)| idx == i)
+                && expand_plan.len() < MAX_EXPANDED_CARDS
+            {
+                let g = &groups[i];
+                let lead_id = g.members[g.lead_idx].id;
+                let beat_lit =
+                    item_lit_for(Target::Screen(lead_id)).max(item_lit_for(Target::Block(g.at)));
+                let reveal = if rm {
+                    1.0
+                } else if beat_lit > 0.001 {
+                    beat_lit.clamp(0.08, 1.0)
+                } else {
+                    1.0
+                };
+                expand_plan.push((i, reveal, true));
+            }
+        } else if let Some((i, lit)) = animating_idx {
+            if !expand_plan.iter().any(|&(idx, _, _)| idx == i)
+                && expand_plan.len() < MAX_EXPANDED_CARDS
+            {
+                let reveal = if rm { 1.0 } else { lit.clamp(0.0, 1.0) };
+                expand_plan.push((i, reveal, true));
+            }
+        }
+
+        // Always keep the single top-priority focused/lead stack expanded when
+        // there is an open slot (so resting state has 1 card, and hovering a
+        // different pin keeps at most 2 cards without flickering the lead card).
+        if expand_plan.is_empty()
+            || (expand_plan.len() < MAX_EXPANDED_CARDS
+                && !expand_plan.iter().any(|&(idx, _, _)| idx == 0)
+                && (!orbiting || selected_idx.is_none()))
+        {
+            let lead_slot = 0usize;
+            if !expand_plan.iter().any(|&(idx, _, _)| idx == lead_slot) {
+                expand_plan.push((lead_slot, 1.0, false));
+            }
+        }
+    }
+
+    // 5. Place expanded 3D preview cards (at most 2).
     struct PlacedScreen<'a> {
         rank: usize,
         screen: &'a LoadedScreen,
@@ -1298,14 +1521,32 @@ pub(crate) fn emit_screens(
         at: BlockRef,
         anchor: Pt,
         frame: Bounds<f32>,
+        goal_origin: Pt,
+        reveal: f32,
+        pin_hit_rect: Option<Bounds<f32>>,
     }
-    let mut placed: Vec<PlacedScreen<'_>> = Vec::with_capacity(groups.len());
+    let mut placed_expanded: Vec<PlacedScreen<'_>> = Vec::with_capacity(expand_plan.len());
+    let mut expanded_group_set: Vec<usize> = Vec::with_capacity(expand_plan.len());
     let mut taken_stands: Vec<Bounds<f32>> = Vec::new();
-    // Remember `(stand_w, stand_h)` footprints that could not fit anywhere on
-    // the full canvas; any subsequent card needing >= width AND >= height cannot fit.
-    let mut full_footprints: Vec<(f32, f32)> = Vec::new();
 
-    for (rank, group) in groups.iter().enumerate() {
+    let hard_clear = |stand: &Bounds<f32>, taken: &[Bounds<f32>]| -> bool {
+        if !rect_inside(stand, min_x, top_limit, max_x, bottom_limit) {
+            return false;
+        }
+        if hard_exclusions
+            .iter()
+            .any(|excl| overlaps(stand, excl, 0.0))
+        {
+            return false;
+        }
+        if taken.iter().any(|other| overlaps(stand, other, SCREEN_GAP)) {
+            return false;
+        }
+        true
+    };
+
+    for (rank, &(group_idx, reveal, interactive)) in expand_plan.iter().enumerate() {
+        let group = &groups[group_idx];
         let screen = group.members[group.lead_idx];
         let stack_len = group.members.len();
         let (fw, fh) = card_size_for(screen, room);
@@ -1316,8 +1557,6 @@ pub(crate) fn emit_screens(
         } else {
             0.0
         };
-        // Reserve clean vertical room above stacked cards for the perched
-        // stack badge so it never overlaps table headers or blocks above.
         let stack_pad_top = if stack_len > 1 {
             stack_back_off + 20.0
         } else {
@@ -1326,138 +1565,281 @@ pub(crate) fn emit_screens(
         let stack_pad_right = stack_back_off;
         let stand_h = fh + POST_HEIGHT + FOOT_RY + FOOT_H;
         let total_w = fw + stack_pad_right;
-        let total_h = stand_h + stack_pad_top;
-        if full_footprints
-            .iter()
-            .any(|&(w, h)| total_w >= w - 0.5 && total_h >= h - 0.5)
-        {
-            continue;
-        }
         let block_cx = group.block_rect.origin.x + group.block_rect.size.width / 2.0;
         let block_top = group.block_rect.origin.y;
 
-        // Preferred resting center: on the building, floor names sit on the
-        // left so prefer the right side above the block; on strips, islands,
-        // notebooks, and exact picture, prefer slightly upper-left (matching board B7).
-        let pref_x = if building {
-            block_cx + 150.0
-        } else {
-            block_cx - fw * 0.55
-        };
-        let pref_y = (block_top - stand_h - 14.0).max(top_limit + stack_pad_top);
-
-        let is_clear = |frame: Bounds<f32>, strict_above: bool| -> bool {
+        let stand_for = |frame: Bounds<f32>| -> Bounds<f32> {
             let mut stand = stand_bounds(frame);
             if stack_pad_top > 0.0 {
                 stand.origin.y -= stack_pad_top;
                 stand.size.height += stack_pad_top;
                 stand.size.width += stack_pad_right;
             }
-            if !rect_inside(&stand, min_x, top_limit, max_x, bottom_limit) {
-                return false;
-            }
-            if strict_above && frame.origin.y + frame.size.height > block_top - 4.0 {
-                return false;
-            }
-            if obstacle_index.definitely_blocked(&stand) {
-                return false;
-            }
-            if taken_stands
-                .iter()
-                .any(|other| overlaps(&stand, other, SCREEN_GAP))
-            {
-                return false;
-            }
-            let padded_stand = inflated(&stand, BLOCK_PAD);
-            obstacle_index.is_clear(
-                &stand,
-                &padded_stand,
-                block_hulls,
-                bridge_hulls,
-                &forbidden_rects,
-            )
-        };
-
-        let score_lower_bound = |x: f32, y: f32, pref_cy: f32| -> f32 {
-            let cx = x + fw * 0.5;
-            let cy = y + fh * 0.5;
-            (cx - pref_x).hypot(cy - pref_cy) + (cx - block_cx).abs() * 0.25
-        };
-
-        let score = |frame: Bounds<f32>, lb: f32| -> f32 {
-            let from = frame_edge_toward(frame, group.anchor);
-            let crossed = obstacle_index.crossed_blocks_length(from, group.anchor, block_hulls);
-            lb + crossed * 1.5
+            stand
         };
 
         let y_min = top_limit + stack_pad_top;
-        let pass1_max_y = (block_top - 4.0 - fh).min(bottom_limit - stand_h);
-        let block_cy = group.block_rect.origin.y + group.block_rect.size.height / 2.0;
-        let pass2_max_y = (block_cy - fh / 2.0).min(bottom_limit - stand_h);
-        let pass3_max_y = bottom_limit - stand_h;
-        let pref_cy = pref_y + fh * 0.5;
+        let y_max = (bottom_limit - stand_h).max(y_min);
+        let x_max = (max_x - total_w).max(min_x);
+        let prev_origin = screen_anchors
+            .iter()
+            .find(|(id, _)| *id == screen.id)
+            .map(|(_, p)| *p);
 
-        let best = search_frame_place(
-            fw,
-            fh,
-            (min_x, max_x - stack_pad_right),
-            (y_min, pass1_max_y),
-            (pref_x - fw / 2.0, pref_y),
-            |x, y| score_lower_bound(x, y, pref_cy),
-            |f| is_clear(f, true),
-            score,
-        )
-        .or_else(|| {
-            // Disjoint y-range below Pass 1: every point above pass1_max_y already failed.
-            let y_lo = if pass1_max_y >= y_min {
-                (pass1_max_y + 1.0).max(y_min)
-            } else {
-                y_min
-            };
-            search_frame_place(
-                fw,
-                fh,
-                (min_x, max_x - stack_pad_right),
-                (y_lo, pass2_max_y),
-                (pref_x - fw / 2.0, y_lo),
-                |x, y| score_lower_bound(x, y, pref_cy),
-                |f| is_clear(f, false),
-                score,
-            )
-        })
-        .or_else(|| {
-            // Disjoint y-range below Pass 2.
-            let prev_max = pass1_max_y.max(pass2_max_y);
-            let y_lo = if prev_max >= y_min {
-                (prev_max + 1.0).max(y_min)
-            } else {
-                y_min
-            };
-            search_frame_place(
-                fw,
-                fh,
-                (min_x, max_x - stack_pad_right),
-                (y_lo, pass3_max_y),
-                (pref_x - fw / 2.0, y_lo),
-                |x, y| score_lower_bound(x, y, pref_cy),
-                |f| is_clear(f, false),
-                score,
-            )
-        });
+        // Preferred resting anchor directly above the block's 3D post.
+        let pref_center_x = if !orbiting && !interactive && building {
+            block_cx + 150.0
+        } else if !dense && !orbiting {
+            block_cx - fw * 0.05
+        } else if interactive {
+            // Center over the pin so hovering the pin keeps pointer inside card.
+            group.pin_pref.origin.x + group.pin_pref.size.width * 0.5
+        } else {
+            block_cx
+        };
+        let anchored_x = (pref_center_x - fw * 0.5).clamp(min_x, x_max);
+        let anchored_y = if interactive {
+            (group.pin_pref.origin.y + group.pin_pref.size.height - fh).clamp(y_min, y_max)
+        } else {
+            (block_top - stand_h - 10.0).clamp(y_min, y_max)
+        };
 
-        let Some(frame) = best else {
-            full_footprints.push((total_w, total_h));
+        let placed_frame: Option<Bounds<f32>> = if orbiting {
+            // Smooth 3D-anchored drag placement: stay locked to the projected
+            // 3D block above its post with continuous clamping and minimal
+            // obstacle separation — NEVER run a full-screen repack grid scan!
+            let candidate = Bounds {
+                origin: point(anchored_x, anchored_y),
+                size: size(fw, fh),
+            };
+            if hard_clear(&stand_for(candidate), &taken_stands) {
+                Some(candidate)
+            } else {
+                // Continuous minimal-displacement local adjustment around the
+                // 3D anchor so the card clears any hard UI exclusion or the
+                // single other expanded card without jumping across screen.
+                let mut best: Option<(f32, Bounds<f32>)> = None;
+                let mut try_pos = |x: f32, y: f32| {
+                    let cx = x.clamp(min_x, x_max);
+                    let cy = y.clamp(y_min, y_max);
+                    let cand = Bounds {
+                        origin: point(cx, cy),
+                        size: size(fw, fh),
+                    };
+                    if !hard_clear(&stand_for(cand), &taken_stands) {
+                        return;
+                    }
+                    let mut cost = (cx - anchored_x).hypot(cy - anchored_y);
+                    if let Some(prev) = prev_origin {
+                        cost += (cx - prev.x).hypot(cy - prev.y) * 0.35;
+                    }
+                    if best.is_none_or(|(b, _)| cost < b) {
+                        best = Some((cost, cand));
+                    }
+                };
+                for dy in [
+                    0.0_f32, -16.0, 16.0, -32.0, 32.0, -56.0, 56.0, -88.0, 88.0, -124.0,
+                ] {
+                    for dx in [
+                        0.0_f32, -24.0, 24.0, -52.0, 52.0, -88.0, 88.0, -132.0, 132.0, -184.0,
+                        184.0,
+                    ] {
+                        try_pos(anchored_x + dx, anchored_y + dy);
+                    }
+                }
+                for excl in &taken_stands {
+                    try_pos(excl.origin.x - total_w - SCREEN_GAP, anchored_y);
+                    try_pos(excl.origin.x + excl.size.width + SCREEN_GAP, anchored_y);
+                    try_pos(anchored_x, excl.origin.y - stand_h - SCREEN_GAP);
+                }
+                best.map(|(_, b)| b)
+            }
+        } else {
+            // Settled placement: prefer clean block-free sky directly above the
+            // block in a local neighborhood first so cards stay anchored near
+            // their 3D blocks and never create cross-screen spiderweb lines.
+            let is_clear = |frame: Bounds<f32>, strict_above: bool| -> bool {
+                let stand = stand_for(frame);
+                if !hard_clear(&stand, &taken_stands) {
+                    return false;
+                }
+                if strict_above && frame.origin.y + frame.size.height > block_top - 4.0 {
+                    return false;
+                }
+                if obstacle_index.definitely_blocked(&stand) {
+                    return false;
+                }
+                let padded_stand = inflated(&stand, BLOCK_PAD);
+                obstacle_index.is_clear(
+                    &stand,
+                    &padded_stand,
+                    block_hulls,
+                    bridge_hulls,
+                    &forbidden_rects,
+                )
+            };
+
+            let pref_x = pref_center_x;
+            let pref_y = anchored_y;
+            let pref_cy = pref_y + fh * 0.5;
+            let score_lower_bound = |x: f32, y: f32| -> f32 {
+                let cx = x + fw * 0.5;
+                let cy = y + fh * 0.5;
+                let base = (cx - pref_x).hypot(cy - pref_cy) + (cx - block_cx).abs() * 0.25;
+                if let Some(prev) = prev_origin {
+                    base + (x - prev.x).hypot(y - prev.y) * 0.15
+                } else {
+                    base
+                }
+            };
+            let score = |frame: Bounds<f32>, lb: f32| -> f32 {
+                let from = frame_edge_toward(frame, group.anchor);
+                let crossed = obstacle_index.crossed_blocks_length(from, group.anchor, block_hulls);
+                lb + crossed * 1.5
+            };
+
+            let pass1_max_y = (block_top - 4.0 - fh).min(y_max);
+            let block_cy = group.block_rect.origin.y + group.block_rect.size.height / 2.0;
+            let pass2_max_y = (block_cy - fh / 2.0).min(y_max);
+
+            if dense {
+                // In dense multi-visual scenes, keep the expanded card tightly
+                // anchored near its 3D post (within local sky window) rather
+                // than teleporting across the viewport; if surrounded closely
+                // by blocks, float cleanly directly above its own post while
+                // still strictly honoring every hard UI exclusion and card gap.
+                let local_min_x = (anchored_x - 220.0).max(min_x);
+                let local_max_x = (anchored_x + fw + 220.0).min(max_x - stack_pad_right);
+                let local_min_y = (anchored_y - 160.0).max(y_min);
+                let local_max_y = (anchored_y + 80.0).min(y_max);
+
+                search_frame_place(
+                    fw,
+                    fh,
+                    (local_min_x, local_max_x),
+                    (local_min_y, pass1_max_y.min(local_max_y)),
+                    (anchored_x, anchored_y),
+                    score_lower_bound,
+                    |f| is_clear(f, true),
+                    score,
+                )
+                .or_else(|| {
+                    search_frame_place(
+                        fw,
+                        fh,
+                        (local_min_x, local_max_x),
+                        (local_min_y, local_max_y),
+                        (anchored_x, anchored_y),
+                        score_lower_bound,
+                        |f| is_clear(f, false),
+                        score,
+                    )
+                })
+                .or_else(|| {
+                    let cand = Bounds {
+                        origin: point(anchored_x, anchored_y),
+                        size: size(fw, fh),
+                    };
+                    if hard_clear(&stand_for(cand), &taken_stands) {
+                        return Some(cand);
+                    }
+                    let mut best: Option<(f32, Bounds<f32>)> = None;
+                    for dy in [0.0_f32, -20.0, 20.0, -44.0, 44.0, -76.0, 76.0, -112.0] {
+                        for dx in [
+                            0.0_f32, -28.0, 28.0, -64.0, 64.0, -108.0, 108.0, -160.0, 160.0,
+                        ] {
+                            let cx = (anchored_x + dx).clamp(min_x, x_max);
+                            let cy = (anchored_y + dy).clamp(y_min, y_max);
+                            let c = Bounds {
+                                origin: point(cx, cy),
+                                size: size(fw, fh),
+                            };
+                            if hard_clear(&stand_for(c), &taken_stands) {
+                                let d = (cx - anchored_x).hypot(cy - anchored_y);
+                                if best.is_none_or(|(bd, _)| d < bd) {
+                                    best = Some((d, c));
+                                }
+                            }
+                        }
+                    }
+                    best.map(|(_, b)| b)
+                })
+            } else {
+                // 1–2 visual scenes: full clean sky search preserving Board B7
+                // and Notebook-DS zero-overlap guarantees.
+                search_frame_place(
+                    fw,
+                    fh,
+                    (min_x, max_x - stack_pad_right),
+                    (y_min, pass1_max_y),
+                    (pref_x - fw / 2.0, pref_y),
+                    score_lower_bound,
+                    |f| is_clear(f, true),
+                    score,
+                )
+                .or_else(|| {
+                    let y_lo = if pass1_max_y >= y_min {
+                        (pass1_max_y + 1.0).max(y_min)
+                    } else {
+                        y_min
+                    };
+                    search_frame_place(
+                        fw,
+                        fh,
+                        (min_x, max_x - stack_pad_right),
+                        (y_lo, pass2_max_y),
+                        (pref_x - fw / 2.0, y_lo),
+                        score_lower_bound,
+                        |f| is_clear(f, false),
+                        score,
+                    )
+                })
+                .or_else(|| {
+                    let prev_max = pass1_max_y.max(pass2_max_y);
+                    let y_lo = if prev_max >= y_min {
+                        (prev_max + 1.0).max(y_min)
+                    } else {
+                        y_min
+                    };
+                    search_frame_place(
+                        fw,
+                        fh,
+                        (min_x, max_x - stack_pad_right),
+                        (y_lo, y_max),
+                        (pref_x - fw / 2.0, y_lo),
+                        score_lower_bound,
+                        |f| is_clear(f, false),
+                        score,
+                    )
+                })
+            }
+        };
+
+        let Some(goal_frame) = placed_frame else {
             continue;
         };
-        let mut taken = stand_bounds(frame);
-        if stack_pad_top > 0.0 {
-            taken.origin.y -= stack_pad_top;
-            taken.size.height += stack_pad_top;
-            taken.size.width += stack_pad_right;
-        }
+
+        // Use spring-damped resting origin from PartsMemo when available and
+        // still clear of every hard exclusion and placed stand.
+        let frame = if let Some(prev) = prev_origin.filter(|_| !rm) {
+            let candidate = Bounds {
+                origin: point(prev.x.clamp(min_x, x_max), prev.y.clamp(y_min, y_max)),
+                size: goal_frame.size,
+            };
+            if hard_clear(&stand_for(candidate), &taken_stands) {
+                candidate
+            } else {
+                goal_frame
+            }
+        } else {
+            goal_frame
+        };
+
+        let taken = stand_for(frame);
         obstacle_index.add_blocked_rect(&inflated(&taken, SCREEN_GAP));
         taken_stands.push(taken);
-        placed.push(PlacedScreen {
+        expanded_group_set.push(group_idx);
+        placed_expanded.push(PlacedScreen {
             rank,
             screen,
             stack_idx: group.lead_idx,
@@ -1466,15 +1848,112 @@ pub(crate) fn emit_screens(
             at: group.at,
             anchor: group.anchor,
             frame,
+            goal_origin: goal_frame.origin,
+            reveal,
+            pin_hit_rect: (dense && interactive).then_some(group.pin_pref),
         });
     }
 
-    if placed.is_empty() {
-        return None;
+    // 6. Place sleek compact 3D visual pins for ALL remaining non-expanded
+    //    stacks directly above their own blocks, strictly clear of every hard
+    //    exclusion (Story bar, headline, action row, Quiz badges), expanded
+    //    card stand, and earlier compact pin.
+    struct PlacedPin<'a> {
+        rank: usize,
+        screen: &'a LoadedScreen,
+        label: &'a str,
+        emphasized: bool,
+        at: BlockRef,
+        anchor: Pt,
+        rect: Bounds<f32>,
+    }
+    let mut placed_pins: Vec<PlacedPin<'_>> = Vec::new();
+    let mut taken_pins: Vec<Bounds<f32>> = Vec::new();
+
+    if dense {
+        let pin_clear = |r: &Bounds<f32>, taken_pins: &[Bounds<f32>]| -> bool {
+            if !rect_inside(r, min_x, top_limit, max_x, bottom_limit) {
+                return false;
+            }
+            if hard_exclusions.iter().any(|excl| overlaps(r, excl, 0.0)) {
+                return false;
+            }
+            if taken_stands.iter().any(|s| overlaps(r, s, PIN_GAP)) {
+                return false;
+            }
+            if taken_pins.iter().any(|p| overlaps(r, p, PIN_GAP)) {
+                return false;
+            }
+            true
+        };
+
+        for (group_idx, group) in groups.iter().enumerate() {
+            if expanded_group_set.contains(&group_idx) {
+                continue;
+            }
+            let screen = group.members[group.lead_idx];
+            let pw = group.pin_w;
+            let ph = PIN_HEIGHT;
+            let pref_x = group.pin_pref.origin.x;
+            let pref_y = group.pin_pref.origin.y;
+            let pin_max_x = (max_x - pw).max(min_x);
+            let pin_max_y = (bottom_limit - ph).max(top_limit);
+
+            let mut best: Option<(f32, Bounds<f32>)> = None;
+            let consider_pin = |best: &mut Option<(f32, Bounds<f32>)>, x: f32, y: f32| {
+                let cx = x.clamp(min_x, pin_max_x);
+                let cy = y.clamp(top_limit, pin_max_y);
+                let cand = Bounds {
+                    origin: point(cx, cy),
+                    size: size(pw, ph),
+                };
+                if !pin_clear(&cand, &taken_pins) {
+                    return;
+                }
+                let dist = (cx - pref_x).hypot(cy - pref_y);
+                if best.is_none_or(|(b, _)| dist < b) {
+                    *best = Some((dist, cand));
+                }
+            };
+
+            consider_pin(&mut best, pref_x, pref_y);
+            if best.is_none() {
+                for dy in [
+                    0.0_f32, -26.0, -52.0, 26.0, -78.0, 52.0, -104.0, 78.0, -130.0,
+                ] {
+                    for dx in [0.0_f32, -32.0, 32.0, -68.0, 68.0, -104.0, 104.0] {
+                        consider_pin(&mut best, pref_x + dx, pref_y + dy);
+                    }
+                    if best.is_some() {
+                        break;
+                    }
+                }
+            }
+
+            if let Some((_, rect)) = best {
+                taken_pins.push(rect);
+                placed_pins.push(PlacedPin {
+                    rank: placed_expanded.len() + placed_pins.len(),
+                    screen,
+                    label: &group.pin_label,
+                    emphasized: group.emphasized,
+                    at: group.at,
+                    anchor: group.anchor,
+                    rect,
+                });
+            }
+        }
     }
 
-    // 5. Second pass: lay out and place each visual's callout (on Map) clear of
-    //    all blocks, bridges, names, placed visuals, and earlier callouts.
+    if placed_expanded.is_empty() && placed_pins.is_empty() {
+        return ScreenEmitOut {
+            hovered: None,
+            goals: Vec::new(),
+        };
+    }
+
+    // 7. Callouts for expanded cards (on Map at rest only, clear of blocks,
+    //    names, expanded stands, compact pins, and earlier callouts).
     struct PlacedCallout {
         pieces: Vec<Piece>,
         laid: crate::canvas::parts_frame::Laid,
@@ -1482,10 +1961,10 @@ pub(crate) fn emit_screens(
         on_left: bool,
     }
     let mut callout_rects: Vec<Bounds<f32>> = Vec::new();
-    let mut placed_callouts: Vec<Option<PlacedCallout>> = Vec::with_capacity(placed.len());
+    let mut placed_callouts: Vec<Option<PlacedCallout>> = Vec::with_capacity(placed_expanded.len());
 
-    for item in &placed {
-        if suppress_callouts {
+    for item in &placed_expanded {
+        if suppress_callouts || orbiting || item.reveal < 0.85 {
             placed_callouts.push(None);
             continue;
         }
@@ -1534,6 +2013,9 @@ pub(crate) fn emit_screens(
             if taken_stands.iter().any(|s| overlaps(&r, s, SCREEN_GAP)) {
                 return false;
             }
+            if taken_pins.iter().any(|p| overlaps(&r, p, PIN_GAP)) {
+                return false;
+            }
             if callout_rects.iter().any(|c| overlaps(&r, c, 10.0)) {
                 return false;
             }
@@ -1565,10 +2047,187 @@ pub(crate) fn emit_screens(
         }
     }
 
-    // 6. Emit drawing ops and hit targets with rise animation (instant when
-    //    Motion: Less is enabled).
+    // 8. Emit compact 3D visual pins first in `ops` (so expanded cards draw
+    //    cleanly in front), while recording expanded card `Hit`s first in
+    //    `hits` so pointer hit-testing always prioritizes expanded cards.
     let mut hovered_screen: Option<Target> = None;
-    for (item, callout) in placed.iter().zip(placed_callouts) {
+    let mut pin_hits: Vec<Hit> = Vec::with_capacity(placed_pins.len());
+
+    for pin in &placed_pins {
+        let start = SCREEN_RISE_START + SCREEN_RISE_STEP * (pin.rank.min(4) as f32) * 0.5;
+        let raw = if rm {
+            1.0
+        } else {
+            span(t, start, SCREEN_RISE_LEN * 0.75)
+        };
+        if raw <= 0.0 {
+            continue;
+        }
+        let rise = if rm {
+            1.0
+        } else {
+            crate::anim::ease_out_cubic(raw)
+        };
+        let emphasis_scale = if pin.emphasized { 1.0 } else { 0.58 };
+        let pin_alpha = (if rm { 1.0 } else { (raw * 2.5).min(1.0) }) * emphasis_scale;
+        let rise_offset = (1.0 - rise) * 10.0;
+        let drawn = Bounds {
+            origin: point(pin.rect.origin.x, pin.rect.origin.y + rise_offset),
+            size: pin.rect.size,
+        };
+        let what = Thing::Screen(pin.screen.id);
+        let pointer_inside = pointer.is_some_and(|p| point_in_bounds(p, drawn));
+        if pointed.is_none() && hovered_screen.is_none() && pointer_inside {
+            hovered_screen = Some(Target::Screen(pin.screen.id));
+        }
+        let is_highlighted = selected == Some(pin.screen.id)
+            || pointed == Some(Target::Screen(pin.screen.id))
+            || hovered_screen == Some(Target::Screen(pin.screen.id))
+            || hovered_block == Some(pin.at);
+        let pin_alpha = if is_highlighted {
+            if rm {
+                1.0
+            } else {
+                (raw * 2.5).min(1.0)
+            }
+        } else {
+            pin_alpha
+        };
+
+        // Short vertical stem right down onto the block's roof (no spiderweb
+        // lines across the 3D scene, and never penetrating the Story bar).
+        let stem_top = point(
+            drawn.origin.x + drawn.size.width * 0.5,
+            drawn.origin.y + drawn.size.height,
+        );
+        let anchor_in_story = story_exclusion.is_some_and(|sr| point_in_bounds(pin.anchor, sr));
+        let anchor_dist = (pin.anchor.x - stem_top.x).hypot(pin.anchor.y - stem_top.y);
+        let stem_bottom = if !anchor_in_story && anchor_dist <= 44.0 {
+            pin.anchor
+        } else {
+            point(stem_top.x, (stem_top.y + PIN_POST_H).min(bottom_limit))
+        };
+        ops.push(DrawOp::Line {
+            from: stem_top,
+            to: stem_bottom,
+            width: if is_highlighted { 1.8 } else { 1.4 },
+            color: if is_highlighted {
+                colors.accent.opacity(0.9 * pin_alpha)
+            } else {
+                colors.text_quiet.opacity(0.65 * pin_alpha)
+            },
+            what,
+        });
+        ops.push(DrawOp::Ellipse {
+            center: stem_bottom,
+            rx: 2.2 * pin_alpha,
+            ry: 2.2 * pin_alpha,
+            color: if is_highlighted {
+                colors.accent.opacity(pin_alpha)
+            } else {
+                colors.accent.opacity(0.72 * pin_alpha)
+            },
+            what,
+        });
+
+        // Liquid Glass compact chip: crisp 1px top specular glint + 2px hard
+        // bottom edge, zero blurred CSS halos.
+        let chip_fill = mix(colors.canvas, colors.slab.top, 0.42).opacity(0.92 * pin_alpha);
+        let chip_border = if is_highlighted {
+            colors.accent.opacity(pin_alpha)
+        } else if pin.screen.out_of_date {
+            colors.warning.opacity(0.85 * pin_alpha)
+        } else {
+            colors.text.opacity(0.36 * pin_alpha)
+        };
+        ops.push(DrawOp::Rect {
+            bounds: drawn,
+            radius: PIN_RADIUS,
+            fill: chip_fill,
+            border: Some(chip_border),
+            what,
+        });
+        let rim_inset = PIN_RADIUS * 0.65;
+        ops.push(DrawOp::Line {
+            from: point(drawn.origin.x + rim_inset, drawn.origin.y + 0.75),
+            to: point(
+                drawn.origin.x + drawn.size.width - rim_inset,
+                drawn.origin.y + 0.75,
+            ),
+            width: 1.0,
+            color: colors
+                .white
+                .opacity((if is_highlighted { 0.42 } else { 0.24 }) * pin_alpha),
+            what,
+        });
+        ops.push(DrawOp::Line {
+            from: point(
+                drawn.origin.x + rim_inset,
+                drawn.origin.y + drawn.size.height + 1.0,
+            ),
+            to: point(
+                drawn.origin.x + drawn.size.width - rim_inset,
+                drawn.origin.y + drawn.size.height + 1.0,
+            ),
+            width: 2.0,
+            color: colors.canvas.opacity(0.72 * pin_alpha),
+            what,
+        });
+
+        // Small crisp square kind indicator (matching und's cursor block mark).
+        let mark_color = match pin.screen.kind {
+            ArtifactKind::Table => colors.part_color(looks::block_side(scene, pin.at)),
+            ArtifactKind::Plot | ArtifactKind::Diagram | ArtifactKind::UiScreen => colors.accent,
+        };
+        ops.push(DrawOp::Rect {
+            bounds: Bounds {
+                origin: point(
+                    drawn.origin.x + 7.0,
+                    drawn.origin.y + (drawn.size.height - 5.0) * 0.5,
+                ),
+                size: size(5.0, 5.0),
+            },
+            radius: 1.2,
+            fill: mark_color.opacity(0.95 * pin_alpha),
+            border: None,
+            what,
+        });
+
+        let fitted_pin = fit_mono_text(
+            pin.label,
+            PIN_FONT_SIZE,
+            FontWeight::MEDIUM,
+            (drawn.size.width - 20.0).max(16.0),
+            measure,
+        );
+        if !fitted_pin.is_empty() {
+            ops.push(DrawOp::Text {
+                text: fitted_pin,
+                at: point(
+                    drawn.origin.x + 16.0,
+                    drawn.origin.y + (drawn.size.height - PIN_LINE_HEIGHT) * 0.5,
+                ),
+                size: PIN_FONT_SIZE,
+                line_height: PIN_LINE_HEIGHT,
+                color: colors.text.opacity(0.94 * pin_alpha),
+                weight: FontWeight::MEDIUM,
+                mono: true,
+                halo: None,
+                what,
+            });
+        }
+
+        pin_hits.push(Hit {
+            target: Target::Screen(pin.screen.id),
+            area: drawn,
+            group: 0,
+        });
+    }
+
+    // 9. Emit expanded 3D preview cards (at most 2) with rise & hover-reveal
+    //    animations (instant when Motion: Less is enabled).
+    let mut goals: Vec<(i64, Pt)> = Vec::with_capacity(placed_expanded.len());
+    for (item, callout) in placed_expanded.iter().zip(placed_callouts) {
         let start = SCREEN_RISE_START + SCREEN_RISE_STEP * item.rank as f32;
         let raw = if rm {
             1.0
@@ -1583,21 +2242,41 @@ pub(crate) fn emit_screens(
         } else {
             crate::anim::ease_out_cubic(raw)
         };
+        let reveal_eased = if rm {
+            1.0
+        } else {
+            crate::anim::ease_out_cubic(item.reveal.clamp(0.0, 1.0))
+        };
+        let reveal_scale = 0.78 + 0.22 * reveal_eased;
+        let reveal_alpha = 0.25 + 0.75 * reveal_eased;
+        let reveal_rise_px = (1.0 - reveal_eased) * 10.0;
+
         let emphasis_scale = if item.emphasized { 1.0 } else { 0.52 };
-        let frame_alpha = (if rm { 1.0 } else { (raw * 2.5).min(1.0) }) * emphasis_scale;
-        let foot_alpha = (if rm { 1.0 } else { (raw * 3.0).min(1.0) }) * emphasis_scale;
+        let frame_alpha =
+            (if rm { 1.0 } else { (raw * 2.5).min(1.0) }) * emphasis_scale * reveal_alpha;
+        let foot_alpha =
+            (if rm { 1.0 } else { (raw * 3.0).min(1.0) }) * emphasis_scale * reveal_alpha;
         let post_share = if rm { 1.0 } else { (raw * 2.0).min(1.0) };
         let note_alpha = (if rm {
             1.0
         } else {
             crate::anim::ease_out_cubic(span(t, start + SCREEN_RISE_LEN * 0.55, 0.3))
-        }) * emphasis_scale;
+        }) * emphasis_scale
+            * reveal_alpha;
 
-        let rise_offset = (1.0 - rise) * SCREEN_RISE_PX;
+        let rise_offset = (1.0 - rise) * SCREEN_RISE_PX + reveal_rise_px;
+        let scaled_w = item.frame.size.width * reveal_scale;
+        let scaled_h = item.frame.size.height * reveal_scale;
+        let frame_cx = item.frame.origin.x + item.frame.size.width * 0.5;
+        let frame_bottom = item.frame.origin.y + item.frame.size.height;
         let drawn_frame = Bounds {
-            origin: point(item.frame.origin.x, item.frame.origin.y + rise_offset),
-            size: item.frame.size,
+            origin: point(
+                frame_cx - scaled_w * 0.5,
+                frame_bottom - scaled_h + rise_offset,
+            ),
+            size: size(scaled_w, scaled_h),
         };
+        goals.push((item.screen.id, item.goal_origin));
         let what = Thing::Screen(item.screen.id);
         let pointer_inside = pointer.is_some_and(|p| {
             p.x >= drawn_frame.origin.x
@@ -1614,22 +2293,19 @@ pub(crate) fn emit_screens(
             || hovered_screen == Some(Target::Screen(item.screen.id));
         let block_hovered = hovered_block == Some(item.at);
         let highlighted = is_pointed || block_hovered;
-        // Hovering a dimmed visual restores full clarity immediately.
+        // Hovering a dimmed visual restores full clarity (while still honoring
+        // smooth pin-to-card reveal opacity).
         let frame_alpha = if highlighted {
-            if rm {
-                1.0
-            } else {
-                (raw * 2.5).min(1.0)
-            }
+            (if rm { 1.0 } else { (raw * 2.5).min(1.0) }) * reveal_alpha
         } else {
             frame_alpha
         };
         let note_alpha = if highlighted {
-            if rm {
+            (if rm {
                 1.0
             } else {
                 crate::anim::ease_out_cubic(span(t, start + SCREEN_RISE_LEN * 0.55, 0.3))
-            }
+            }) * reveal_alpha
         } else {
             note_alpha
         };
@@ -1655,8 +2331,10 @@ pub(crate) fn emit_screens(
             what,
         });
 
-        // Leader line connecting the visual card to its source 3D block.
-        if note_alpha > 0.0 {
+        // Leader line connecting the visual card to its source 3D block
+        // (never penetrating the bottom Story exclusion zone).
+        let anchor_in_story = story_exclusion.is_some_and(|sr| point_in_bounds(item.anchor, sr));
+        if note_alpha > 0.0 && !anchor_in_story {
             let from = frame_edge_toward(drawn_frame, item.anchor);
             let to = point(
                 from.x + (item.anchor.x - from.x) * note_alpha,
@@ -1885,6 +2563,13 @@ pub(crate) fn emit_screens(
             area: drawn_frame,
             group: 0,
         });
+        if let Some(pin_hit) = item.pin_hit_rect {
+            hits.push(Hit {
+                target: Target::Screen(item.screen.id),
+                area: pin_hit,
+                group: 0,
+            });
+        }
 
         // Callout line + words beside the visual card (on Map).
         if let Some(PlacedCallout {
@@ -1953,7 +2638,11 @@ pub(crate) fn emit_screens(
         }
     }
 
-    // 7. Bottom-right local-only line: "screenshots stay on your computer".
+    // Append compact pin hits after expanded card hits so expanded cards take
+    // hit priority whenever both exist.
+    hits.extend(pin_hits);
+
+    // 10. Bottom-right local-only line: "screenshots stay on your computer".
     if !suppress_local_note {
         let local_alpha = if rm {
             1.0
@@ -1975,7 +2664,10 @@ pub(crate) fn emit_screens(
         }
     }
 
-    hovered_screen
+    ScreenEmitOut {
+        hovered: hovered_screen,
+        goals,
+    }
 }
 
 /// Inputs for drawing the point-at-code callout while adding a screenshot (#285).
@@ -3115,7 +3807,10 @@ mod tests {
                 "{label}: bottom-right note not at bottom right: {local_at:?}"
             );
 
-            // 3. All 3 screenshots are drawn as DrawOp::Image + Target::Screen hits.
+            // 3. Focused 3D visual hierarchy (> 2 stacks): at rest, 1 lead
+            //    screenshot is expanded as a full framed preview card while
+            //    all 3 stacks expose clickable `Target::Screen(id)` hits
+            //    (1 full card + 2 compact 3D visual pins).
             let images: Vec<(i64, Bounds<f32>)> = frame
                 .ops
                 .iter()
@@ -3128,7 +3823,11 @@ mod tests {
                     _ => None,
                 })
                 .collect();
-            assert_eq!(images.len(), 3, "{label}: expected 3 screenshots");
+            assert_eq!(
+                images.len(),
+                1,
+                "{label}: expected 1 expanded lead screenshot when > 2 stacks exist"
+            );
             for screen in &screens {
                 assert!(
                     frame
@@ -3167,23 +3866,45 @@ mod tests {
                 })
                 .collect();
 
-            // 5. Each screenshot frame stands above its block and overlaps no
-            //    block, no name, and no other screenshot.
+            // 5. The expanded lead screenshot stands above its block and
+            //    overlaps no block, no name, and no pin. Selecting any other
+            //    pin expands it cleanly with its callout and out-of-date warning.
+            let expanded_ids: Vec<i64> = images.iter().map(|(id, _)| *id).collect();
             let frames: Vec<(i64, Bounds<f32>)> = frame
                 .ops
                 .iter()
                 .filter_map(|op| match op {
                     DrawOp::Rect {
                         bounds,
+                        border: Some(_),
                         what: Thing::Screen(id),
                         ..
-                    } => Some((*id, *bounds)),
+                    } if expanded_ids.contains(id) => Some((*id, *bounds)),
                     _ => None,
                 })
                 .collect();
-            assert_eq!(frames.len(), 3, "{label}: expected 3 framed screenshots");
+            assert_eq!(
+                frames.len(),
+                1,
+                "{label}: expected 1 expanded framed screenshot"
+            );
 
-            for (i, (id, rect)) in frames.iter().enumerate() {
+            let pins: Vec<(i64, Bounds<f32>)> = frame
+                .ops
+                .iter()
+                .filter_map(|op| match op {
+                    DrawOp::Rect {
+                        bounds,
+                        border: Some(_),
+                        what: Thing::Screen(id),
+                        ..
+                    } if !expanded_ids.contains(id) => Some((*id, *bounds)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(pins.len(), 2, "{label}: expected 2 compact 3D visual pins");
+
+            for (id, rect) in &frames {
                 let screen = screens.iter().find(|s| s.id == *id).unwrap();
                 let block_ref = first_block_of(scene, screen.node).unwrap();
                 let block_bounds = bounds_of(&box_outline(&view, &scene.block(block_ref).area));
@@ -3206,10 +3927,10 @@ mod tests {
                         "{label}: screen {id} overlaps name `{name}`"
                     );
                 }
-                for (other_id, other_rect) in &frames[i + 1..] {
+                for (pin_id, pin_rect) in &pins {
                     assert!(
-                        !overlaps(rect, other_rect, 0.0),
-                        "{label}: screen {id} overlaps screen {other_id}"
+                        !overlaps(rect, pin_rect, 0.0),
+                        "{label}: expanded screen {id} overlaps compact pin {pin_id}"
                     );
                 }
 
@@ -3232,24 +3953,67 @@ mod tests {
                         }
                     }
                 }
+            }
 
-                // Leader line + "{fn} runs from this screen" + mono file:line.
-                let screen_lines = frame
+            // Selecting each screenshot in turn expands its full preview card,
+            // post + leader line, "{fn} runs from this screen", mono file:line,
+            // and out-of-date gold warning when stale.
+            for screen in &screens {
+                let (scene_ref, words_ref) = if by_feature {
+                    let f = picture.features.as_ref().unwrap();
+                    (&f.scene, &f.words)
+                } else {
+                    (&picture.scene, &picture.words)
+                };
+                let sel_frame = build_frame(
+                    &FrameInput {
+                        scene: scene_ref,
+                        words: words_ref,
+                        camera: FIRST_CAMERA,
+                        colors: &colors,
+                        size: (1424.0, 838.0),
+                        t: 30.0,
+                        reduce_motion: true,
+                        pointer: None,
+                        press: None,
+                        follow: [None; 3],
+                        mode: PartsMode {
+                            screens: &screens,
+                            selected: Some(Target::Screen(screen.id)),
+                            explained: by_feature.then(|| ExplainedMode {
+                                agent: "Claude Code",
+                                words: Some(&picture.features.as_ref().unwrap().said),
+                                progress: Progress::Shown,
+                            }),
+                            ..Default::default()
+                        },
+                    },
+                    &measure,
+                );
+                let id = screen.id;
+                assert!(
+                    sel_frame.ops.iter().any(|op| matches!(
+                        op,
+                        DrawOp::Image { what, .. } if *what == Thing::Screen(id)
+                    )),
+                    "{label}: selecting screen {id} must expand its DrawOp::Image"
+                );
+                let screen_lines = sel_frame
                     .ops
                     .iter()
                     .filter(
-                        |op| matches!(op, DrawOp::Line { what, .. } if *what == Thing::Screen(*id)),
+                        |op| matches!(op, DrawOp::Line { what, .. } if *what == Thing::Screen(id)),
                     )
                     .count();
                 assert!(
                     screen_lines >= 2,
                     "{label}: screen {id} should have post + leader line (found {screen_lines})"
                 );
-                let screen_words: String = frame
+                let screen_words: String = sel_frame
                     .ops
                     .iter()
                     .filter_map(|op| match op {
-                        DrawOp::Text { text, what, .. } if *what == Thing::Screen(*id) => {
+                        DrawOp::Text { text, what, .. } if *what == Thing::Screen(id) => {
                             Some(text.as_str())
                         }
                         _ => None,
@@ -3261,11 +4025,11 @@ mod tests {
                     screen_words.contains(&expected_phrase),
                     "{label}: screen {id} missing `{expected_phrase}` in `{screen_words}`"
                 );
-                let has_mono_place = frame.ops.iter().any(|op| {
+                let has_mono_place = sel_frame.ops.iter().any(|op| {
                     matches!(
                         op,
                         DrawOp::Text { text, mono: true, what, .. }
-                            if *what == Thing::Screen(*id) && text == &screen.place
+                            if *what == Thing::Screen(id) && text == &screen.place
                     )
                 });
                 assert!(
@@ -3274,14 +4038,13 @@ mod tests {
                     screen.place
                 );
 
-                // Out-of-date gold warning check.
-                let gold_words: String = frame
+                let gold_words: String = sel_frame
                     .ops
                     .iter()
                     .filter_map(|op| match op {
                         DrawOp::Text {
                             text, color, what, ..
-                        } if *what == Thing::Screen(*id)
+                        } if *what == Thing::Screen(id)
                             && (color.h - colors.warning.h).abs() < 0.02
                             && color.s > 0.2 =>
                         {
@@ -3314,9 +4077,9 @@ mod tests {
         let colors = PartsColors::of(&theme);
         let measure = FontMeasure::new(&fonts_folder());
         let (dir, index, _store, picture) = webapp_fixture("motion", "strips");
-        let screens = three_test_screens(&index);
+        let screens = three_test_screens(&index)[..2].to_vec();
 
-        // Motion: Less at t = 0.0 -> all 3 screenshots at full resting place immediately.
+        // Motion: Less at t = 0.0 -> both screenshots at full resting place immediately.
         let instant = build_screen_frame(&picture, true, &screens, 0.0, true, &colors, &measure);
         let rested = build_screen_frame(&picture, true, &screens, 30.0, false, &colors, &measure);
 
@@ -3337,7 +4100,7 @@ mod tests {
         };
         let instant_imgs = image_pos(&instant);
         let rested_imgs = image_pos(&rested);
-        assert_eq!(instant_imgs.len(), 3);
+        assert_eq!(instant_imgs.len(), 2);
         assert_eq!(instant_imgs, rested_imgs);
         assert!(instant_imgs.iter().all(|(_, _, a)| (*a - 1.0).abs() < 1e-3));
 
@@ -3556,13 +4319,13 @@ mod tests {
         let fonts = fonts_folder();
         let measure = FontMeasure::new(&fonts);
         let (dir, index, _store, picture) = webapp_fixture("svg-embed", "strips");
-        let screens = three_test_screens(&index);
+        let screens = three_test_screens(&index)[..2].to_vec();
         let frame = build_screen_frame(&picture, true, &screens, 30.0, true, &colors, &measure);
         let svg = to_svg(&frame.ops, 1424.0, 838.0, colors.canvas, &fonts);
         assert_eq!(
             svg.matches("href=\"data:image/png;base64,").count(),
-            3,
-            "SVG must embed all 3 PNGs as base64 data URIs"
+            2,
+            "SVG must embed expanded PNGs as base64 data URIs"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -4756,6 +5519,382 @@ mod tests {
         assert_eq!(bound.len(), 1);
         assert_eq!(bound[0].1.ground, shared_block.ground);
         assert_eq!(bound[0].1.slab, shared_block.slab);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dense_eight_stacks_hierarchy_story_exclusion_and_zero_orbit_teleportation() {
+        use crate::anim::button::ItemBeat;
+        use crate::canvas::parts::{StoryFocus, TabFocus};
+        use crate::canvas::stack::StackCamera;
+
+        let theme = ThemeTokens::static_noir();
+        let colors = PartsColors::of(&theme);
+        let measure = FontMeasure::new(&fonts_folder());
+        let room = (1424.0_f32, 838.0_f32);
+        let (dir, index, _store, picture) = webapp_fixture("dense-8-stacks", "strips");
+
+        // Gather 8 distinct blocks across the scene and attach 44 visual outputs
+        // across those 8 stacks (mix of charts, native DataFrame tables, and UI screens).
+        let mut target_blocks: Vec<(BlockRef, usize, String)> = Vec::new();
+        for (g, ground) in picture.scene.grounds.iter().enumerate() {
+            for (s, slab) in ground.slabs.iter().enumerate() {
+                for (b, block) in slab.blocks.iter().enumerate() {
+                    if let Some(node) = index.nodes().get(block.node) {
+                        target_blocks.push((
+                            BlockRef {
+                                ground: g,
+                                slab: s,
+                                block: b,
+                            },
+                            block.node,
+                            node.name.clone(),
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(
+            target_blocks.len() >= 8,
+            "expected at least 8 blocks in webapp fixture, got {}",
+            target_blocks.len()
+        );
+        target_blocks.truncate(8);
+
+        let plot_img = test_screen_image([118, 178, 245]);
+        let mut dense_screens: Vec<LoadedScreen> = Vec::new();
+        let mut next_id = 1000i64;
+        for (stack_i, &(_, node_idx, ref fn_name)) in target_blocks.iter().enumerate() {
+            let count = 5 + (stack_i % 3); // 5..7 outputs per stack => 44 total outputs
+            for item_i in 0..count {
+                let is_table = (stack_i + item_i) % 2 == 1;
+                dense_screens.push(LoadedScreen {
+                    id: next_id,
+                    node: node_idx,
+                    fallback_node: Some(node_idx),
+                    target_id: format!("dense_{stack_i}_{item_i}"),
+                    file: "analysis.ipynb".to_string(),
+                    start_line: Some(10),
+                    end_line: Some(24),
+                    function_name: fn_name.clone(),
+                    place: format!("analysis.ipynb#cell-{}", stack_i * 4 + item_i + 1),
+                    kind: if is_table {
+                        ArtifactKind::Table
+                    } else {
+                        ArtifactKind::Plot
+                    },
+                    source: Source::NotebookOutput,
+                    caption: Some(format!("visual stack {stack_i} output {item_i}")),
+                    cell_ref: Some(format!("cell:{}:0", stack_i * 4 + item_i)),
+                    label: None,
+                    out_of_date: false,
+                    image: (!is_table).then(|| plot_img.clone()),
+                    table: is_table.then(|| TableSnapshot {
+                        caption: Some(format!("table {stack_i}-{item_i}")),
+                        headers: vec!["team".into(), "pts".into(), "win_pct".into()],
+                        rows: vec![
+                            vec!["LAL".into(), "118.2".into(), "0.64".into()],
+                            vec!["BOS".into(), "121.4".into(), "0.72".into()],
+                        ],
+                        total_rows: 30,
+                        total_cols: 3,
+                    }),
+                });
+                next_id += 1;
+            }
+        }
+        assert!(dense_screens.len() >= 40);
+
+        let inspect_visual_rects = |frame: &crate::canvas::parts_frame::Frame| {
+            let mut expanded: Vec<(i64, Bounds<f32>)> = Vec::new();
+            let mut pins: Vec<(i64, Bounds<f32>)> = Vec::new();
+            for op in &frame.ops {
+                if let DrawOp::Rect {
+                    bounds,
+                    border: Some(_),
+                    what: Thing::Screen(id),
+                    ..
+                } = op
+                {
+                    if bounds.size.height >= 50.0 {
+                        // Ignore stacked back-card layers by keeping only the
+                        // frontmost card per screen id.
+                        if let Some(slot) = expanded.iter_mut().find(|(eid, _)| *eid == *id) {
+                            slot.1 = *bounds;
+                        } else {
+                            expanded.push((*id, *bounds));
+                        }
+                    } else if (bounds.size.height - PIN_HEIGHT).abs() < 1.0 {
+                        pins.push((*id, *bounds));
+                    }
+                }
+            }
+            (expanded, pins)
+        };
+
+        // 1. Map tab at rest: strictly <= 2 expanded (1 lead card), remaining
+        //    stacks render as compact visual pins, zero card/pin/headline overlaps.
+        let map_rest = build_frame(
+            &FrameInput {
+                scene: &picture.scene,
+                words: &picture.words,
+                camera: FIRST_CAMERA,
+                colors: &colors,
+                size: room,
+                t: 30.0,
+                reduce_motion: true,
+                pointer: None,
+                press: None,
+                follow: [None; 3],
+                mode: PartsMode {
+                    screens: &dense_screens,
+                    ..Default::default()
+                },
+            },
+            &measure,
+        );
+        let (map_expanded, map_pins) = inspect_visual_rects(&map_rest);
+        assert_eq!(
+            map_expanded.len(),
+            1,
+            "Map at rest with 8 stacks must expand only 1 lead preview card, got {}",
+            map_expanded.len()
+        );
+        assert!(
+            map_pins.len() >= 5,
+            "remaining stacks must render as compact 3D visual pins, got {}",
+            map_pins.len()
+        );
+        let headline_boxes: Vec<Bounds<f32>> = map_rest
+            .ops
+            .iter()
+            .filter(|op| matches!(op.what(), Thing::TopLine))
+            .filter_map(|op| op_bounds(op, &measure))
+            .collect();
+        let all_map_rects: Vec<(i64, Bounds<f32>)> = map_expanded
+            .iter()
+            .chain(map_pins.iter())
+            .copied()
+            .collect();
+        for (i, (id_a, a)) in all_map_rects.iter().enumerate() {
+            for (id_b, b) in &all_map_rects[i + 1..] {
+                assert!(
+                    !overlaps(a, b, 0.0),
+                    "Map visual {id_a} overlaps visual {id_b}: {a:?} vs {b:?}"
+                );
+            }
+            for hb in &headline_boxes {
+                assert!(
+                    !overlaps(a, hb, 0.0),
+                    "Map visual {id_a} overlaps top-left headline: {a:?} vs {hb:?}"
+                );
+            }
+        }
+
+        // 2. Hovering a compact pin smoothly expands its full preview card
+        //    (partial reveal at ItemBeat.lit=0.35 -> full at lit=1.0), while
+        //    keeping total expanded cards <= 2.
+        let (pin_id, pin_rect) = map_pins[0];
+        let pin_center = point(
+            pin_rect.origin.x + pin_rect.size.width * 0.5,
+            pin_rect.origin.y + pin_rect.size.height * 0.5,
+        );
+        let mid_items = [(
+            Target::Screen(pin_id),
+            ItemBeat {
+                lit: 0.35,
+                sink: 0.0,
+                cannot_since: None,
+            },
+        )];
+        let mid_reveal = build_frame(
+            &FrameInput {
+                scene: &picture.scene,
+                words: &picture.words,
+                camera: FIRST_CAMERA,
+                colors: &colors,
+                size: room,
+                t: 30.0,
+                reduce_motion: false,
+                pointer: Some(pin_center),
+                press: None,
+                follow: [None; 3],
+                mode: PartsMode {
+                    screens: &dense_screens,
+                    items: &mid_items,
+                    ..Default::default()
+                },
+            },
+            &measure,
+        );
+        let full_reveal = build_frame(
+            &FrameInput {
+                scene: &picture.scene,
+                words: &picture.words,
+                camera: FIRST_CAMERA,
+                colors: &colors,
+                size: room,
+                t: 30.0,
+                reduce_motion: true,
+                pointer: Some(pin_center),
+                press: None,
+                follow: [None; 3],
+                mode: PartsMode {
+                    screens: &dense_screens,
+                    ..Default::default()
+                },
+            },
+            &measure,
+        );
+        let (mid_exp, _) = inspect_visual_rects(&mid_reveal);
+        let (full_exp, _) = inspect_visual_rects(&full_reveal);
+        assert!(mid_exp.len() <= MAX_EXPANDED_CARDS);
+        assert!(full_exp.len() <= MAX_EXPANDED_CARDS);
+        let mid_rect = mid_exp
+            .iter()
+            .find(|(id, _)| *id == pin_id)
+            .expect("hovered pin must begin expanding at lit=0.35")
+            .1;
+        let full_rect = full_exp
+            .iter()
+            .find(|(id, _)| *id == pin_id)
+            .expect("hovered pin must fully expand")
+            .1;
+        assert!(
+            mid_rect.size.width < full_rect.size.width - 1.0,
+            "mid-reveal width ({}) should scale up smoothly toward full width ({})",
+            mid_rect.size.width,
+            full_rect.size.width
+        );
+
+        // 3. Story tab (`TabFocus::Story`) across rotated orbit angles:
+        //    - <= 2 expanded cards
+        //    - ZERO overlap with the bottom 780x230 centered Story bar zone
+        //    - ZERO card-on-card / card-on-pin / pin-on-pin overlap
+        //    - ZERO card teleportation (> 60px jump per 5-degree orbit step)
+        let story_focus = TabFocus::Story(StoryFocus {
+            step: 2,
+            blocks: vec![target_blocks[2].0],
+            slabs: Vec::new(),
+            grounds: vec![target_blocks[2].0.ground],
+            bridges: Vec::new(),
+            frame_targets: false,
+            highlight_all_grounds: false,
+        });
+        let story_excl = story_exclusion_bounds(room);
+        let mut prev_pos: HashMap<i64, Pt> = HashMap::new();
+        for step in 0..72 {
+            let camera = StackCamera {
+                turn: FIRST_CAMERA.turn + step as f32 * 5.0,
+                ..FIRST_CAMERA
+            };
+            let frame = build_frame(
+                &FrameInput {
+                    scene: &picture.scene,
+                    words: &picture.words,
+                    camera,
+                    colors: &colors,
+                    size: room,
+                    t: 30.0,
+                    reduce_motion: true,
+                    pointer: None,
+                    press: None,
+                    follow: [None; 3],
+                    mode: PartsMode {
+                        screens: &dense_screens,
+                        tab_focus: Some(&story_focus),
+                        orbiting: true,
+                        ..Default::default()
+                    },
+                },
+                &measure,
+            );
+            let (expanded, pins) = inspect_visual_rects(&frame);
+            assert!(
+                expanded.len() <= MAX_EXPANDED_CARDS && !expanded.is_empty(),
+                "orbit step {step}: expected 1..=2 expanded cards, got {}",
+                expanded.len()
+            );
+            let all_rects: Vec<(i64, Bounds<f32>)> =
+                expanded.iter().chain(pins.iter()).copied().collect();
+            for (i, (id_a, a)) in all_rects.iter().enumerate() {
+                assert!(
+                    !overlaps(a, &story_excl, 0.0),
+                    "orbit step {step}: visual {id_a} overlaps Story bar exclusion zone {story_excl:?}: {a:?}"
+                );
+                for (id_b, b) in &all_rects[i + 1..] {
+                    assert!(
+                        !overlaps(a, b, 0.0),
+                        "orbit step {step}: visual {id_a} overlaps visual {id_b}"
+                    );
+                }
+            }
+            for &(id, rect) in &expanded {
+                if let Some(prev) = prev_pos.get(&id) {
+                    let jump = (rect.origin.x - prev.x).hypot(rect.origin.y - prev.y);
+                    assert!(
+                        jump <= 60.0,
+                        "orbit step {step}: expanded card {id} teleported {jump:.1}px (> 60px) from {prev:?} to {:?}",
+                        rect.origin
+                    );
+                }
+                prev_pos.insert(id, rect.origin);
+            }
+        }
+
+        // 4. Map tab orbit drag (5-degree steps across 360 degrees):
+        //    ZERO teleportation (> 60px) and ZERO overlaps.
+        let mut map_prev_pos: HashMap<i64, Pt> = HashMap::new();
+        for step in 0..72 {
+            let camera = StackCamera {
+                turn: FIRST_CAMERA.turn + step as f32 * 5.0,
+                ..FIRST_CAMERA
+            };
+            let frame = build_frame(
+                &FrameInput {
+                    scene: &picture.scene,
+                    words: &picture.words,
+                    camera,
+                    colors: &colors,
+                    size: room,
+                    t: 30.0,
+                    reduce_motion: true,
+                    pointer: None,
+                    press: None,
+                    follow: [None; 3],
+                    mode: PartsMode {
+                        screens: &dense_screens,
+                        orbiting: true,
+                        ..Default::default()
+                    },
+                },
+                &measure,
+            );
+            let (expanded, pins) = inspect_visual_rects(&frame);
+            assert!(expanded.len() <= MAX_EXPANDED_CARDS && !expanded.is_empty());
+            let all_rects: Vec<(i64, Bounds<f32>)> =
+                expanded.iter().chain(pins.iter()).copied().collect();
+            for (i, (id_a, a)) in all_rects.iter().enumerate() {
+                for (id_b, b) in &all_rects[i + 1..] {
+                    assert!(
+                        !overlaps(a, b, 0.0),
+                        "Map orbit step {step}: visual {id_a} overlaps visual {id_b}"
+                    );
+                }
+            }
+            for &(id, rect) in &expanded {
+                if let Some(prev) = map_prev_pos.get(&id) {
+                    let jump = (rect.origin.x - prev.x).hypot(rect.origin.y - prev.y);
+                    assert!(
+                        jump <= 60.0,
+                        "Map orbit step {step}: expanded card {id} teleported {jump:.1}px (> 60px) from {prev:?} to {:?}",
+                        rect.origin
+                    );
+                }
+                map_prev_pos.insert(id, rect.origin);
+            }
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }
