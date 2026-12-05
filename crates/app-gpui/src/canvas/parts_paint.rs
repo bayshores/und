@@ -754,10 +754,12 @@ pub fn render_parts_canvas(props: PartsCanvasProps) -> AnyElement {
                     memo.tray = frame.tray;
                     memo.tray_well = frame.tray_well;
                     memo.pointed = frame.pointed;
-                    memo.take(
+                    memo.take_with_screens(
                         frame.view,
                         frame.hits,
                         frame.notes,
+                        &frame.screen_goals,
+                        mode.orbiting,
                         origin,
                         reduce_motion,
                         room,

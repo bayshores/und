@@ -873,6 +873,8 @@ pub struct ModeNow {
     pub note_sides: [Option<bool>; 3],
     /// True while the user is actively orbiting/dragging the 3D scene.
     pub orbiting: bool,
+    /// Spring-damped previous resting origins for expanded 3D visual cards.
+    pub screen_anchors: Vec<(i64, Pt)>,
 }
 
 impl ModeNow {
@@ -993,6 +995,12 @@ impl ModeNow {
             mode.walk_warning_expanded.hash(&mut h);
             mode.note_sides.hash(&mut h);
             mode.orbiting.hash(&mut h);
+            mode.screen_anchors.len().hash(&mut h);
+            for &(id, pt) in &mode.screen_anchors {
+                id.hash(&mut h);
+                pt.x.to_bits().hash(&mut h);
+                pt.y.to_bits().hash(&mut h);
+            }
             h.finish()
         }
         (
@@ -1272,6 +1280,7 @@ impl ModeNow {
             walk_warning_expanded: self.walk_warning_expanded,
             note_sides: self.note_sides,
             orbiting: self.orbiting,
+            screen_anchors: &self.screen_anchors,
         }
     }
 
@@ -1637,6 +1646,7 @@ pub struct PartsMemo {
     /// Where in the window the picture was painted.
     pub origin: Option<Pt>,
     follow: [Option<Follow>; 3],
+    screen_follow: Vec<(i64, Follow)>,
     note_sides: [Option<bool>; 3],
     last_paint: Option<Instant>,
     /// The notes still move toward their dots.
@@ -1665,13 +1675,25 @@ impl PartsMemo {
             .map(|follow| follow.map(|f| point(f.x.value, f.y.value)))
     }
 
-    /// Takes in the new frame and moves each note's spring toward the
-    /// place of its sentence.
-    pub fn take(
+    /// Spring-damped resting origins for expanded 3D visual cards.
+    pub fn screen_anchors(&self) -> Vec<(i64, Pt)> {
+        self.screen_follow
+            .iter()
+            .map(|&(id, f)| (id, point(f.x.value, f.y.value)))
+            .collect()
+    }
+
+    /// Takes in the new frame along with expanded 3D visual card goals,
+    /// spring-damping card transitions after drag release (or snapping 1:1
+    /// during active drag / Motion: Less).
+    #[allow(clippy::too_many_arguments)]
+    pub fn take_with_screens(
         &mut self,
         view: Option<FrameView>,
         hits: Vec<Hit>,
         notes: Vec<NoteOut>,
+        screen_goals: &[(i64, Pt)],
+        snap_screens: bool,
         origin: Pt,
         reduce_motion: bool,
         room: (f32, f32),
@@ -1682,6 +1704,37 @@ impl PartsMemo {
             .map_or(0.0, |last| now.duration_since(last).as_secs_f32().min(0.1));
         self.last_paint = Some(now);
         self.take_dt(view, hits, notes, origin, reduce_motion, room, dt);
+        let mut next_screens: Vec<(i64, Follow)> = Vec::with_capacity(screen_goals.len());
+        let mut screens_moving = false;
+        for &(id, goal) in screen_goals {
+            let mut spring = self
+                .screen_follow
+                .iter()
+                .find(|&&(prev_id, _)| prev_id == id)
+                .map(|&(_, f)| f)
+                .unwrap_or(Follow {
+                    x: Spring::new(goal.x),
+                    y: Spring::new(goal.y),
+                });
+            if reduce_motion || snap_screens {
+                spring.x = Spring::new(goal.x);
+                spring.y = Spring::new(goal.y);
+            } else {
+                spring.x.step(goal.x, dt, SPRING_NOTE_FOLLOW, false);
+                spring.y.step(goal.y, dt, SPRING_NOTE_FOLLOW, false);
+                let settled =
+                    spring.x.is_settled(goal.x, 0.25) && spring.y.is_settled(goal.y, 0.25);
+                if settled {
+                    spring.x = Spring::new(goal.x);
+                    spring.y = Spring::new(goal.y);
+                } else {
+                    screens_moving = true;
+                }
+            }
+            next_screens.push((id, spring));
+        }
+        self.screen_follow = next_screens;
+        self.following |= screens_moving;
     }
 
     /// `take` with a given time since the last frame: the clip test steps
@@ -4785,7 +4838,9 @@ impl PartsState {
                         .or_else(|| self.active_out_of_date().cloned().map(RunNow::out_of_date))
                 })
                 .flatten(),
-            selected: (!has_tab_focus).then_some(self.selected).flatten(),
+            selected: self
+                .selected
+                .filter(|t| !has_tab_focus || matches!(t, Target::Screen(_))),
             by_feature: self.by_feature,
             follow: (!has_tab_focus)
                 .then(|| {
@@ -4907,6 +4962,7 @@ impl PartsState {
             walk_warning_expanded: self.walk_warning_expanded,
             note_sides: self.memo.borrow().note_sides,
             orbiting: self.drag.is_some(),
+            screen_anchors: self.memo.borrow().screen_anchors(),
             tray: if has_tab_focus {
                 (None, None)
             } else {
@@ -5229,6 +5285,9 @@ impl PartsState {
     /// lights the thing it names.
     pub fn click_answers(&self, target: Target) -> bool {
         if let Some(focus) = self.tab_focus.as_deref() {
+            if matches!(target, Target::Screen(_)) {
+                return true;
+            }
             return match (focus, target) {
                 (
                     TabFocus::Quiz(quiz) | TabFocus::CatchUp(CatchUpFocus::Question(quiz)),

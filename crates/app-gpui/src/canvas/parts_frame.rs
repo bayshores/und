@@ -1553,6 +1553,8 @@ pub struct PartsMode<'a> {
     pub note_sides: [Option<bool>; 3],
     /// True while the user is actively orbiting/dragging the 3D scene.
     pub orbiting: bool,
+    /// Spring-damped previous resting origins for expanded 3D visual cards.
+    pub screen_anchors: &'a [(i64, Pt)],
 }
 
 /// The selected feature as the frame draws it.
@@ -1714,6 +1716,9 @@ pub struct Frame {
     pub tray: Option<Bounds<f32>>,
     /// The code well inside the tray at rest, for scrollbar dragging.
     pub tray_well: Option<Bounds<f32>>,
+    /// Resting origins of expanded 3D visual cards, fed back into `PartsMemo`
+    /// for smooth spring-damped anchoring across frames.
+    pub screen_goals: Vec<(i64, Pt)>,
 }
 
 /// Where a carried block hovers: `h` px over its footprint and `dx` px to
@@ -4066,6 +4071,144 @@ fn ground_name_at(scene: &PartsScene, view: &FrameView, g: usize) -> Option<Pt> 
     Some(point(middle.x - 150.0, middle.y + 25.0 - 13.0))
 }
 
+/// Places ground `g`'s label clear of every projected 3D block polygon and
+/// earlier ground labels, even during 3D orbit rotation. Keeps the default
+/// `ground_name_at` anchor whenever it is already collision-free; otherwise
+/// pushes cleanly outward along the ground's perimeter away from block
+/// centroids.
+fn place_ground_name(
+    scene: &PartsScene,
+    view: &FrameView,
+    g: usize,
+    width: f32,
+    block_hulls: &[BoundedHull],
+    other_grounds: &[Bounds<f32>],
+    room: (f32, f32),
+) -> Option<Pt> {
+    let preferred = ground_name_at(scene, view, g)?;
+    let pad = 5.0_f32;
+    let rect_at = |at: Pt| Bounds {
+        origin: at,
+        size: size(width, GROUND_NAME_HEIGHT),
+    };
+    let hits_blocks_or_grounds = |r: &Bounds<f32>| -> bool {
+        let padded = Bounds {
+            origin: point(r.origin.x - pad, r.origin.y - pad),
+            size: size(r.size.width + 2.0 * pad, r.size.height + 2.0 * pad),
+        };
+        block_hulls.iter().any(|h| h.meets_rect(&padded))
+            || other_grounds.iter().any(|o| overlaps(r, o, 6.0))
+    };
+
+    let pref_rect = rect_at(preferred);
+    if !hits_blocks_or_grounds(&pref_rect) {
+        return Some(preferred);
+    }
+
+    let is_clear = |at: Pt| -> bool {
+        let r = rect_at(at);
+        if r.origin.x < EDGE
+            || r.origin.y < EDGE
+            || r.origin.x + r.size.width > room.0 - EDGE
+            || r.origin.y + r.size.height > room.1 - EDGE
+        {
+            return false;
+        }
+        !hits_blocks_or_grounds(&r)
+    };
+
+    let area = if features::by_feature(scene) {
+        features::names_side(scene, g)?
+    } else {
+        scene.grounds.get(g)?.area
+    };
+    let corners = [
+        view.at(area.x, area.y, area.z),
+        view.at(area.x + area.width, area.y, area.z),
+        view.at(area.x + area.width, area.y, area.z + area.depth),
+        view.at(area.x, area.y, area.z + area.depth),
+    ];
+    let center = point(
+        corners.iter().map(|p| p.x).sum::<f32>() * 0.25,
+        corners.iter().map(|p| p.y).sum::<f32>() * 0.25,
+    );
+
+    let mut best: Option<(f32, Pt)> = None;
+    let mut consider = |at: Pt, bias: f32| {
+        if !is_clear(at) {
+            return;
+        }
+        let dist = (at.x - preferred.x).hypot(at.y - preferred.y) + bias;
+        if best.is_none_or(|(b, _)| dist < b) {
+            best = Some((dist, at));
+        }
+    };
+
+    // 1. Push outward from preferred away from ground centroid and along
+    //    screen directions.
+    let dir_x = preferred.x + width * 0.5 - center.x;
+    let dir_y = preferred.y + GROUND_NAME_HEIGHT * 0.5 - center.y;
+    let dir_len = dir_x.hypot(dir_y).max(1.0);
+    let (ux, uy) = (dir_x / dir_len, dir_y / dir_len);
+    for step in [16.0_f32, 32.0, 48.0, 68.0, 92.0, 120.0, 152.0, 188.0] {
+        consider(point(preferred.x + ux * step, preferred.y + uy * step), 0.0);
+        consider(point(preferred.x, preferred.y + step), 8.0);
+        consider(point(preferred.x - step, preferred.y), 10.0);
+        consider(point(preferred.x + step, preferred.y), 14.0);
+        consider(point(preferred.x, preferred.y - step), 18.0);
+    }
+
+    // 2. Push outward from every perimeter edge and corner of ground `g`.
+    for i in 0..4 {
+        let p0 = corners[i];
+        let p1 = corners[(i + 1) % 4];
+        let ex = p1.x - p0.x;
+        let ey = p1.y - p0.y;
+        let elen = ex.hypot(ey).max(1.0);
+        let mut nx = -ey / elen;
+        let mut ny = ex / elen;
+        let mid = point((p0.x + p1.x) * 0.5, (p0.y + p1.y) * 0.5);
+        if nx * (mid.x - center.x) + ny * (mid.y - center.y) < 0.0 {
+            nx = -nx;
+            ny = -ny;
+        }
+        let edge_bias = if mid.y >= center.y { 0.0 } else { 32.0 };
+        for frac in [0.25_f32, 0.5, 0.75] {
+            let base = point(p0.x + ex * frac, p0.y + ey * frac);
+            for dist in [18.0_f32, 34.0, 54.0, 78.0, 106.0, 140.0, 180.0] {
+                let px = base.x + nx * dist;
+                let py = base.y + ny * dist;
+                let ax = if nx < -0.25 {
+                    px - width
+                } else if nx > 0.25 {
+                    px
+                } else {
+                    px - width * 0.5
+                };
+                consider(point(ax, py - GROUND_NAME_HEIGHT * 0.5), edge_bias);
+            }
+        }
+        let cx = p0.x - center.x;
+        let cy = p0.y - center.y;
+        let clen = cx.hypot(cy).max(1.0);
+        let (cnx, cny) = (cx / clen, cy / clen);
+        for dist in [22.0_f32, 42.0, 68.0, 98.0, 134.0, 174.0] {
+            let px = p0.x + cnx * dist;
+            let py = p0.y + cny * dist;
+            let ax = if cnx < -0.2 {
+                px - width
+            } else if cnx > 0.2 {
+                px
+            } else {
+                px - width * 0.5
+            };
+            consider(point(ax, py - GROUND_NAME_HEIGHT * 0.5), 12.0);
+        }
+    }
+
+    best.map(|(_, at)| at).or(Some(preferred))
+}
+
 /// How long a call line takes to draw itself when the reader comes to its
 /// stop, in seconds.
 const CALL_DRAW: f32 = 0.45;
@@ -5754,7 +5897,7 @@ fn build_frame_inner(input: &FrameInput, measure: &dyn Measure) -> Frame {
     // visuals stand in the picture, reserve clean sky above the scene
     // so cards above top blocks stay clear of the headline and tab overlays.
     let picture_top = if !active_screens.is_empty() && has_tab_focus {
-        Some(124.0)
+        Some(156.0)
     } else if !active_screens.is_empty() {
         Some(
             (line_origin.y + line_h + crate::canvas::screens::SKY_HEADROOM).max(PICTURE_TOP + 64.0),
@@ -6678,6 +6821,7 @@ fn build_frame_inner(input: &FrameInput, measure: &dyn Measure) -> Frame {
             hover_hull: None,
             tray: None,
             tray_well: None,
+            screen_goals: Vec::new(),
         };
     };
 
@@ -7135,6 +7279,7 @@ fn build_frame_inner(input: &FrameInput, measure: &dyn Measure) -> Frame {
             hover_hull: None,
             tray: None,
             tray_well: None,
+            screen_goals: Vec::new(),
         };
     }
 
@@ -7386,14 +7531,28 @@ fn build_frame_inner(input: &FrameInput, measure: &dyn Measure) -> Frame {
             size: size(w, h),
         });
     }
+    let mut placed_ground_names: Vec<Option<Pt>> = Vec::with_capacity(words.grounds.len());
+    let mut ground_name_rects: Vec<Bounds<f32>> = Vec::with_capacity(words.grounds.len());
     for (g, name) in words.grounds.iter().enumerate() {
-        if let Some(at) = ground_name_at(scene, &view, g) {
-            let width = measure.width(name, GROUND_NAME_SIZE, FontWeight::BOLD, false);
-            name_room.push(Bounds {
+        let width = measure.width(name, GROUND_NAME_SIZE, FontWeight::BOLD, false);
+        let placed = place_ground_name(
+            scene,
+            &view,
+            g,
+            width,
+            &block_hulls,
+            &ground_name_rects,
+            room,
+        );
+        if let Some(at) = placed {
+            let rect = Bounds {
                 origin: at,
                 size: size(width, GROUND_NAME_HEIGHT),
-            });
+            };
+            ground_name_rects.push(rect);
+            name_room.push(rect);
         }
+        placed_ground_names.push(placed);
     }
     let mut file_names: Vec<Bounds<f32>> = Vec::new();
     for (g, ground) in scene.grounds.iter().enumerate() {
@@ -7468,7 +7627,7 @@ fn build_frame_inner(input: &FrameInput, measure: &dyn Measure) -> Frame {
     // left edge of all its strips (board B2); the features' names lie on
     // the strips.
     for (g, ground) in scene.grounds.iter().enumerate() {
-        let Some(at) = ground_name_at(scene, &view, g) else {
+        let Some(at) = placed_ground_names.get(g).copied().flatten() else {
             continue;
         };
         // While the view frames a walked feature's stops, a name that
@@ -8216,6 +8375,7 @@ fn build_frame_inner(input: &FrameInput, measure: &dyn Measure) -> Frame {
 
     // Visual anchors standing on thin posts above their blocks (Map, Story,
     // Walkthroughs, Quiz, CLI, and Notebooks).
+    let mut screen_goals: Vec<(i64, Pt)> = Vec::new();
     if !active_screens.is_empty() {
         let hovered_block = match pointed.or(mode.selected).or(coded) {
             Some(Target::Block(at)) => Some(at),
@@ -8237,7 +8397,9 @@ fn build_frame_inner(input: &FrameInput, measure: &dyn Measure) -> Frame {
         } else {
             row_bounds
         };
-        if let Some(screen_hit) = crate::canvas::screens::emit_screens(
+        let story_exclusion = matches!(tab_focus, Some(crate::canvas::parts::TabFocus::Story(_)))
+            .then(|| crate::canvas::screens::story_exclusion_bounds(room));
+        let screen_out = crate::canvas::screens::emit_screens(
             &mut ops,
             &mut hits,
             &crate::canvas::screens::ScreenEmit {
@@ -8253,6 +8415,10 @@ fn build_frame_inner(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 pointed,
                 selected: selected_screen,
                 hovered_block,
+                items: mode.items,
+                orbiting: mode.orbiting,
+                story_exclusion,
+                screen_anchors: mode.screen_anchors,
                 emphasized_ids: (!emphasized_screen_ids.is_empty())
                     .then_some(emphasized_screen_ids.as_slice()),
                 suppress_callouts: has_tab_focus || following.is_some(),
@@ -8262,9 +8428,11 @@ fn build_frame_inner(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 bridge_hulls: Some(&bridge_hulls),
             },
             measure,
-        ) {
+        );
+        if let Some(screen_hit) = screen_out.hovered {
             pointed = Some(screen_hit);
         }
+        screen_goals = screen_out.goals;
     }
 
     // Point-at-code callout while adding a screenshot (#285).
@@ -9348,6 +9516,7 @@ fn build_frame_inner(input: &FrameInput, measure: &dyn Measure) -> Frame {
         tray_well: tray
             .as_ref()
             .map(|tray| parts_tray::places(tray.target, tray.buttons).well),
+        screen_goals,
     }
 }
 
@@ -12637,6 +12806,7 @@ mod tests {
                 walk_warning_expanded: false,
                 note_sides: [None; 3],
                 orbiting: false,
+                screen_anchors: &[],
             },
         };
         build_frame(&input, &CharMeasure)
@@ -15463,5 +15633,74 @@ def delete_item():
                 .is_some_and(|s| s.contains("small helpers")),
             "hovering LeftOut should explain why functions are hidden: {explained_left_out:?}"
         );
+    }
+
+    #[test]
+    fn ground_labels_never_overlap_3d_blocks_during_orbit_rotation() {
+        let picture = picture();
+        let colors = colors();
+        let room = (1424.0_f32, 838.0_f32);
+
+        for step in 0..24 {
+            let camera = StackCamera {
+                turn: FIRST_CAMERA.turn + step as f32 * 15.0,
+                ..FIRST_CAMERA
+            };
+            let frame = build_frame(
+                &FrameInput {
+                    scene: &picture.scene,
+                    words: &picture.words,
+                    camera,
+                    colors: &colors,
+                    size: room,
+                    t: 30.0,
+                    reduce_motion: true,
+                    pointer: None,
+                    press: None,
+                    follow: [None; 3],
+                    mode: PartsMode {
+                        orbiting: true,
+                        ..PartsMode::default()
+                    },
+                },
+                &CharMeasure,
+            );
+            let view = frame.view.expect("frame has view");
+            let block_hulls: Vec<BoundedHull> = picture
+                .scene
+                .grounds
+                .iter()
+                .flat_map(|g| g.slabs.iter())
+                .flat_map(|s| s.blocks.iter())
+                .map(|b| BoundedHull::of(box_outline(&view, &b.area)))
+                .collect();
+            let ground_labels: Vec<(usize, String, Bounds<f32>)> = frame
+                .ops
+                .iter()
+                .filter_map(|op| match op {
+                    DrawOp::Text {
+                        text,
+                        what: Thing::GroundName(g),
+                        ..
+                    } => Some((*g, text.clone(), op_bounds(op, &CharMeasure)?)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                ground_labels.len(),
+                picture.scene.grounds.len(),
+                "angle {}: every ground must still emit its label",
+                camera.turn
+            );
+            for (g, text, rect) in &ground_labels {
+                for hull in &block_hulls {
+                    assert!(
+                        !hull.meets_rect(rect),
+                        "angle {}: ground label `{text}` (g={g}) at {rect:?} overlaps a 3D block polygon",
+                        camera.turn
+                    );
+                }
+            }
+        }
     }
 }
