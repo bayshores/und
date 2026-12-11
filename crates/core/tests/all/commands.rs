@@ -148,6 +148,7 @@ fn und_s_own_commands_are_found() {
             "trail clear -> src/main.rs#run_trail",
             "trail record -> src/main.rs#run_trail",
             "trail show -> src/main.rs#run_trail",
+            "web -> src/web.rs#run",
         ]
     );
     assert_eq!(left_out, 0);
@@ -258,6 +259,7 @@ fn und_s_commands_lead_into_und_core() {
             "trail clear core/src/trail.rs",
             "trail record core/src/trail.rs",
             "trail show core/src/trail.rs",
+            "web core/src/project_file.rs",
         ]
     );
     let shared = shared.expect("most commands open the saved map");
