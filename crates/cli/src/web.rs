@@ -174,9 +174,13 @@ impl ServerState {
                 .active
                 .read()
                 .map_err(|_| anyhow::anyhow!("workspace state lock poisoned"))?;
-            guard
-                .as_ref()
-                .map(|ws| (ws.root.clone(), ws.canonical_root.clone(), ws.db_path.clone()))
+            guard.as_ref().map(|ws| {
+                (
+                    ws.root.clone(),
+                    ws.canonical_root.clone(),
+                    ws.db_path.clone(),
+                )
+            })
         };
         let Some((root, canonical_root, db_path)) = target else {
             return Ok(None);
@@ -203,9 +207,13 @@ impl ServerState {
 
     fn active_file_context(&self) -> Option<(PathBuf, u64, HashMap<String, Vec<FileSymbol>>)> {
         self.active.read().ok().and_then(|guard| {
-            guard
-                .as_ref()
-                .map(|ws| (ws.canonical_root.clone(), ws.revision, ws.file_symbols.clone()))
+            guard.as_ref().map(|ws| {
+                (
+                    ws.canonical_root.clone(),
+                    ws.revision,
+                    ws.file_symbols.clone(),
+                )
+            })
         })
     }
 
@@ -328,7 +336,12 @@ fn scan_and_build_json(
     root: &Path,
     db_path: Option<PathBuf>,
     revision: u64,
-) -> Result<(String, String, ProjectMeta, HashMap<String, Vec<FileSymbol>>)> {
+) -> Result<(
+    String,
+    String,
+    ProjectMeta,
+    HashMap<String, Vec<FileSymbol>>,
+)> {
     let report = scan(&ScanOptions {
         root: root.to_path_buf(),
         db_path: db_path.clone(),
@@ -410,7 +423,11 @@ fn extract_file_symbols(graph: &Graph) -> HashMap<String, Vec<FileSymbol>> {
         });
     }
     for syms in map.values_mut() {
-        syms.sort_by(|a, b| a.start_line.cmp(&b.start_line).then_with(|| a.name.cmp(&b.name)));
+        syms.sort_by(|a, b| {
+            a.start_line
+                .cmp(&b.start_line)
+                .then_with(|| a.name.cmp(&b.name))
+        });
     }
     map
 }
@@ -425,7 +442,9 @@ struct HttpRequest {
 
 impl HttpRequest {
     fn header(&self, name: &str) -> Option<&str> {
-        self.headers.get(&name.to_ascii_lowercase()).map(String::as_str)
+        self.headers
+            .get(&name.to_ascii_lowercase())
+            .map(String::as_str)
     }
 
     fn json_body(&self) -> Result<Value> {
@@ -540,7 +559,9 @@ fn is_allowed_local_host(host: &str, bind_host: &str) -> bool {
             .map(|(ip, _)| ip)
             .unwrap_or(host.as_str())
     } else {
-        host.split_once(':').map(|(h, _)| h).unwrap_or(host.as_str())
+        host.split_once(':')
+            .map(|(h, _)| h)
+            .unwrap_or(host.as_str())
     };
     let bind_lower = bind_host.trim().to_ascii_lowercase();
     matches!(bare, "localhost" | "127.0.0.1" | "::1")
@@ -607,7 +628,9 @@ fn dispatch_request(req: &HttpRequest, state: &ServerState) -> HttpResponse {
         ("GET", "/api/fs/list") => handle_fs_list(req, state),
         ("POST", "/api/rescan") => match state.rescan_active() {
             Ok(Some(body)) => HttpResponse::json_raw("200 OK", body),
-            Ok(None) => HttpResponse::json("400 Bad Request", &json!({ "error": "no project open" })),
+            Ok(None) => {
+                HttpResponse::json("400 Bad Request", &json!({ "error": "no project open" }))
+            }
             Err(err) => HttpResponse::json(
                 "500 Internal Server Error",
                 &json!({ "error": err.to_string() }),
@@ -690,7 +713,10 @@ fn expand_user_path(raw: &str) -> PathBuf {
         if let Some(home) = user_home_dir() {
             return home;
         }
-    } else if let Some(rest) = trimmed.strip_prefix("~/").or_else(|| trimmed.strip_prefix("~\\")) {
+    } else if let Some(rest) = trimmed
+        .strip_prefix("~/")
+        .or_else(|| trimmed.strip_prefix("~\\"))
+    {
         if let Some(home) = user_home_dir() {
             return home.join(rest);
         }
@@ -1005,7 +1031,11 @@ fn pick_folder_native() -> FolderPickOutcome {
     #[cfg(target_os = "linux")]
     {
         if let Ok(out) = std::process::Command::new("zenity")
-            .args(["--file-selection", "--directory", "--title=Open project folder"])
+            .args([
+                "--file-selection",
+                "--directory",
+                "--title=Open project folder",
+            ])
             .output()
         {
             if out.status.success() {
@@ -1070,10 +1100,9 @@ where
         .unwrap_or(false);
 
     match picker() {
-        FolderPickOutcome::Cancelled => HttpResponse::json(
-            "200 OK",
-            &json!({ "cancelled": true, "path": Value::Null }),
-        ),
+        FolderPickOutcome::Cancelled => {
+            HttpResponse::json("200 OK", &json!({ "cancelled": true, "path": Value::Null }))
+        }
         FolderPickOutcome::Unavailable(reason) => HttpResponse::json(
             "501 Not Implemented",
             &json!({
@@ -1092,10 +1121,7 @@ where
                     ),
                 }
             } else {
-                HttpResponse::json(
-                    "200 OK",
-                    &json!({ "cancelled": false, "path": display }),
-                )
+                HttpResponse::json("200 OK", &json!({ "cancelled": false, "path": display }))
             }
         }
     }
@@ -1103,7 +1129,15 @@ where
 
 fn handle_connection(mut stream: TcpStream, state: &ServerState) -> Result<()> {
     let mut reader = BufReader::new(stream.try_clone()?);
-    let response = match parse_http_request(&mut reader) {
+    handle_stream(&mut reader, &mut stream, state)
+}
+
+fn handle_stream<R: BufRead, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    state: &ServerState,
+) -> Result<()> {
+    let response = match parse_http_request(reader) {
         Ok(Some(req)) => dispatch_request(&req, state),
         Ok(None) => return Ok(()),
         Err(ParseError::BadRequest(msg)) => {
@@ -1115,15 +1149,15 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) -> Result<()> {
         ),
     };
     write_response(
-        &mut stream,
+        writer,
         response.status,
         response.content_type,
         &response.body,
     )
 }
 
-fn write_response(
-    stream: &mut TcpStream,
+fn write_response<W: Write>(
+    stream: &mut W,
     status: &str,
     content_type: &str,
     body: &[u8],
@@ -1230,8 +1264,8 @@ fn resolve_project_file(canonical_root: &Path, rel_path: &str) -> Result<(String
     let parent = candidate
         .parent()
         .ok_or_else(|| anyhow::anyhow!("invalid file path"))?;
-    let canonical_parent = fs::canonicalize(parent)
-        .with_context(|| format!("file not found: {norm}"))?;
+    let canonical_parent =
+        fs::canonicalize(parent).with_context(|| format!("file not found: {norm}"))?;
     if !is_within_root(canonical_root, &canonical_parent) {
         anyhow::bail!("path escapes project root");
     }
@@ -1243,8 +1277,8 @@ fn resolve_project_file(canonical_root: &Path, rel_path: &str) -> Result<(String
 
     // Check leaf metadata without following symlinks so symlinks are refused
     // explicitly even if their target lies inside the workspace.
-    let meta = fs::symlink_metadata(&safe_path)
-        .with_context(|| format!("file not found: {norm}"))?;
+    let meta =
+        fs::symlink_metadata(&safe_path).with_context(|| format!("file not found: {norm}"))?;
     if meta.file_type().is_symlink() || !meta.file_type().is_file() {
         anyhow::bail!(project_file::LinkedFile(norm.clone()));
     }
@@ -1650,12 +1684,7 @@ fn build_web_graph_with_context(
         requests,
         index,
     );
-    let build_payload = build_build_payload(
-        graph,
-        &node_file,
-        &mut path_to_id,
-        &mut files_json,
-    );
+    let build_payload = build_build_payload(graph, &node_file, &mut path_to_id, &mut files_json);
 
     let project_files = collect_project_files(
         root,
@@ -1737,9 +1766,7 @@ fn build_frontend_payload(
         if node.kind == NodeKind::File {
             if let Some(path) = node.path.as_deref() {
                 let norm = path.replace('\\', "/");
-                if is_ui_file_path(&norm)
-                    || web_app_folders.iter().any(|f| norm.starts_with(f))
-                {
+                if is_ui_file_path(&norm) || web_app_folders.iter().any(|f| norm.starts_with(f)) {
                     component_files.insert(norm);
                 }
             }
@@ -1756,7 +1783,10 @@ fn build_frontend_payload(
         if edge.kind != EdgeKind::Renders {
             continue;
         }
-        let (Some(src), Some(dst)) = (node_file.get(edge.src.as_str()), node_file.get(edge.dst.as_str())) else {
+        let (Some(src), Some(dst)) = (
+            node_file.get(edge.src.as_str()),
+            node_file.get(edge.dst.as_str()),
+        ) else {
             continue;
         };
         component_files.insert(src.clone());
@@ -1766,7 +1796,10 @@ fn build_frontend_payload(
         }
         let from_id = ensure_file_id(src, path_to_id, files_json);
         let to_id = ensure_file_id(dst, path_to_id, files_json);
-        let sym = node_name.get(edge.dst.as_str()).copied().unwrap_or(dst.as_str());
+        let sym = node_name
+            .get(edge.dst.as_str())
+            .copied()
+            .unwrap_or(dst.as_str());
         let label = format!("<{sym} />");
         if seen_edges.insert((from_id.clone(), to_id.clone(), label.clone())) {
             edges_json.push(json!({
@@ -1876,16 +1909,20 @@ fn build_frontend_payload(
             .take(40)
             .enumerate()
         {
-            let (Some(src), Some(dst)) =
-                (node_file.get(edge.src.as_str()), node_file.get(edge.dst.as_str()))
-            else {
+            let (Some(src), Some(dst)) = (
+                node_file.get(edge.src.as_str()),
+                node_file.get(edge.dst.as_str()),
+            ) else {
                 continue;
             };
             client_files.insert(src.clone());
             api_files.insert(dst.clone());
             let from_id = ensure_file_id(src, path_to_id, files_json);
             let to_id = ensure_file_id(dst, path_to_id, files_json);
-            let sym = node_name.get(edge.dst.as_str()).copied().unwrap_or(dst.as_str());
+            let sym = node_name
+                .get(edge.dst.as_str())
+                .copied()
+                .unwrap_or(dst.as_str());
             let label = sym.to_string();
             let trace_id = format!("req-{req_idx}");
             let edge_index = edges_json.len();
@@ -1916,9 +1953,10 @@ fn build_frontend_payload(
         if edge.kind != EdgeKind::Calls {
             continue;
         }
-        let (Some(src), Some(dst)) =
-            (node_file.get(edge.src.as_str()), node_file.get(edge.dst.as_str()))
-        else {
+        let (Some(src), Some(dst)) = (
+            node_file.get(edge.src.as_str()),
+            node_file.get(edge.dst.as_str()),
+        ) else {
             continue;
         };
         if src == dst {
@@ -1936,7 +1974,10 @@ fn build_frontend_payload(
         }
         let from_id = ensure_file_id(src, path_to_id, files_json);
         let to_id = ensure_file_id(dst, path_to_id, files_json);
-        let sym = node_name.get(edge.dst.as_str()).copied().unwrap_or(dst.as_str());
+        let sym = node_name
+            .get(edge.dst.as_str())
+            .copied()
+            .unwrap_or(dst.as_str());
         let label = format!("{sym}()");
         if seen_edges.insert((from_id.clone(), to_id.clone(), label.clone())) {
             edges_json.push(json!({
@@ -1967,10 +2008,38 @@ fn build_frontend_payload(
 
     let mut nodes_json: Vec<Value> = Vec::new();
     let roles: &[(&str, &str, &str, &str, i32, &BTreeSet<String>)] = &[
-        ("component", "UI Components", "component", "#97c7dd", 40, &component_files),
-        ("client", "API Client", "exchange", "#94b9ed", 380, &client_files),
-        ("api", "Server Routes", "terminal", "#e0bb8e", 720, &api_files),
-        ("backend", "Backend Logic", "calc", "#a8d8a8", 1060, &backend_files),
+        (
+            "component",
+            "UI Components",
+            "component",
+            "#97c7dd",
+            40,
+            &component_files,
+        ),
+        (
+            "client",
+            "API Client",
+            "exchange",
+            "#94b9ed",
+            380,
+            &client_files,
+        ),
+        (
+            "api",
+            "Server Routes",
+            "terminal",
+            "#e0bb8e",
+            720,
+            &api_files,
+        ),
+        (
+            "backend",
+            "Backend Logic",
+            "calc",
+            "#a8d8a8",
+            1060,
+            &backend_files,
+        ),
     ];
 
     for (role_id, title, icon, color, x, set) in roles {
@@ -2105,7 +2174,8 @@ fn build_build_payload(
 
     let mut seen_build_edges: BTreeSet<(String, String)> = BTreeSet::new();
     for (src, dst) in call_pairs {
-        let (Some(src_tpl), Some(dst_tpl)) = (fn_id_to_template.get(src), fn_id_to_template.get(dst))
+        let (Some(src_tpl), Some(dst_tpl)) =
+            (fn_id_to_template.get(src), fn_id_to_template.get(dst))
         else {
             continue;
         };
@@ -2378,9 +2448,7 @@ mod tests {
 
         // Allowed localhost hosts and origins
         for host in ["127.0.0.1:3847", "localhost:3847", "[::1]:3847"] {
-            let req = make_req(&format!(
-                "GET /api/graph HTTP/1.1\r\nHost: {host}\r\n\r\n"
-            ));
+            let req = make_req(&format!("GET /api/graph HTTP/1.1\r\nHost: {host}\r\n\r\n"));
             assert_eq!(dispatch_request(&req, &state).status, "200 OK");
         }
 
@@ -2392,13 +2460,19 @@ mod tests {
         let bad_origin = make_req(
             "POST /api/rescan HTTP/1.1\r\nHost: 127.0.0.1:3847\r\nOrigin: https://evil.example\r\n\r\n",
         );
-        assert_eq!(dispatch_request(&bad_origin, &state).status, "403 Forbidden");
+        assert_eq!(
+            dispatch_request(&bad_origin, &state).status,
+            "403 Forbidden"
+        );
 
         // Cross-site Sec-Fetch-Site on POST is blocked
         let cross_site = make_req(
             "POST /api/rescan HTTP/1.1\r\nHost: 127.0.0.1:3847\r\nSec-Fetch-Site: cross-site\r\n\r\n",
         );
-        assert_eq!(dispatch_request(&cross_site, &state).status, "403 Forbidden");
+        assert_eq!(
+            dispatch_request(&cross_site, &state).status,
+            "403 Forbidden"
+        );
 
         // Cross-origin GET on sensitive /api/fs/ path is blocked
         let bad_fs = make_req(
@@ -2601,8 +2675,7 @@ mod tests {
         assert_eq!(opened["workspace"], "beta-app");
 
         // Verify repos.json preserved desktop fields on proj_a and added proj_b
-        let saved: Value =
-            serde_json::from_str(&fs::read_to_string(&repos_file).unwrap()).unwrap();
+        let saved: Value = serde_json::from_str(&fs::read_to_string(&repos_file).unwrap()).unwrap();
         assert_eq!(
             saved["repos"][canonical_a.display().to_string()]["last_view_id"],
             "overview"
@@ -2895,7 +2968,11 @@ mod tests {
         fs::create_dir_all(&base).unwrap();
         fs::write(base.join("ok.py"), "x = 1\n").unwrap();
         fs::write(base.join("bin.dat"), [0xff, 0xfe, 0x00, 0x80]).unwrap();
-        fs::write(base.join("big.txt"), "a".repeat((MAX_FILE_BYTES as usize) + 64)).unwrap();
+        fs::write(
+            base.join("big.txt"),
+            "a".repeat((MAX_FILE_BYTES as usize) + 64),
+        )
+        .unwrap();
 
         #[cfg(unix)]
         std::os::unix::fs::symlink(base.join("ok.py"), base.join("link.py")).unwrap();
@@ -2935,7 +3012,9 @@ mod tests {
 
         // Traversal refused
         let trav_resp = dispatch_request(
-            &make_req("GET /api/file?path=..%2Fetc%2Fpasswd HTTP/1.1\r\nHost: 127.0.0.1:3847\r\n\r\n"),
+            &make_req(
+                "GET /api/file?path=..%2Fetc%2Fpasswd HTTP/1.1\r\nHost: 127.0.0.1:3847\r\n\r\n",
+            ),
             &state,
         );
         assert_eq!(trav_resp.status, "403 Forbidden");
@@ -3040,8 +3119,14 @@ mod tests {
             .iter()
             .filter_map(|n| n["role"].as_str())
             .collect();
-        assert!(roles.contains(&"component"), "expected component node, got {roles:?}");
-        assert!(roles.contains(&"client"), "expected client node, got {roles:?}");
+        assert!(
+            roles.contains(&"component"),
+            "expected component node, got {roles:?}"
+        );
+        assert!(
+            roles.contains(&"client"),
+            "expected client node, got {roles:?}"
+        );
         assert!(roles.contains(&"api"), "expected api node, got {roles:?}");
 
         let route_paths: Vec<&str> = fe["routes"]
@@ -3139,5 +3224,91 @@ mod tests {
         ] {
             assert!(html.contains(needle), "expected {needle} in index.html");
         }
+    }
+
+    #[test]
+    fn end_to_end_http_wire_flow() {
+        let base = std::env::temp_dir().join(format!("und-web-e2e-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let proj = base.join("sample-app");
+        fs::create_dir_all(proj.join("src")).unwrap();
+        fs::write(
+            proj.join("src/app.py"),
+            "def greet(name):\n    return f\"hi {name}\"\n",
+        )
+        .unwrap();
+
+        let state = ServerState::new_for_test("127.0.0.1".into(), None);
+        let addr = "127.0.0.1:3847";
+
+        let send_http = |raw: &str| -> (String, String, String) {
+            let mut reader = std::io::Cursor::new(raw.as_bytes());
+            let mut out = Vec::new();
+            handle_stream(&mut reader, &mut out, &state).unwrap();
+            let resp = String::from_utf8(out).unwrap();
+            let (head, body) = resp.split_once("\r\n\r\n").unwrap();
+            let status_line = head.lines().next().unwrap().to_string();
+            (status_line, head.to_string(), body.to_string())
+        };
+
+        // 1. GET / serves HTML with Cache-Control: no-store
+        let (st, head, html) = send_http(&format!("GET / HTTP/1.1\r\nHost: {addr}\r\n\r\n"));
+        assert!(st.contains("200 OK"), "got {st}");
+        assert!(head.contains("Cache-Control: no-store"));
+        assert!(html.contains("<!doctype html>") || html.contains("<!DOCTYPE html>"));
+
+        // 2. GET /api/graph starts empty (opened: false)
+        let (st, _, body) = send_http(&format!("GET /api/graph HTTP/1.1\r\nHost: {addr}\r\n\r\n"));
+        assert!(st.contains("200 OK"));
+        let g0: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(g0["opened"], false);
+
+        // 3. POST /api/project/open scans and activates project
+        let payload = json!({ "path": proj.display().to_string() }).to_string();
+        let (st, _, body) = send_http(&format!(
+            "POST /api/project/open HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            payload.len(),
+            payload
+        ));
+        assert!(st.contains("200 OK"), "got {st}: {body}");
+        let g1: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(g1["opened"], true);
+        assert_eq!(g1["workspace"], "sample-app");
+        assert_eq!(g1["revision"], 1);
+
+        // 4. GET /api/file returns source, loc, symbols, revision
+        let (st, _, body) = send_http(&format!(
+            "GET /api/file?path=src/app.py HTTP/1.1\r\nHost: {addr}\r\n\r\n"
+        ));
+        assert!(st.contains("200 OK"));
+        let f1: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(f1["loc"], 2);
+        assert_eq!(f1["revision"], 1);
+        assert_eq!(f1["symbols"][0]["name"], "greet");
+
+        // 5. Edit file on disk and POST /api/rescan -> revision bumps
+        fs::write(
+            proj.join("src/app.py"),
+            "def greet(name):\n    return f\"hi {name}\"\n\ndef bye():\n    return \"bye\"\n",
+        )
+        .unwrap();
+        let (st, _, body) = send_http(&format!(
+            "POST /api/rescan HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\n\r\n"
+        ));
+        assert!(st.contains("200 OK"));
+        let g2: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(g2["revision"], 2);
+
+        // 6. GET /api/file returns updated source and new symbol
+        let (st, _, body) = send_http(&format!(
+            "GET /api/file?path=src/app.py HTTP/1.1\r\nHost: {addr}\r\n\r\n"
+        ));
+        assert!(st.contains("200 OK"));
+        let f2: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(f2["revision"], 2);
+        assert_eq!(f2["loc"], 5);
+        assert_eq!(f2["symbols"].as_array().unwrap().len(), 2);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
