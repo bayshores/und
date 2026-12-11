@@ -14,9 +14,12 @@ use anyhow::{Context, Result};
 use serde_json::{json, Value};
 use und_core::lang::{classify, FileClass};
 use und_core::model::{EdgeKind, Graph, NodeKind};
+use und_core::parts::PartKind;
 use und_core::path_text;
 use und_core::project_file;
+use und_core::requests::{requests_in_store, Requests};
 use und_core::store::Store;
+use und_core::view::GraphIndex;
 use und_core::walk;
 use und_core::{scan, ScanOptions};
 
@@ -257,6 +260,21 @@ fn empty_graph_json() -> String {
         "modules": [],
         "calls": [],
         "imports": [],
+        "frontend": {
+            "hasFrontend": false,
+            "emptyReason": "Open a project to inspect frontend components and API routes.",
+            "nodes": [],
+            "edges": [],
+            "traces": [],
+            "routes": [],
+        },
+        "build": {
+            "hasTemplates": false,
+            "emptyReason": "Open a project to populate the node library from its functions.",
+            "templates": [],
+            "nodes": [],
+            "edges": [],
+        },
     })
     .to_string()
 }
@@ -322,7 +340,9 @@ fn scan_and_build_json(
     };
     let graph = store.load_graph()?;
     let file_symbols = extract_file_symbols(&graph);
-    let mut payload = build_web_graph(root, &graph);
+    let index = GraphIndex::new(graph.clone());
+    let requests = requests_in_store(&index, &store).ok();
+    let mut payload = build_web_graph_with_context(root, &graph, requests.as_ref(), Some(&index));
     payload["revision"] = json!(revision);
     let files_payload = json!({
         "opened": true,
@@ -1439,7 +1459,17 @@ fn collect_project_files(
         .collect()
 }
 
+#[cfg(test)]
 fn build_web_graph(root: &Path, graph: &Graph) -> Value {
+    build_web_graph_with_context(root, graph, None, None)
+}
+
+fn build_web_graph_with_context(
+    root: &Path,
+    graph: &Graph,
+    requests: Option<&Requests>,
+    index: Option<&GraphIndex>,
+) -> Value {
     let workspace = root
         .file_name()
         .and_then(|s| s.to_str())
@@ -1609,10 +1639,28 @@ fn build_web_graph(root: &Path, graph: &Graph) -> Value {
         }
     }
 
+    let explore_path_to_id = path_to_id.clone();
+
+    let frontend_payload = build_frontend_payload(
+        graph,
+        &node_file,
+        &node_name,
+        &mut path_to_id,
+        &mut files_json,
+        requests,
+        index,
+    );
+    let build_payload = build_build_payload(
+        graph,
+        &node_file,
+        &mut path_to_id,
+        &mut files_json,
+    );
+
     let project_files = collect_project_files(
         root,
         &all_graph_files,
-        &path_to_id,
+        &explore_path_to_id,
         &file_locs,
         &file_modules,
     );
@@ -1628,6 +1676,465 @@ fn build_web_graph(root: &Path, graph: &Graph) -> Value {
         "modules": modules_json,
         "calls": calls_json,
         "imports": imports_json,
+        "frontend": frontend_payload,
+        "build": build_payload,
+    })
+}
+
+fn ensure_file_id(
+    path: &str,
+    path_to_id: &mut HashMap<String, String>,
+    files_json: &mut Vec<Value>,
+) -> String {
+    if let Some(existing) = path_to_id.get(path) {
+        return existing.clone();
+    }
+    let file_id = format!("f{}", files_json.len());
+    path_to_id.insert(path.to_string(), file_id.clone());
+    files_json.push(json!({
+        "id": file_id,
+        "path": path,
+        "source": Value::Null,
+    }));
+    file_id
+}
+
+fn is_ui_file_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.ends_with(".tsx")
+        || lower.ends_with(".jsx")
+        || lower.ends_with(".vue")
+        || lower.ends_with(".svelte")
+}
+
+fn build_frontend_payload(
+    graph: &Graph,
+    node_file: &HashMap<&str, String>,
+    node_name: &HashMap<&str, &str>,
+    path_to_id: &mut HashMap<String, String>,
+    files_json: &mut Vec<Value>,
+    requests: Option<&Requests>,
+    index: Option<&GraphIndex>,
+) -> Value {
+    let mut component_files: BTreeSet<String> = BTreeSet::new();
+    let mut client_files: BTreeSet<String> = BTreeSet::new();
+    let mut api_files: BTreeSet<String> = BTreeSet::new();
+    let mut backend_files: BTreeSet<String> = BTreeSet::new();
+
+    // Collect WebApp folder prefixes from und-core parts when available.
+    let web_app_folders: Vec<&str> = index
+        .map(|idx| {
+            idx.parts()
+                .iter()
+                .filter(|p| p.kind == PartKind::WebApp && !p.folder.is_empty())
+                .map(|p| p.folder.as_str())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    // Include UI component files by extension or WebApp part folder.
+    for node in &graph.nodes {
+        if node.kind == NodeKind::File {
+            if let Some(path) = node.path.as_deref() {
+                let norm = path.replace('\\', "/");
+                if is_ui_file_path(&norm)
+                    || web_app_folders.iter().any(|f| norm.starts_with(f))
+                {
+                    component_files.insert(norm);
+                }
+            }
+        }
+    }
+
+    let mut edges_json: Vec<Value> = Vec::new();
+    let mut routes_json: Vec<Value> = Vec::new();
+    let mut traces_json: Vec<Value> = Vec::new();
+    let mut seen_edges: BTreeSet<(String, String, String)> = BTreeSet::new();
+
+    // 1. Collect Renders edges (UI component tree).
+    for edge in &graph.edges {
+        if edge.kind != EdgeKind::Renders {
+            continue;
+        }
+        let (Some(src), Some(dst)) = (node_file.get(edge.src.as_str()), node_file.get(edge.dst.as_str())) else {
+            continue;
+        };
+        component_files.insert(src.clone());
+        component_files.insert(dst.clone());
+        if src == dst {
+            continue;
+        }
+        let from_id = ensure_file_id(src, path_to_id, files_json);
+        let to_id = ensure_file_id(dst, path_to_id, files_json);
+        let sym = node_name.get(edge.dst.as_str()).copied().unwrap_or(dst.as_str());
+        let label = format!("<{sym} />");
+        if seen_edges.insert((from_id.clone(), to_id.clone(), label.clone())) {
+            edges_json.push(json!({
+                "fromFile": from_id,
+                "toFile": to_id,
+                "label": label,
+                "kind": "render",
+                "line": edge.line.unwrap_or(1),
+                "handler": Value::Null,
+                "traces": [],
+            }));
+        }
+    }
+
+    // 2. Collect HTTP requests & routes from und-core Requests when available,
+    //    or fall back to EdgeKind::Requests in graph.edges.
+    if let (Some(reqs), Some(idx)) = (requests, index) {
+        let nodes = idx.nodes();
+        for (req_idx, req) in reqs.requests.iter().take(40).enumerate() {
+            let Some(from_path) = nodes
+                .get(req.from.file)
+                .and_then(|n| n.path.as_deref())
+                .map(|p| p.replace('\\', "/"))
+            else {
+                continue;
+            };
+            client_files.insert(from_path.clone());
+            let from_id = ensure_file_id(&from_path, path_to_id, files_json);
+            let method = req.method.as_deref().unwrap_or("REQUEST");
+            let label = format!("{method} {}", req.path);
+            let trace_id = format!("req-{req_idx}");
+
+            if let Some(route) = &req.route {
+                if let Some(to_path) = nodes
+                    .get(route.place.file)
+                    .and_then(|n| n.path.as_deref())
+                    .map(|p| p.replace('\\', "/"))
+                {
+                    api_files.insert(to_path.clone());
+                    let to_id = ensure_file_id(&to_path, path_to_id, files_json);
+                    let handler = route
+                        .place
+                        .function
+                        .and_then(|f| nodes.get(f))
+                        .map(|n| format!("{}()", n.name));
+                    let edge_index = edges_json.len();
+                    if seen_edges.insert((from_id.clone(), to_id.clone(), label.clone())) {
+                        edges_json.push(json!({
+                            "fromFile": from_id,
+                            "toFile": to_id,
+                            "label": label,
+                            "kind": "request",
+                            "line": req.from.line,
+                            "handler": handler,
+                            "traces": [trace_id],
+                        }));
+                    }
+                    routes_json.push(json!({
+                        "method": method,
+                        "path": route.path,
+                        "file": to_id,
+                        "filePath": to_path,
+                        "line": route.place.line,
+                        "handler": handler,
+                        "linked": true,
+                    }));
+                    traces_json.push(json!({
+                        "id": trace_id,
+                        "label": label,
+                        "kind": "route",
+                        "file": from_id,
+                        "line": req.from.line,
+                        "edgeIndices": [edge_index],
+                    }));
+                }
+            }
+        }
+        for route in reqs.unused_routes.iter().take(40) {
+            if let Some(to_path) = nodes
+                .get(route.place.file)
+                .and_then(|n| n.path.as_deref())
+                .map(|p| p.replace('\\', "/"))
+            {
+                api_files.insert(to_path.clone());
+                let to_id = ensure_file_id(&to_path, path_to_id, files_json);
+                let handler = route
+                    .place
+                    .function
+                    .and_then(|f| nodes.get(f))
+                    .map(|n| format!("{}()", n.name));
+                routes_json.push(json!({
+                    "method": route.method.as_deref().unwrap_or("ANY"),
+                    "path": route.path,
+                    "file": to_id,
+                    "filePath": to_path,
+                    "line": route.place.line,
+                    "handler": handler,
+                    "linked": false,
+                }));
+            }
+        }
+    } else {
+        for (req_idx, edge) in graph
+            .edges
+            .iter()
+            .filter(|e| e.kind == EdgeKind::Requests)
+            .take(40)
+            .enumerate()
+        {
+            let (Some(src), Some(dst)) =
+                (node_file.get(edge.src.as_str()), node_file.get(edge.dst.as_str()))
+            else {
+                continue;
+            };
+            client_files.insert(src.clone());
+            api_files.insert(dst.clone());
+            let from_id = ensure_file_id(src, path_to_id, files_json);
+            let to_id = ensure_file_id(dst, path_to_id, files_json);
+            let sym = node_name.get(edge.dst.as_str()).copied().unwrap_or(dst.as_str());
+            let label = sym.to_string();
+            let trace_id = format!("req-{req_idx}");
+            let edge_index = edges_json.len();
+            if seen_edges.insert((from_id.clone(), to_id.clone(), label.clone())) {
+                edges_json.push(json!({
+                    "fromFile": from_id,
+                    "toFile": to_id,
+                    "label": label,
+                    "kind": "request",
+                    "line": edge.line.unwrap_or(1),
+                    "handler": format!("{sym}()"),
+                    "traces": [trace_id],
+                }));
+            }
+            traces_json.push(json!({
+                "id": trace_id,
+                "label": label,
+                "kind": "route",
+                "file": from_id,
+                "line": edge.line.unwrap_or(1),
+                "edgeIndices": [edge_index],
+            }));
+        }
+    }
+
+    // 3. Connect components -> client files and API files -> backend files via Calls.
+    for edge in &graph.edges {
+        if edge.kind != EdgeKind::Calls {
+            continue;
+        }
+        let (Some(src), Some(dst)) =
+            (node_file.get(edge.src.as_str()), node_file.get(edge.dst.as_str()))
+        else {
+            continue;
+        };
+        if src == dst {
+            continue;
+        }
+        let is_ui_to_client = component_files.contains(src) && client_files.contains(dst);
+        let is_api_to_backend = api_files.contains(src)
+            && !component_files.contains(dst)
+            && !client_files.contains(dst);
+        if !is_ui_to_client && !is_api_to_backend {
+            continue;
+        }
+        if is_api_to_backend {
+            backend_files.insert(dst.clone());
+        }
+        let from_id = ensure_file_id(src, path_to_id, files_json);
+        let to_id = ensure_file_id(dst, path_to_id, files_json);
+        let sym = node_name.get(edge.dst.as_str()).copied().unwrap_or(dst.as_str());
+        let label = format!("{sym}()");
+        if seen_edges.insert((from_id.clone(), to_id.clone(), label.clone())) {
+            edges_json.push(json!({
+                "fromFile": from_id,
+                "toFile": to_id,
+                "label": label,
+                "kind": "call",
+                "line": edge.line.unwrap_or(1),
+                "handler": Value::Null,
+                "traces": [],
+            }));
+        }
+    }
+
+    // Deduplicate role membership: prefer component > client > api > backend.
+    for p in &component_files {
+        client_files.remove(p);
+        api_files.remove(p);
+        backend_files.remove(p);
+    }
+    for p in &client_files {
+        api_files.remove(p);
+        backend_files.remove(p);
+    }
+    for p in &api_files {
+        backend_files.remove(p);
+    }
+
+    let mut nodes_json: Vec<Value> = Vec::new();
+    let roles: &[(&str, &str, &str, &str, i32, &BTreeSet<String>)] = &[
+        ("component", "UI Components", "component", "#97c7dd", 40, &component_files),
+        ("client", "API Client", "exchange", "#94b9ed", 380, &client_files),
+        ("api", "Server Routes", "terminal", "#e0bb8e", 720, &api_files),
+        ("backend", "Backend Logic", "calc", "#a8d8a8", 1060, &backend_files),
+    ];
+
+    for (role_id, title, icon, color, x, set) in roles {
+        if set.is_empty() {
+            continue;
+        }
+        let file_ids: Vec<String> = set
+            .iter()
+            .take(MAX_FILES_PER_MODULE)
+            .map(|p| ensure_file_id(p, path_to_id, files_json))
+            .collect();
+        nodes_json.push(json!({
+            "id": format!("fe-{role_id}"),
+            "name": title,
+            "role": role_id,
+            "icon": icon,
+            "color": color,
+            "files": file_ids,
+            "x": x,
+            "y": 40,
+            "expanded": true,
+        }));
+    }
+
+    let has_frontend = !nodes_json.is_empty();
+    let empty_reason = if has_frontend {
+        Value::Null
+    } else {
+        json!("No UI components, render links, or HTTP routes were detected in this project.")
+    };
+
+    json!({
+        "hasFrontend": has_frontend,
+        "emptyReason": empty_reason,
+        "nodes": nodes_json,
+        "edges": edges_json,
+        "traces": traces_json,
+        "routes": routes_json,
+    })
+}
+
+fn build_build_payload(
+    graph: &Graph,
+    node_file: &HashMap<&str, String>,
+    path_to_id: &mut HashMap<String, String>,
+    files_json: &mut Vec<Value>,
+) -> Value {
+    const MAX_BUILD_TEMPLATES: usize = 24;
+
+    // Count incoming/outgoing call edges per function node so connected
+    // functions are prioritized for the Build library and initial canvas.
+    let mut degree: HashMap<&str, usize> = HashMap::new();
+    let mut call_pairs: Vec<(&str, &str)> = Vec::new();
+    for edge in &graph.edges {
+        if edge.kind == EdgeKind::Calls && edge.src != edge.dst {
+            *degree.entry(edge.src.as_str()).or_default() += 1;
+            *degree.entry(edge.dst.as_str()).or_default() += 1;
+            call_pairs.push((edge.src.as_str(), edge.dst.as_str()));
+        }
+    }
+
+    let mut candidates: Vec<_> = graph
+        .nodes
+        .iter()
+        .filter(|n| n.kind == NodeKind::Function && n.path.is_some())
+        .collect();
+    candidates.sort_by(|a, b| {
+        b.exported
+            .cmp(&a.exported)
+            .then_with(|| {
+                degree
+                    .get(b.id.as_str())
+                    .copied()
+                    .unwrap_or(0)
+                    .cmp(&degree.get(a.id.as_str()).copied().unwrap_or(0))
+            })
+            .then_with(|| a.name.cmp(&b.name))
+    });
+
+    let mut templates_json: Vec<Value> = Vec::new();
+    let mut fn_id_to_template: HashMap<&str, String> = HashMap::new();
+
+    for (idx, func) in candidates.into_iter().take(MAX_BUILD_TEMPLATES).enumerate() {
+        let Some(raw_path) = func.path.as_deref() else {
+            continue;
+        };
+        let norm_path = raw_path.replace('\\', "/");
+        let file_id = ensure_file_id(&norm_path, path_to_id, files_json);
+        let tpl_id = format!("tpl-{idx}");
+        let (color, icon) = MODULE_PALETTE[idx % MODULE_PALETTE.len()];
+        fn_id_to_template.insert(func.id.as_str(), tpl_id.clone());
+        templates_json.push(json!({
+            "id": tpl_id,
+            "name": func.name,
+            "symbol": format!("{}()", func.name),
+            "fileId": file_id,
+            "filePath": norm_path,
+            "line": func.start_line.unwrap_or(1),
+            "exported": func.exported,
+            "signature": func.signature,
+            "icon": icon,
+            "color": color,
+            "input": "data",
+            "output": "data",
+        }));
+    }
+
+    // Build initial canvas from up to 4 templates, preferring connected pairs.
+    let mut initial_nodes: Vec<Value> = Vec::new();
+    let mut initial_edges: Vec<Value> = Vec::new();
+    let mut tpl_to_node: HashMap<String, String> = HashMap::new();
+
+    for (idx, tpl) in templates_json.iter().take(4).enumerate() {
+        let node_id = format!("b{}", idx + 1);
+        let tpl_id = tpl["id"].as_str().unwrap_or("").to_string();
+        tpl_to_node.insert(tpl_id.clone(), node_id.clone());
+        initial_nodes.push(json!({
+            "id": node_id,
+            "templateId": tpl_id,
+            "name": tpl["name"],
+            "symbol": tpl["symbol"],
+            "icon": tpl["icon"],
+            "color": tpl["color"],
+            "files": [tpl["fileId"]],
+            "input": "data",
+            "output": "data",
+            "x": 40 + (idx as i32) * 300,
+            "y": 100,
+            "expanded": false,
+        }));
+    }
+
+    let mut seen_build_edges: BTreeSet<(String, String)> = BTreeSet::new();
+    for (src, dst) in call_pairs {
+        let (Some(src_tpl), Some(dst_tpl)) = (fn_id_to_template.get(src), fn_id_to_template.get(dst))
+        else {
+            continue;
+        };
+        let (Some(from_node), Some(to_node)) = (tpl_to_node.get(src_tpl), tpl_to_node.get(dst_tpl))
+        else {
+            continue;
+        };
+        if from_node != to_node && seen_build_edges.insert((from_node.clone(), to_node.clone())) {
+            initial_edges.push(json!({
+                "from": from_node,
+                "to": to_node,
+                "label": node_file.get(dst).map(|_| "calls").unwrap_or("data"),
+            }));
+        }
+    }
+
+    let has_templates = !templates_json.is_empty();
+    let empty_reason = if has_templates {
+        Value::Null
+    } else {
+        json!("No functions were parsed in this project.")
+    };
+
+    json!({
+        "hasTemplates": has_templates,
+        "emptyReason": empty_reason,
+        "templates": templates_json,
+        "nodes": initial_nodes,
+        "edges": initial_edges,
     })
 }
 
@@ -2477,6 +2984,128 @@ mod tests {
             &state,
         );
         assert_eq!(read_overflow.status, "200 OK");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn frontend_payload_maps_fullstack_components_requests_and_backend_calls() {
+        let base = std::env::temp_dir().join(format!("und-web-fullstack-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("web")).unwrap();
+        fs::create_dir_all(base.join("server")).unwrap();
+
+        fs::write(
+            base.join("web/ReportCard.tsx"),
+            "export function ReportCard() { return <div>Report</div>; }\n",
+        )
+        .unwrap();
+        fs::write(
+            base.join("web/api.ts"),
+            "export async function fetchReport() { return fetch(\"/api/report\"); }\n",
+        )
+        .unwrap();
+        fs::write(
+            base.join("web/App.tsx"),
+            "import { ReportCard } from \"./ReportCard\";\nimport { fetchReport } from \"./api\";\nexport function App() { fetchReport(); return <ReportCard />; }\n",
+        )
+        .unwrap();
+        fs::write(
+            base.join("server/pricing.py"),
+            "def compute_total():\n    return 42\n",
+        )
+        .unwrap();
+        fs::write(
+            base.join("server/app.py"),
+            "from pricing import compute_total\n@app.get(\"/api/report\")\ndef get_report():\n    return compute_total()\n",
+        )
+        .unwrap();
+
+        let state = ServerState::new_for_test("127.0.0.1".into(), None);
+        state.open_workspace(base.clone(), None).unwrap();
+
+        let resp = dispatch_request(
+            &make_req("GET /api/graph HTTP/1.1\r\nHost: 127.0.0.1:3847\r\n\r\n"),
+            &state,
+        );
+        assert_eq!(resp.status, "200 OK");
+        let data: Value = serde_json::from_slice(&resp.body).unwrap();
+        let fe = &data["frontend"];
+        assert_eq!(fe["hasFrontend"], true);
+        assert!(fe["emptyReason"].is_null());
+
+        let roles: Vec<&str> = fe["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|n| n["role"].as_str())
+            .collect();
+        assert!(roles.contains(&"component"), "expected component node, got {roles:?}");
+        assert!(roles.contains(&"client"), "expected client node, got {roles:?}");
+        assert!(roles.contains(&"api"), "expected api node, got {roles:?}");
+
+        let route_paths: Vec<&str> = fe["routes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r["path"].as_str())
+            .collect();
+        assert!(
+            route_paths.contains(&"/api/report"),
+            "expected /api/report route, got {route_paths:?}"
+        );
+
+        let edge_kinds: Vec<&str> = fe["edges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|e| e["kind"].as_str())
+            .collect();
+        assert!(
+            edge_kinds.contains(&"request"),
+            "expected request edge, got {edge_kinds:?}"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn frontend_payload_reports_graceful_empty_state_for_cli_only_project() {
+        let base = std::env::temp_dir().join(format!("und-web-cli-only-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("src")).unwrap();
+        fs::write(
+            base.join("src/main.rs"),
+            "pub fn run() { helper(); }\npub fn helper() {}\n",
+        )
+        .unwrap();
+
+        let state = ServerState::new_for_test("127.0.0.1".into(), None);
+        state.open_workspace(base.clone(), None).unwrap();
+
+        let resp = dispatch_request(
+            &make_req("GET /api/graph HTTP/1.1\r\nHost: 127.0.0.1:3847\r\n\r\n"),
+            &state,
+        );
+        let data: Value = serde_json::from_slice(&resp.body).unwrap();
+        let fe = &data["frontend"];
+        assert_eq!(fe["hasFrontend"], false);
+        assert_eq!(fe["nodes"].as_array().unwrap().len(), 0);
+        assert!(fe["emptyReason"].as_str().is_some_and(|s| !s.is_empty()));
+
+        // Build payload should still populate templates and connected call edges
+        let build = &data["build"];
+        assert_eq!(build["hasTemplates"], true);
+        let tpl_names: Vec<&str> = build["templates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert!(tpl_names.contains(&"run"));
+        assert!(tpl_names.contains(&"helper"));
+        assert_eq!(build["nodes"].as_array().unwrap().len(), 2);
+        assert_eq!(build["edges"].as_array().unwrap().len(), 1);
 
         let _ = fs::remove_dir_all(&base);
     }
