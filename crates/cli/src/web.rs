@@ -3126,6 +3126,10 @@ mod tests {
             "/api/project/open",
             "/api/project/pick",
             "/api/fs/list",
+            "resetWorkspaceState",
+            "syncSessionState",
+            "liveRevision",
+            "delete files[key]",
         ] {
             assert!(html.contains(needle), "expected {needle} in index.html");
         }

@@ -1977,6 +1977,9 @@ def get_report():
         liveMode = false,
         workspaceOpened = false,
         workspaceRoot = null,
+        liveRevision = 0,
+        projectFiles = [],
+        pathToFileId = new Map(),
         openingProject = false,
         browserPath = null,
         workspaceLabel = "Order-reporting",
@@ -2434,26 +2437,42 @@ def get_report():
         if (rect.top < b.top + 12) g.y += b.top + 12 - rect.top;
         transform();
       }
-      async function ensureFileSource(file) {
+      async function ensureFileSource(file, { force = false } = {}) {
         const entry = files[file];
-        if (!entry || entry.source !== null && entry.source !== undefined)
+        if (!entry) return;
+        if (
+          !force &&
+          entry.source !== null &&
+          entry.source !== undefined &&
+          (!liveMode || entry.revision === liveRevision)
+        ) {
           return;
+        }
         if (!liveMode) {
           entry.source = "";
           return;
         }
+        const reqRev = liveRevision;
         try {
           const res = await fetch(
             "/api/file?path=" + encodeURIComponent(entry.path),
           );
           const data = await res.json().catch(() => ({}));
+          if (reqRev !== liveRevision || files[file] !== entry) return;
           if (!res.ok) throw new Error(data.error || "HTTP " + res.status);
+          entry.revision = data.revision ?? reqRev;
+          entry.loc = data.loc ?? entry.loc ?? null;
+          entry.language = data.language ?? entry.language ?? null;
+          entry.symbols = data.symbols || [];
+          entry.binary = !!data.binary;
+          entry.truncated = !!data.truncated;
           if (data.source === null || data.source === undefined) {
             entry.source = "// " + (data.error || "File cannot be displayed");
           } else {
             entry.source = data.source;
           }
         } catch (err) {
+          if (reqRev !== liveRevision || files[file] !== entry) return;
           entry.source = "// Could not load file: " + err.message;
         }
       }
@@ -2590,6 +2609,38 @@ def get_report():
         transform();
         renderNodes();
       }
+      function readPreferredMode() {
+        const hashMatch = /mode=(frontend|explore|build)/.exec(
+          window.location.hash || "",
+        );
+        if (hashMatch) return hashMatch[1];
+        try {
+          const saved = JSON.parse(
+            sessionStorage.getItem("und-web-session") || "null",
+          );
+          if (
+            saved &&
+            ["frontend", "explore", "build"].includes(saved.mode)
+          ) {
+            return saved.mode;
+          }
+        } catch {}
+        return null;
+      }
+      function syncSessionState() {
+        try {
+          sessionStorage.setItem(
+            "und-web-session",
+            JSON.stringify({ mode, root: workspaceRoot }),
+          );
+        } catch {}
+        const nextHash = `#mode=${mode}`;
+        if (window.location.hash !== nextHash) {
+          try {
+            history.replaceState(null, "", nextHash);
+          } catch {}
+        }
+      }
       function switchMode(next) {
         if (next === mode) return;
         mode = next;
@@ -2601,6 +2652,7 @@ def get_report():
         renderWorkspace();
         if (!state().visited || state().fitted) fit();
         state().visited = true;
+        syncSessionState();
       }
       function rail(next) {
         if (next === mode) sideVisible = !sideVisible;
@@ -3140,47 +3192,158 @@ def get_report():
           else drawWires();
         });
       }).observe($("board"));
+      function resetWorkspaceState(sameProject) {
+        invalidateRun();
+        pending = null;
+        gesture = null;
+        highlight = null;
+        frontend.trace = null;
+        frontend.highlight = null;
+        frontend.selectedOrder = null;
+        frontend.total = null;
+
+        if (!sameProject) {
+          collapsedDirs.clear();
+          picked.clear();
+          grouping = false;
+          $("filter").value = "";
+          for (const g of [frontend, explore, build]) {
+            g.scale = 1;
+            g.x = 0;
+            g.y = 0;
+            g.fitted = false;
+            g.visited = false;
+            g.selected = null;
+            g.activeFile = null;
+          }
+        }
+      }
+
       function applyLiveGraph(data) {
+        const prevRoot = workspaceRoot;
+        const nextRoot = data.root || null;
+        const sameProject = liveMode && prevRoot && nextRoot && prevRoot === nextRoot;
+
+        // Remember open file paths on same-project rescan so they reopen fresh.
+        const previouslyOpenPaths = sameProject
+          ? new Set(
+              explore.nodes
+                .flatMap((n) => n.open || [])
+                .map((id) => files[id]?.path)
+                .filter(Boolean),
+            )
+          : new Set();
+
         liveMode = true;
         workspaceOpened = data.opened !== false;
-        workspaceRoot = data.root || null;
-        workspaceLabel = data.workspace || (workspaceOpened ? "Workspace" : "No project open");
+        workspaceRoot = nextRoot;
+        liveRevision = data.revision ?? liveRevision + 1;
+        workspaceLabel =
+          data.workspace || (workspaceOpened ? "Workspace" : "No project open");
         liveLanguages = data.languages || [];
         $("workspace-name").textContent = workspaceLabel;
         $("workspace-switcher").title = workspaceRoot || "Switch or open project";
         $("status-label").textContent = workspaceOpened
           ? "Live workspace"
           : "No project open";
-        document.title = workspaceOpened ? `und · ${workspaceLabel}` : "und · Open project";
+        document.title = workspaceOpened
+          ? `und · ${workspaceLabel}`
+          : "und · Open project";
+
+        resetWorkspaceState(sameProject);
+
+        // Replace the file store cleanly so prior project/demo keys never leak.
+        for (const key of Object.keys(files)) delete files[key];
+        pathToFileId = new Map();
 
         for (const f of data.files || []) {
           files[f.id] = {
             path: f.path,
             source: f.source ?? null,
+            revision: null,
+            loc: null,
+            language: null,
+            module: null,
+            inGraph: true,
+            symbols: [],
+            binary: false,
+            truncated: false,
           };
+          pathToFileId.set(f.path, f.id);
         }
-        explore.nodes = (data.modules || []).map((m) => ({
-          id: m.id,
-          name: m.name,
-          icon: m.icon || "folder",
-          color: m.color || "#94b9ed",
-          files: m.files || [],
-          x: m.x,
-          y: m.y,
-          expanded: m.expanded ?? true,
-          open: [],
-        }));
+
+        projectFiles = data.projectFiles || [];
+        for (const pf of projectFiles) {
+          const existingId = pathToFileId.get(pf.path);
+          if (existingId && files[existingId]) {
+            files[existingId].loc = pf.loc ?? files[existingId].loc;
+            files[existingId].language = pf.language ?? files[existingId].language;
+            files[existingId].module = pf.module ?? files[existingId].module;
+            files[existingId].inGraph = !!pf.inGraph;
+            files[existingId].size = pf.size ?? null;
+          } else {
+            const id = pf.id || "pf:" + pf.path;
+            files[id] = {
+              path: pf.path,
+              source: null,
+              revision: null,
+              loc: pf.loc ?? null,
+              language: pf.language ?? null,
+              module: pf.module ?? null,
+              inGraph: !!pf.inGraph,
+              size: pf.size ?? null,
+              symbols: [],
+              binary: false,
+              truncated: false,
+            };
+            pathToFileId.set(pf.path, id);
+          }
+        }
+
+        explore.nodes = (data.modules || []).map((m) => {
+          const open = sameProject
+            ? (m.files || []).filter((id) =>
+                previouslyOpenPaths.has(files[id]?.path),
+              )
+            : [];
+          return {
+            id: m.id,
+            name: m.name,
+            icon: m.icon || "folder",
+            color: m.color || "#94b9ed",
+            files: m.files || [],
+            x: m.x,
+            y: m.y,
+            expanded: open.length ? true : (m.expanded ?? true),
+            open,
+          };
+        });
         explore.selected = explore.nodes[0]?.id ?? null;
         explore.activeFile = null;
         explore.fitted = false;
         liveCalls = data.calls || [];
         liveImports = data.imports || [];
-        highlight = null;
 
-        mode = "explore";
+        const preferred = !sameProject ? readPreferredMode() : mode;
+        mode = sameProject
+          ? mode
+          : preferred && ["frontend", "explore", "build"].includes(preferred)
+            ? preferred
+            : "explore";
         renderWorkspace();
         fit();
-        explore.visited = true;
+        state().visited = true;
+        syncSessionState();
+
+        // Re-fetch any reopened files on rescan so disk edits show immediately.
+        if (sameProject && previouslyOpenPaths.size) {
+          const reopenIds = explore.nodes.flatMap((n) => n.open || []);
+          Promise.all(
+            reopenIds.map((id) => ensureFileSource(id, { force: true })),
+          ).then(() => {
+            if (mode === "explore") renderNodes();
+          });
+        }
       }
 
       function setProjectDialogStatus(message, isError = false) {
