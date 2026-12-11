@@ -143,17 +143,17 @@ impl ServerState {
             anyhow::bail!("`{}` is not a folder", root.display());
         }
         let revision = self.next_revision();
-        let (payload, files_payload, meta, file_symbols) =
-            scan_and_build_json(&canonical_root, db_path.clone(), revision)?;
+        let scanned = scan_and_build_json(&canonical_root, db_path.clone(), revision)?;
+        let payload = scanned.payload.clone();
         let workspace = ActiveWorkspace {
             root,
             canonical_root: canonical_root.clone(),
             db_path,
             revision,
-            meta,
-            file_symbols,
-            payload: payload.clone(),
-            files_payload,
+            meta: scanned.meta,
+            file_symbols: scanned.file_symbols,
+            payload: scanned.payload,
+            files_payload: scanned.files_payload,
         };
         let mut guard = self
             .active
@@ -186,8 +186,8 @@ impl ServerState {
             return Ok(None);
         };
         let revision = self.next_revision();
-        let (payload, files_payload, meta, file_symbols) =
-            scan_and_build_json(&canonical_root, db_path, revision)?;
+        let scanned = scan_and_build_json(&canonical_root, db_path, revision)?;
+        let payload = scanned.payload.clone();
         let mut guard = self
             .active
             .write()
@@ -196,10 +196,10 @@ impl ServerState {
             if current.canonical_root == canonical_root {
                 current.root = root;
                 current.revision = revision;
-                current.meta = meta;
-                current.file_symbols = file_symbols;
-                current.payload = payload.clone();
-                current.files_payload = files_payload;
+                current.meta = scanned.meta;
+                current.file_symbols = scanned.file_symbols;
+                current.payload = scanned.payload;
+                current.files_payload = scanned.files_payload;
             }
         }
         Ok(Some(payload))
@@ -332,16 +332,18 @@ pub fn run(opts: WebOptions) -> Result<()> {
     Ok(())
 }
 
+struct ScannedWorkspace {
+    payload: String,
+    files_payload: String,
+    meta: ProjectMeta,
+    file_symbols: HashMap<String, Vec<FileSymbol>>,
+}
+
 fn scan_and_build_json(
     root: &Path,
     db_path: Option<PathBuf>,
     revision: u64,
-) -> Result<(
-    String,
-    String,
-    ProjectMeta,
-    HashMap<String, Vec<FileSymbol>>,
-)> {
+) -> Result<ScannedWorkspace> {
     let report = scan(&ScanOptions {
         root: root.to_path_buf(),
         db_path: db_path.clone(),
@@ -385,12 +387,12 @@ fn scan_and_build_json(
         edge_count: payload["calls"].as_array().map(|a| a.len()).unwrap_or(0)
             + payload["imports"].as_array().map(|a| a.len()).unwrap_or(0),
     };
-    Ok((
-        serde_json::to_string(&payload)?,
-        serde_json::to_string(&files_payload)?,
+    Ok(ScannedWorkspace {
+        payload: serde_json::to_string(&payload)?,
+        files_payload: serde_json::to_string(&files_payload)?,
         meta,
         file_symbols,
-    ))
+    })
 }
 
 fn extract_file_symbols(graph: &Graph) -> HashMap<String, Vec<FileSymbol>> {
@@ -1226,11 +1228,11 @@ fn is_within_root(canonical_root: &Path, candidate: &Path) -> bool {
     }
     let root_clean = strip_verbatim_prefix(canonical_root);
     let cand_clean = strip_verbatim_prefix(candidate);
-    if cand_clean.starts_with(&root_clean) {
-        return true;
-    }
     #[cfg(windows)]
     {
+        if cand_clean.starts_with(&root_clean) {
+            return true;
+        }
         let root_lower = root_clean.to_string_lossy().to_ascii_lowercase();
         let cand_lower = cand_clean.to_string_lossy().to_ascii_lowercase();
         if cand_lower == root_lower {
@@ -1241,11 +1243,11 @@ fn is_within_root(canonical_root: &Path, candidate: &Path) -> bool {
         } else {
             format!("{root_lower}\\")
         };
-        return cand_lower.starts_with(&prefix);
+        cand_lower.starts_with(&prefix)
     }
     #[cfg(not(windows))]
     {
-        false
+        cand_clean.starts_with(&root_clean)
     }
 }
 
@@ -2006,59 +2008,69 @@ fn build_frontend_payload(
         backend_files.remove(p);
     }
 
+    struct FrontendRole<'a> {
+        id: &'a str,
+        title: &'a str,
+        icon: &'a str,
+        color: &'a str,
+        x: i32,
+        files: &'a BTreeSet<String>,
+    }
+
     let mut nodes_json: Vec<Value> = Vec::new();
-    let roles: &[(&str, &str, &str, &str, i32, &BTreeSet<String>)] = &[
-        (
-            "component",
-            "UI Components",
-            "component",
-            "#97c7dd",
-            40,
-            &component_files,
-        ),
-        (
-            "client",
-            "API Client",
-            "exchange",
-            "#94b9ed",
-            380,
-            &client_files,
-        ),
-        (
-            "api",
-            "Server Routes",
-            "terminal",
-            "#e0bb8e",
-            720,
-            &api_files,
-        ),
-        (
-            "backend",
-            "Backend Logic",
-            "calc",
-            "#a8d8a8",
-            1060,
-            &backend_files,
-        ),
+    let roles = [
+        FrontendRole {
+            id: "component",
+            title: "UI Components",
+            icon: "component",
+            color: "#97c7dd",
+            x: 40,
+            files: &component_files,
+        },
+        FrontendRole {
+            id: "client",
+            title: "API Client",
+            icon: "exchange",
+            color: "#94b9ed",
+            x: 380,
+            files: &client_files,
+        },
+        FrontendRole {
+            id: "api",
+            title: "Server Routes",
+            icon: "terminal",
+            color: "#e0bb8e",
+            x: 720,
+            files: &api_files,
+        },
+        FrontendRole {
+            id: "backend",
+            title: "Backend Logic",
+            icon: "calc",
+            color: "#a8d8a8",
+            x: 1060,
+            files: &backend_files,
+        },
     ];
 
-    for (role_id, title, icon, color, x, set) in roles {
-        if set.is_empty() {
+    for role in roles {
+        if role.files.is_empty() {
             continue;
         }
-        let file_ids: Vec<String> = set
+        let file_ids: Vec<String> = role
+            .files
             .iter()
             .take(MAX_FILES_PER_MODULE)
             .map(|p| ensure_file_id(p, path_to_id, files_json))
             .collect();
         nodes_json.push(json!({
-            "id": format!("fe-{role_id}"),
-            "name": title,
-            "role": role_id,
-            "icon": icon,
-            "color": color,
+            "id": format!("fe-{}", role.id),
+            "name": role.title,
+            "role": role.id,
+            "icon": role.icon,
+            "color": role.color,
             "files": file_ids,
-            "x": x,
+            "x": role.x,
             "y": 40,
             "expanded": true,
         }));
