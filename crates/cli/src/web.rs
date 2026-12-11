@@ -1,0 +1,2186 @@
+//! Local web server (`und web` / `und serve`) serving the interactive browser
+//! canvas backed by `und-core`.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+use std::thread;
+
+use anyhow::{Context, Result};
+use serde_json::{json, Value};
+use und_core::lang::{classify, FileClass};
+use und_core::model::{EdgeKind, Graph, NodeKind};
+use und_core::path_text;
+use und_core::project_file;
+use und_core::store::Store;
+use und_core::walk;
+use und_core::{scan, ScanOptions};
+
+const INDEX_HTML: &str = include_str!("../web/index.html");
+const MAX_FILE_BYTES: u64 = 512 * 1024;
+const MAX_BODY_BYTES: usize = 256 * 1024;
+const MAX_HEADERS: usize = 64;
+const MAX_FS_ENTRIES: usize = 500;
+const MAX_EDGES_PER_KIND: usize = 120;
+const MAX_FILES_PER_MODULE: usize = 24;
+
+const MODULE_PALETTE: &[(&str, &str)] = &[
+    ("#beace9", "terminal"),
+    ("#94b9ed", "load"),
+    ("#a8d8a8", "calc"),
+    ("#e0bb8e", "report"),
+    ("#97c7dd", "component"),
+    ("#9dd9ca", "folder"),
+];
+
+pub struct WebOptions {
+    pub root: Option<PathBuf>,
+    pub db_path: Option<PathBuf>,
+    pub host: String,
+    pub port: u16,
+    pub open_browser: bool,
+}
+
+#[derive(Clone)]
+struct ProjectMeta {
+    name: String,
+    path: String,
+    languages: Vec<String>,
+    file_count: usize,
+    module_count: usize,
+    edge_count: usize,
+}
+
+impl ProjectMeta {
+    fn to_json(&self) -> Value {
+        json!({
+            "name": self.name,
+            "path": self.path,
+            "languages": self.languages,
+            "fileCount": self.file_count,
+            "moduleCount": self.module_count,
+            "edgeCount": self.edge_count,
+        })
+    }
+}
+
+struct ActiveWorkspace {
+    root: PathBuf,
+    canonical_root: PathBuf,
+    db_path: Option<PathBuf>,
+    meta: ProjectMeta,
+    payload: String,
+    files_payload: String,
+}
+
+struct ServerState {
+    active: RwLock<Option<ActiveWorkspace>>,
+    bind_host: String,
+    repos_path: Option<PathBuf>,
+}
+
+impl ServerState {
+    fn new(bind_host: String) -> Self {
+        Self {
+            active: RwLock::new(None),
+            bind_host,
+            repos_path: default_repos_json_path(),
+        }
+    }
+
+    #[cfg(test)]
+    fn new_for_test(bind_host: String, repos_path: Option<PathBuf>) -> Self {
+        Self {
+            active: RwLock::new(None),
+            bind_host,
+            repos_path,
+        }
+    }
+
+    fn open_workspace(&self, root: PathBuf, db_path: Option<PathBuf>) -> Result<String> {
+        let canonical_root = fs::canonicalize(&root)
+            .with_context(|| format!("could not find project folder `{}`", root.display()))?;
+        if !canonical_root.is_dir() {
+            anyhow::bail!("`{}` is not a folder", root.display());
+        }
+        let (payload, files_payload, meta) =
+            scan_and_build_json(&canonical_root, db_path.clone())?;
+        let workspace = ActiveWorkspace {
+            root,
+            canonical_root: canonical_root.clone(),
+            db_path,
+            meta,
+            payload: payload.clone(),
+            files_payload,
+        };
+        let mut guard = self
+            .active
+            .write()
+            .map_err(|_| anyhow::anyhow!("workspace state lock poisoned"))?;
+        *guard = Some(workspace);
+        drop(guard);
+
+        if let Some(repos_path) = self.repos_path.as_deref() {
+            let _ = record_recent_project(repos_path, &canonical_root);
+        }
+        Ok(payload)
+    }
+
+    fn rescan_active(&self) -> Result<Option<String>> {
+        let target = {
+            let guard = self
+                .active
+                .read()
+                .map_err(|_| anyhow::anyhow!("workspace state lock poisoned"))?;
+            guard
+                .as_ref()
+                .map(|ws| (ws.root.clone(), ws.canonical_root.clone(), ws.db_path.clone()))
+        };
+        let Some((root, canonical_root, db_path)) = target else {
+            return Ok(None);
+        };
+        let (payload, files_payload, meta) = scan_and_build_json(&canonical_root, db_path)?;
+        let mut guard = self
+            .active
+            .write()
+            .map_err(|_| anyhow::anyhow!("workspace state lock poisoned"))?;
+        if let Some(current) = guard.as_mut() {
+            if current.canonical_root == canonical_root {
+                current.root = root;
+                current.meta = meta;
+                current.payload = payload.clone();
+                current.files_payload = files_payload;
+            }
+        }
+        Ok(Some(payload))
+    }
+
+    fn graph_payload(&self) -> String {
+        self.active
+            .read()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(|ws| ws.payload.clone()))
+            .unwrap_or_else(empty_graph_json)
+    }
+
+    fn files_payload(&self) -> String {
+        self.active
+            .read()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(|ws| ws.files_payload.clone()))
+            .unwrap_or_else(empty_files_json)
+    }
+
+    fn active_canonical_root(&self) -> Option<PathBuf> {
+        self.active
+            .read()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(|ws| ws.canonical_root.clone()))
+    }
+
+    fn active_root_display(&self) -> Option<String> {
+        self.active
+            .read()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(|ws| ws.root.display().to_string()))
+    }
+
+    fn active_meta(&self) -> Option<ProjectMeta> {
+        self.active
+            .read()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(|ws| ws.meta.clone()))
+    }
+}
+
+fn empty_graph_json() -> String {
+    json!({
+        "live": true,
+        "opened": false,
+        "workspace": Value::Null,
+        "root": Value::Null,
+        "languages": [],
+        "files": [],
+        "projectFiles": [],
+        "modules": [],
+        "calls": [],
+        "imports": [],
+    })
+    .to_string()
+}
+
+fn empty_files_json() -> String {
+    json!({
+        "opened": false,
+        "workspace": Value::Null,
+        "files": [],
+    })
+    .to_string()
+}
+
+pub fn run(opts: WebOptions) -> Result<()> {
+    let state = Arc::new(ServerState::new(opts.host.clone()));
+    if let Some(root) = opts.root {
+        state.open_workspace(root, opts.db_path)?;
+    }
+
+    let addr = format!("{}:{}", opts.host, opts.port);
+    let listener = TcpListener::bind(&addr)
+        .with_context(|| format!("could not listen on {addr} (try another --port)"))?;
+    let local_addr = listener.local_addr()?;
+    let url = format!("http://{}:{}", opts.host, local_addr.port());
+
+    println!("und web running at {url}");
+    if let Some(root) = state.active_canonical_root() {
+        println!("Project: {}", root.display());
+    } else {
+        println!("Project: none (open one from the browser)");
+    }
+    println!("Press Ctrl-C to stop.");
+
+    if opts.open_browser {
+        let _ = open_in_browser(&url);
+    }
+
+    for stream in listener.incoming() {
+        let Ok(stream) = stream else { continue };
+        let state = Arc::clone(&state);
+        thread::spawn(move || {
+            let _ = handle_connection(stream, &state);
+        });
+    }
+
+    Ok(())
+}
+
+fn scan_and_build_json(
+    root: &Path,
+    db_path: Option<PathBuf>,
+) -> Result<(String, String, ProjectMeta)> {
+    let report = scan(&ScanOptions {
+        root: root.to_path_buf(),
+        db_path: db_path.clone(),
+        force: false,
+    })?;
+    let store = match db_path {
+        Some(path) => Store::open(&path)?,
+        None => Store::open(&report.db_path)?,
+    };
+    let graph = store.load_graph()?;
+    let payload = build_web_graph(root, &graph);
+    let files_payload = json!({
+        "opened": true,
+        "workspace": payload["workspace"],
+        "files": payload["projectFiles"],
+    });
+    let meta = ProjectMeta {
+        name: payload["workspace"]
+            .as_str()
+            .unwrap_or("workspace")
+            .to_string(),
+        path: root.display().to_string(),
+        languages: payload["languages"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default(),
+        file_count: payload["projectFiles"]
+            .as_array()
+            .map(|a| a.len())
+            .unwrap_or(0),
+        module_count: payload["modules"].as_array().map(|a| a.len()).unwrap_or(0),
+        edge_count: payload["calls"].as_array().map(|a| a.len()).unwrap_or(0)
+            + payload["imports"].as_array().map(|a| a.len()).unwrap_or(0),
+    };
+    Ok((
+        serde_json::to_string(&payload)?,
+        serde_json::to_string(&files_payload)?,
+        meta,
+    ))
+}
+
+struct HttpRequest {
+    method: String,
+    path: String,
+    query: Option<String>,
+    headers: HashMap<String, String>,
+    body: Vec<u8>,
+}
+
+impl HttpRequest {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers.get(&name.to_ascii_lowercase()).map(String::as_str)
+    }
+
+    fn json_body(&self) -> Result<Value> {
+        if self.body.is_empty() {
+            return Ok(Value::Null);
+        }
+        serde_json::from_slice(&self.body).context("invalid JSON request body")
+    }
+}
+
+struct HttpResponse {
+    status: &'static str,
+    content_type: &'static str,
+    body: Vec<u8>,
+}
+
+impl HttpResponse {
+    fn html(status: &'static str, body: &[u8]) -> Self {
+        Self {
+            status,
+            content_type: "text/html; charset=utf-8",
+            body: body.to_vec(),
+        }
+    }
+
+    fn json_raw(status: &'static str, body: String) -> Self {
+        Self {
+            status,
+            content_type: "application/json; charset=utf-8",
+            body: body.into_bytes(),
+        }
+    }
+
+    fn json(status: &'static str, value: &Value) -> Self {
+        Self::json_raw(status, value.to_string())
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ParseError {
+    BadRequest(&'static str),
+    PayloadTooLarge,
+}
+
+fn parse_http_request<R: BufRead>(reader: &mut R) -> Result<Option<HttpRequest>, ParseError> {
+    let mut request_line = String::new();
+    let n = reader
+        .read_line(&mut request_line)
+        .map_err(|_| ParseError::BadRequest("failed to read request line"))?;
+    if n == 0 {
+        return Ok(None);
+    }
+
+    let mut parts = request_line.split_whitespace();
+    let Some(method) = parts.next() else {
+        return Err(ParseError::BadRequest("missing HTTP method"));
+    };
+    let Some(target) = parts.next() else {
+        return Err(ParseError::BadRequest("missing request target"));
+    };
+    let (path, query) = match target.split_once('?') {
+        Some((p, q)) => (p.to_string(), Some(q.to_string())),
+        None => (target.to_string(), None),
+    };
+
+    let mut headers = HashMap::new();
+    let mut header_line = String::new();
+    for _ in 0..MAX_HEADERS {
+        header_line.clear();
+        let read = reader
+            .read_line(&mut header_line)
+            .map_err(|_| ParseError::BadRequest("failed to read headers"))?;
+        if read == 0 || header_line == "\r\n" || header_line == "\n" {
+            break;
+        }
+        if let Some((name, value)) = header_line.split_once(':') {
+            headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
+        }
+    }
+
+    let content_length = match headers.get("content-length") {
+        Some(raw) => raw
+            .parse::<usize>()
+            .map_err(|_| ParseError::BadRequest("invalid Content-Length header"))?,
+        None => 0,
+    };
+    if content_length > MAX_BODY_BYTES {
+        return Err(ParseError::PayloadTooLarge);
+    }
+
+    let mut body = vec![0u8; content_length];
+    if content_length > 0 {
+        reader
+            .read_exact(&mut body)
+            .map_err(|_| ParseError::BadRequest("incomplete request body"))?;
+    }
+
+    Ok(Some(HttpRequest {
+        method: method.to_string(),
+        path,
+        query,
+        headers,
+        body,
+    }))
+}
+
+fn is_allowed_local_host(host: &str, bind_host: &str) -> bool {
+    let host = host.trim().to_ascii_lowercase();
+    let bare = if let Some(bracketed) = host.strip_prefix('[') {
+        bracketed
+            .split_once(']')
+            .map(|(ip, _)| ip)
+            .unwrap_or(host.as_str())
+    } else {
+        host.split_once(':').map(|(h, _)| h).unwrap_or(host.as_str())
+    };
+    let bind_lower = bind_host.trim().to_ascii_lowercase();
+    matches!(bare, "localhost" | "127.0.0.1" | "::1")
+        || (!bind_lower.is_empty() && bare == bind_lower)
+}
+
+fn origin_host(origin: &str) -> Option<&str> {
+    let rest = origin
+        .strip_prefix("http://")
+        .or_else(|| origin.strip_prefix("https://"))?;
+    let authority = rest.split('/').next()?;
+    if authority.is_empty() {
+        None
+    } else {
+        Some(authority)
+    }
+}
+
+fn is_mutating_or_sensitive(req: &HttpRequest) -> bool {
+    matches!(req.method.as_str(), "POST" | "PUT" | "DELETE" | "PATCH")
+        || req.path == "/api/projects"
+        || req.path.starts_with("/api/fs/")
+        || req.path.starts_with("/api/project/")
+}
+
+fn check_local_request(req: &HttpRequest, bind_host: &str) -> Result<(), &'static str> {
+    if let Some(host) = req.header("host") {
+        if !is_allowed_local_host(host, bind_host) {
+            return Err("forbidden host");
+        }
+    }
+    if is_mutating_or_sensitive(req) {
+        if let Some(site) = req.header("sec-fetch-site") {
+            if site.eq_ignore_ascii_case("cross-site") {
+                return Err("cross-site request blocked");
+            }
+        }
+        if let Some(origin) = req.header("origin") {
+            let Some(host) = origin_host(origin) else {
+                return Err("invalid origin header");
+            };
+            if !is_allowed_local_host(host, bind_host) {
+                return Err("cross-origin request blocked");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn dispatch_request(req: &HttpRequest, state: &ServerState) -> HttpResponse {
+    if let Err(reason) = check_local_request(req, &state.bind_host) {
+        return HttpResponse::json("403 Forbidden", &json!({ "error": reason }));
+    }
+
+    match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/") | ("GET", "/index.html") => {
+            HttpResponse::html("200 OK", INDEX_HTML.as_bytes())
+        }
+        ("GET", "/api/graph") => HttpResponse::json_raw("200 OK", state.graph_payload()),
+        ("GET", "/api/files") => HttpResponse::json_raw("200 OK", state.files_payload()),
+        ("GET", "/api/projects") => handle_projects_list(state),
+        ("POST", "/api/project/open") => handle_project_open(req, state),
+        ("POST", "/api/project/pick") => handle_project_pick(req, state, pick_folder_native),
+        ("GET", "/api/fs/list") => handle_fs_list(req, state),
+        ("POST", "/api/rescan") => match state.rescan_active() {
+            Ok(Some(body)) => HttpResponse::json_raw("200 OK", body),
+            Ok(None) => HttpResponse::json("400 Bad Request", &json!({ "error": "no project open" })),
+            Err(err) => HttpResponse::json(
+                "500 Internal Server Error",
+                &json!({ "error": err.to_string() }),
+            ),
+        },
+        ("GET", "/api/file") => {
+            let Some(canonical_root) = state.active_canonical_root() else {
+                return HttpResponse::json("404 Not Found", &json!({ "error": "no project open" }));
+            };
+            let rel = req
+                .query
+                .as_deref()
+                .and_then(|q| query_param(q, "path"))
+                .unwrap_or_default();
+            let (status, body) = read_project_file_response(&canonical_root, &rel);
+            HttpResponse::json(status, &body)
+        }
+        _ => HttpResponse::json(
+            "404 Not Found",
+            &json!({
+                "error": "not found",
+                "root": state.active_root_display(),
+            }),
+        ),
+    }
+}
+
+fn user_home_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        std::env::var_os("USERPROFILE")
+            .or_else(|| std::env::var_os("HOME"))
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    }
+}
+
+fn default_repos_json_path() -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        user_home_dir().map(|h| {
+            h.join("Library")
+                .join("Application Support")
+                .join("und")
+                .join("repos.json")
+        })
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::env::var_os("APPDATA")
+            .filter(|v| !v.is_empty())
+            .map(|d| PathBuf::from(d).join("und").join("repos.json"))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| user_home_dir().map(|h| h.join(".config")))
+            .map(|d| d.join("und").join("repos.json"))
+    }
+}
+
+fn expand_user_path(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    if trimmed == "~" {
+        if let Some(home) = user_home_dir() {
+            return home;
+        }
+    } else if let Some(rest) = trimmed.strip_prefix("~/").or_else(|| trimmed.strip_prefix("~\\")) {
+        if let Some(home) = user_home_dir() {
+            return home.join(rest);
+        }
+    }
+    PathBuf::from(trimmed)
+}
+
+fn folder_shortcuts(state: &ServerState) -> Vec<Value> {
+    let mut shortcuts = Vec::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+
+    let mut push = |name: &str, path: PathBuf| {
+        let canonical = fs::canonicalize(&path).unwrap_or(path);
+        if !canonical.is_dir() {
+            return;
+        }
+        let text = canonical.display().to_string();
+        if seen.insert(text.clone()) {
+            shortcuts.push(json!({ "name": name, "path": text }));
+        }
+    };
+
+    if let Some(active) = state.active_canonical_root() {
+        push("Active project", active);
+    }
+    if let Some(home) = user_home_dir() {
+        push("Home", home);
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        push("Current folder", cwd);
+    }
+    shortcuts
+}
+
+fn read_recent_projects(repos_path: Option<&Path>, active_root: Option<&Path>) -> Vec<Value> {
+    let Some(path) = repos_path else {
+        return Vec::new();
+    };
+    let Ok(raw) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let Ok(doc) = serde_json::from_str::<Value>(&raw) else {
+        return Vec::new();
+    };
+    let Some(repos) = doc.get("repos").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+
+    let active_str = active_root.map(|p| p.display().to_string());
+    let mut entries: Vec<(bool, bool, String, Value)> = Vec::new();
+
+    for key in repos.keys() {
+        let dir = Path::new(key);
+        let exists = dir.is_dir();
+        let is_git = exists && dir.join(".git").exists();
+        let is_active = active_str.as_deref() == Some(key.as_str());
+        let name = dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(key.as_str())
+            .to_string();
+        let sort_key = name.to_ascii_lowercase();
+        entries.push((
+            is_active,
+            exists,
+            sort_key,
+            json!({
+                "name": name,
+                "path": key,
+                "exists": exists,
+                "isGit": is_git,
+                "active": is_active,
+            }),
+        ));
+    }
+
+    entries.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    entries.into_iter().map(|(_, _, _, v)| v).collect()
+}
+
+fn record_recent_project(repos_path: &Path, canonical_root: &Path) -> Result<()> {
+    let mut doc = fs::read_to_string(repos_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({ "repos": {} }));
+
+    if !doc.get("repos").is_some_and(Value::is_object) {
+        doc["repos"] = json!({});
+    }
+
+    let key = canonical_root.display().to_string();
+    let repos = doc["repos"]
+        .as_object_mut()
+        .expect("repos ensured to be an object");
+    match repos.get_mut(&key) {
+        Some(existing) if existing.is_object() => {
+            existing["visited"] = json!(true);
+        }
+        _ => {
+            repos.insert(key, json!({ "visited": true }));
+        }
+    }
+
+    if let Some(parent) = repos_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let body = serde_json::to_string_pretty(&doc)?;
+    let tmp = repos_path.with_extension(format!("json.tmp.{}", std::process::id()));
+    fs::write(&tmp, body)?;
+    fs::rename(&tmp, repos_path)?;
+    Ok(())
+}
+
+fn handle_projects_list(state: &ServerState) -> HttpResponse {
+    let active_root = state.active_canonical_root();
+    let active = state.active_meta().map(|m| m.to_json());
+    let recent = read_recent_projects(state.repos_path.as_deref(), active_root.as_deref());
+    let shortcuts = folder_shortcuts(state);
+    HttpResponse::json(
+        "200 OK",
+        &json!({
+            "active": active,
+            "recent": recent,
+            "shortcuts": shortcuts,
+        }),
+    )
+}
+
+fn handle_project_open(req: &HttpRequest, state: &ServerState) -> HttpResponse {
+    let body = match req.json_body() {
+        Ok(val) => val,
+        Err(err) => {
+            return HttpResponse::json("400 Bad Request", &json!({ "error": err.to_string() }));
+        }
+    };
+    let Some(raw_path) = body
+        .get("path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return HttpResponse::json(
+            "400 Bad Request",
+            &json!({ "error": "missing project `path`" }),
+        );
+    };
+    let db_path = body
+        .get("db")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(expand_user_path);
+
+    let candidate = expand_user_path(raw_path);
+    if !candidate.exists() {
+        return HttpResponse::json(
+            "404 Not Found",
+            &json!({ "error": format!("folder not found: {}", candidate.display()) }),
+        );
+    }
+    if !candidate.is_dir() {
+        return HttpResponse::json(
+            "400 Bad Request",
+            &json!({ "error": format!("not a folder: {}", candidate.display()) }),
+        );
+    }
+
+    match state.open_workspace(candidate, db_path) {
+        Ok(payload) => HttpResponse::json_raw("200 OK", payload),
+        Err(err) => HttpResponse::json(
+            "500 Internal Server Error",
+            &json!({ "error": err.to_string() }),
+        ),
+    }
+}
+
+fn handle_fs_list(req: &HttpRequest, state: &ServerState) -> HttpResponse {
+    let raw_path = req
+        .query
+        .as_deref()
+        .and_then(|q| query_param(q, "path"))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let show_hidden = req
+        .query
+        .as_deref()
+        .and_then(|q| query_param(q, "showHidden"))
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+
+    let target = match raw_path {
+        Some(p) => expand_user_path(&p),
+        None => state
+            .active_canonical_root()
+            .and_then(|p| p.parent().map(Path::to_path_buf))
+            .or_else(|| state.active_canonical_root())
+            .or_else(user_home_dir)
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_else(|| PathBuf::from(".")),
+    };
+
+    if !target.exists() {
+        return HttpResponse::json(
+            "404 Not Found",
+            &json!({ "error": format!("folder not found: {}", target.display()) }),
+        );
+    }
+    if !target.is_dir() {
+        return HttpResponse::json(
+            "400 Bad Request",
+            &json!({ "error": format!("not a folder: {}", target.display()) }),
+        );
+    }
+    let canonical = fs::canonicalize(&target).unwrap_or(target);
+    let read_dir = match fs::read_dir(&canonical) {
+        Ok(rd) => rd,
+        Err(err) => {
+            return HttpResponse::json(
+                "403 Forbidden",
+                &json!({ "error": format!("cannot read folder: {err}") }),
+            );
+        }
+    };
+
+    let mut dirs: Vec<(String, Value)> = Vec::new();
+    for entry in read_dir.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !show_hidden && name.starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let is_git = path.join(".git").exists();
+        let has_und = path.join(".und").exists();
+        dirs.push((
+            name.to_ascii_lowercase(),
+            json!({
+                "name": name,
+                "path": path.display().to_string(),
+                "isGit": is_git,
+                "hasUnd": has_und,
+            }),
+        ));
+    }
+
+    dirs.sort_by(|a, b| a.0.cmp(&b.0));
+    let truncated = dirs.len() > MAX_FS_ENTRIES;
+    let entries: Vec<Value> = dirs
+        .into_iter()
+        .take(MAX_FS_ENTRIES)
+        .map(|(_, v)| v)
+        .collect();
+    let parent = canonical.parent().map(|p| p.display().to_string());
+
+    HttpResponse::json(
+        "200 OK",
+        &json!({
+            "path": canonical.display().to_string(),
+            "parent": parent,
+            "isGit": canonical.join(".git").exists(),
+            "hasUnd": canonical.join(".und").exists(),
+            "truncated": truncated,
+            "entries": entries,
+            "shortcuts": folder_shortcuts(state),
+        }),
+    )
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum FolderPickOutcome {
+    Selected(PathBuf),
+    Cancelled,
+    Unavailable(String),
+}
+
+fn pick_folder_native() -> FolderPickOutcome {
+    #[cfg(target_os = "macos")]
+    {
+        let output = std::process::Command::new("osascript")
+            .args([
+                "-e",
+                r#"POSIX path of (choose folder with prompt "Open project folder")"#,
+            ])
+            .output();
+        match output {
+            Ok(out) if out.status.success() => {
+                let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if path.is_empty() {
+                    FolderPickOutcome::Cancelled
+                } else {
+                    FolderPickOutcome::Selected(PathBuf::from(path))
+                }
+            }
+            Ok(out) => {
+                let err = String::from_utf8_lossy(&out.stderr);
+                if err.contains("-128") || err.to_ascii_lowercase().contains("cancel") {
+                    FolderPickOutcome::Cancelled
+                } else {
+                    FolderPickOutcome::Unavailable(err.trim().to_string())
+                }
+            }
+            Err(err) => FolderPickOutcome::Unavailable(err.to_string()),
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(out) = std::process::Command::new("zenity")
+            .args(["--file-selection", "--directory", "--title=Open project folder"])
+            .output()
+        {
+            if out.status.success() {
+                let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                return if path.is_empty() {
+                    FolderPickOutcome::Cancelled
+                } else {
+                    FolderPickOutcome::Selected(PathBuf::from(path))
+                };
+            }
+            if out.status.code() == Some(1) {
+                return FolderPickOutcome::Cancelled;
+            }
+        }
+        if let Ok(out) = std::process::Command::new("kdialog")
+            .args(["--getexistingdirectory", "."])
+            .output()
+        {
+            if out.status.success() {
+                let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                return if path.is_empty() {
+                    FolderPickOutcome::Cancelled
+                } else {
+                    FolderPickOutcome::Selected(PathBuf::from(path))
+                };
+            }
+            return FolderPickOutcome::Cancelled;
+        }
+        FolderPickOutcome::Unavailable("neither zenity nor kdialog is installed".into())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let script = "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.FolderBrowserDialog; if ($d.ShowDialog() -eq 'OK') { Write-Output $d.SelectedPath }";
+        match std::process::Command::new("powershell")
+            .args(["-NoProfile", "-Command", script])
+            .output()
+        {
+            Ok(out) if out.status.success() => {
+                let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if path.is_empty() {
+                    FolderPickOutcome::Cancelled
+                } else {
+                    FolderPickOutcome::Selected(PathBuf::from(path))
+                }
+            }
+            Ok(out) => {
+                FolderPickOutcome::Unavailable(String::from_utf8_lossy(&out.stderr).trim().into())
+            }
+            Err(err) => FolderPickOutcome::Unavailable(err.to_string()),
+        }
+    }
+}
+
+fn handle_project_pick<F>(req: &HttpRequest, state: &ServerState, picker: F) -> HttpResponse
+where
+    F: FnOnce() -> FolderPickOutcome,
+{
+    let should_open = req
+        .json_body()
+        .ok()
+        .and_then(|v| v.get("open").and_then(Value::as_bool))
+        .unwrap_or(false);
+
+    match picker() {
+        FolderPickOutcome::Cancelled => HttpResponse::json(
+            "200 OK",
+            &json!({ "cancelled": true, "path": Value::Null }),
+        ),
+        FolderPickOutcome::Unavailable(reason) => HttpResponse::json(
+            "501 Not Implemented",
+            &json!({
+                "error": format!("native folder picker unavailable: {reason}"),
+                "fallback": "browser",
+            }),
+        ),
+        FolderPickOutcome::Selected(path) => {
+            let display = path.display().to_string();
+            if should_open {
+                match state.open_workspace(path, None) {
+                    Ok(payload) => HttpResponse::json_raw("200 OK", payload),
+                    Err(err) => HttpResponse::json(
+                        "500 Internal Server Error",
+                        &json!({ "error": err.to_string(), "path": display }),
+                    ),
+                }
+            } else {
+                HttpResponse::json(
+                    "200 OK",
+                    &json!({ "cancelled": false, "path": display }),
+                )
+            }
+        }
+    }
+}
+
+fn handle_connection(mut stream: TcpStream, state: &ServerState) -> Result<()> {
+    let mut reader = BufReader::new(stream.try_clone()?);
+    let response = match parse_http_request(&mut reader) {
+        Ok(Some(req)) => dispatch_request(&req, state),
+        Ok(None) => return Ok(()),
+        Err(ParseError::BadRequest(msg)) => {
+            HttpResponse::json("400 Bad Request", &json!({ "error": msg }))
+        }
+        Err(ParseError::PayloadTooLarge) => HttpResponse::json(
+            "413 Payload Too Large",
+            &json!({ "error": "request body too large" }),
+        ),
+    };
+    write_response(
+        &mut stream,
+        response.status,
+        response.content_type,
+        &response.body,
+    )
+}
+
+fn write_response(
+    stream: &mut TcpStream,
+    status: &str,
+    content_type: &str,
+    body: &[u8],
+) -> Result<()> {
+    let header = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(header.as_bytes())?;
+    stream.write_all(body)?;
+    stream.flush()?;
+    Ok(())
+}
+
+/// Normalize a project-relative path into POSIX `/` form and reject unsafe
+/// cross-platform inputs (absolute paths, drive letters, UNC paths, Windows
+/// device names, alternate data streams, null bytes, or `..` traversal).
+fn normalize_rel_path(raw: &str) -> Result<String> {
+    if raw.is_empty() || raw.contains('\0') {
+        anyhow::bail!("invalid file path");
+    }
+    if !path_text::is_plain(raw) {
+        anyhow::bail!("unsupported or unsafe file path");
+    }
+    let posix = raw.replace('\\', "/");
+    if posix.starts_with('/') {
+        anyhow::bail!("absolute paths are not allowed");
+    }
+    if matches!(
+        posix.as_bytes(),
+        [drive, b':', ..] if drive.is_ascii_alphabetic()
+    ) {
+        anyhow::bail!("drive-qualified paths are not allowed");
+    }
+
+    let mut clean_parts: Vec<&str> = Vec::new();
+    for part in posix.split('/') {
+        match part {
+            "" | "." => continue,
+            ".." => anyhow::bail!("path traversal is not allowed"),
+            seg => clean_parts.push(seg),
+        }
+    }
+    if clean_parts.is_empty() {
+        anyhow::bail!("invalid file path");
+    }
+    Ok(clean_parts.join("/"))
+}
+
+/// Strip Windows verbatim prefix (`\\?\`) for consistent cross-platform
+/// path comparisons when comparing canonicalized paths.
+fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+    let text = path.to_string_lossy();
+    if let Some(rest) = text.strip_prefix("\\\\?\\") {
+        PathBuf::from(rest)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+/// True when `candidate` lies inside `canonical_root` (handles Windows `\\?\`
+/// prefixes and case-insensitive drive letters).
+fn is_within_root(canonical_root: &Path, candidate: &Path) -> bool {
+    if candidate.starts_with(canonical_root) {
+        return true;
+    }
+    let root_clean = strip_verbatim_prefix(canonical_root);
+    let cand_clean = strip_verbatim_prefix(candidate);
+    if cand_clean.starts_with(&root_clean) {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        let root_lower = root_clean.to_string_lossy().to_ascii_lowercase();
+        let cand_lower = cand_clean.to_string_lossy().to_ascii_lowercase();
+        if cand_lower == root_lower {
+            return true;
+        }
+        let prefix = if root_lower.ends_with('\\') {
+            root_lower
+        } else {
+            format!("{root_lower}\\")
+        };
+        return cand_lower.starts_with(&prefix);
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Resolve a project-relative path inside `canonical_root`, verifying that no
+/// parent directory escapes the root and that the leaf is a regular file (never
+/// a symlink).
+fn resolve_project_file(canonical_root: &Path, rel_path: &str) -> Result<(String, PathBuf)> {
+    let norm = normalize_rel_path(rel_path)?;
+    let mut candidate = canonical_root.to_path_buf();
+    for part in norm.split('/') {
+        candidate.push(part);
+    }
+
+    // Verify the parent directory exists and stays inside `canonical_root`
+    // before touching the leaf.
+    let parent = candidate
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("invalid file path"))?;
+    let canonical_parent = fs::canonicalize(parent)
+        .with_context(|| format!("file not found: {norm}"))?;
+    if !is_within_root(canonical_root, &canonical_parent) {
+        anyhow::bail!("path escapes project root");
+    }
+
+    let file_name = candidate
+        .file_name()
+        .ok_or_else(|| anyhow::anyhow!("invalid file path"))?;
+    let safe_path = canonical_parent.join(file_name);
+
+    // Check leaf metadata without following symlinks so symlinks are refused
+    // explicitly even if their target lies inside the workspace.
+    let meta = fs::symlink_metadata(&safe_path)
+        .with_context(|| format!("file not found: {norm}"))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        anyhow::bail!(project_file::LinkedFile(norm.clone()));
+    }
+
+    Ok((norm, safe_path))
+}
+
+fn read_project_file(canonical_root: &Path, rel_path: &str) -> Result<String> {
+    let (norm, safe_path) = resolve_project_file(canonical_root, rel_path)?;
+    match project_file::read(&safe_path, MAX_FILE_BYTES)? {
+        Some(source) => Ok(source),
+        None => anyhow::bail!("file not found: {norm}"),
+    }
+}
+
+/// Read a project file and return `(http_status, json_body)` with structured
+/// metadata for text, binary, oversized, symlinked, or missing files.
+fn read_project_file_response(canonical_root: &Path, rel_path: &str) -> (&'static str, Value) {
+    let (norm, safe_path) = match resolve_project_file(canonical_root, rel_path) {
+        Ok(resolved) => resolved,
+        Err(err) => {
+            if err.downcast_ref::<project_file::LinkedFile>().is_some() {
+                return (
+                    "403 Forbidden",
+                    json!({
+                        "path": rel_path,
+                        "source": Value::Null,
+                        "binary": false,
+                        "truncated": false,
+                        "error": "Symlinks and non-regular files are not served",
+                    }),
+                );
+            }
+            let msg = err.to_string();
+            let status = if msg.contains("escapes")
+                || msg.contains("traversal")
+                || msg.contains("unsafe")
+                || msg.contains("absolute")
+                || msg.contains("drive-qualified")
+            {
+                "403 Forbidden"
+            } else if msg.contains("invalid file path") {
+                "400 Bad Request"
+            } else {
+                "404 Not Found"
+            };
+            return (
+                status,
+                json!({
+                    "path": rel_path,
+                    "source": Value::Null,
+                    "binary": false,
+                    "truncated": false,
+                    "error": msg,
+                }),
+            );
+        }
+    };
+
+    let size = fs::symlink_metadata(&safe_path)
+        .map(|m| m.len())
+        .unwrap_or(0);
+    let language = language_for_path(&norm);
+
+    match project_file::read(&safe_path, MAX_FILE_BYTES) {
+        Ok(Some(source)) => (
+            "200 OK",
+            json!({
+                "path": norm,
+                "source": source,
+                "size": size,
+                "language": language,
+                "binary": false,
+                "truncated": false,
+            }),
+        ),
+        Ok(None) => (
+            "404 Not Found",
+            json!({
+                "path": norm,
+                "source": Value::Null,
+                "size": size,
+                "language": language,
+                "binary": false,
+                "truncated": false,
+                "error": format!("file not found: {norm}"),
+            }),
+        ),
+        Err(err) => {
+            if err.downcast_ref::<project_file::NotText>().is_some() {
+                (
+                    "200 OK",
+                    json!({
+                        "path": norm,
+                        "source": Value::Null,
+                        "size": size,
+                        "language": Value::Null,
+                        "binary": true,
+                        "truncated": false,
+                        "error": "Binary file cannot be displayed as text",
+                    }),
+                )
+            } else if err.downcast_ref::<project_file::TooLarge>().is_some() {
+                (
+                    "200 OK",
+                    json!({
+                        "path": norm,
+                        "source": Value::Null,
+                        "size": size,
+                        "language": language,
+                        "binary": false,
+                        "truncated": true,
+                        "error": format!("File is larger than {} KB", MAX_FILE_BYTES / 1024),
+                    }),
+                )
+            } else if err.downcast_ref::<project_file::LinkedFile>().is_some() {
+                (
+                    "403 Forbidden",
+                    json!({
+                        "path": norm,
+                        "source": Value::Null,
+                        "size": size,
+                        "language": language,
+                        "binary": false,
+                        "truncated": false,
+                        "error": "Symlinks and non-regular files are not served",
+                    }),
+                )
+            } else {
+                (
+                    "500 Internal Server Error",
+                    json!({
+                        "path": norm,
+                        "source": Value::Null,
+                        "size": size,
+                        "language": language,
+                        "binary": false,
+                        "truncated": false,
+                        "error": err.to_string(),
+                    }),
+                )
+            }
+        }
+    }
+}
+
+fn language_for_path(posix_path: &str) -> Option<String> {
+    match classify(posix_path)? {
+        FileClass::Code(lang, _) => pretty_language(lang.as_str()).map(str::to_string),
+        FileClass::OtherCode(name) => Some(name.to_string()),
+        FileClass::Document => Some("Document".to_string()),
+        FileClass::Config => Some("Config".to_string()),
+    }
+}
+
+/// Collect all walked project files (respecting `.gitignore` and `und-core`
+/// skip rules), merged with any files already in the graph so every project
+/// file is discoverable even when module cards are capped.
+fn collect_project_files(
+    root: &Path,
+    graph_file_paths: &BTreeSet<String>,
+    in_module_paths: &HashMap<String, String>,
+) -> Vec<Value> {
+    let mut entries: BTreeMap<String, (u64, Option<String>)> = BTreeMap::new();
+
+    if root.is_dir() {
+        if let Ok(found) = walk::walk(root) {
+            for f in found {
+                let norm = f.path.replace('\\', "/");
+                let lang = language_for_path(&norm);
+                entries.insert(norm, (f.size, lang));
+            }
+        }
+    }
+
+    for path in graph_file_paths {
+        entries
+            .entry(path.clone())
+            .or_insert_with(|| (0, language_for_path(path)));
+    }
+
+    entries
+        .into_iter()
+        .map(|(path, (size, language))| {
+            let file_id = in_module_paths.get(&path).cloned();
+            json!({
+                "path": path,
+                "size": size,
+                "language": language,
+                "inGraph": file_id.is_some(),
+                "id": file_id,
+            })
+        })
+        .collect()
+}
+
+fn build_web_graph(root: &Path, graph: &Graph) -> Value {
+    let workspace = root
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("workspace")
+        .to_string();
+
+    // Map node_id -> (owning_file_path, symbol_name).
+    let mut node_file: HashMap<&str, String> = HashMap::new();
+    let mut node_name: HashMap<&str, &str> = HashMap::new();
+    let mut languages: BTreeSet<String> = BTreeSet::new();
+    let mut grouped_files: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut all_graph_files: BTreeSet<String> = BTreeSet::new();
+
+    for node in &graph.nodes {
+        node_name.insert(node.id.as_str(), node.name.as_str());
+        if let Some(path) = node.path.as_deref() {
+            let norm = path.replace('\\', "/");
+            if node.kind == NodeKind::File {
+                if let Some(sub) = node.subkind.as_deref() {
+                    if let Some(pretty) = pretty_language(sub) {
+                        languages.insert(pretty.to_string());
+                    }
+                }
+                let group = module_group_for_path(&norm);
+                grouped_files.entry(group).or_default().push(norm.clone());
+                all_graph_files.insert(norm.clone());
+            }
+            node_file.insert(node.id.as_str(), norm);
+        }
+    }
+
+    // Assign stable IDs to files and build module cards.
+    let mut path_to_id: HashMap<String, String> = HashMap::new();
+    let mut files_json: Vec<Value> = Vec::new();
+    let mut modules_json: Vec<Value> = Vec::new();
+
+    let mut group_entries: Vec<(String, Vec<String>)> = grouped_files
+        .into_iter()
+        .map(|(k, mut v)| {
+            v.sort();
+            (k, v)
+        })
+        .collect();
+    group_entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let cols = if group_entries.len() <= 4 {
+        2
+    } else if group_entries.len() <= 9 {
+        3
+    } else {
+        4
+    };
+    let mut col_heights = vec![40_i32; cols];
+
+    for (idx, (group_name, paths)) in group_entries.into_iter().enumerate() {
+        let mut member_ids = Vec::new();
+        for p in paths.into_iter().take(MAX_FILES_PER_MODULE) {
+            let file_id = format!("f{}", files_json.len());
+            path_to_id.insert(p.clone(), file_id.clone());
+            files_json.push(json!({
+                "id": file_id,
+                "path": p,
+                "source": Value::Null,
+            }));
+            member_ids.push(file_id);
+        }
+
+        if member_ids.is_empty() {
+            continue;
+        }
+
+        // Place each module card into the shortest column to avoid overlap.
+        let col = col_heights
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, h)| **h)
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+        let x = 40 + (col as i32) * 340;
+        let y = col_heights[col];
+        let expanded = member_ids.len() <= 8;
+        let approx_height = if expanded {
+            76 + (member_ids.len() as i32) * 34
+        } else {
+            72
+        };
+        col_heights[col] += approx_height + 44;
+
+        let (color, icon) = MODULE_PALETTE[idx % MODULE_PALETTE.len()];
+        modules_json.push(json!({
+            "id": format!("m{idx}"),
+            "name": group_name,
+            "icon": icon,
+            "color": color,
+            "files": member_ids,
+            "x": x,
+            "y": y,
+            "expanded": expanded,
+        }));
+    }
+
+    let mut calls_json: Vec<Value> = Vec::new();
+    let mut imports_json: Vec<Value> = Vec::new();
+    let mut seen_calls: BTreeSet<(String, String, String)> = BTreeSet::new();
+    let mut seen_imports: BTreeSet<(String, String)> = BTreeSet::new();
+
+    for edge in &graph.edges {
+        let Some(src_path) = node_file.get(edge.src.as_str()) else {
+            continue;
+        };
+        let Some(dst_path) = node_file.get(edge.dst.as_str()) else {
+            continue;
+        };
+        if src_path == dst_path {
+            continue;
+        }
+        let (Some(from_id), Some(to_id)) = (path_to_id.get(src_path), path_to_id.get(dst_path))
+        else {
+            continue;
+        };
+
+        match edge.kind {
+            EdgeKind::Calls | EdgeKind::Renders | EdgeKind::Requests => {
+                if calls_json.len() >= MAX_EDGES_PER_KIND {
+                    continue;
+                }
+                let dst_sym = node_name
+                    .get(edge.dst.as_str())
+                    .copied()
+                    .unwrap_or(dst_path.as_str());
+                let label = match edge.kind {
+                    EdgeKind::Renders => format!("<{dst_sym} />"),
+                    EdgeKind::Requests => dst_sym.to_string(),
+                    _ => format!("{dst_sym}()"),
+                };
+                if seen_calls.insert((from_id.clone(), to_id.clone(), label.clone())) {
+                    calls_json.push(json!({
+                        "fromFile": from_id,
+                        "toFile": to_id,
+                        "label": label,
+                        "line": edge.line.unwrap_or(1),
+                    }));
+                }
+            }
+            EdgeKind::Imports => {
+                if imports_json.len() >= MAX_EDGES_PER_KIND {
+                    continue;
+                }
+                if seen_imports.insert((from_id.clone(), to_id.clone())) {
+                    let target_name = dst_path.rsplit('/').next().unwrap_or(dst_path.as_str());
+                    imports_json.push(json!({
+                        "fromFile": from_id,
+                        "toFile": to_id,
+                        "label": format!("import {target_name}"),
+                        "line": edge.line.unwrap_or(1),
+                    }));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let project_files = collect_project_files(root, &all_graph_files, &path_to_id);
+
+    json!({
+        "live": true,
+        "opened": true,
+        "workspace": workspace,
+        "root": root.display().to_string(),
+        "languages": languages.into_iter().collect::<Vec<_>>(),
+        "files": files_json,
+        "projectFiles": project_files,
+        "modules": modules_json,
+        "calls": calls_json,
+        "imports": imports_json,
+    })
+}
+
+fn module_group_for_path(path: &str) -> String {
+    let parts: Vec<&str> = path.split('/').collect();
+    match parts.len() {
+        0 | 1 => "Root".to_string(),
+        2 => parts[0].to_string(),
+        3 => format!("{}/{}", parts[0], parts[1]),
+        _ => format!("{}/{}/{}", parts[0], parts[1], parts[2]),
+    }
+}
+
+fn pretty_language(subkind: &str) -> Option<&'static str> {
+    match subkind.to_ascii_lowercase().as_str() {
+        "rust" | "rs" => Some("Rust"),
+        "typescript" | "ts" | "tsx" => Some("TypeScript"),
+        "javascript" | "js" | "jsx" => Some("JavaScript"),
+        "python" | "py" => Some("Python"),
+        "go" => Some("Go"),
+        _ => None,
+    }
+}
+
+fn query_param(query: &str, key: &str) -> Option<String> {
+    for pair in query.split('&') {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        if k == key {
+            return Some(percent_decode(v));
+        }
+    }
+    None
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                if let (Some(h), Some(l)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                    out.push((h << 4) | l);
+                    i += 3;
+                } else {
+                    out.push(b'%');
+                    i += 1;
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn open_in_browser(url: &str) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open").arg(url).spawn()?;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        std::process::Command::new("xdg-open").arg(url).spawn()?;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("cmd")
+            .args(["/C", "start", "", url])
+            .spawn()?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use und_core::model::{Confidence, Edge, Node};
+
+    #[test]
+    fn percent_decode_handles_paths_and_spaces() {
+        assert_eq!(percent_decode("src%2Fmy+file.rs"), "src/my file.rs");
+        assert_eq!(
+            query_param("a=1&path=crates%2Fcore%2Fsrc%2Flib.rs", "path").as_deref(),
+            Some("crates/core/src/lib.rs")
+        );
+    }
+
+    #[test]
+    fn read_project_file_blocks_traversal() {
+        let dir = std::env::temp_dir().join(format!("und-web-test-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let file = dir.join("hello.rs");
+        fs::write(&file, "fn main() {}\n").unwrap();
+        let canonical = fs::canonicalize(&dir).unwrap();
+
+        assert_eq!(
+            read_project_file(&canonical, "hello.rs").unwrap(),
+            "fn main() {}\n"
+        );
+        assert!(read_project_file(&canonical, "../etc/passwd").is_err());
+        assert!(read_project_file(&canonical, "/etc/passwd").is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_web_graph_maps_modules_and_calls() {
+        let graph = Graph {
+            nodes: vec![
+                Node {
+                    id: "src/a.py".into(),
+                    kind: NodeKind::File,
+                    subkind: Some("python".into()),
+                    name: "a.py".into(),
+                    path: Some("src/a.py".into()),
+                    start_line: None,
+                    end_line: None,
+                    parent: None,
+                    exported: false,
+                    signature: None,
+                    doc: None,
+                    summary: None,
+                    loc: Some(5),
+                    body_hash: None,
+                },
+                Node {
+                    id: "src/b.py".into(),
+                    kind: NodeKind::File,
+                    subkind: Some("python".into()),
+                    name: "b.py".into(),
+                    path: Some("src/b.py".into()),
+                    start_line: None,
+                    end_line: None,
+                    parent: None,
+                    exported: false,
+                    signature: None,
+                    doc: None,
+                    summary: None,
+                    loc: Some(5),
+                    body_hash: None,
+                },
+                Node {
+                    id: "src/b.py#helper".into(),
+                    kind: NodeKind::Function,
+                    subkind: None,
+                    name: "helper".into(),
+                    path: Some("src/b.py".into()),
+                    start_line: Some(1),
+                    end_line: Some(3),
+                    parent: Some("src/b.py".into()),
+                    exported: true,
+                    signature: None,
+                    doc: None,
+                    summary: None,
+                    loc: Some(3),
+                    body_hash: None,
+                },
+            ],
+            edges: vec![Edge {
+                src: "src/a.py".into(),
+                dst: "src/b.py#helper".into(),
+                kind: EdgeKind::Calls,
+                confidence: Confidence::Exact,
+                line: Some(2),
+            }],
+            ..Graph::default()
+        };
+
+        let val = build_web_graph(Path::new("/tmp/demo-proj"), &graph);
+        assert_eq!(val["live"], true);
+        assert_eq!(val["opened"], true);
+        assert_eq!(val["workspace"], "demo-proj");
+        assert_eq!(val["languages"], json!(["Python"]));
+        assert_eq!(val["files"].as_array().unwrap().len(), 2);
+        assert_eq!(val["modules"].as_array().unwrap().len(), 1);
+        assert_eq!(val["calls"].as_array().unwrap().len(), 1);
+        assert_eq!(val["calls"][0]["label"], "helper()");
+    }
+
+    fn make_req(raw: &str) -> HttpRequest {
+        let mut cursor = std::io::Cursor::new(raw.as_bytes());
+        parse_http_request(&mut cursor).unwrap().unwrap()
+    }
+
+    #[test]
+    fn parse_http_request_reads_headers_query_and_json_body() {
+        let body = r#"{"path":"/tmp/demo"}"#;
+        let raw = format!(
+            "POST /api/project/open?foo=bar HTTP/1.1\r\nHost: 127.0.0.1:3847\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let req = make_req(&raw);
+        assert_eq!(req.method, "POST");
+        assert_eq!(req.path, "/api/project/open");
+        assert_eq!(req.query.as_deref(), Some("foo=bar"));
+        assert_eq!(req.header("host"), Some("127.0.0.1:3847"));
+        assert_eq!(req.header("Content-Type"), Some("application/json"));
+        assert_eq!(req.json_body().unwrap(), json!({ "path": "/tmp/demo" }));
+    }
+
+    #[test]
+    fn parse_http_request_rejects_oversized_and_invalid_content_length() {
+        let too_big = format!(
+            "POST /api/rescan HTTP/1.1\r\nContent-Length: {}\r\n\r\n",
+            MAX_BODY_BYTES + 1
+        );
+        let mut cursor = std::io::Cursor::new(too_big.as_bytes());
+        assert_eq!(
+            parse_http_request(&mut cursor).err(),
+            Some(ParseError::PayloadTooLarge)
+        );
+
+        let bad_len = "POST /api/rescan HTTP/1.1\r\nContent-Length: nope\r\n\r\n";
+        let mut cursor = std::io::Cursor::new(bad_len.as_bytes());
+        assert!(matches!(
+            parse_http_request(&mut cursor),
+            Err(ParseError::BadRequest(_))
+        ));
+    }
+
+    #[test]
+    fn local_request_guard_allows_localhost_and_blocks_cross_origin() {
+        let state = ServerState::new_for_test("127.0.0.1".into(), None);
+
+        // Allowed localhost hosts and origins
+        for host in ["127.0.0.1:3847", "localhost:3847", "[::1]:3847"] {
+            let req = make_req(&format!(
+                "GET /api/graph HTTP/1.1\r\nHost: {host}\r\n\r\n"
+            ));
+            assert_eq!(dispatch_request(&req, &state).status, "200 OK");
+        }
+
+        // Foreign Host header is blocked (DNS rebinding protection)
+        let bad_host = make_req("GET /api/graph HTTP/1.1\r\nHost: evil.example:3847\r\n\r\n");
+        assert_eq!(dispatch_request(&bad_host, &state).status, "403 Forbidden");
+
+        // Cross-origin POST is blocked
+        let bad_origin = make_req(
+            "POST /api/rescan HTTP/1.1\r\nHost: 127.0.0.1:3847\r\nOrigin: https://evil.example\r\n\r\n",
+        );
+        assert_eq!(dispatch_request(&bad_origin, &state).status, "403 Forbidden");
+
+        // Cross-site Sec-Fetch-Site on POST is blocked
+        let cross_site = make_req(
+            "POST /api/rescan HTTP/1.1\r\nHost: 127.0.0.1:3847\r\nSec-Fetch-Site: cross-site\r\n\r\n",
+        );
+        assert_eq!(dispatch_request(&cross_site, &state).status, "403 Forbidden");
+
+        // Cross-origin GET on sensitive /api/fs/ path is blocked
+        let bad_fs = make_req(
+            "GET /api/fs/list HTTP/1.1\r\nHost: 127.0.0.1:3847\r\nOrigin: https://evil.example\r\n\r\n",
+        );
+        assert_eq!(dispatch_request(&bad_fs, &state).status, "403 Forbidden");
+
+        // Same-origin POST and no-Origin CLI POST pass the guard (reach 400 "no project open")
+        let same_origin = make_req(
+            "POST /api/rescan HTTP/1.1\r\nHost: 127.0.0.1:3847\r\nOrigin: http://localhost:3847\r\n\r\n",
+        );
+        assert_eq!(
+            dispatch_request(&same_origin, &state).status,
+            "400 Bad Request"
+        );
+
+        let no_origin = make_req("POST /api/rescan HTTP/1.1\r\nHost: 127.0.0.1:3847\r\n\r\n");
+        assert_eq!(
+            dispatch_request(&no_origin, &state).status,
+            "400 Bad Request"
+        );
+    }
+
+    #[test]
+    fn server_state_starts_empty_without_startup_project() {
+        let state = ServerState::new_for_test("127.0.0.1".into(), None);
+
+        let graph_resp = dispatch_request(
+            &make_req("GET /api/graph HTTP/1.1\r\nHost: 127.0.0.1:3847\r\n\r\n"),
+            &state,
+        );
+        assert_eq!(graph_resp.status, "200 OK");
+        let graph_json: Value = serde_json::from_slice(&graph_resp.body).unwrap();
+        assert_eq!(graph_json["live"], true);
+        assert_eq!(graph_json["opened"], false);
+        assert!(graph_json["workspace"].is_null());
+
+        let files_resp = dispatch_request(
+            &make_req("GET /api/files HTTP/1.1\r\nHost: 127.0.0.1:3847\r\n\r\n"),
+            &state,
+        );
+        assert_eq!(files_resp.status, "200 OK");
+        let files_json: Value = serde_json::from_slice(&files_resp.body).unwrap();
+        assert_eq!(files_json["opened"], false);
+        assert_eq!(files_json["files"].as_array().unwrap().len(), 0);
+
+        let file_resp = dispatch_request(
+            &make_req("GET /api/file?path=README.md HTTP/1.1\r\nHost: 127.0.0.1:3847\r\n\r\n"),
+            &state,
+        );
+        assert_eq!(file_resp.status, "404 Not Found");
+
+        let rescan_resp = dispatch_request(
+            &make_req("POST /api/rescan HTTP/1.1\r\nHost: 127.0.0.1:3847\r\n\r\n"),
+            &state,
+        );
+        assert_eq!(rescan_resp.status, "400 Bad Request");
+    }
+
+    #[test]
+    fn server_state_switches_workspaces_atomically_and_rescans() {
+        let base = std::env::temp_dir().join(format!("und-web-switch-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let proj_a = base.join("proj-a");
+        let proj_b = base.join("proj-b");
+        fs::create_dir_all(&proj_a).unwrap();
+        fs::create_dir_all(&proj_b).unwrap();
+        fs::write(proj_a.join("alpha.py"), "def alpha():\n    return 1\n").unwrap();
+        fs::write(proj_b.join("beta.py"), "def beta():\n    return 2\n").unwrap();
+
+        let state = ServerState::new_for_test("127.0.0.1".into(), None);
+
+        // Open project A
+        state.open_workspace(proj_a.clone(), None).unwrap();
+        let g_a: Value = serde_json::from_slice(
+            &dispatch_request(
+                &make_req("GET /api/graph HTTP/1.1\r\nHost: 127.0.0.1:3847\r\n\r\n"),
+                &state,
+            )
+            .body,
+        )
+        .unwrap();
+        assert_eq!(g_a["opened"], true);
+        assert_eq!(g_a["workspace"], "proj-a");
+
+        let file_a = dispatch_request(
+            &make_req("GET /api/file?path=alpha.py HTTP/1.1\r\nHost: 127.0.0.1:3847\r\n\r\n"),
+            &state,
+        );
+        assert_eq!(file_a.status, "200 OK");
+
+        // Switch atomically to project B
+        state.open_workspace(proj_b.clone(), None).unwrap();
+        let g_b: Value = serde_json::from_slice(
+            &dispatch_request(
+                &make_req("GET /api/graph HTTP/1.1\r\nHost: 127.0.0.1:3847\r\n\r\n"),
+                &state,
+            )
+            .body,
+        )
+        .unwrap();
+        assert_eq!(g_b["opened"], true);
+        assert_eq!(g_b["workspace"], "proj-b");
+
+        let file_b = dispatch_request(
+            &make_req("GET /api/file?path=beta.py HTTP/1.1\r\nHost: 127.0.0.1:3847\r\n\r\n"),
+            &state,
+        );
+        assert_eq!(file_b.status, "200 OK");
+
+        // Old project A file is no longer accessible
+        let old_a = dispatch_request(
+            &make_req("GET /api/file?path=alpha.py HTTP/1.1\r\nHost: 127.0.0.1:3847\r\n\r\n"),
+            &state,
+        );
+        assert_eq!(old_a.status, "404 Not Found");
+
+        // Add a new file to project B and rescan via POST /api/rescan
+        fs::write(proj_b.join("gamma.py"), "def gamma():\n    return 3\n").unwrap();
+        let rescan = dispatch_request(
+            &make_req("POST /api/rescan HTTP/1.1\r\nHost: 127.0.0.1:3847\r\nOrigin: http://127.0.0.1:3847\r\n\r\n"),
+            &state,
+        );
+        assert_eq!(rescan.status, "200 OK");
+        let files_after: Value = serde_json::from_slice(
+            &dispatch_request(
+                &make_req("GET /api/files HTTP/1.1\r\nHost: 127.0.0.1:3847\r\n\r\n"),
+                &state,
+            )
+            .body,
+        )
+        .unwrap();
+        let paths: Vec<&str> = files_after["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|f| f["path"].as_str())
+            .collect();
+        assert!(paths.contains(&"beta.py"));
+        assert!(paths.contains(&"gamma.py"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    fn make_post_json(path: &str, body: &Value) -> HttpRequest {
+        let text = body.to_string();
+        let raw = format!(
+            "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:3847\r\nOrigin: http://127.0.0.1:3847\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            text.len(),
+            text
+        );
+        make_req(&raw)
+    }
+
+    #[test]
+    fn projects_endpoint_lists_active_and_recent_and_preserves_desktop_prefs() {
+        let base = std::env::temp_dir().join(format!("und-web-projects-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let proj_a = base.join("alpha-app");
+        let proj_b = base.join("beta-app");
+        fs::create_dir_all(proj_a.join(".git")).unwrap();
+        fs::create_dir_all(&proj_b).unwrap();
+        fs::write(proj_a.join("main.py"), "def main():\n    return 1\n").unwrap();
+        fs::write(proj_b.join("lib.rs"), "pub fn hi() {}\n").unwrap();
+
+        let canonical_a = fs::canonicalize(&proj_a).unwrap();
+        let repos_file = base.join("config").join("repos.json");
+        fs::create_dir_all(repos_file.parent().unwrap()).unwrap();
+        fs::write(
+            &repos_file,
+            serde_json::to_string_pretty(&json!({
+                "repos": {
+                    canonical_a.display().to_string(): {
+                        "visited": true,
+                        "last_view_id": "overview",
+                        "label_mode": "plain"
+                    },
+                    "/nonexistent/old-project": {
+                        "visited": true
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let state = ServerState::new_for_test("127.0.0.1".into(), Some(repos_file.clone()));
+
+        // Open proj_b via POST /api/project/open
+        let open_resp = dispatch_request(
+            &make_post_json(
+                "/api/project/open",
+                &json!({ "path": proj_b.display().to_string() }),
+            ),
+            &state,
+        );
+        assert_eq!(open_resp.status, "200 OK");
+        let opened: Value = serde_json::from_slice(&open_resp.body).unwrap();
+        assert_eq!(opened["opened"], true);
+        assert_eq!(opened["workspace"], "beta-app");
+
+        // Verify repos.json preserved desktop fields on proj_a and added proj_b
+        let saved: Value =
+            serde_json::from_str(&fs::read_to_string(&repos_file).unwrap()).unwrap();
+        assert_eq!(
+            saved["repos"][canonical_a.display().to_string()]["last_view_id"],
+            "overview"
+        );
+        let canonical_b = fs::canonicalize(&proj_b).unwrap();
+        assert_eq!(
+            saved["repos"][canonical_b.display().to_string()]["visited"],
+            true
+        );
+
+        // GET /api/projects returns active metadata and sorted recent list
+        let list_resp = dispatch_request(
+            &make_req("GET /api/projects HTTP/1.1\r\nHost: 127.0.0.1:3847\r\n\r\n"),
+            &state,
+        );
+        assert_eq!(list_resp.status, "200 OK");
+        let list_json: Value = serde_json::from_slice(&list_resp.body).unwrap();
+        assert_eq!(list_json["active"]["name"], "beta-app");
+        assert_eq!(list_json["active"]["languages"], json!(["Rust"]));
+        assert!(list_json["active"]["fileCount"].as_u64().unwrap() >= 1);
+
+        let recent = list_json["recent"].as_array().unwrap();
+        assert_eq!(recent.len(), 3);
+        // Active project comes first
+        assert_eq!(recent[0]["name"], "beta-app");
+        assert_eq!(recent[0]["active"], true);
+        // Existing project comes before missing project
+        assert_eq!(recent[1]["name"], "alpha-app");
+        assert_eq!(recent[1]["exists"], true);
+        assert_eq!(recent[1]["isGit"], true);
+        assert_eq!(recent[2]["name"], "old-project");
+        assert_eq!(recent[2]["exists"], false);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn project_open_validates_body_and_paths() {
+        let base = std::env::temp_dir().join(format!("und-web-open-val-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let plain_file = base.join("note.txt");
+        fs::write(&plain_file, "hello").unwrap();
+
+        let state = ServerState::new_for_test("127.0.0.1".into(), None);
+
+        // Missing path
+        let missing = dispatch_request(&make_post_json("/api/project/open", &json!({})), &state);
+        assert_eq!(missing.status, "400 Bad Request");
+
+        // Invalid JSON
+        let bad_json_raw = "POST /api/project/open HTTP/1.1\r\nHost: 127.0.0.1:3847\r\nContent-Length: 3\r\n\r\n{{{";
+        let bad_json = dispatch_request(&make_req(bad_json_raw), &state);
+        assert_eq!(bad_json.status, "400 Bad Request");
+
+        // Non-existent path
+        let not_found = dispatch_request(
+            &make_post_json(
+                "/api/project/open",
+                &json!({ "path": base.join("does-not-exist").display().to_string() }),
+            ),
+            &state,
+        );
+        assert_eq!(not_found.status, "404 Not Found");
+
+        // File instead of directory
+        let not_dir = dispatch_request(
+            &make_post_json(
+                "/api/project/open",
+                &json!({ "path": plain_file.display().to_string() }),
+            ),
+            &state,
+        );
+        assert_eq!(not_dir.status, "400 Bad Request");
+
+        // Cross-origin blocked
+        let body = json!({ "path": base.display().to_string() }).to_string();
+        let xorigin = make_req(&format!(
+            "POST /api/project/open HTTP/1.1\r\nHost: 127.0.0.1:3847\r\nOrigin: https://evil.example\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        ));
+        assert_eq!(dispatch_request(&xorigin, &state).status, "403 Forbidden");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn fs_list_returns_subdirectories_parent_and_git_flags() {
+        let base = std::env::temp_dir().join(format!("und-web-fslist-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("zeta-repo").join(".git")).unwrap();
+        fs::create_dir_all(base.join("zeta-repo").join(".und")).unwrap();
+        fs::create_dir_all(base.join("alpha-dir")).unwrap();
+        fs::create_dir_all(base.join(".hidden-dir")).unwrap();
+        let file_path = base.join("readme.txt");
+        fs::write(&file_path, "hi").unwrap();
+
+        let state = ServerState::new_for_test("127.0.0.1".into(), None);
+
+        let resp = dispatch_request(
+            &make_req(&format!(
+                "GET /api/fs/list?path={} HTTP/1.1\r\nHost: 127.0.0.1:3847\r\n\r\n",
+                base.display()
+            )),
+            &state,
+        );
+        assert_eq!(resp.status, "200 OK");
+        let data: Value = serde_json::from_slice(&resp.body).unwrap();
+        let entries = data["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0]["name"], "alpha-dir");
+        assert_eq!(entries[0]["isGit"], false);
+        assert_eq!(entries[0]["hasUnd"], false);
+        assert_eq!(entries[1]["name"], "zeta-repo");
+        assert_eq!(entries[1]["isGit"], true);
+        assert_eq!(entries[1]["hasUnd"], true);
+        assert!(data["parent"].is_string());
+
+        // showHidden=1 reveals dot-folders
+        let hidden_resp = dispatch_request(
+            &make_req(&format!(
+                "GET /api/fs/list?path={}&showHidden=1 HTTP/1.1\r\nHost: 127.0.0.1:3847\r\n\r\n",
+                base.display()
+            )),
+            &state,
+        );
+        let hidden_data: Value = serde_json::from_slice(&hidden_resp.body).unwrap();
+        let names: Vec<&str> = hidden_data["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|e| e["name"].as_str())
+            .collect();
+        assert!(names.contains(&".hidden-dir"));
+
+        // Non-directory path returns 400
+        let file_resp = dispatch_request(
+            &make_req(&format!(
+                "GET /api/fs/list?path={} HTTP/1.1\r\nHost: 127.0.0.1:3847\r\n\r\n",
+                file_path.display()
+            )),
+            &state,
+        );
+        assert_eq!(file_resp.status, "400 Bad Request");
+
+        // Missing path returns 404
+        let missing_resp = dispatch_request(
+            &make_req(&format!(
+                "GET /api/fs/list?path={} HTTP/1.1\r\nHost: 127.0.0.1:3847\r\n\r\n",
+                base.join("missing").display()
+            )),
+            &state,
+        );
+        assert_eq!(missing_resp.status, "404 Not Found");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn project_pick_handles_selected_cancelled_unavailable_and_auto_open() {
+        let base = std::env::temp_dir().join(format!("und-web-pick-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        fs::write(base.join("app.py"), "def run():\n    pass\n").unwrap();
+
+        let state = ServerState::new_for_test("127.0.0.1".into(), None);
+
+        // Cancelled
+        let cancelled = handle_project_pick(
+            &make_post_json("/api/project/pick", &json!({})),
+            &state,
+            || FolderPickOutcome::Cancelled,
+        );
+        assert_eq!(cancelled.status, "200 OK");
+        let c_json: Value = serde_json::from_slice(&cancelled.body).unwrap();
+        assert_eq!(c_json["cancelled"], true);
+        assert!(c_json["path"].is_null());
+
+        // Unavailable
+        let unavail = handle_project_pick(
+            &make_post_json("/api/project/pick", &json!({})),
+            &state,
+            || FolderPickOutcome::Unavailable("no dialog".into()),
+        );
+        assert_eq!(unavail.status, "501 Not Implemented");
+        let u_json: Value = serde_json::from_slice(&unavail.body).unwrap();
+        assert_eq!(u_json["fallback"], "browser");
+
+        // Selected without auto-open
+        let selected = handle_project_pick(
+            &make_post_json("/api/project/pick", &json!({ "open": false })),
+            &state,
+            || FolderPickOutcome::Selected(base.clone()),
+        );
+        assert_eq!(selected.status, "200 OK");
+        let s_json: Value = serde_json::from_slice(&selected.body).unwrap();
+        assert_eq!(s_json["cancelled"], false);
+        assert_eq!(s_json["path"], base.display().to_string());
+        assert!(state.active_canonical_root().is_none());
+
+        // Selected with auto-open
+        let auto_open = handle_project_pick(
+            &make_post_json("/api/project/pick", &json!({ "open": true })),
+            &state,
+            || FolderPickOutcome::Selected(base.clone()),
+        );
+        assert_eq!(auto_open.status, "200 OK");
+        let a_json: Value = serde_json::from_slice(&auto_open.body).unwrap();
+        assert_eq!(a_json["opened"], true);
+        assert!(state.active_canonical_root().is_some());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+}

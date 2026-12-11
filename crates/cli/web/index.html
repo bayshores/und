@@ -1,0 +1,3053 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="dark" />
+    <title>und · Web canvas</title>
+    <style>
+      :root {
+        --base: #15171b;
+        --panel: #1b1d22;
+        --line: #34373e;
+        --dim: #a2a6b0;
+        --text: #eceef2;
+        --accent: #b8f296;
+        --mint: #9ed9bc;
+        --blue: #92b8ee;
+        --gold: #e5bd86;
+        --purple: #baabe7;
+        --mono: "SFMono-Regular", Consolas, "Liberation Mono", monospace;
+        --sans:
+          Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      [data-icon] {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+      }
+      body {
+        margin: 0;
+        background: var(--base);
+        color: var(--text);
+        font: 13px var(--sans);
+        overflow: hidden;
+      }
+      button,
+      input {
+        font: inherit;
+        color: inherit;
+      }
+      button {
+        border: 0;
+        background: none;
+        cursor: pointer;
+      }
+      button:focus-visible,
+      input:focus-visible,
+      [tabindex]:focus-visible {
+        outline: 2px solid var(--accent);
+        outline-offset: 2px;
+      }
+      button:disabled {
+        opacity: 0.45;
+        cursor: default;
+      }
+      svg.icon {
+        width: 16px;
+        height: 16px;
+        fill: none;
+        stroke: currentColor;
+        stroke-width: 1.65;
+        stroke-linecap: round;
+        stroke-linejoin: round;
+        flex: none;
+      }
+      #symbols {
+        position: absolute;
+        width: 0;
+        height: 0;
+        overflow: hidden;
+      }
+      #app {
+        height: 100vh;
+        height: 100dvh;
+        display: grid;
+        grid-template-rows: 55px minmax(0, 1fr) 26px;
+      }
+      .topbar {
+        position: relative;
+        z-index: 6;
+        background: #1a1c20;
+        border-bottom: 1px solid var(--line);
+        display: flex;
+        align-items: center;
+        gap: 19px;
+        padding: 0 17px;
+      }
+      .brand {
+        display: flex;
+        align-items: center;
+        gap: 9px;
+        font-size: 19px;
+        font-weight: 650;
+        letter-spacing: -0.8px;
+      }
+      .brand-mark {
+        width: 28px;
+        height: 28px;
+        border-radius: 8px;
+        background: var(--accent);
+        color: #192019;
+        display: grid;
+        place-items: center;
+      }
+      .brand-mark .icon {
+        width: 21px;
+        height: 21px;
+        stroke-width: 2.3;
+      }
+      .divider {
+        width: 1px;
+        height: 19px;
+        background: var(--line);
+      }
+      .workspace {
+        display: flex;
+        align-items: center;
+        gap: 9px;
+        color: #c0c4cb;
+      }
+      .workspace .icon {
+        color: #9096a1;
+      }
+      .tabs {
+        display: flex;
+        gap: 3px;
+        background: #111316;
+        border: 1px solid #34363b;
+        border-radius: 8px;
+        padding: 3px;
+        position: absolute;
+        left: 50%;
+        transform: translateX(-50%);
+      }
+      .tabs button,
+      .action,
+      .soft,
+      .mini-btn {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 7px;
+        border-radius: 5px;
+        font-weight: 550;
+      }
+      .tabs button {
+        height: 29px;
+        padding: 0 13px;
+        color: var(--dim);
+      }
+      .tabs button[aria-pressed="true"] {
+        background: #32363b;
+        color: #f2f3f5;
+        box-shadow: inset 0 0 0 1px #41464c;
+      }
+      .tabs button[aria-pressed="true"] .icon {
+        color: var(--accent);
+      }
+      .topbar-actions {
+        margin-left: auto;
+        display: flex;
+        align-items: center;
+        gap: 8px;
+      }
+      .action {
+        background: var(--accent);
+        color: #1a2618;
+        padding: 8px 13px;
+        font-size: 12px;
+      }
+      .action:hover {
+        background: #caf9ac;
+      }
+      .layout {
+        min-height: 0;
+        display: flex;
+        position: relative;
+      }
+      .rail {
+        width: 49px;
+        background: #191b1f;
+        border-right: 1px solid var(--line);
+        display: flex;
+        align-items: center;
+        flex-direction: column;
+        padding: 12px 0;
+        gap: 8px;
+        flex-shrink: 0;
+        z-index: 5;
+      }
+      .icon-btn {
+        display: inline-grid;
+        place-items: center;
+        width: 31px;
+        height: 31px;
+        border-radius: 6px;
+        color: var(--dim);
+      }
+      .icon-btn:hover,
+      .soft:hover,
+      .mini-btn:hover {
+        background: #32363d;
+        color: var(--text);
+      }
+      .rail .icon-btn.active {
+        background: #303a30;
+        color: var(--accent);
+      }
+      .rail .icon-btn .icon {
+        width: 18px;
+        height: 18px;
+      }
+      .push {
+        margin-top: auto;
+      }
+      .sidebar {
+        width: 213px;
+        background: #1b1d21;
+        border-right: 1px solid var(--line);
+        display: flex;
+        flex-direction: column;
+        min-height: 0;
+        flex-shrink: 0;
+        z-index: 4;
+      }
+      .side-head {
+        height: 53px;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 0 12px 0 17px;
+      }
+      .side-head h2 {
+        font-size: 14px;
+        margin: 0;
+        font-weight: 620;
+      }
+      .side-head .icon-btn {
+        width: 26px;
+        height: 26px;
+      }
+      .search {
+        display: flex;
+        align-items: center;
+        gap: 7px;
+        background: #15171b;
+        border: 1px solid var(--line);
+        border-radius: 6px;
+        margin: 0 12px 17px;
+        padding: 7px 9px;
+        color: #8f95a0;
+      }
+      .search input {
+        background: none;
+        border: 0;
+        min-width: 0;
+        width: 100%;
+        font-size: 12px;
+        outline: 0;
+      }
+      .search:focus-within {
+        border-color: var(--accent);
+      }
+      .search input:focus-visible {
+        outline: 0;
+      }
+      .side-scroll {
+        overflow: auto;
+        flex: 1;
+        padding-bottom: 10px;
+      }
+      .eyebrow {
+        text-transform: uppercase;
+        letter-spacing: 1.3px;
+        font-size: 10px;
+        color: #999eaa;
+        font-weight: 650;
+      }
+      .section-title {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 0 15px;
+        margin-bottom: 7px;
+      }
+      .tree-row {
+        width: 100%;
+        height: 29px;
+        display: flex;
+        align-items: center;
+        gap: 7px;
+        text-align: left;
+        white-space: nowrap;
+        font-family: var(--mono);
+        font-size: 11.5px;
+        color: #c1c5cd;
+        padding-left: calc(13px + var(--depth, 0) * 13px);
+      }
+      .tree-row:hover,
+      .lib-item:hover {
+        background: #26292f;
+      }
+      .tree-row .icon {
+        width: 14px;
+        height: 14px;
+      }
+      .tree-row.dir {
+        font-family: var(--sans);
+        font-weight: 550;
+      }
+      .tree-row.dir .icon:first-child {
+        width: 10px;
+      }
+      .tree-row.chosen {
+        background: #28332e;
+        color: #c6e8ce;
+        box-shadow: inset 2px 0 #a6d6ad;
+      }
+      .py {
+        color: #95b9ed;
+        font-family: var(--mono);
+        font-size: 10px;
+        letter-spacing: -1px;
+        font-weight: 700;
+      }
+      .tree-row input {
+        accent-color: var(--accent);
+        margin: 0;
+      }
+      .side-actions {
+        margin: 12px;
+      }
+      .soft {
+        min-height: 28px;
+        padding: 4px 9px;
+        color: #cbd0d8;
+        background: #282b31;
+        border: 1px solid #3a3e45;
+        font-size: 11px;
+      }
+      .side-actions .soft {
+        width: 100%;
+      }
+      .side-foot {
+        padding: 12px 14px;
+        border-top: 1px solid var(--line);
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        color: var(--dim);
+        font-size: 11px;
+      }
+      .status-dot {
+        width: 6px;
+        height: 6px;
+        background: var(--accent);
+        border-radius: 50%;
+        display: inline-block;
+        flex: none;
+      }
+      .lib-item {
+        width: 100%;
+        display: flex;
+        align-items: center;
+        gap: 9px;
+        padding: 10px 13px;
+        text-align: left;
+      }
+      .lib-item small {
+        display: block;
+        color: var(--dim);
+        font: 10px var(--mono);
+        margin-top: 3px;
+      }
+      .lib-item > .icon:last-child {
+        margin-left: auto;
+      }
+      .empty {
+        color: var(--dim);
+        padding: 0 14px;
+        font-size: 12px;
+      }
+      .main {
+        min-width: 0;
+        flex: 1;
+        position: relative;
+        display: flex;
+        flex-direction: column;
+      }
+      .scene-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        min-height: 52px;
+        background: #1b1d21;
+        border-bottom: 1px solid var(--line);
+        padding: 0 17px;
+      }
+      .scene-label {
+        display: flex;
+        align-items: center;
+        gap: 9px;
+        min-width: 0;
+      }
+      .scene-label > .icon {
+        color: #a2a8b1;
+      }
+      .scene-label h1 {
+        font-size: 14px;
+        font-weight: 600;
+        margin: 0;
+      }
+      .scene-label .count {
+        color: var(--dim);
+        font: 10px var(--mono);
+        border: 1px solid var(--line);
+        border-radius: 4px;
+        padding: 3px 5px;
+      }
+      .scene-actions {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+      }
+      .mini-btn {
+        height: 27px;
+        color: var(--dim);
+        font-size: 11px;
+        padding: 0 7px;
+      }
+      .mini-btn .icon {
+        width: 14px;
+      }
+      .board {
+        position: relative;
+        overflow: hidden;
+        flex: 1;
+        isolation: isolate;
+        background-color: #141619;
+        background-image: radial-gradient(
+          circle,
+          #34373b 0.9px,
+          transparent 1px
+        );
+        background-size: 19px 19px;
+        touch-action: none;
+        outline: 0;
+      }
+      .world {
+        position: absolute;
+        left: 0;
+        top: 0;
+        width: 0;
+        height: 0;
+        transform-origin: 0 0;
+      }
+      .wires {
+        position: absolute;
+        left: 0;
+        top: 0;
+        width: 1px;
+        height: 1px;
+        overflow: visible;
+      }
+      .wire {
+        fill: none;
+        stroke-width: 2.1;
+        opacity: 0.85;
+      }
+      .call-caption {
+        cursor: pointer;
+      }
+      .call-caption text {
+        font: 10px var(--mono);
+        fill: #e2e5e9;
+        text-anchor: middle;
+        dominant-baseline: central;
+      }
+      .call-caption rect {
+        fill: #202328;
+        stroke: #464c52;
+        stroke-width: 0.8;
+      }
+      .call-caption:hover rect {
+        stroke: currentColor;
+      }
+      .wire-target {
+        fill: none;
+        stroke: transparent;
+        stroke-width: 16;
+        cursor: pointer;
+        pointer-events: stroke;
+      }
+      .wire-target:hover,
+      .wire-target:focus-visible {
+        stroke: currentColor;
+        stroke-opacity: 0.22;
+        outline: none;
+      }
+      .node {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr);
+        --tint: var(--mint);
+        position: absolute;
+        width: 207px;
+        background: #24272c;
+        border: 1px solid #4a4d55;
+        border-radius: 10px;
+        box-shadow: 0 6px 15px #0003;
+        color: #d9dce2;
+      }
+      .node.selected {
+        border-color: var(--tint);
+        box-shadow:
+          0 0 0 2px color-mix(in srgb, var(--tint) 12%, transparent),
+          0 7px 20px #0004;
+      }
+      .node.running {
+        box-shadow: 0 0 0 3px #b8f29666;
+      }
+      .node.error {
+        border-color: #ef9992;
+      }
+      .node-head {
+        grid-area: 1 / 1;
+        width: 100%;
+        display: flex;
+        align-items: center;
+        gap: 9px;
+        border-radius: 9px 9px 0 0;
+        padding: 12px 12px 10px;
+        background: linear-gradient(
+          105deg,
+          color-mix(in srgb, var(--tint) 9%, #292c32),
+          #292c32
+        );
+        border-bottom: 1px solid #40444b;
+        cursor: grab;
+        touch-action: none;
+        user-select: none;
+        text-align: left;
+      }
+      .node-head:active {
+        cursor: grabbing;
+      }
+      .node-icon {
+        display: inline-grid;
+        place-items: center;
+        width: 28px;
+        height: 28px;
+        background: color-mix(in srgb, var(--tint) 13%, #26292c);
+        color: var(--tint);
+        border-radius: 7px;
+        flex: none;
+      }
+      .node-icon .icon {
+        width: 17px;
+        height: 17px;
+      }
+      .node-name {
+        font-weight: 630;
+        font-size: 14px;
+        letter-spacing: -0.25px;
+        line-height: 1.25;
+      }
+      .node-head .chev {
+        margin-left: auto;
+        color: #abb0ba;
+      }
+      .node-head .chev .icon {
+        width: 13px;
+      }
+      .node-body {
+        padding: 5px 8px 7px;
+      }
+      .node-body:empty {
+        display: none;
+      }
+      .node-meta {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        color: #aeb4bf;
+        font: 10px var(--mono);
+      }
+      .node-meta .icon {
+        width: 12px;
+        height: 12px;
+      }
+      .port-row {
+        position: relative;
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        grid-area: 1 / 1;
+        align-self: center;
+        pointer-events: none;
+      }
+      .port {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        font: 10px var(--mono);
+        color: #b9bec7;
+        padding: 1px 0;
+      }
+      .port.left {
+        margin-left: -5px;
+      }
+      .port.right {
+        margin-left: auto;
+        margin-right: -5px;
+      }
+      .socket {
+        width: 9px;
+        height: 9px;
+        background: var(--tint);
+        border-radius: 50%;
+        border: 1px solid #181a1e;
+        box-shadow: 0 0 0 1px var(--tint);
+        display: inline-block;
+      }
+      .port.interactive {
+        pointer-events: auto;
+        cursor: crosshair;
+        padding: 4px 0;
+      }
+      .port.pending .socket {
+        outline: 3px solid #b8f29688;
+      }
+      .file-grid {
+        display: grid;
+        gap: 7px;
+        grid-template-columns: repeat(var(--columns, 1), minmax(0, 1fr));
+      }
+      .split-sources {
+        margin-top: 7px;
+      }
+      .node-meta + .file-grid {
+        margin-top: 5px;
+      }
+      .file-card {
+        background: #191c20;
+        border: 1px solid #3d4248;
+        border-radius: 5px;
+        min-width: 0;
+        overflow: hidden;
+      }
+      .file-card.open {
+        border-color: #536359;
+      }
+      .file-card:has(.file-socket) {
+        overflow: visible;
+      }
+      .file-socket {
+        position: absolute;
+        top: 50%;
+        transform: translateY(-50%);
+        width: 11px;
+        display: flex;
+        align-items: center;
+        border-top: 2px solid var(--tint);
+        pointer-events: none;
+      }
+      .file-socket.left {
+        right: 100%;
+      }
+      .file-socket.right {
+        left: 100%;
+      }
+      .file-socket .socket {
+        position: absolute;
+        top: -1px;
+        transform: translateY(-50%);
+      }
+      .file-socket.left .socket {
+        left: -4px;
+      }
+      .file-socket.right .socket {
+        right: -4px;
+      }
+      .file-title {
+        position: relative;
+        display: flex;
+        align-items: center;
+        gap: 7px;
+        padding: 7px 8px;
+        width: 100%;
+        font: 11px var(--mono);
+        text-align: left;
+      }
+      .file-title > .icon {
+        width: 12px;
+        height: 12px;
+        margin-left: auto;
+        color: #a6adb6;
+      }
+      .file-title:hover {
+        background: #2b3034;
+      }
+      .source {
+        border-top: 1px solid #363a40;
+        overflow: auto;
+        max-height: 182px;
+        background: #191c20;
+        padding: 6px 0;
+        scrollbar-width: thin;
+        scrollbar-color: #495058 transparent;
+        touch-action: pan-x pan-y;
+      }
+      .line {
+        display: flex;
+        white-space: pre;
+        font: 10.5px/1.65 var(--mono);
+        width: max-content;
+        min-width: 100%;
+        padding-right: 9px;
+        color: #d7dce3;
+      }
+      .line i {
+        font-style: normal;
+        color: #727984;
+        min-width: 27px;
+        text-align: right;
+        padding-right: 8px;
+        user-select: none;
+      }
+      .line.mark {
+        background: #485c3e;
+        color: white;
+      }
+      .kw {
+        color: #c1a6de;
+      }
+      .str {
+        color: #b6dca2;
+      }
+      .num {
+        color: #e3bb8c;
+      }
+      .fn {
+        color: #8ebde7;
+      }
+      .comment {
+        color: #8f98a3;
+      }
+      .file-path {
+        border-top: 1px solid #31353a;
+        font: 9px var(--mono);
+        padding: 5px 7px;
+        color: #a5adb6;
+        overflow-wrap: anywhere;
+      }
+      .node-note {
+        font: 10px var(--mono);
+        color: #efb7ac;
+        margin-top: 5px;
+      }
+      .board.grabbing,
+      .board.grabbing * {
+        cursor: grabbing !important;
+      }
+      .canvas-tools,
+      .map-box {
+        position: absolute;
+        bottom: 16px;
+        background: #212429;
+        border: 1px solid #3c4148;
+        box-shadow: 0 3px 12px #0003;
+        border-radius: 8px;
+        z-index: 2;
+      }
+      .canvas-tools {
+        left: 16px;
+        display: flex;
+        align-items: center;
+        padding: 3px;
+        gap: 1px;
+      }
+      .canvas-tools button {
+        height: 26px;
+        min-width: 26px;
+        font: 11px var(--mono);
+      }
+      .canvas-tools .divider {
+        height: 16px;
+        margin: 0 2px;
+      }
+      .zoom-value {
+        color: #c7cbd3;
+        text-align: center;
+        min-width: 37px;
+        font: 10px var(--mono);
+      }
+      .map-box {
+        right: 16px;
+        padding: 6px;
+        width: 118px;
+        height: 77px;
+        opacity: 0.92;
+        cursor: pointer;
+      }
+      .map-box svg {
+        width: 100%;
+        height: 100%;
+      }
+      .bottom {
+        display: flex;
+        align-items: center;
+        gap: 14px;
+        border-top: 1px solid var(--line);
+        background: #191b1f;
+        color: #a0a6af;
+        font: 10px var(--mono);
+        padding: 0 14px;
+      }
+      .bottom > span {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+      }
+      .bottom .right {
+        margin-left: auto;
+      }
+      .bottom .icon {
+        width: 12px;
+        height: 12px;
+      }
+      .output {
+        background: #1b1e22;
+        border-top: 1px solid #41454b;
+        max-height: 32%;
+        overflow: auto;
+        padding: 0 15px 10px;
+      }
+      .output-head,
+      .dialog-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+      }
+      .output h2,
+      .dialog-head h2 {
+        font-size: 13px;
+        margin: 0;
+      }
+      .output-head {
+        height: 35px;
+      }
+      .output pre {
+        font: 11px/1.6 var(--mono);
+        margin: 0;
+        color: #c1dabb;
+        white-space: pre-wrap;
+      }
+      .dialog {
+        color: var(--text);
+        background: #24272d;
+        border: 1px solid #4e545e;
+        border-radius: 10px;
+        box-shadow: 0 16px 60px #0008;
+        width: min(355px, 90vw);
+        padding: 14px;
+      }
+      .dialog::backdrop {
+        background: #0007;
+      }
+      .dialog input {
+        width: 100%;
+        background: #181b1f;
+        border: 1px solid #444952;
+        border-radius: 5px;
+        padding: 9px;
+        margin: 10px 0;
+      }
+      .dialog .lib-item {
+        border-radius: 5px;
+      }
+      .dialog p {
+        color: #bec4cd;
+        line-height: 1.6;
+      }
+      .dialog .action {
+        margin-left: 0;
+      }
+      .toast {
+        position: absolute;
+        z-index: 5;
+        left: 50%;
+        bottom: 58px;
+        transform: translateX(-50%);
+        width: max-content;
+        max-width: 80%;
+        padding: 8px 12px;
+        background: #293129;
+        color: #e0efdc;
+        border: 1px solid #546450;
+        border-radius: 6px;
+        box-shadow: 0 3px 12px #0004;
+        font-size: 12px;
+        pointer-events: none;
+      }
+      [hidden] {
+        display: none !important;
+      }
+      @media (max-width: 1050px) {
+        .sidebar {
+          width: 185px;
+        }
+        .topbar {
+          gap: 12px;
+        }
+        .map-box {
+          width: 92px;
+          height: 59px;
+        }
+      }
+      @media (max-width: 760px) {
+        .sidebar {
+          position: absolute;
+          left: 45px;
+          top: 0;
+          bottom: 0;
+          width: 210px;
+          box-shadow: 10px 0 24px #0005;
+        }
+        .rail {
+          width: 45px;
+        }
+        .workspace,
+        .topbar > .divider {
+          display: none;
+        }
+        .topbar {
+          padding: 0 9px;
+        }
+        .tabs button {
+          padding: 0 8px;
+        }
+        .bottom .hints {
+          display: none;
+        }
+        .scene-head {
+          padding: 0 10px;
+        }
+        .map-box {
+          display: none;
+        }
+      }
+      @media (max-width: 540px) {
+        .brand > span:last-child {
+          display: none;
+        }
+        .tabs {
+          left: 43%;
+        }
+        .action {
+          padding: 8px;
+        }
+        .scene-actions .mini-btn {
+          font-size: 0;
+          gap: 0;
+        }
+        .scene-actions .mini-btn .icon {
+          width: 16px;
+        }
+        .scene-label {
+          gap: 6px;
+        }
+        .scene-label h1 {
+          font-size: 13px;
+        }
+        .scene-label .count {
+          display: none;
+        }
+        .bottom {
+          gap: 8px;
+          font-size: 9px;
+        }
+        .file-grid {
+          gap: 4px;
+        }
+        .tabs button {
+          font-size: 12px;
+        }
+        .canvas-tools {
+          bottom: 9px;
+          left: 8px;
+        }
+      }
+      .node.traced {
+        border-color: var(--tint);
+        box-shadow: 0 0 0 1px color-mix(in srgb, var(--tint) 19%, transparent);
+      }
+      .node.muted {
+        opacity: 0.42;
+      }
+      .node.muted:hover,
+      .node.muted:focus-within {
+        opacity: 1;
+      }
+      .file-card.trace-file {
+        border-color: var(--tint);
+      }
+      .lang-jsx,
+      .lang-tsx {
+        color: #9fd5e5;
+      }
+      .lang-js,
+      .lang-ts {
+        color: #e4cc94;
+      }
+      .lang-rs {
+        color: #e5a986;
+      }
+      .lang-go {
+        color: #8fd4e8;
+      }
+      .order-preview {
+        background: #f1f2e9;
+        color: #252e29;
+        border: 1px solid #dedfd4;
+        border-radius: 6px;
+        padding: 16px;
+        cursor: default;
+      }
+      .order-preview h2 {
+        font-size: 18px;
+        letter-spacing: -0.7px;
+        line-height: 1.2;
+        margin: 0 0 9px;
+      }
+      .order-preview ul {
+        margin: 0;
+        padding: 0;
+        list-style: none;
+      }
+      .order-item:hover,
+      .order-item[aria-pressed="true"] {
+        background: #dbe6d5;
+      }
+      .order-item {
+        width: 100%;
+        color: inherit;
+        text-align: left;
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        border-top: 1px solid #d8dcd0;
+        padding: 10px 0;
+      }
+      .product-icon {
+        width: 29px;
+        height: 30px;
+        color: #607560;
+        display: grid;
+        place-items: center;
+        background: #dfe6d7;
+        border-radius: 5px;
+      }
+      .order-preview li:nth-child(2) .product-icon {
+        background: #e8e1d4;
+        color: #8c795c;
+      }
+      .order-preview li strong,
+      .order-preview li small {
+        display: block;
+      }
+      .order-preview li strong {
+        font-size: 12px;
+        font-weight: 630;
+      }
+      .order-preview li small {
+        color: #5b695f;
+        font: 10px var(--mono);
+        margin-top: 2px;
+      }
+      .order-preview li b {
+        margin-left: auto;
+        font: 11px var(--mono);
+      }
+      .generate,
+      .result-row {
+        display: flex;
+        align-items: center;
+        width: 100%;
+        border-radius: 5px;
+      }
+      .generate {
+        margin-top: 5px;
+        padding: 9px;
+        color: #f3f5e9;
+        background: #344e3d;
+        gap: 7px;
+        justify-content: center;
+        font-weight: 600;
+        font-size: 12px;
+      }
+      .generate:hover {
+        background: #42674e;
+      }
+      .result-row {
+        border-top: 1px solid #c7cfbf;
+        padding: 9px 1px;
+        justify-content: space-between;
+        color: #344e3d;
+        font-weight: 600;
+      }
+      .result-row strong {
+        font: 600 16px var(--mono);
+      }
+      .result-row:hover,
+      .result-row[aria-pressed="true"] {
+        background: #dbe6d5;
+      }
+      .generate[aria-pressed="true"] {
+        box-shadow: 0 0 0 2px #a3c49b;
+      }
+      @media (max-width: 540px) {
+        .tabs {
+          left: 49%;
+        }
+        #run {
+          font-size: 0;
+          gap: 0;
+          padding: 8px;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <svg
+      id="symbols"
+      xmlns="http://www.w3.org/2000/svg"
+      aria-hidden="true"
+    ></svg>
+    <div id="app">
+      <header class="topbar">
+        <div class="brand">
+          <span class="brand-mark" data-icon="brand"></span><span>und</span>
+        </div>
+        <span class="divider"></span
+        ><span class="workspace"
+          ><span data-icon="folder"></span><span id="workspace-name">order-reporting</span></span
+        >
+        <nav class="tabs" aria-label="Workspace mode">
+          <button id="frontend-tab">
+            <span data-icon="browser"></span>Frontend
+          </button>
+          <button id="explore-tab">
+            <span data-icon="graph"></span>Explore</button
+          ><button id="build-tab"><span data-icon="blocks"></span>Build</button>
+        </nav>
+        <div class="topbar-actions">
+          <button id="rescan" class="soft" hidden title="Rescan project">
+            <span data-icon="refresh"></span>Rescan
+          </button>
+          <button id="run" class="action">
+            <span data-icon="play"></span>Preview run
+          </button>
+        </div>
+      </header>
+      <div class="layout">
+        <nav class="rail" aria-label="Workspace tools">
+          <button
+            id="project-tool"
+            class="icon-btn"
+            title="Project files"
+            aria-label="Project files"
+          >
+            <span data-icon="files"></span></button
+          ><button
+            id="library-tool"
+            class="icon-btn"
+            title="Node library"
+            aria-label="Node library"
+          >
+            <span data-icon="blocks"></span></button
+          ><button
+            id="help"
+            class="icon-btn push"
+            title="Canvas controls"
+            aria-label="Canvas controls"
+          >
+            <span data-icon="help"></span>
+          </button>
+        </nav>
+        <aside class="sidebar" id="sidebar">
+          <div class="side-head">
+            <h2 id="side-title"></h2>
+            <button
+              id="hide-side"
+              class="icon-btn"
+              title="Hide sidebar"
+              aria-label="Hide sidebar"
+            >
+              <span data-icon="panel"></span>
+            </button>
+          </div>
+          <label class="search"
+            ><span data-icon="search"></span
+            ><input id="filter" type="search" aria-label="Filter sidebar"
+          /></label>
+          <div class="side-scroll" id="side-list"></div>
+          <div class="side-actions" id="side-actions"></div>
+          <div class="side-foot">
+            <span class="status-dot"></span>Local workspace
+          </div>
+        </aside>
+        <main class="main">
+          <div class="scene-head">
+            <div class="scene-label">
+              <span data-icon="graph"></span>
+              <h1 id="graph-title">Module graph</h1>
+              <span id="node-count" class="count"></span>
+            </div>
+            <div class="scene-actions">
+              <button id="scene-action" class="mini-btn"></button
+              ><button id="fit-top" class="mini-btn" title="Fit graph to view">
+                <span data-icon="fit"></span>Fit view
+              </button>
+            </div>
+          </div>
+          <div class="board" id="board" tabindex="0" aria-label="Module canvas">
+            <div class="world" id="world">
+              <svg class="wires" id="wires" aria-label="Connections"></svg>
+              <div id="nodes"></div>
+            </div>
+            <div class="canvas-tools">
+              <button
+                class="icon-btn"
+                id="pan-tool"
+                aria-label="Toggle pan tool"
+                title="Toggle pan tool"
+              >
+                <span data-icon="hand"></span></button
+              ><span class="divider"></span
+              ><button
+                id="zoom-out"
+                class="icon-btn"
+                aria-label="Zoom out"
+                title="Zoom out"
+              >
+                <span data-icon="minus"></span></button
+              ><span id="zoom" class="zoom-value"></span
+              ><button
+                id="zoom-in"
+                class="icon-btn"
+                aria-label="Zoom in"
+                title="Zoom in"
+              >
+                <span data-icon="plus"></span></button
+              ><span class="divider"></span
+              ><button
+                id="fit"
+                class="icon-btn"
+                aria-label="Fit view"
+                title="Fit view"
+              >
+                <span data-icon="fit"></span>
+              </button>
+            </div>
+            <button
+              id="map"
+              class="map-box"
+              title="Fit graph to view"
+              aria-label="Fit using minimap"
+            >
+              <svg id="minimap" aria-hidden="true"></svg>
+            </button>
+            <div id="toast" class="toast" role="status" hidden></div>
+          </div>
+          <section
+            id="output"
+            class="output"
+            aria-label="Simulated output"
+            hidden
+          >
+            <div class="output-head">
+              <h2>Run output · simulation</h2>
+              <button
+                id="close-output"
+                class="icon-btn"
+                aria-label="Close output"
+              >
+                <span data-icon="x"></span>
+              </button>
+            </div>
+            <pre id="log" aria-live="polite"></pre>
+          </section>
+        </main>
+      </div>
+      <footer class="bottom">
+        <span><i class="status-dot"></i><span id="status-label">Offline demo</span></span
+        ><span id="graph-stats"></span
+        ><span class="right hints">Space + drag to pan</span
+        ><span
+          ><span data-icon="code"></span
+          ><span id="languages">Python</span></span
+        >
+      </footer>
+    </div>
+    <dialog class="dialog" id="dialog">
+      <div class="dialog-head">
+        <h2 id="dialog-title"></h2>
+        <button class="icon-btn" id="close-dialog" aria-label="Close dialog">
+          <span data-icon="x"></span>
+        </button>
+      </div>
+      <div id="dialog-body"></div>
+    </dialog>
+    <script>
+      "use strict";
+      const $ = (id) => document.getElementById(id);
+      const icons = {
+        browser: "M3 4h18v16H3z M3 9h18 M6 6.5h.1 M9 6.5h.1",
+        component: "M12 3l9 9-9 9-9-9z M9 12h6 M12 9v6",
+        list: "M8 6h12 M8 12h12 M8 18h12 M4 6h.1 M4 12h.1 M4 18h.1",
+        exchange: "M3 8h16l-4-4 M21 16H5l4 4",
+        notebook: "M6 3h13v18H6z M9 3v18 M4 7h3 M4 12h3 M4 17h3",
+        pencil: "M4 15L16 3l5 5L9 20l-6 1z M13 6l5 5 M4 15l5 5",
+        brand: "M3 7h7l4 10h7 M3 17h5l7-10h6",
+        folder: "M3 6h6l2 2h10v11H3z",
+        files: "M8 3h8l4 4v13H8z M15 3v5h5 M4 7v14",
+        graph: "M4 7h5v5H4z M15 3h5v5h-5z M15 16h5v5h-5z M9 9h3V5h3 M12 9v9h3",
+        blocks: "M3 4h7v7H3z M14 4h7v7h-7z M3 15h7v6H3z M14 15h7v6h-7z",
+        play: "M7 4l12 8-12 8z",
+        help: "M9 9a3 3 0 116 0c0 2-3 2-3 5 M12 17h.01 M22 12a10 10 0 11-20 0 10 10 0 0120 0",
+        panel: "M3 4h18v16H3z M15 4v16 M7 9l-3 3 3 3",
+        search: "M15 15l5 5 M17 10a7 7 0 11-14 0 7 7 0 0114 0",
+        fit: "M9 4H4v5 M15 4h5v5 M4 15v5h5 M20 15v5h-5",
+        hand: "M6 13V8a1.5 1.5 0 013 0v4-7a1.5 1.5 0 013 0v7-8a1.5 1.5 0 013 0v8-6a1.5 1.5 0 013 0v7l1-2q2-2 3 1l-3 7q-1 3-5 3h-3q-3 0-5-3l-4-5q-1-3 2-2z",
+        minus: "M5 12h14",
+        plus: "M5 12h14 M12 5v14",
+        x: "M6 6l12 12 M18 6L6 18",
+        code: "M8 7l-5 5 5 5 M16 7l5 5-5 5 M14 4l-4 16",
+        down: "M6 9l6 6 6-6",
+        right: "M9 6l6 6-6 6",
+        terminal: "M4 6l6 6-6 6 M12 18h7",
+        load: "M4 14v5h16v-5 M12 3v11 M7 9l5 5 5-5",
+        calc: "M5 6h14 M5 12h14 M5 18h14 M9 3v6 M15 9v6 M10 15v6",
+        report: "M5 3h10l4 4v14H5z M14 3v5h5 M8 12h8 M8 16h6",
+        group:
+          "M7 3H3v4 M17 3h4v4 M3 17v4h4 M21 17v4h-4 M7 8h4v4H7z M13 12h4v4h-4z",
+        check: "M4 12l5 5L20 6",
+        refresh: "M21 12a9 9 0 11-2.64-6.36L21 8 M21 3v5h-5",
+      };
+      $("symbols").innerHTML = Object.entries(icons)
+        .map(
+          ([id, d]) =>
+            `<symbol id="ic-${id}" viewBox="0 0 24 24"><path d="${d}"/></symbol>`,
+        )
+        .join("");
+      const icon = (name) =>
+        `<svg class="icon" aria-hidden="true"><use href="#ic-${name}"/></svg>`;
+      document.querySelectorAll("[data-icon]").forEach((el) => {
+        el.innerHTML = icon(el.dataset.icon);
+      });
+      const esc = (value) =>
+        String(value).replace(
+          /[&<>"']/g,
+          (c) =>
+            ({
+              "&": "&amp;",
+              "<": "&lt;",
+              ">": "&gt;",
+              '"': "&quot;",
+              "'": "&#39;",
+            })[c],
+        );
+      const files = {
+        cli: {
+          path: "cli.py",
+          source: `from ingestion.loader import load_orders
+from reports.writer import write_report
+
+def main():
+    orders = load_orders()
+    print(write_report(orders))
+
+if __name__ == "__main__":
+    main()`,
+        },
+        loader: {
+          path: "ingestion/loader.py",
+          source: `from ingestion.schema import Order
+
+def load_orders() -> list[Order]:
+    return [
+        Order("Notebook", 2, 24.0),
+        Order("Pencil set", 3, 10.0),
+    ]`,
+        },
+        schema: {
+          path: "ingestion/schema.py",
+          source: `from dataclasses import dataclass
+
+@dataclass
+class Order:
+    item: str
+    quantity: int
+    price: float`,
+        },
+        pricing: {
+          path: "finance/pricing.py",
+          source: `from rules.discounts import discount
+
+def calculate_totals(orders):
+    total = 0.0
+    for order in orders:
+        subtotal = order.price * order.quantity
+        total += subtotal * (1 - discount(order))
+    return round(total, 2)`,
+        },
+        discounts: {
+          path: "rules/discounts.py",
+          source: `def discount(order):
+    if order.quantity >= 3:
+        return 0.10
+    return 0.0`,
+        },
+        writer: {
+          path: "reports/writer.py",
+          source: `from finance.pricing import calculate_totals
+
+def format_report(total):
+    return f"Order total: \${total:.2f}"
+
+def write_report(orders):
+    total = calculate_totals(orders)
+    return format_report(total)`,
+        },
+      };
+      // Each project call records the caller, the definition it reaches and the exact source line.
+      const pythonCalls = [
+        ["cli", "loader", "load_orders", "orders = load_orders()"],
+        ["cli", "writer", "write_report", "print(write_report(orders))"],
+        [
+          "writer",
+          "pricing",
+          "calculate_totals",
+          "total = calculate_totals(orders)",
+        ],
+        ["pricing", "discounts", "discount", "1 - discount(order)"],
+        ["loader", "schema", "Order", 'Order("Notebook"'],
+      ];
+      const templates = {
+        cli: {
+          name: "CLI",
+          icon: "terminal",
+          color: "#beace9",
+          files: ["cli"],
+          subtitle: "Entry point",
+        },
+        load: {
+          name: "Load orders",
+          icon: "load",
+          color: "#94b9ed",
+          files: ["loader", "schema"],
+          output: "orders",
+          symbol: "load_orders()",
+        },
+        calc: {
+          name: "Calculate totals",
+          icon: "calc",
+          color: "#a8d8a8",
+          files: ["pricing", "discounts"],
+          input: "orders",
+          output: "total",
+          symbol: "calculate_totals()",
+        },
+        report: {
+          name: "Write report",
+          icon: "report",
+          color: "#e0bb8e",
+          files: ["writer"],
+          input: "total",
+          output: "report",
+          symbol: "format_report()",
+        },
+      };
+      function makeNode(type, id, x, y) {
+        return {
+          ...templates[type],
+          files: [...templates[type].files],
+          type,
+          id,
+          x,
+          y,
+          expanded: true,
+          open: [],
+        };
+      }
+      function graph(nodes, selected) {
+        return {
+          nodes,
+          selected,
+          activeFile: null,
+          scale: 1,
+          x: 0,
+          y: 0,
+          fitted: false,
+        };
+      }
+      const explore = graph(
+        [
+          makeNode("cli", "cli", 0, 173),
+          makeNode("load", "load", 358, 55),
+          makeNode("report", "report", 358, 288),
+          makeNode("calc", "calc", 722, 136),
+        ],
+        "calc",
+      );
+      const build = graph(
+        [makeNode("load", "b1", 0, 100), makeNode("calc", "b2", 295, 100)],
+        "b2",
+      );
+      build.edges = [{ from: "b1", to: "b2" }];
+      const sampleOrders = [
+        { item: "Notebook", quantity: 2, price: 24 },
+        { item: "Pencil set", quantity: 3, price: 10 },
+      ];
+
+      function calculateTotal(orders) {
+        return orders.reduce((sum, order) => {
+          const discount = order.quantity >= 3 ? 0.1 : 0;
+          return sum + order.quantity * order.price * (1 - discount);
+        }, 0);
+      }
+
+      // These source excerpts describe the example app. Its preview uses the
+      // same local order fixture and computes the response without a server.
+      Object.assign(files, {
+        panel: {
+          path: "web/ReportPanel.jsx",
+          source: `import { useState } from "react";
+import { requestReport } from "./reportClient";
+import { ReportTotal } from "./ReportTotal";
+import { OrderList } from "./OrderList";
+
+export function ReportPanel({ orders }) {
+  const [total, setTotal] = useState(null);
+
+  async function generate() {
+    const report = await requestReport();
+    setTotal(report.total);
+  }
+
+  return <section>
+    <h1>Order report</h1>
+    <OrderList orders={orders} />
+    {total !== null && <ReportTotal value={total} />}
+    <button onClick={generate}>Generate report</button>
+  </section>;
+}`,
+        },
+        totalView: {
+          path: "web/ReportTotal.jsx",
+          source: `export function ReportTotal({ value }) {
+  return <div>
+    <span>Order total</span>
+    <output>\${value.toFixed(2)}</output>
+  </div>;
+}`,
+        },
+        orderList: {
+          path: "web/OrderList.jsx",
+          source: `export function OrderList({ orders }) {
+  return <ul>{orders.map(order => (
+    <li key={order.item}>
+      <strong>{order.item}</strong>
+      <small>{order.quantity} × \${order.price.toFixed(2)}</small>
+      <span>\${(order.quantity * order.price).toFixed(2)}</span>
+    </li>
+  ))}</ul>;
+}`,
+        },
+        client: {
+          path: "web/reportClient.js",
+          source: `export async function requestReport() {
+  const response = await fetch("/api/report");
+  if (!response.ok) throw Error("Report unavailable");
+  return response.json();
+}`,
+        },
+        endpoint: {
+          path: "api/report.py",
+          source: `from fastapi import FastAPI
+from ingestion.loader import load_orders
+from finance.pricing import calculate_totals
+
+app = FastAPI()
+
+@app.get("/api/report")
+def get_report():
+    total = calculate_totals(load_orders())
+    return {"total": total}`,
+        },
+      });
+
+      function frontendNode(id, name, icon, color, files, x, y) {
+        return { id, name, icon, color, files, x, y, expanded: true, open: [] };
+      }
+      const frontend = graph(
+        [
+          frontendNode(
+            "screen",
+            "App preview",
+            "browser",
+            "#a8d8a8",
+            [],
+            0,
+            72,
+          ),
+          frontendNode(
+            "component",
+            "Order report",
+            "component",
+            "#97c7dd",
+            ["panel", "orderList", "totalView"],
+            345,
+            18,
+          ),
+          frontendNode(
+            "request",
+            "Report client",
+            "exchange",
+            "#94b9ed",
+            ["client"],
+            737,
+            18,
+          ),
+          frontendNode(
+            "api",
+            "Report endpoint",
+            "terminal",
+            "#e0bb8e",
+            ["endpoint"],
+            345,
+            342,
+          ),
+          frontendNode(
+            "calculation",
+            "Calculate totals",
+            "calc",
+            "#a8d8a8",
+            ["pricing", "discounts"],
+            737,
+            413,
+          ),
+          frontendNode(
+            "inputOrders",
+            "Load orders",
+            "load",
+            "#94b9ed",
+            ["loader", "schema"],
+            737,
+            208,
+          ),
+        ],
+        null,
+      );
+      frontend.trace = null;
+      frontend.total = null;
+      frontend.selectedOrder = null;
+
+      function sourceLine(file, fragment) {
+        return {
+          file,
+          line:
+            files[file].source
+              .split("\n")
+              .findIndex((line) => line.includes(fragment)) + 1,
+        };
+      }
+      // Each wire carries its source location and the interactions it belongs to.
+      function fileLink(g, fromFile, toFile, label, evidence, traces = []) {
+        return {
+          from: g.nodes.find((n) => n.files.includes(fromFile)).id,
+          to: g.nodes.find((n) => n.files.includes(toFile)).id,
+          fromFile,
+          toFile,
+          label,
+          evidence,
+          traces,
+        };
+      }
+      function frontendCall(from, to, label, fragment, traces) {
+        return fileLink(
+          frontend,
+          from,
+          to,
+          label,
+          sourceLine(from, fragment),
+          traces,
+        );
+      }
+      const frontendCalls = [
+        frontendCall(
+          "panel",
+          "client",
+          "requestReport()",
+          "await requestReport()",
+          ["generate", "total"],
+        ),
+        {
+          ...frontendCall(
+            "client",
+            "endpoint",
+            "GET /api/report",
+            'fetch("/api/report")',
+            ["generate", "total"],
+          ),
+          backward: true,
+          handler: "get_report()",
+        },
+        frontendCall(
+          "endpoint",
+          "pricing",
+          "calculate_totals()",
+          "total = calculate_totals(",
+          ["total"],
+        ),
+        frontendCall(
+          "endpoint",
+          "loader",
+          "load_orders()",
+          "calculate_totals(load_orders())",
+          ["total"],
+        ),
+        frontendCall(
+          "pricing",
+          "discounts",
+          "discount()",
+          "1 - discount(order)",
+          ["total"],
+        ),
+        frontendCall("loader", "schema", "Order()", 'Order("Notebook"', [
+          "total",
+        ]),
+        frontendCall(
+          "panel",
+          "orderList",
+          "<OrderList />",
+          "<OrderList orders=",
+          ["list"],
+        ),
+        frontendCall(
+          "panel",
+          "totalView",
+          "<ReportTotal />",
+          "<ReportTotal value=",
+          ["total"],
+        ),
+      ];
+      function previewLink() {
+        const proof =
+          frontend.trace === "list"
+            ? sourceLine("orderList", "<strong>{order.item}")
+            : frontend.trace === "total"
+              ? sourceLine("totalView", "<output>")
+              : sourceLine("panel", "onClick={generate}");
+        return {
+          from: "screen",
+          to: "component",
+          toFile: proof.file,
+          label: "render",
+          evidence: proof,
+          traces: ["generate", "list", "total"],
+        };
+      }
+      function traceNodeClass(id) {
+        if (mode !== "frontend" || !frontend.trace) return "";
+        return [previewLink(), ...frontendCalls].some(
+          (e) =>
+            e.traces.includes(frontend.trace) && (e.from === id || e.to === id),
+        )
+          ? "traced"
+          : "muted";
+      }
+      function previewCard() {
+        const items = sampleOrders
+          .map(
+            (
+              o,
+              i,
+            ) => `<li><button class="order-item" data-trace="list" data-order="${i}" aria-pressed="${frontend.trace === "list" && frontend.selectedOrder === i}">
+          <span class="product-icon">${icon(i ? "pencil" : "notebook")}</span>
+          <span><strong>${o.item}</strong><small>${o.quantity} × $${o.price.toFixed(2)}</small></span>
+          <b>$${(o.price * o.quantity).toFixed(2)}</b></button></li>`,
+          )
+          .join("");
+        return `<section class="order-preview" aria-label="Order report preview">
+          <h2>Order report</h2><ul>${items}</ul>
+          ${frontend.total === null ? "" : `<button class="result-row" data-trace="total" aria-pressed="${frontend.trace === "total"}"><span>Order total</span><strong>$${frontend.total.toFixed(2)}</strong></button>`}
+          <button class="generate" data-trace="generate" aria-pressed="${frontend.trace === "generate"}">${icon("report")}Generate report</button>
+        </section>`;
+      }
+      function selectTrace(trace, order = null) {
+        frontend.selectedOrder = order;
+        if (trace) nodeBy("component").expanded = true;
+        frontend.trace = trace;
+        frontend.selected = null;
+        frontend.highlight = null;
+        if (trace === "generate") frontend.total = calculateTotal(sampleOrders);
+        renderNodes();
+        if (trace)
+          document
+            .querySelector(
+              order === null
+                ? `[data-trace="${trace}"]`
+                : `[data-order="${order}"]`,
+            )
+            ?.focus({ preventScroll: true });
+      }
+      let mode = "frontend",
+        liveMode = false,
+        workspaceLabel = "Order-reporting",
+        liveLanguages = [],
+        liveCalls = [],
+        liveImports = [],
+        sideVisible = window.innerWidth > 760,
+        grouping = false,
+        picked = new Set(),
+        collapsedDirs = new Set(),
+        panTool = false,
+        space = false,
+        pending = null,
+        sequence = 3,
+        runToken = 0,
+        running = null,
+        issues = {},
+        toastTimer = null,
+        gesture = null,
+        palettePoint = null,
+        edgeKind = "calls",
+        highlight = null;
+      const graphs = { frontend, explore, build };
+      const state = () => graphs[mode];
+      const nodeBy = (id, g = state()) => g.nodes.find((n) => n.id === id);
+      const owner = (file) => state().nodes.find((n) => n.files.includes(file));
+      const short = (file) => files[file].path.split("/").pop();
+      const book = ["load", "calc", "report"];
+      function notify(message) {
+        $("toast").textContent = message;
+        $("toast").hidden = false;
+        clearTimeout(toastTimer);
+        toastTimer = setTimeout(() => ($("toast").hidden = true), 2800);
+      }
+      function highlightCode(line) {
+        const tokens =
+          /(\/\/[^\n]*|#[^\n]*|f?"[^"]*"|'[^']*'|\b(?:def|class|import|export|from|for|in|return|if|else|elif|match|pub|fn|let|mut|struct|enum|impl|use|mod|trait|where|type|interface|package|func|go|defer|print|list|float|int|str|function|const|var|async|await|throw|new|null|true|false|self|Self|None|Some|Ok|Err)\b|\b\d+(?:\.\d+)?\b|\b[A-Za-z_]\w*(?=\())/g;
+        let out = "",
+          last = 0;
+        for (const match of line.matchAll(tokens)) {
+          const t = match[0],
+            cls =
+              t[0] === "#" || t.startsWith("//")
+                ? "comment"
+                : /["']/.test(t)
+                  ? "str"
+                  : /^\d/.test(t)
+                    ? "num"
+                    : line[match.index + t.length] === "("
+                      ? "fn"
+                      : "kw";
+          out +=
+            esc(line.slice(last, match.index)) +
+            `<span class="${cls}">${esc(t)}</span>`;
+          last = match.index + t.length;
+        }
+        return out + esc(line.slice(last));
+      }
+      function fileBadge(id) {
+        const ext = files[id].path.split(".").pop();
+        return `<span class="py lang-${ext}">${ext}</span>`;
+      }
+      function linkSide(edge, source) {
+        if (edge.from === edge.to) return "right";
+        if (edge.backward) return source ? "left" : "right";
+        return source ? "right" : "left";
+      }
+      function fileSockets(file, links) {
+        const sides = new Set();
+        for (const e of links) {
+          if (e.fromFile === file) sides.add(linkSide(e, true));
+          if (e.toFile === file) sides.add(linkSide(e, false));
+        }
+        return [...sides]
+          .map(
+            (side) =>
+              `<span class="file-socket ${side}" data-port="file-${file}-${side}" aria-hidden="true"><i class="socket"></i></span>`,
+          )
+          .join("");
+      }
+      function fileCard(n, f, links, split) {
+        const open = n.open.includes(f);
+        const traceFile =
+          mode === "frontend" &&
+          frontend.trace &&
+          ((f === "panel" && frontend.trace === "generate") ||
+            (f === "orderList" && frontend.trace === "list") ||
+            (frontend.trace === "total" &&
+              (f === "totalView" || f === "pricing")));
+        return `<div class="file-card ${open ? "open" : ""} ${traceFile ? "trace-file" : ""}"><button class="file-title" data-file="${f}" aria-expanded="${open}" title="${files[f].path}">${fileSockets(f, links)}${fileBadge(f)}${short(f)}${icon(open ? "down" : "right")}</button>${open && !split ? fileSource(f) : ""}</div>`;
+      }
+      function fileSource(f) {
+        const mark = mode === "frontend" ? frontend.highlight : highlight;
+        const text = files[f]?.source;
+        if (text === null || text === undefined) {
+          return `<div class="source" tabindex="0" aria-label="${short(f)} source"><div class="line"><i>1</i><span class="comment">Loading source…</span></div></div><div class="file-path">${esc(files[f].path)}</div>`;
+        }
+        const lines = text
+          .split("\n")
+          .map(
+            (s, i) =>
+              `<div class="line ${mode !== "build" && mark?.file === f && mark.line === i + 1 ? "mark" : ""}"><i>${i + 1}</i><span>${highlightCode(s)}</span></div>`,
+          )
+          .join("");
+        return `<div class="source" tabindex="0" aria-label="${short(f)} source">${lines}</div><div class="file-path">${esc(files[f].path)}</div>`;
+      }
+      function fileGrid(n, links) {
+        const split = mode !== "build" && n.open.length > 1;
+        const rows = n.files.map((f) => fileCard(n, f, links, split)).join("");
+        if (!split) return `<div class="file-grid">${rows}</div>`;
+        const panels = n.open
+          .map((f) => `<div class="file-card open">${fileSource(f)}</div>`)
+          .join("");
+        return `<div class="file-grid" style="--columns:1">${rows}</div><div class="file-grid split-sources">${panels}</div>`;
+      }
+      const portColors = {
+        orders: templates.load.color,
+        total: templates.calc.color,
+        report: templates.report.color,
+      };
+      function port(n, side, label, interactive = false) {
+        const inner = `<i class="socket"></i>`,
+          attrs = `class="port ${side} ${interactive ? "interactive" : ""} ${pending === n.id && side === "right" ? "pending" : ""}" data-port="${side}"`;
+        if (!interactive) return `<span ${attrs}>${inner}</span>`;
+        const description = esc(
+          n.name + " " + (side === "left" ? "input " : "output ") + label,
+        );
+        return `<button ${attrs} style="--tint:${portColors[label]}" title="${description}" aria-label="${description}">${inner}</button>`;
+      }
+      function dependencies() {
+        if (liveMode) {
+          const list = edgeKind === "imports" ? liveImports : liveCalls;
+          return list
+            .map((e) => {
+              const fromNode = explore.nodes.find((n) =>
+                n.files.includes(e.fromFile),
+              );
+              const toNode = explore.nodes.find((n) =>
+                n.files.includes(e.toFile),
+              );
+              if (!fromNode || !toNode) return null;
+              return {
+                from: fromNode.id,
+                to: toNode.id,
+                fromFile: e.fromFile,
+                toFile: e.toFile,
+                label: e.label,
+                evidence: { file: e.fromFile, line: e.line || 1 },
+                traces: [],
+              };
+            })
+            .filter(Boolean);
+        }
+        return pythonCalls.map(([from, to, symbol, fragment]) => {
+          const imports = edgeKind === "imports";
+          const proof = sourceLine(
+            from,
+            imports ? " import " + symbol : fragment,
+          );
+          return fileLink(
+            explore,
+            from,
+            to,
+            imports ? "import " + symbol : symbol + "()",
+            proof,
+          );
+        });
+      }
+      function edges() {
+        if (mode === "build")
+          return build.edges.map((e) => ({
+            ...e,
+            label: nodeBy(e.from).output,
+          }));
+        const links =
+          mode === "explore"
+            ? dependencies()
+            : [previewLink(), ...frontendCalls];
+        return links.filter((e) => e.from !== e.to || nodeBy(e.from).expanded);
+      }
+      function headerPort(id, side, links) {
+        return links.some(
+          (e) =>
+            (e.from === id &&
+              linkSide(e, true) === side &&
+              !(e.fromFile && nodeBy(id).expanded)) ||
+            (e.to === id &&
+              linkSide(e, false) === side &&
+              !(e.toFile && nodeBy(id).expanded)),
+        );
+      }
+      function renderNodes() {
+        const g = state(),
+          links = edges();
+        const previous = new Map(
+          [...$("nodes").children].map((el) => [
+            el.dataset.node,
+            { width: el.offsetWidth, height: el.offsetHeight },
+          ]),
+        );
+        $("nodes").innerHTML = g.nodes
+          .map((n) => {
+            const incoming =
+              mode === "build" ? n.input : headerPort(n.id, "left", links);
+            const outgoing =
+              mode === "build" ? n.output : headerPort(n.id, "right", links);
+            const cols = n.expanded && n.open.length > 1 ? 2 : 1;
+            const width =
+              n.id === "screen"
+                ? 254
+                : n.expanded && n.open.length
+                  ? cols === 2
+                    ? 555
+                    : 294
+                  : 207;
+            return `<article class="node ${traceNodeClass(n.id)} ${n.id === g.selected ? "selected" : ""} ${running === n.id ? "running" : ""} ${issues[n.id] ? "error" : ""}" data-node="${n.id}" style="--tint:${n.color};--columns:${cols};left:${n.x}px;top:${n.y}px;width:${width}px"><button class="node-head" aria-expanded="${n.expanded}" aria-label="${esc(n.name)} module"><span class="node-icon">${icon(n.icon)}</span><span class="node-name">${esc(n.name)}</span><span class="chev">${icon(n.expanded ? "down" : "right")}</span></button><div class="port-row">${incoming ? port(n, "left", incoming, mode === "build") : ""}${outgoing ? port(n, "right", outgoing, mode === "build") : ""}</div><div class="node-body">${mode === "build" ? `<div class="node-meta">${icon("code")}${n.symbol}</div>` : ""}${n.expanded && n.id === "screen" ? previewCard() : n.expanded ? fileGrid(n, links) : ""}${issues[n.id] ? `<div class="node-note">${esc(issues[n.id])}</div>` : ""}</div></article>`;
+          })
+          .join("");
+        // Leave a gap between connected nodes when opening source changes a module's footprint.
+        for (const el of $("nodes").children) {
+          const n = nodeBy(el.dataset.node),
+            old = previous.get(n.id);
+          if (!old) continue;
+          for (const other of g.nodes) {
+            if (other.id === n.id) continue;
+            const peer = document.querySelector(`[data-node="${other.id}"]`);
+            const alignedY =
+              other.y < n.y + el.offsetHeight &&
+              other.y + peer.offsetHeight > n.y;
+            if (
+              el.offsetWidth > old.width &&
+              other.x >= n.x + old.width - 1 &&
+              alignedY
+            ) {
+              other.x = Math.max(
+                other.x,
+                n.x + el.offsetWidth + (mode === "build" ? 88 : 155),
+              );
+              peer.style.left = other.x + "px";
+            }
+            const alignedX =
+              other.x < n.x + el.offsetWidth &&
+              other.x + peer.offsetWidth > n.x;
+            if (
+              el.offsetHeight > old.height &&
+              other.y >= n.y + old.height - 1 &&
+              alignedX
+            ) {
+              other.y = Math.max(other.y, n.y + el.offsetHeight + 42);
+              peer.style.top = other.y + "px";
+            }
+          }
+        }
+        $("node-count").textContent =
+          g.nodes.length + (mode === "frontend" ? " nodes" : " modules");
+        $("graph-stats").textContent =
+          (mode === "build" ? "Build · " : "") + links.length + " connections";
+        drawWires();
+      }
+      function bounds() {
+        const nodes = state().nodes;
+        if (!nodes.length) return { boxes: [], x: 0, y: 0, w: 400, h: 300 };
+        const boxes = nodes.map((n) => {
+          const el = document.querySelector(`[data-node="${n.id}"]`);
+          return {
+            x: n.x,
+            y: n.y,
+            w: el?.offsetWidth || 207,
+            h: el?.offsetHeight || 105,
+          };
+        });
+        const x = Math.min(...boxes.map((n) => n.x)),
+          y = Math.min(...boxes.map((n) => n.y));
+        return {
+          boxes,
+          x,
+          y,
+          w: Math.max(...boxes.map((n) => n.x + n.w)) - x,
+          h: Math.max(...boxes.map((n) => n.y + n.h)) - y,
+        };
+      }
+      function socketPoint(id, side) {
+        const el = document.querySelector(
+          `[data-node="${id}"] [data-port="${side}"] .socket`,
+        );
+        if (!el) return null;
+        const b = el.getBoundingClientRect(),
+          w = $("world").getBoundingClientRect(),
+          s = state().scale;
+        return {
+          x: (b.x + b.width / 2 - w.x) / s,
+          y: (b.y + b.height / 2 - w.y) / s,
+        };
+      }
+      function curve(a, b) {
+        const dx = Math.max(40, Math.abs(b.x - a.x) * 0.5);
+        return `M${a.x} ${a.y} C${a.x + dx} ${a.y},${b.x - dx} ${b.y},${b.x} ${b.y}`;
+      }
+      function drawWires() {
+        const links = edges();
+        const shapes = links.map((e) => {
+          const sourceSide = linkSide(e, true),
+            targetSide = linkSide(e, false);
+          const start =
+            e.fromFile && nodeBy(e.from).expanded
+              ? `file-${e.fromFile}-${sourceSide}`
+              : sourceSide;
+          const end =
+            e.toFile && nodeBy(e.to).expanded
+              ? `file-${e.toFile}-${targetSide}`
+              : targetSide;
+          const a = socketPoint(e.from, start),
+            b = socketPoint(e.to, end);
+          if (!a || !b) return null;
+          const internal = e.from === e.to;
+          const reach = internal
+            ? 28 + Math.min(32, Math.abs(b.y - a.y) / 5)
+            : Math.max(40, Math.abs(b.x - a.x) / 2);
+          const c = a.x + (sourceSide === "right" ? reach : -reach);
+          const f = b.x + (targetSide === "right" ? reach : -reach);
+          const d = `M${a.x} ${a.y} C${c} ${a.y},${f} ${b.y},${b.x} ${b.y}`;
+          return { d, internal, caption: !!(e.fromFile && e.toFile) };
+        });
+        $("wires").innerHTML = links
+          .map((e, i) => {
+            const shape = shapes[i];
+            if (!shape) return "";
+            const color =
+              mode === "build" ? portColors[e.label] : nodeBy(e.to).color;
+            const name =
+              (e.fromFile ? short(e.fromFile) : nodeBy(e.from).name) +
+              " → " +
+              (e.toFile ? short(e.toFile) : nodeBy(e.to).name) +
+              " · " +
+              e.label + (e.handler ? " → " + e.handler : "");
+            const tracing = mode === "frontend" && frontend.trace;
+            const active = tracing && e.traces.includes(frontend.trace);
+            return `<g opacity="${tracing && !active ? 0.26 : 1}" style="color:${color}" data-wire="${i}"><title>${esc(name)}</title><path class="wire" d="${shape.d}" stroke="${color}" style="stroke-width:${active ? 3 : 2.1}"/><path class="direction" d="M-4 -3.5 L1.5 0 L-4 3.5" fill="none" stroke="${color}" stroke-width="2" pointer-events="none"/><path class="wire-target" role="button" tabindex="0" aria-label="${esc(name)}" data-edge="${i}" d="${shape.d}"/>${shape.caption ? `<g class="call-caption" data-edge="${i}"><rect rx="4"/><text x="0" y="0">${esc(e.label)}</text></g>` : ""}</g>`;
+          })
+          .join("");
+        // Place labels and arrowheads on the actual curve, including short loops between sibling files.
+        for (const group of $("wires").querySelectorAll("[data-wire]")) {
+          const path = group.querySelector(".wire"),
+            length = path.getTotalLength();
+          const tip = path.getPointAtLength(Math.max(0, length - 6));
+          const previous = path.getPointAtLength(Math.max(0, length - 9));
+          const angle =
+            (Math.atan2(tip.y - previous.y, tip.x - previous.x) * 180) /
+            Math.PI;
+          group
+            .querySelector(".direction")
+            .setAttribute(
+              "transform",
+              `translate(${tip.x} ${tip.y}) rotate(${angle})`,
+            );
+          const caption = group.querySelector(".call-caption");
+          if (!caption) continue;
+          const internal = shapes[+group.dataset.wire].internal;
+          const point = path.getPointAtLength(length * (internal ? 0.7 : 0.51));
+          const w = caption.querySelector("text").getComputedTextLength() + 10;
+          caption.setAttribute(
+            "transform",
+            `translate(${point.x + (internal ? w / 2 + 2 : 0)} ${point.y})`,
+          );
+          const rect = caption.querySelector("rect");
+          rect.setAttribute("x", -w / 2);
+          rect.setAttribute("y", -8);
+          rect.setAttribute("width", w);
+          rect.setAttribute("height", 16);
+        }
+        if (gesture?.type === "wire" && gesture.end) {
+          const a = socketPoint(gesture.id, "right");
+          if (a)
+            $("wires").insertAdjacentHTML(
+              "beforeend",
+              `<path class="wire" style="pointer-events:none" stroke="#b8f296" stroke-dasharray="5 4" d="${curve(a, gesture.end)}"/>`,
+            );
+        }
+        const b = bounds();
+        $("minimap").setAttribute(
+          "viewBox",
+          `${b.x - 14} ${b.y - 14} ${b.w + 28} ${b.h + 28}`,
+        );
+        $("minimap").innerHTML =
+          shapes
+            .map((shape) =>
+              shape
+                ? `<path d="${shape.d}" fill="none" stroke="#88909c" stroke-width="4"/>`
+                : "",
+            )
+            .join("") +
+          b.boxes
+            .map(
+              (box, i) =>
+                `<rect x="${box.x}" y="${box.y}" width="${box.w}" height="${box.h}" fill="${state().nodes[i].color}" fill-opacity=".38" stroke="${state().nodes[i].color}" stroke-width="4" rx="8"/>`,
+            )
+            .join("");
+      }
+      function transform() {
+        const g = state();
+        $("world").style.transform =
+          `translate(${g.x}px,${g.y}px) scale(${g.scale})`;
+        $("board").style.backgroundPosition = `${g.x}px ${g.y}px`;
+        $("board").style.backgroundSize = `${19 * g.scale}px ${19 * g.scale}px`;
+        $("zoom").textContent = Math.round(g.scale * 100) + "%";
+      }
+      function fit() {
+        const b = bounds();
+        const wireBox = $("wires").getBBox();
+        if (wireBox.width && wireBox.height) {
+          const right = Math.max(b.x + b.w, wireBox.x + wireBox.width);
+          const bottom = Math.max(b.y + b.h, wireBox.y + wireBox.height);
+          b.x = Math.min(b.x, wireBox.x);
+          b.y = Math.min(b.y, wireBox.y);
+          b.w = right - b.x;
+          b.h = bottom - b.y;
+        }
+        const g = state(),
+          board = $("board"),
+          pad = board.clientWidth > 650 ? 36 : 15;
+        const s = Math.min(
+          (board.clientWidth - 2 * pad) / b.w,
+          (board.clientHeight - 85) / b.h,
+          1.22,
+        );
+        g.scale = Math.max(0.16, s);
+        g.x = (board.clientWidth - b.w * g.scale) / 2 - b.x * g.scale;
+        g.y = (board.clientHeight - 42 - b.h * g.scale) / 2 - b.y * g.scale;
+        g.fitted = true;
+        transform();
+        drawWires();
+      }
+      function zoomAt(
+        factor,
+        px = $("board").clientWidth / 2,
+        py = $("board").clientHeight / 2,
+      ) {
+        const g = state(),
+          s = Math.min(2.5, Math.max(0.15, g.scale * factor));
+        g.x = px - ((px - g.x) * s) / g.scale;
+        g.y = py - ((py - g.y) * s) / g.scale;
+        g.scale = s;
+        g.fitted = false;
+        transform();
+      }
+      function reveal(id) {
+        const g = state(),
+          rect = document
+            .querySelector(`[data-node="${id}"]`)
+            .getBoundingClientRect(),
+          b = $("board").getBoundingClientRect();
+        if (rect.right > b.right - 12) g.x -= rect.right - b.right + 12;
+        if (rect.left < b.left + 12) g.x += b.left + 12 - rect.left;
+        if (rect.bottom > b.bottom - 45) g.y -= rect.bottom - b.bottom + 45;
+        if (rect.top < b.top + 12) g.y += b.top + 12 - rect.top;
+        transform();
+      }
+      async function ensureFileSource(file) {
+        const entry = files[file];
+        if (!entry || entry.source !== null && entry.source !== undefined)
+          return;
+        if (!liveMode) {
+          entry.source = "";
+          return;
+        }
+        try {
+          const res = await fetch(
+            "/api/file?path=" + encodeURIComponent(entry.path),
+          );
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) throw new Error(data.error || "HTTP " + res.status);
+          if (data.source === null || data.source === undefined) {
+            entry.source = "// " + (data.error || "File cannot be displayed");
+          } else {
+            entry.source = data.source;
+          }
+        } catch (err) {
+          entry.source = "// Could not load file: " + err.message;
+        }
+      }
+      async function openFile(file, line = null) {
+        const n = owner(file);
+        if (!n) return;
+        n.expanded = true;
+        if (!n.open.includes(file)) n.open.push(file);
+        state().selected = n.id;
+        state().activeFile = file;
+        if (mode === "frontend")
+          frontend.highlight = line ? { file, line } : null;
+        else highlight = line ? { file, line } : null;
+        renderNodes();
+        await ensureFileSource(file);
+        renderNodes();
+        reveal(n.id);
+        renderSide();
+        if (line) {
+          document
+            .querySelector(".line.mark")
+            ?.closest(".source")
+            ?.scrollTo({ top: Math.max(0, (line - 3) * 17) });
+        }
+      }
+      function libraryItem(t) {
+        const v = templates[t];
+        return `<button class="lib-item" data-add="${t}"><span class="node-icon" style="--tint:${v.color}">${icon(v.icon)}</span><span>${v.name}<small>${v.symbol}</small></span>${icon("plus")}</button>`;
+      }
+      function tree() {
+        const query = $("filter").value.trim().toLowerCase(),
+          root = {};
+        for (const [id, f] of Object.entries(files)) {
+          if (!owner(id) || !f.path.toLowerCase().includes(query)) continue;
+          const parts = (liveMode ? f.path : "src/" + f.path).split("/");
+          let dir = root;
+          for (const part of parts.slice(0, -1)) dir = dir[part] ??= {};
+          dir[parts.at(-1)] = id;
+        }
+        function rows(folder, path, depth) {
+          return Object.entries(folder)
+            .sort(
+              ([ka, a], [kb, b]) =>
+                Number(typeof a === "string") - Number(typeof b === "string") ||
+                ka.localeCompare(kb),
+            )
+            .map(([name, value]) => {
+              const full = path + name;
+              if (typeof value === "string") {
+                const attrs = `class="tree-row ${value === state().activeFile && !(mode === "explore" && grouping) ? "chosen" : ""}" style="--depth:${depth}" title="${files[value].path}"`;
+                return mode === "explore" && grouping
+                  ? `<label ${attrs}><input type="checkbox" data-pick="${value}" ${picked.has(value) ? "checked" : ""}>${fileBadge(value)}${name}</label>`
+                  : `<button ${attrs} data-open="${value}">${fileBadge(value)}${name}</button>`;
+              }
+              const closed = collapsedDirs.has(full) && !query;
+              return (
+                `<button class="tree-row dir" style="--depth:${depth}" data-dir="${full}" aria-expanded="${!closed}">${icon(closed ? "right" : "down")}${icon("folder")}${name}</button>` +
+                (closed ? "" : rows(value, full + "/", depth + 1))
+              );
+            })
+            .join("");
+        }
+        return rows(root, "", 0) || '<p class="empty">No matching files.</p>';
+      }
+      function renderSide() {
+        const showFiles = mode !== "build";
+        $("sidebar").hidden = !sideVisible;
+        $("project-tool").classList.toggle("active", showFiles && sideVisible);
+        $("library-tool").classList.toggle("active", !showFiles && sideVisible);
+        $("side-title").textContent = showFiles
+          ? "Project files"
+          : "Node library";
+        $("filter").placeholder = showFiles ? "Find a file…" : "Find a node…";
+        $("side-list").innerHTML =
+          `<div class="section-title"><span class="eyebrow">${showFiles ? esc(workspaceLabel) : "Python modules"}</span></div>` +
+          (showFiles
+            ? tree()
+            : book
+                .filter((t) =>
+                  (templates[t].name + " " + templates[t].symbol)
+                    .toLowerCase()
+                    .includes($("filter").value.toLowerCase()),
+                )
+                .map(libraryItem)
+                .join("") || '<p class="empty">No matching nodes.</p>');
+        $("side-actions").innerHTML =
+          mode === "explore"
+            ? grouping
+              ? `<button class="soft" data-name-group ${picked.size < 2 ? "disabled" : ""}>${icon("group")}Group selected files</button><button class="mini-btn" data-cancel-group>Cancel</button>`
+              : `<button class="soft" data-group>${icon("group")}Group files</button>`
+            : "";
+      }
+      function renderWorkspace() {
+        const isExplore = mode === "explore";
+        $("explore-tab").setAttribute("aria-pressed", isExplore);
+        const isFrontend = mode === "frontend";
+        $("frontend-tab").setAttribute("aria-pressed", isFrontend);
+        $("build-tab").setAttribute("aria-pressed", mode === "build");
+        $("scene-action").hidden = isFrontend;
+        $("run").hidden = isFrontend || (liveMode && isExplore);
+        $("rescan").hidden = !liveMode;
+        $("languages").textContent =
+          liveMode && isExplore
+            ? liveLanguages.join(" · ") || "Code"
+            : isFrontend
+              ? "React · Python"
+              : "Python";
+        $("graph-title").textContent = isFrontend
+          ? "Component graph"
+          : isExplore
+            ? "Module graph"
+            : "Program graph";
+        $("board").setAttribute(
+          "aria-label",
+          isFrontend
+            ? "Frontend canvas"
+            : isExplore
+              ? "Module canvas"
+              : "Program canvas",
+        );
+        $("scene-action").innerHTML = isExplore
+          ? icon(edgeKind === "calls" ? "graph" : "load") + icon("down")
+          : icon("plus") + "Add node";
+        $("scene-action").setAttribute(
+          "aria-label",
+          isExplore ? "Choose relationship type" : "Add node",
+        );
+        $("scene-action").title = isExplore
+          ? "Choose relationship type"
+          : "Add node";
+        $("output").hidden = mode !== "build" || !build.outputVisible;
+        renderSide();
+        transform();
+        renderNodes();
+      }
+      function switchMode(next) {
+        if (next === mode) return;
+        mode = next;
+        pending = null;
+        gesture = null;
+        space = false;
+        $("filter").value = "";
+        $("toast").hidden = true;
+        renderWorkspace();
+        if (!state().visited || state().fitted) fit();
+        state().visited = true;
+      }
+      function rail(next) {
+        if (next === mode) sideVisible = !sideVisible;
+        else {
+          sideVisible = true;
+          switchMode(next);
+        }
+        renderSide();
+        if (state().fitted) fit();
+      }
+      function showDialog(title, html) {
+        $("dialog-title").textContent = title;
+        $("dialog-body").innerHTML = html;
+        if (!$("dialog").open) $("dialog").showModal();
+        (
+          $("dialog-body").querySelector("input,button") || $("close-dialog")
+        ).focus();
+      }
+      function palette(point) {
+        palettePoint = point || null;
+        showDialog(
+          "Add a Python node",
+          '<input id="node-search" type="search" placeholder="Search nodes…" aria-label="Search nodes"><div id="choices"></div>',
+        );
+        const update = () => {
+          const q = $("node-search").value.toLowerCase();
+          $("choices").innerHTML =
+            book
+              .filter((t) =>
+                (templates[t].name + templates[t].symbol)
+                  .toLowerCase()
+                  .includes(q),
+              )
+              .map(libraryItem)
+              .join("") || '<p class="empty">No matching nodes.</p>';
+        };
+        $("node-search").oninput = update;
+        update();
+      }
+      function invalidateRun() {
+        runToken++;
+        running = null;
+        issues = {};
+        build.outputVisible = false;
+        $("output").hidden = true;
+        $("run").disabled = false;
+      }
+      function addNode(t, point) {
+        invalidateRun();
+        const last = build.nodes.at(-1),
+          id = "b" + sequence++;
+        const n = makeNode(t, id, point?.x ?? last.x + 286, point?.y ?? last.y);
+        build.nodes.push(n);
+        build.selected = id;
+        pending = null;
+        renderNodes();
+        fit();
+        notify(n.name + " added");
+      }
+      function connect(a, b) {
+        const from = nodeBy(a, build),
+          to = nodeBy(b, build);
+        pending = null;
+        if (
+          !from ||
+          !to ||
+          a === b ||
+          !from.output ||
+          from.output !== to.input
+        ) {
+          renderNodes();
+          notify("Choose an input matching the output type.");
+          return;
+        }
+        invalidateRun();
+        build.edges = build.edges.filter((e) => e.to !== b);
+        build.edges.push({ from: a, to: b });
+        renderNodes();
+        notify(from.output + " connected to " + to.name);
+      }
+      function showEdge(index) {
+        const e = edges()[index];
+        if (!e) return;
+        if (mode === "frontend") {
+          if (frontend.trace && !e.traces.includes(frontend.trace))
+            frontend.trace = null;
+          const proof = e.evidence;
+          openFile(proof.file, proof.line);
+          return;
+        }
+        if (mode === "explore") {
+          openFile(e.fromFile, e.evidence.line);
+          notify(
+            short(e.fromFile) +
+              ":" +
+              e.evidence.line +
+              " → " +
+              short(e.toFile) +
+              " · " +
+              e.label,
+          );
+        } else {
+          showDialog(
+            "Connection",
+            `<p>${esc(nodeBy(e.from).name)} → ${esc(nodeBy(e.to).name)}<br>Value: <code>${e.label}</code></p><button class="soft" id="disconnect">Disconnect</button>`,
+          );
+          $("disconnect").onclick = () => {
+            invalidateRun();
+            build.edges = build.edges.filter(
+              (v) => v.from !== e.from || v.to !== e.to,
+            );
+            $("dialog").close();
+            renderNodes();
+          };
+        }
+      }
+      function nameGroup() {
+        showDialog(
+          "Group selected files",
+          `<form id="group-form"><label for="group-name">Module name</label><input id="group-name" maxlength="40" required autocomplete="off" placeholder="e.g. Order processing"><button class="action">Group selected files</button></form>`,
+        );
+        $("group-form").onsubmit = (event) => {
+          event.preventDefault();
+          const name = $("group-name").value.trim();
+          if (!name) return;
+          const members = [...picked],
+            anchors = explore.nodes.filter((n) =>
+              n.files.some((f) => picked.has(f)),
+            ),
+            first = anchors[0];
+          for (const n of anchors) {
+            n.files = n.files.filter((f) => !picked.has(f));
+            n.open = n.open.filter((f) => !picked.has(f));
+          }
+          explore.nodes = explore.nodes.filter((n) => n.files.length);
+          const pos = anchors.find((n) => !n.files.length);
+          const n = {
+            id: "g" + sequence++,
+            name,
+            files: members,
+            expanded: true,
+            open: [],
+            icon: "group",
+            color: "#9dd9ca",
+            x: pos?.x ?? first.x,
+            y: pos?.y ?? Math.max(...explore.nodes.map((n) => n.y)) + 240,
+          };
+          explore.nodes.push(n);
+          explore.selected = n.id;
+          explore.activeFile = null;
+          highlight = null;
+          grouping = false;
+          picked.clear();
+          $("dialog").close();
+          renderSide();
+          renderNodes();
+          fit();
+        };
+      }
+      async function preview() {
+        switchMode("build");
+        pending = null;
+        const token = ++runToken;
+        issues = {};
+        running = null;
+        build.outputVisible = true;
+        $("output").hidden = false;
+        $("log").textContent = "";
+        $("run").disabled = true;
+        const append = (t) => {
+          $("log").textContent += ($("log").textContent ? "\n" : "") + t;
+          $("output").scrollTop = $("output").scrollHeight;
+        };
+        for (const n of build.nodes) {
+          if (n.input && !build.edges.some((e) => e.to === n.id))
+            issues[n.id] = "Missing input: " + n.input;
+        }
+        if (
+          !Object.keys(issues).length &&
+          !build.nodes.some((n) => n.type === "report")
+        ) {
+          const tail =
+            build.nodes.findLast((n) => n.type === "calc") || build.nodes[0];
+          issues[tail.id] = "Connect the total to Write report.";
+        }
+        if (Object.keys(issues).length) {
+          for (const n of build.nodes)
+            if (issues[n.id]) append(n.name + " — " + issues[n.id]);
+          renderNodes();
+          fit();
+          $("run").disabled = false;
+          return;
+        }
+        renderNodes();
+        fit();
+        const values = new Map();
+        for (const type of book) {
+          for (const n of build.nodes.filter((n) => n.type === type)) {
+            if (token !== runToken) return;
+            running = n.id;
+            if (mode === "build") renderNodes();
+            await new Promise((r) => setTimeout(r, 360));
+            if (token !== runToken) return;
+            const value = values.get(
+              build.edges.find((e) => e.to === n.id)?.from,
+            );
+            let result, description;
+            if (type === "load") {
+              result = sampleOrders;
+              description = "2 orders";
+            } else if (type === "calc") {
+              result = calculateTotal(value);
+              description = result.toFixed(2);
+            } else {
+              result = "Order total: $" + value.toFixed(2);
+              description = result;
+            }
+            values.set(n.id, result);
+            append(n.name + "  →  " + description);
+          }
+        }
+        running = null;
+        $("run").disabled = false;
+        if (mode === "build") renderNodes();
+      }
+      function worldPoint(e) {
+        const r = $("board").getBoundingClientRect(),
+          g = state();
+        return {
+          x: (e.clientX - r.left - g.x) / g.scale,
+          y: (e.clientY - r.top - g.y) / g.scale,
+        };
+      }
+      function toggleNode(n) {
+        n.expanded = !n.expanded;
+        state().selected = n.id;
+        state().activeFile = n.expanded ? (n.open[0] ?? null) : null;
+        renderNodes();
+        if (n.expanded) reveal(n.id);
+        renderSide();
+      }
+      $("board").addEventListener("pointerdown", (e) => {
+        if (e.button > 1 || e.target.closest(".canvas-tools,.map-box")) return;
+        const b = $("board"),
+          el = e.target.closest(".node"),
+          n = el && nodeBy(el.dataset.node),
+          p = e.target.closest("button.port");
+        const pan = space || panTool || e.button === 1;
+        if (!pan && e.target.closest(".file-card,[data-edge]")) return;
+        if (!pan && p && p.dataset.port === "left") return;
+        if (!pan && n && !p && !e.target.closest(".node-head")) return;
+        if (!pan && p && p.dataset.port === "right")
+          gesture = { type: "wire", id: n.id };
+        else if (!pan && n)
+          gesture = { type: "node", id: n.id, x: n.x, y: n.y };
+        else gesture = { type: "pan", x: state().x, y: state().y };
+        Object.assign(gesture, {
+          px: e.clientX,
+          py: e.clientY,
+          moved: false,
+          pointer: e.pointerId,
+        });
+        b.setPointerCapture(e.pointerId);
+        e.preventDefault();
+      });
+      $("board").addEventListener("pointermove", (e) => {
+        if (!gesture || gesture.pointer !== e.pointerId) return;
+        const g = state(),
+          dx = e.clientX - gesture.px,
+          dy = e.clientY - gesture.py;
+        gesture.moved ||= Math.hypot(dx, dy) > 3;
+        if (!gesture.moved) return;
+        if (gesture.type === "pan") {
+          g.x = gesture.x + dx;
+          g.y = gesture.y + dy;
+          g.fitted = false;
+          transform();
+          $("board").classList.add("grabbing");
+        }
+        if (gesture.type === "node") {
+          const n = nodeBy(gesture.id);
+          n.x = gesture.x + dx / g.scale;
+          n.y = gesture.y + dy / g.scale;
+          const el = document.querySelector(`[data-node="${n.id}"]`);
+          el.style.left = n.x + "px";
+          el.style.top = n.y + "px";
+          g.fitted = false;
+          drawWires();
+        }
+        if (gesture.type === "wire") {
+          gesture.end = worldPoint(e);
+          drawWires();
+        }
+      });
+      $("board").addEventListener("pointerup", (e) => {
+        if (!gesture || gesture.pointer !== e.pointerId) return;
+        const action = gesture;
+        gesture = null;
+        $("board").classList.remove("grabbing");
+        if ($("board").hasPointerCapture(e.pointerId))
+          $("board").releasePointerCapture(e.pointerId);
+        if (
+          mode === "frontend" &&
+          frontend.trace &&
+          action.type === "pan" &&
+          !action.moved &&
+          e.button === 0
+        )
+          selectTrace(null);
+        if (action.type === "node") {
+          const n = nodeBy(action.id);
+          if (action.moved) {
+            state().selected = n.id;
+            renderNodes();
+          } else toggleNode(n);
+        }
+        if (action.type === "wire") {
+          const dest = document
+            .elementFromPoint(e.clientX, e.clientY)
+            ?.closest('[data-port="left"]');
+          if (action.moved && dest)
+            connect(action.id, dest.closest(".node").dataset.node);
+          else {
+            pending = action.moved ? null : action.id;
+            renderNodes();
+            if (pending) notify("Select a matching input socket.");
+          }
+        }
+      });
+      $("board").addEventListener("pointercancel", () => {
+        gesture = null;
+        $("board").classList.remove("grabbing");
+        drawWires();
+      });
+      $("board").addEventListener("click", (e) => {
+        const el = e.target.closest(".node"),
+          n = el && nodeBy(el.dataset.node),
+          file = e.target.closest("[data-file]")?.dataset.file;
+        const traceButton = e.target.closest("[data-trace]");
+        if (traceButton) {
+          const { trace, order } = traceButton.dataset;
+          return selectTrace(trace, order === undefined ? null : Number(order));
+        }
+        if (e.target.closest("[data-edge]"))
+          return showEdge(+e.target.closest("[data-edge]").dataset.edge);
+        if (file) {
+          const opened = n.open.includes(file);
+          n.open = opened
+            ? n.open.filter((f) => f !== file)
+            : [...n.open, file];
+          state().selected = n.id;
+          state().activeFile = opened ? n.open.at(-1) : file;
+          renderNodes();
+          renderSide();
+          reveal(n.id);
+          if (!opened) {
+            ensureFileSource(file).then(() => {
+              renderNodes();
+              reveal(n.id);
+            });
+          }
+        } else if (e.target.closest("button.port")) {
+          const side = e.target.closest("button.port").dataset.port;
+          if (side === "left" && pending) connect(pending, n.id);
+          else if (side === "right" && e.detail === 0) {
+            pending = n.id;
+            renderNodes();
+            notify("Select a matching input socket.");
+          } else if (side === "left") notify("Select an output socket first.");
+        } else if (e.detail === 0 && e.target.closest(".node-head"))
+          toggleNode(n);
+      });
+      $("board").addEventListener("dblclick", (e) => {
+        if (
+          mode === "build" &&
+          !e.target.closest(".node,[data-edge],button,.canvas-tools")
+        )
+          palette(worldPoint(e));
+      });
+      $("board").addEventListener(
+        "wheel",
+        (e) => {
+          if (e.target.closest(".source") && !e.ctrlKey && !e.metaKey) return;
+          e.preventDefault();
+          const r = $("board").getBoundingClientRect();
+          zoomAt(
+            Math.exp(-Math.max(-140, Math.min(140, e.deltaY)) * 0.0023),
+            e.clientX - r.left,
+            e.clientY - r.top,
+          );
+        },
+        { passive: false },
+      );
+      $("frontend-tab").onclick = () => switchMode("frontend");
+      $("explore-tab").onclick = () => switchMode("explore");
+      $("build-tab").onclick = () => switchMode("build");
+      $("project-tool").onclick = () =>
+        rail(mode === "frontend" ? "frontend" : "explore");
+      $("library-tool").onclick = () => rail("build");
+      $("hide-side").onclick = () => rail(mode);
+      $("filter").oninput = renderSide;
+      $("run").onclick = preview;
+      $("close-output").onclick = () => {
+        build.outputVisible = false;
+        $("output").hidden = true;
+        if (state().fitted) fit();
+      };
+      $("scene-action").onclick = () => {
+        if (mode === "build") return palette();
+        showDialog(
+          "Show relationships",
+          ["calls", "imports"]
+            .map(
+              (kind) =>
+                `<button class="lib-item" data-kind="${kind}">${icon("graph")}${kind === "calls" ? "Function calls" : "Module imports"}${edgeKind === kind ? icon("check") : ""}</button>`,
+            )
+            .join(""),
+        );
+      };
+      $("dialog-body").addEventListener("click", (e) => {
+        const add = e.target.closest("[data-add]"),
+          kind = e.target.closest("[data-kind]");
+        if (add) {
+          $("dialog").close();
+          addNode(add.dataset.add, palettePoint);
+        }
+        if (kind) {
+          edgeKind = kind.dataset.kind;
+          highlight = null;
+          $("dialog").close();
+          renderWorkspace();
+        }
+      });
+      $("sidebar").addEventListener("click", (e) => {
+        const t = e.target.closest("button");
+        if (!t) return;
+        if (t.dataset.open) {
+          openFile(t.dataset.open);
+          if (innerWidth <= 760) {
+            sideVisible = false;
+            renderSide();
+          }
+        }
+        if (t.dataset.dir) {
+          const d = t.dataset.dir;
+          collapsedDirs.has(d) ? collapsedDirs.delete(d) : collapsedDirs.add(d);
+          renderSide();
+        }
+        if (t.dataset.add) addNode(t.dataset.add, null);
+        if (t.hasAttribute("data-group")) {
+          grouping = true;
+          renderSide();
+        }
+        if (t.hasAttribute("data-cancel-group")) {
+          grouping = false;
+          picked.clear();
+          renderSide();
+        }
+        if (t.hasAttribute("data-name-group")) nameGroup();
+      });
+      $("sidebar").addEventListener("change", (e) => {
+        if (!e.target.dataset.pick) return;
+        const f = e.target.dataset.pick;
+        e.target.checked ? picked.add(f) : picked.delete(f);
+        renderSide();
+      });
+      $("zoom-in").onclick = () => zoomAt(1.2);
+      $("zoom-out").onclick = () => zoomAt(1 / 1.2);
+      for (const id of ["fit", "fit-top", "map"]) $(id).onclick = fit;
+      $("pan-tool").onclick = () => {
+        panTool = !panTool;
+        $("pan-tool").setAttribute("aria-pressed", panTool);
+        $("pan-tool").style.color = panTool ? "var(--accent)" : "";
+        $("board").style.cursor = panTool ? "grab" : "";
+      };
+      $("help").onclick = () =>
+        showDialog(
+          "Canvas controls",
+          "<p>Drag a title bar to move a module. Click it to expand its files. Click a file to read its source.</p><p>Drag the background or hold Space and drag to pan. Scroll to zoom. Press F to fit the graph.</p><p>In Frontend, click Generate report or the order total to trace its code. Click the canvas background to clear the trace.</p><p>In Explore, click a connection to see its source line. In Build, double-click the canvas to add a node. Drag from an output socket to an input, or click the two sockets in order.</p>",
+        );
+      $("close-dialog").onclick = () => $("dialog").close();
+      $("dialog").addEventListener("click", (e) => {
+        if (e.target === $("dialog")) {
+          const r = $("dialog").getBoundingClientRect();
+          if (
+            e.clientX < r.left ||
+            e.clientX > r.right ||
+            e.clientY < r.top ||
+            e.clientY > r.bottom
+          )
+            $("dialog").close();
+        }
+      });
+      document.addEventListener("keydown", (e) => {
+        if ($("dialog").open || e.target.closest("input,textarea,select"))
+          return;
+        if (
+          e.code === "Space" &&
+          (!e.target.closest("button,[data-edge]") || e.repeat)
+        ) {
+          space = true;
+          e.preventDefault();
+        }
+        if (
+          e.key.toLowerCase() === "f" &&
+          !e.metaKey &&
+          !e.ctrlKey &&
+          !e.altKey
+        )
+          fit();
+        if (e.key === "Escape") {
+          pending = null;
+          gesture = null;
+          renderNodes();
+        }
+        if (
+          (e.key === "Enter" || e.key === " ") &&
+          e.target.closest("[data-edge]")
+        ) {
+          e.preventDefault();
+          showEdge(+e.target.closest("[data-edge]").dataset.edge);
+        }
+      });
+      document.addEventListener("keyup", (e) => {
+        if (e.code === "Space") space = false;
+      });
+      window.addEventListener("blur", () => {
+        space = false;
+        gesture = null;
+      });
+      let resizeFrame;
+      new ResizeObserver(() => {
+        cancelAnimationFrame(resizeFrame);
+        resizeFrame = requestAnimationFrame(() => {
+          if (state().fitted) fit();
+          else drawWires();
+        });
+      }).observe($("board"));
+      function applyLiveGraph(data) {
+        liveMode = true;
+        workspaceLabel = data.workspace || "Workspace";
+        liveLanguages = data.languages || [];
+        $("workspace-name").textContent = workspaceLabel;
+        $("status-label").textContent = "Live workspace";
+        document.title = `und · ${workspaceLabel}`;
+
+        for (const f of data.files || []) {
+          files[f.id] = {
+            path: f.path,
+            source: f.source ?? null,
+          };
+        }
+        explore.nodes = (data.modules || []).map((m) => ({
+          id: m.id,
+          name: m.name,
+          icon: m.icon || "folder",
+          color: m.color || "#94b9ed",
+          files: m.files || [],
+          x: m.x,
+          y: m.y,
+          expanded: m.expanded ?? true,
+          open: [],
+        }));
+        explore.selected = explore.nodes[0]?.id ?? null;
+        explore.activeFile = null;
+        explore.fitted = false;
+        liveCalls = data.calls || [];
+        liveImports = data.imports || [];
+        highlight = null;
+
+        mode = "explore";
+        renderWorkspace();
+        fit();
+        explore.visited = true;
+      }
+
+      async function loadLiveGraph(rescan = false) {
+        try {
+          const res = await fetch(rescan ? "/api/rescan" : "/api/graph", {
+            method: rescan ? "POST" : "GET",
+          });
+          if (!res.ok) return false;
+          const data = await res.json();
+          if (data && data.live) {
+            applyLiveGraph(data);
+            if (rescan) notify("Project rescanned");
+            return true;
+          }
+        } catch {
+          // Offline / file:// mode: keep built-in demo.
+        }
+        return false;
+      }
+
+      $("rescan").onclick = async () => {
+        $("rescan").disabled = true;
+        try {
+          await loadLiveGraph(true);
+        } finally {
+          $("rescan").disabled = false;
+        }
+      };
+
+      renderWorkspace();
+      fit();
+      frontend.visited = true;
+      loadLiveGraph(false);
+    </script>
+  </body>
+</html>

@@ -43,6 +43,7 @@ mod terminal;
 #[cfg(test)]
 mod testing;
 mod trail;
+mod web;
 
 use answers::{impact_of, impact_text, query_answer, QueryKind};
 
@@ -252,6 +253,25 @@ enum Command {
         /// Use this map file instead of <path>/.und/graph.db.
         #[arg(long)]
         db: Option<PathBuf>,
+    },
+    /// Run a local web server with the interactive browser map.
+    #[command(visible_alias = "serve")]
+    Web {
+        /// Optional project folder to open on startup. Omit to start empty and
+        /// choose a project in the browser.
+        path: Option<PathBuf>,
+        /// Port to listen on.
+        #[arg(long, default_value_t = 3847)]
+        port: u16,
+        /// Host address to bind.
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+        /// Use this map file instead of <path>/.und/graph.db.
+        #[arg(long)]
+        db: Option<PathBuf>,
+        /// Open the web app in your default browser automatically.
+        #[arg(long)]
+        open: bool,
     },
     /// Let a coding agent ask the map questions. This runs und as an MCP
     /// server (MCP is the Model Context Protocol, a standard way for agents
@@ -535,6 +555,19 @@ fn command() -> ExitCode {
             Ok(())
         }
         Command::Trail { command } => run_trail(command),
+        Command::Web {
+            path,
+            port,
+            host,
+            db,
+            open,
+        } => web::run(web::WebOptions {
+            root: path,
+            db_path: db,
+            host,
+            port,
+            open_browser: open,
+        }),
         Command::Mcp { path, db } => {
             let path = path
                 .or_else(|| std::env::var_os("CLAUDE_PROJECT_DIR").map(PathBuf::from))
@@ -1869,5 +1902,23 @@ mod tests {
         }
         assert!(Cli::try_parse_from(["und", "explain", "--task", "--feature", "x"]).is_ok());
         assert!(Cli::try_parse_from(["und", "explain", "--answer", "--feature", "x"]).is_ok());
+    }
+
+    #[test]
+    fn web_command_accepts_optional_path() {
+        let bare = Cli::try_parse_from(["und", "web"]).unwrap();
+        match bare.command {
+            Some(Command::Web { path, .. }) => assert!(path.is_none()),
+            _ => panic!("expected Command::Web"),
+        }
+
+        let with_path = Cli::try_parse_from(["und", "web", ".", "--open"]).unwrap();
+        match with_path.command {
+            Some(Command::Web { path, open, .. }) => {
+                assert_eq!(path, Some(PathBuf::from(".")));
+                assert!(open);
+            }
+            _ => panic!("expected Command::Web"),
+        }
     }
 }
