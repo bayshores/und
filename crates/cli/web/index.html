@@ -882,28 +882,55 @@
         padding: 14px;
       }
       .dialog.wide {
-        width: min(560px, 94vw);
+        width: min(520px, 94vw);
+        padding: 16px;
       }
       .proj-form {
-        display: flex;
-        gap: 6px;
-        margin: 10px 0 8px;
+        margin: 12px 0 0;
       }
-      .proj-form input {
+      .proj-input-wrap {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        background: #15171b;
+        border: 1px solid #3a3f4a;
+        border-radius: 8px;
+        padding: 4px 4px 4px 10px;
+        transition: border-color 0.12s, box-shadow 0.12s;
+      }
+      .proj-input-wrap:focus-within {
+        border-color: #6b7688;
+        box-shadow: 0 0 0 2px #9dc2f022;
+      }
+      .proj-input-wrap > .icon {
+        color: #7e8592;
+        flex-shrink: 0;
+      }
+      .dialog .proj-input-wrap input {
         flex: 1;
         min-width: 0;
-        background: #17191d;
+        width: auto;
+        background: transparent;
         color: var(--text);
-        border: 1px solid #3c4048;
-        border-radius: 6px;
-        padding: 7px 10px;
+        border: 0;
+        outline: 0;
+        margin: 0;
+        padding: 5px 2px;
+        height: 28px;
         font: 12px var(--mono);
+      }
+      .proj-open-btn {
+        height: 28px;
+        padding: 0 12px;
+        border-radius: 6px;
+        font-size: 12px;
+        flex-shrink: 0;
       }
       .proj-status {
         font-size: 12px;
         padding: 7px 10px;
         border-radius: 6px;
-        margin-bottom: 8px;
+        margin-top: 8px;
         background: #1b222c;
         color: #9dc2f0;
         border: 1px solid #2e4157;
@@ -914,7 +941,7 @@
         border-color: #5b2e34;
       }
       .proj-section {
-        margin-top: 10px;
+        margin-top: 14px;
       }
       .proj-section h3 {
         font-size: 11px;
@@ -922,6 +949,26 @@
         letter-spacing: 0.06em;
         color: #8f96a3;
         margin: 0 0 6px;
+      }
+      .proj-footer {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        margin-top: 14px;
+        padding-top: 10px;
+        border-top: 1px solid #30343c;
+      }
+      .proj-footer button {
+        height: 30px;
+        padding: 0 10px;
+        font-size: 12px;
+        border-radius: 6px;
+      }
+      .proj-footer button[aria-expanded="true"] {
+        background: #2a303b;
+        border-color: #4f5868;
+        color: var(--text);
       }
       .proj-shortcuts {
         display: flex;
@@ -936,8 +983,13 @@
         background: #17191d;
         border: 1px solid #343840;
         border-radius: 6px;
-        padding: 5px 8px;
+        padding: 4px 6px;
         margin-bottom: 6px;
+      }
+      .proj-bar .soft {
+        height: 26px;
+        padding: 0 9px;
+        font-size: 11px;
       }
       .proj-cwd {
         flex: 1;
@@ -3835,17 +3887,26 @@ def get_report():
         showDialog(
           "Open project",
           `<form id="project-path-form" class="proj-form">
-            <input id="project-path-input" type="text" autocomplete="off" spellcheck="false" placeholder="/path/to/project or ~/code/app" value="${esc(workspaceRoot || "")}" aria-label="Project folder path" />
-            <button type="submit" class="action" id="project-open-btn">Open</button>
-            <button type="button" class="soft" id="project-pick-btn" title="Choose folder using OS dialog">Browse OS…</button>
+            <div class="proj-input-wrap">
+              ${icon("folder")}
+              <input id="project-path-input" type="text" autocomplete="off" spellcheck="false" placeholder="/path/to/project or ~/code/app" value="${esc(workspaceRoot || "")}" aria-label="Project folder path" />
+              <button type="submit" class="action proj-open-btn" id="project-open-btn">Open</button>
+            </div>
           </form>
           <div id="project-dialog-status" class="proj-status" hidden></div>
           <div class="proj-section">
             <h3>Recent projects</h3>
             <div id="project-recent" class="proj-list"><p class="empty">Loading recent projects…</p></div>
           </div>
-          <div class="proj-section">
-            <h3>Browse folders</h3>
+          <div class="proj-footer">
+            <button type="button" class="soft" id="project-toggle-browser" aria-expanded="false">
+              ${icon("folder")}Browse folders${icon("right")}
+            </button>
+            <button type="button" class="soft" id="project-pick-btn" title="Choose folder using system dialog">
+              ${icon("files")}Choose from OS…
+            </button>
+          </div>
+          <div id="project-browser-section" class="proj-section" hidden>
             <div id="project-shortcuts" class="proj-shortcuts"></div>
             <div class="proj-bar">
               <button type="button" class="mini-btn" id="project-up-btn" disabled>↑ Up</button>
@@ -3857,6 +3918,24 @@ def get_report():
           { wide: true },
         );
 
+        let browserLoaded = false;
+        const setBrowserOpen = (open) => {
+          const sec = $("project-browser-section");
+          const btn = $("project-toggle-browser");
+          if (!sec || !btn) return;
+          sec.hidden = !open;
+          btn.setAttribute("aria-expanded", String(open));
+          btn.innerHTML = `${icon("folder")}Browse folders${icon(open ? "down" : "right")}`;
+          if (open && !browserLoaded) {
+            browserLoaded = true;
+            browseFolder(null);
+          }
+        };
+
+        $("project-toggle-browser").onclick = () => {
+          const sec = $("project-browser-section");
+          setBrowserOpen(sec ? sec.hidden : true);
+        };
         $("project-path-form").onsubmit = (e) => {
           e.preventDefault();
           openProject($("project-path-input").value);
@@ -3876,9 +3955,10 @@ def get_report():
             const data = await res.json().catch(() => ({}));
             if (res.status === 501) {
               setProjectDialogStatus(
-                "OS folder picker is unavailable here — use the folder browser below.",
+                "OS folder picker is unavailable here — opened folder browser below.",
                 false,
               );
+              setBrowserOpen(true);
               return;
             }
             if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
@@ -3924,8 +4004,6 @@ def get_report():
           const recentEl = $("project-recent");
           if (recentEl) recentEl.innerHTML = '<p class="empty">Could not load recent projects.</p>';
         }
-
-        browseFolder(null);
       }
 
       $("workspace-switcher").onclick = openProjectDialog;
