@@ -3109,4 +3109,25 @@ mod tests {
 
         let _ = fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn index_html_exposes_project_switcher_and_open_dialog_hooks() {
+        let state = ServerState::new_for_test("127.0.0.1".into(), None);
+        let resp = dispatch_request(
+            &make_req("GET / HTTP/1.1\r\nHost: 127.0.0.1:3847\r\n\r\n"),
+            &state,
+        );
+        assert_eq!(resp.status, "200 OK");
+        let html = String::from_utf8(resp.body).unwrap();
+        for needle in [
+            "id=\"workspace-switcher\"",
+            "id=\"open-project\"",
+            "/api/projects",
+            "/api/project/open",
+            "/api/project/pick",
+            "/api/fs/list",
+        ] {
+            assert!(html.contains(needle), "expected {needle} in index.html");
+        }
+    }
 }

@@ -118,8 +118,22 @@
       .workspace {
         display: flex;
         align-items: center;
-        gap: 9px;
+        gap: 8px;
         color: #c0c4cb;
+      }
+      .workspace-btn {
+        background: transparent;
+        border: 1px solid transparent;
+        border-radius: 7px;
+        padding: 4px 8px;
+        cursor: pointer;
+        font: inherit;
+        transition: background 0.12s, border-color 0.12s;
+      }
+      .workspace-btn:hover {
+        background: #23262c;
+        border-color: #3a3e46;
+        color: var(--text);
       }
       .workspace .icon {
         color: #9096a1;
@@ -867,6 +881,137 @@
         width: min(355px, 90vw);
         padding: 14px;
       }
+      .dialog.wide {
+        width: min(560px, 94vw);
+      }
+      .proj-form {
+        display: flex;
+        gap: 6px;
+        margin: 10px 0 8px;
+      }
+      .proj-form input {
+        flex: 1;
+        min-width: 0;
+        background: #17191d;
+        color: var(--text);
+        border: 1px solid #3c4048;
+        border-radius: 6px;
+        padding: 7px 10px;
+        font: 12px var(--mono);
+      }
+      .proj-status {
+        font-size: 12px;
+        padding: 7px 10px;
+        border-radius: 6px;
+        margin-bottom: 8px;
+        background: #1b222c;
+        color: #9dc2f0;
+        border: 1px solid #2e4157;
+      }
+      .proj-status.error {
+        background: #2d1b1e;
+        color: #f2a3a8;
+        border-color: #5b2e34;
+      }
+      .proj-section {
+        margin-top: 10px;
+      }
+      .proj-section h3 {
+        font-size: 11px;
+        text-transform: uppercase;
+        letter-spacing: 0.06em;
+        color: #8f96a3;
+        margin: 0 0 6px;
+      }
+      .proj-shortcuts {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+        margin-bottom: 8px;
+      }
+      .proj-bar {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        background: #17191d;
+        border: 1px solid #343840;
+        border-radius: 6px;
+        padding: 5px 8px;
+        margin-bottom: 6px;
+      }
+      .proj-cwd {
+        flex: 1;
+        min-width: 0;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        font: 11px var(--mono);
+        color: #c7ccd6;
+      }
+      .proj-list {
+        max-height: 190px;
+        overflow: auto;
+        display: flex;
+        flex-direction: column;
+        gap: 3px;
+        border: 1px solid #30343c;
+        border-radius: 7px;
+        padding: 4px;
+        background: #181a1f;
+      }
+      .proj-row {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        width: 100%;
+        text-align: left;
+        background: transparent;
+        border: 1px solid transparent;
+        border-radius: 5px;
+        padding: 6px 8px;
+        color: var(--text);
+        cursor: pointer;
+        font: 12px/1.3 inherit;
+      }
+      .proj-row:hover {
+        background: #262a32;
+        border-color: #393f4a;
+      }
+      .proj-row.missing {
+        opacity: 0.55;
+      }
+      .proj-row-main {
+        flex: 1;
+        min-width: 0;
+        display: flex;
+        flex-direction: column;
+      }
+      .proj-row-path {
+        font: 10px var(--mono);
+        color: #8b929e;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .proj-badge {
+        font: 10px var(--mono);
+        padding: 1px 5px;
+        border-radius: 4px;
+        background: #28303d;
+        color: #9dc2f0;
+      }
+      .proj-badge.und {
+        background: #22352a;
+        color: #9fd8a6;
+      }
+      .proj-entry {
+        display: flex;
+        align-items: center;
+        gap: 4px;
+      }
+      .proj-entry .proj-row {
+        flex: 1;
+      }
       .dialog::backdrop {
         background: #0007;
       }
@@ -1145,9 +1290,16 @@
           <span class="brand-mark" data-icon="brand"></span><span>und</span>
         </div>
         <span class="divider"></span
-        ><span class="workspace"
-          ><span data-icon="folder"></span><span id="workspace-name">order-reporting</span></span
+        ><button
+          id="workspace-switcher"
+          class="workspace workspace-btn"
+          title="Switch or open project"
+          aria-label="Switch or open project"
         >
+          <span data-icon="folder"></span
+          ><span id="workspace-name">order-reporting</span
+          ><span data-icon="down"></span>
+        </button>
         <nav class="tabs" aria-label="Workspace mode">
           <button id="frontend-tab">
             <span data-icon="browser"></span>Frontend
@@ -1157,6 +1309,9 @@
           ><button id="build-tab"><span data-icon="blocks"></span>Build</button>
         </nav>
         <div class="topbar-actions">
+          <button id="open-project" class="soft" hidden title="Open another project">
+            <span data-icon="folder"></span>Open project
+          </button>
           <button id="rescan" class="soft" hidden title="Rescan project">
             <span data-icon="refresh"></span>Rescan
           </button>
@@ -1820,6 +1975,10 @@ def get_report():
       }
       let mode = "frontend",
         liveMode = false,
+        workspaceOpened = false,
+        workspaceRoot = null,
+        openingProject = false,
+        browserPath = null,
         workspaceLabel = "Order-reporting",
         liveLanguages = [],
         liveCalls = [],
@@ -2395,7 +2554,8 @@ def get_report():
         $("build-tab").setAttribute("aria-pressed", mode === "build");
         $("scene-action").hidden = isFrontend;
         $("run").hidden = isFrontend || (liveMode && isExplore);
-        $("rescan").hidden = !liveMode;
+        $("open-project").hidden = !liveMode;
+        $("rescan").hidden = !liveMode || !workspaceOpened;
         $("languages").textContent =
           liveMode && isExplore
             ? liveLanguages.join(" · ") || "Code"
@@ -2451,7 +2611,8 @@ def get_report():
         renderSide();
         if (state().fitted) fit();
       }
-      function showDialog(title, html) {
+      function showDialog(title, html, { wide = false } = {}) {
+        $("dialog").classList.toggle("wide", wide);
         $("dialog-title").textContent = title;
         $("dialog-body").innerHTML = html;
         if (!$("dialog").open) $("dialog").showModal();
@@ -2981,11 +3142,16 @@ def get_report():
       }).observe($("board"));
       function applyLiveGraph(data) {
         liveMode = true;
-        workspaceLabel = data.workspace || "Workspace";
+        workspaceOpened = data.opened !== false;
+        workspaceRoot = data.root || null;
+        workspaceLabel = data.workspace || (workspaceOpened ? "Workspace" : "No project open");
         liveLanguages = data.languages || [];
         $("workspace-name").textContent = workspaceLabel;
-        $("status-label").textContent = "Live workspace";
-        document.title = `und · ${workspaceLabel}`;
+        $("workspace-switcher").title = workspaceRoot || "Switch or open project";
+        $("status-label").textContent = workspaceOpened
+          ? "Live workspace"
+          : "No project open";
+        document.title = workspaceOpened ? `und · ${workspaceLabel}` : "und · Open project";
 
         for (const f of data.files || []) {
           files[f.id] = {
@@ -3017,6 +3183,240 @@ def get_report():
         explore.visited = true;
       }
 
+      function setProjectDialogStatus(message, isError = false) {
+        const el = $("project-dialog-status");
+        if (!el) return;
+        if (!message) {
+          el.hidden = true;
+          el.textContent = "";
+          el.classList.remove("error");
+          return;
+        }
+        el.hidden = false;
+        el.textContent = message;
+        el.classList.toggle("error", isError);
+      }
+
+      function setProjectDialogBusy(busy) {
+        for (const id of [
+          "project-path-input",
+          "project-open-btn",
+          "project-pick-btn",
+          "project-open-current",
+        ]) {
+          const el = $(id);
+          if (el) el.disabled = busy;
+        }
+      }
+
+      async function openProject(path) {
+        const trimmed = (path || "").trim();
+        if (!trimmed) {
+          setProjectDialogStatus("Enter a project folder path.", true);
+          return false;
+        }
+        if (openingProject) return false;
+        openingProject = true;
+        setProjectDialogBusy(true);
+        setProjectDialogStatus(`Scanning ${trimmed}…`, false);
+        $("status-label").textContent = "Scanning project…";
+        try {
+          const res = await fetch("/api/project/open", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ path: trimmed }),
+          });
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) {
+            throw new Error(data.error || `HTTP ${res.status}`);
+          }
+          applyLiveGraph(data);
+          if ($("dialog").open) $("dialog").close();
+          notify(`Opened ${data.workspace || trimmed}`);
+          return true;
+        } catch (err) {
+          const msg = err.message || "Could not open project";
+          setProjectDialogStatus(msg, true);
+          $("status-label").textContent = workspaceOpened
+            ? "Live workspace"
+            : "No project open";
+          notify(msg);
+          return false;
+        } finally {
+          openingProject = false;
+          setProjectDialogBusy(false);
+        }
+      }
+
+      async function browseFolder(path = null) {
+        const listEl = $("project-fs-list");
+        const cwdEl = $("project-cwd");
+        const upBtn = $("project-up-btn");
+        if (!listEl) return;
+        listEl.innerHTML = '<p class="empty">Loading folders…</p>';
+        try {
+          const qs = path ? `?path=${encodeURIComponent(path)}` : "";
+          const res = await fetch(`/api/fs/list${qs}`);
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+          browserPath = data.path;
+          if (cwdEl) {
+            cwdEl.textContent = data.path;
+            cwdEl.title = data.path;
+          }
+          if ($("project-path-input") && !$("project-path-input").matches(":focus")) {
+            $("project-path-input").value = data.path;
+          }
+          if (upBtn) {
+            upBtn.disabled = !data.parent;
+            upBtn.dataset.browse = data.parent || "";
+          }
+          const shortcutsEl = $("project-shortcuts");
+          if (shortcutsEl) {
+            shortcutsEl.innerHTML = (data.shortcuts || [])
+              .map(
+                (s) =>
+                  `<button type="button" class="mini-btn" data-browse="${esc(s.path)}">${icon("folder")}${esc(s.name)}</button>`,
+              )
+              .join("");
+          }
+          const entries = data.entries || [];
+          listEl.innerHTML = entries.length
+            ? entries
+                .map(
+                  (e) => `<div class="proj-entry">
+                    <button type="button" class="proj-row" data-browse="${esc(e.path)}" title="${esc(e.path)}">
+                      ${icon("folder")}
+                      <span class="proj-row-main"><span>${esc(e.name)}</span></span>
+                      ${e.isGit ? '<span class="proj-badge">git</span>' : ""}
+                      ${e.hasUnd ? '<span class="proj-badge und">und</span>' : ""}
+                    </button>
+                    <button type="button" class="mini-btn" data-open-proj="${esc(e.path)}">Open</button>
+                  </div>`,
+                )
+                .join("")
+            : '<p class="empty">No subfolders here.</p>';
+        } catch (err) {
+          listEl.innerHTML = `<p class="empty">${esc(err.message || "Could not list folder.")}</p>`;
+        }
+      }
+
+      async function openProjectDialog() {
+        if (!liveMode) {
+          notify("Start `und web` to open local projects.");
+          return;
+        }
+        showDialog(
+          "Open project",
+          `<form id="project-path-form" class="proj-form">
+            <input id="project-path-input" type="text" autocomplete="off" spellcheck="false" placeholder="/path/to/project or ~/code/app" value="${esc(workspaceRoot || "")}" aria-label="Project folder path" />
+            <button type="submit" class="action" id="project-open-btn">Open</button>
+            <button type="button" class="soft" id="project-pick-btn" title="Choose folder using OS dialog">Browse OS…</button>
+          </form>
+          <div id="project-dialog-status" class="proj-status" hidden></div>
+          <div class="proj-section">
+            <h3>Recent projects</h3>
+            <div id="project-recent" class="proj-list"><p class="empty">Loading recent projects…</p></div>
+          </div>
+          <div class="proj-section">
+            <h3>Browse folders</h3>
+            <div id="project-shortcuts" class="proj-shortcuts"></div>
+            <div class="proj-bar">
+              <button type="button" class="mini-btn" id="project-up-btn" disabled>↑ Up</button>
+              <span id="project-cwd" class="proj-cwd"></span>
+              <button type="button" class="soft" id="project-open-current">Open this folder</button>
+            </div>
+            <div id="project-fs-list" class="proj-list"><p class="empty">Loading folders…</p></div>
+          </div>`,
+          { wide: true },
+        );
+
+        $("project-path-form").onsubmit = (e) => {
+          e.preventDefault();
+          openProject($("project-path-input").value);
+        };
+        $("project-open-current").onclick = () => {
+          if (browserPath) openProject(browserPath);
+        };
+        $("project-pick-btn").onclick = async () => {
+          if (openingProject) return;
+          setProjectDialogStatus("Waiting for OS folder picker…", false);
+          try {
+            const res = await fetch("/api/project/pick", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ open: true }),
+            });
+            const data = await res.json().catch(() => ({}));
+            if (res.status === 501) {
+              setProjectDialogStatus(
+                "OS folder picker is unavailable here — use the folder browser below.",
+                false,
+              );
+              return;
+            }
+            if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+            if (data.cancelled) {
+              setProjectDialogStatus("", false);
+              return;
+            }
+            if (data.live) {
+              applyLiveGraph(data);
+              if ($("dialog").open) $("dialog").close();
+              notify(`Opened ${data.workspace || "project"}`);
+            } else if (data.path) {
+              await openProject(data.path);
+            }
+          } catch (err) {
+            setProjectDialogStatus(err.message || "Could not open OS picker", true);
+          }
+        };
+
+        try {
+          const res = await fetch("/api/projects");
+          const data = await res.json().catch(() => ({}));
+          const recentEl = $("project-recent");
+          if (recentEl) {
+            const list = data.recent || [];
+            recentEl.innerHTML = list.length
+              ? list
+                  .map(
+                    (p) => `<button type="button" class="proj-row ${p.exists ? "" : "missing"}" data-open-proj="${esc(p.path)}" ${p.exists ? "" : "disabled"} title="${esc(p.path)}">
+                      ${icon("folder")}
+                      <span class="proj-row-main">
+                        <span>${esc(p.name)}</span>
+                        <span class="proj-row-path">${esc(p.path)}</span>
+                      </span>
+                      ${p.isGit ? '<span class="proj-badge">git</span>' : ""}
+                      ${p.active ? icon("check") : ""}
+                    </button>`,
+                  )
+                  .join("")
+              : '<p class="empty">No recent projects yet.</p>';
+          }
+        } catch {
+          const recentEl = $("project-recent");
+          if (recentEl) recentEl.innerHTML = '<p class="empty">Could not load recent projects.</p>';
+        }
+
+        browseFolder(null);
+      }
+
+      $("workspace-switcher").onclick = openProjectDialog;
+      $("open-project").onclick = openProjectDialog;
+
+      $("dialog-body").addEventListener("click", (e) => {
+        const browse = e.target.closest("[data-browse]");
+        if (browse && browse.dataset.browse) {
+          browseFolder(browse.dataset.browse);
+          return;
+        }
+        const openBtn = e.target.closest("[data-open-proj]");
+        if (openBtn && openBtn.dataset.openProj) {
+          openProject(openBtn.dataset.openProj);
+        }
+      });
+
       async function loadLiveGraph(rescan = false) {
         try {
           const res = await fetch(rescan ? "/api/rescan" : "/api/graph", {
@@ -3027,6 +3427,7 @@ def get_report():
           if (data && data.live) {
             applyLiveGraph(data);
             if (rescan) notify("Project rescanned");
+            if (!rescan && data.opened === false) openProjectDialog();
             return true;
           }
         } catch {
