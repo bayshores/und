@@ -1012,6 +1012,56 @@
       .proj-entry .proj-row {
         flex: 1;
       }
+      .canvas-empty {
+        position: absolute;
+        left: 40px;
+        top: 40px;
+        width: 380px;
+        background: #202329;
+        border: 1px solid #3c424d;
+        border-radius: 10px;
+        padding: 18px;
+        color: var(--text);
+        box-shadow: 0 12px 32px #0006;
+      }
+      .canvas-empty h3 {
+        margin: 0 0 6px;
+        font-size: 14px;
+      }
+      .canvas-empty p {
+        margin: 0 0 12px;
+        font-size: 12px;
+        line-height: 1.5;
+        color: #9ba2ae;
+      }
+      .canvas-empty-actions {
+        display: flex;
+        gap: 8px;
+      }
+      .live-routes {
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+      }
+      .live-route-btn {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        width: 100%;
+        text-align: left;
+        background: #1a1d22;
+        border: 1px solid #30353f;
+        border-radius: 5px;
+        padding: 6px 8px;
+        color: var(--text);
+        cursor: pointer;
+        font: 11px var(--mono);
+      }
+      .live-route-btn:hover,
+      .live-route-btn[aria-pressed="true"] {
+        background: #253042;
+        border-color: #6a92c9;
+      }
       .dialog::backdrop {
         background: #0007;
       }
@@ -1931,12 +1981,23 @@ def get_report():
       }
       function traceNodeClass(id) {
         if (mode !== "frontend" || !frontend.trace) return "";
-        return [previewLink(), ...frontendCalls].some(
+        const list = liveMode
+          ? edges()
+          : [previewLink(), ...frontendCalls];
+        return list.some(
           (e) =>
-            e.traces.includes(frontend.trace) && (e.from === id || e.to === id),
+            (e.traces || []).includes(frontend.trace) &&
+            (e.from === id || e.to === id),
         )
           ? "traced"
           : "muted";
+      }
+      function liveRoutesCard() {
+        return `<div class="live-routes">${liveFrontendTraces
+          .map(
+            (t) => `<button class="live-route-btn" data-live-trace="${esc(t.id)}" aria-pressed="${frontend.trace === t.id}">${icon("exchange")}<span>${esc(t.label)}</span></button>`,
+          )
+          .join("")}</div>`;
       }
       function previewCard() {
         const items = sampleOrders
@@ -1980,6 +2041,15 @@ def get_report():
         liveRevision = 0,
         projectFiles = [],
         pathToFileId = new Map(),
+        liveFrontendHasData = false,
+        liveFrontendEmpty = null,
+        liveFrontendEdges = [],
+        liveFrontendRoutes = [],
+        liveFrontendTraces = [],
+        liveBuildHasTemplates = false,
+        liveBuildEmpty = null,
+        liveBuildTemplates = {},
+        liveBuildBook = [],
         openingProject = false,
         browserPath = null,
         workspaceLabel = "Order-reporting",
@@ -2099,7 +2169,11 @@ def get_report():
         orders: templates.load.color,
         total: templates.calc.color,
         report: templates.report.color,
+        data: "#9dd9ca",
+        calls: "#94b9ed",
       };
+      const activeTemplates = () => (liveMode ? liveBuildTemplates : templates);
+      const activeBook = () => (liveMode ? liveBuildBook : book);
       function port(n, side, label, interactive = false) {
         const inner = `<i class="socket"></i>`,
           attrs = `class="port ${side} ${interactive ? "interactive" : ""} ${pending === n.id && side === "right" ? "pending" : ""}" data-port="${side}"`;
@@ -2148,17 +2222,49 @@ def get_report():
           );
         });
       }
+      function liveFrontendLinks() {
+        return liveFrontendEdges
+          .map((e) => {
+            const fromNode = frontend.nodes.find((n) =>
+              n.files.includes(e.fromFile),
+            );
+            const toNode = frontend.nodes.find((n) =>
+              n.files.includes(e.toFile),
+            );
+            if (!fromNode || !toNode) return null;
+            return {
+              from: fromNode.id,
+              to: toNode.id,
+              fromFile: e.fromFile,
+              toFile: e.toFile,
+              label: e.label,
+              handler: e.handler || null,
+              evidence: { file: e.fromFile, line: e.line || 1 },
+              traces: e.traces || [],
+            };
+          })
+          .filter(Boolean);
+      }
       function edges() {
         if (mode === "build")
-          return build.edges.map((e) => ({
-            ...e,
-            label: nodeBy(e.from).output,
-          }));
+          return build.edges
+            .filter((e) => nodeBy(e.from, build) && nodeBy(e.to, build))
+            .map((e) => ({
+              ...e,
+              label: e.label || nodeBy(e.from, build).output || "data",
+            }));
         const links =
           mode === "explore"
             ? dependencies()
-            : [previewLink(), ...frontendCalls];
-        return links.filter((e) => e.from !== e.to || nodeBy(e.from).expanded);
+            : liveMode
+              ? liveFrontendLinks()
+              : [previewLink(), ...frontendCalls];
+        return links.filter(
+          (e) =>
+            nodeBy(e.from) &&
+            nodeBy(e.to) &&
+            (e.from !== e.to || nodeBy(e.from).expanded),
+        );
       }
       function headerPort(id, side, links) {
         return links.some(
@@ -2175,11 +2281,42 @@ def get_report():
         const g = state(),
           links = edges();
         const previous = new Map(
-          [...$("nodes").children].map((el) => [
-            el.dataset.node,
-            { width: el.offsetWidth, height: el.offsetHeight },
-          ]),
+          [...$("nodes").children]
+            .filter((el) => el.dataset.node)
+            .map((el) => [
+              el.dataset.node,
+              { width: el.offsetWidth, height: el.offsetHeight },
+            ]),
         );
+        if (liveMode && !g.nodes.length) {
+          const emptyTitle = !workspaceOpened
+            ? "No project open"
+            : mode === "frontend"
+              ? "No frontend graph detected"
+              : mode === "build"
+                ? "No build nodes available"
+                : "No modules detected";
+          const emptyText = !workspaceOpened
+            ? "Open a local project folder to inspect its modules, files, and call graph."
+            : mode === "frontend"
+              ? liveFrontendEmpty ||
+                "No UI components, render links, or HTTP routes were detected in this project."
+              : mode === "build"
+                ? liveBuildEmpty || "No functions were parsed in this project."
+                : "No source files were indexed in this folder. You can still browse project files in the sidebar.";
+          const actionBtn = !workspaceOpened
+            ? `<button class="action" data-empty-action="open">${icon("folder")}Open project</button>`
+            : mode !== "explore"
+              ? `<button class="action" data-empty-action="explore">${icon("graph")}Switch to Explore</button><button class="soft" data-empty-action="open">${icon("folder")}Open another project</button>`
+              : `<button class="soft" data-empty-action="open">${icon("folder")}Open another project</button>`;
+          $("nodes").innerHTML = `<div class="canvas-empty"><h3>${esc(emptyTitle)}</h3><p>${esc(emptyText)}</p><div class="canvas-empty-actions">${actionBtn}</div></div>`;
+          $("node-count").textContent =
+            "0 " + (mode === "frontend" ? "nodes" : "modules");
+          $("graph-stats").textContent =
+            (mode === "build" ? "Build · " : "") + "0 connections";
+          drawWires();
+          return;
+        }
         $("nodes").innerHTML = g.nodes
           .map((n) => {
             const incoming =
@@ -2188,14 +2325,14 @@ def get_report():
               mode === "build" ? n.output : headerPort(n.id, "right", links);
             const cols = n.expanded && n.open.length > 1 ? 2 : 1;
             const width =
-              n.id === "screen"
+              n.id === "screen" || n.id === "fe-routes"
                 ? 254
                 : n.expanded && n.open.length
                   ? cols === 2
                     ? 555
                     : 294
                   : 207;
-            return `<article class="node ${traceNodeClass(n.id)} ${n.id === g.selected ? "selected" : ""} ${running === n.id ? "running" : ""} ${issues[n.id] ? "error" : ""}" data-node="${n.id}" style="--tint:${n.color};--columns:${cols};left:${n.x}px;top:${n.y}px;width:${width}px"><button class="node-head" aria-expanded="${n.expanded}" aria-label="${esc(n.name)} module"><span class="node-icon">${icon(n.icon)}</span><span class="node-name">${esc(n.name)}</span><span class="chev">${icon(n.expanded ? "down" : "right")}</span></button><div class="port-row">${incoming ? port(n, "left", incoming, mode === "build") : ""}${outgoing ? port(n, "right", outgoing, mode === "build") : ""}</div><div class="node-body">${mode === "build" ? `<div class="node-meta">${icon("code")}${n.symbol}</div>` : ""}${n.expanded && n.id === "screen" ? previewCard() : n.expanded ? fileGrid(n, links) : ""}${issues[n.id] ? `<div class="node-note">${esc(issues[n.id])}</div>` : ""}</div></article>`;
+            return `<article class="node ${traceNodeClass(n.id)} ${n.id === g.selected ? "selected" : ""} ${running === n.id ? "running" : ""} ${issues[n.id] ? "error" : ""}" data-node="${n.id}" style="--tint:${n.color};--columns:${cols};left:${n.x}px;top:${n.y}px;width:${width}px"><button class="node-head" aria-expanded="${n.expanded}" aria-label="${esc(n.name)} module"><span class="node-icon">${icon(n.icon)}</span><span class="node-name">${esc(n.name)}</span><span class="chev">${icon(n.expanded ? "down" : "right")}</span></button><div class="port-row">${incoming ? port(n, "left", incoming, mode === "build") : ""}${outgoing ? port(n, "right", outgoing, mode === "build") : ""}</div><div class="node-body">${mode === "build" ? `<div class="node-meta">${icon("code")}${esc(n.symbol || n.name)}</div>` : ""}${n.expanded && n.id === "screen" ? previewCard() : n.expanded && n.id === "fe-routes" ? liveRoutesCard() : n.expanded ? fileGrid(n, links) : ""}${issues[n.id] ? `<div class="node-note">${esc(issues[n.id])}</div>` : ""}</div></article>`;
           })
           .join("");
         // Leave a gap between connected nodes when opening source changes a module's footprint.
@@ -2476,8 +2613,45 @@ def get_report():
           entry.source = "// Could not load file: " + err.message;
         }
       }
+      function attachFileToExplore(file) {
+        const entry = files[file];
+        if (!entry) return null;
+        let mod = explore.nodes.find((n) => n.files.includes(file));
+        if (mod) return mod;
+        if (entry.module) {
+          mod = explore.nodes.find((n) => n.name === entry.module);
+          if (mod) {
+            mod.files.push(file);
+            return mod;
+          }
+        }
+        mod = explore.nodes.find((n) => n.id === "m-opened");
+        if (!mod) {
+          const maxX = explore.nodes.length
+            ? Math.max(...explore.nodes.map((n) => n.x)) + 340
+            : 40;
+          mod = {
+            id: "m-opened",
+            name: "Opened files",
+            icon: "files",
+            color: "#9dd9ca",
+            files: [],
+            x: maxX,
+            y: 40,
+            expanded: true,
+            open: [],
+          };
+          explore.nodes.push(mod);
+        }
+        mod.files.push(file);
+        return mod;
+      }
       async function openFile(file, line = null) {
-        const n = owner(file);
+        let n = owner(file);
+        if (!n && liveMode && files[file]) {
+          if (mode !== "explore") switchMode("explore");
+          n = attachFileToExplore(file);
+        }
         if (!n) return;
         n.expanded = true;
         if (!n.open.includes(file)) n.open.push(file);
@@ -2499,14 +2673,18 @@ def get_report():
         }
       }
       function libraryItem(t) {
-        const v = templates[t];
-        return `<button class="lib-item" data-add="${t}"><span class="node-icon" style="--tint:${v.color}">${icon(v.icon)}</span><span>${v.name}<small>${v.symbol}</small></span>${icon("plus")}</button>`;
+        const v = activeTemplates()[t];
+        if (!v) return "";
+        return `<button class="lib-item" data-add="${esc(t)}"><span class="node-icon" style="--tint:${v.color}">${icon(v.icon)}</span><span>${esc(v.name)}<small>${esc(v.symbol)}</small></span>${icon("plus")}</button>`;
       }
       function tree() {
         const query = $("filter").value.trim().toLowerCase(),
           root = {};
         for (const [id, f] of Object.entries(files)) {
-          if (!owner(id) || !f.path.toLowerCase().includes(query)) continue;
+          const include = liveMode
+            ? mode === "explore" || !liveFrontendHasData || !!owner(id)
+            : !!owner(id);
+          if (!include || !f.path.toLowerCase().includes(query)) continue;
           const parts = (liveMode ? f.path : "src/" + f.path).split("/");
           let dir = root;
           for (const part of parts.slice(0, -1)) dir = dir[part] ??= {};
@@ -2546,16 +2724,22 @@ def get_report():
           ? "Project files"
           : "Node library";
         $("filter").placeholder = showFiles ? "Find a file…" : "Find a node…";
+        const tplMap = activeTemplates();
+        const tplIds = activeBook();
         $("side-list").innerHTML =
-          `<div class="section-title"><span class="eyebrow">${showFiles ? esc(workspaceLabel) : "Python modules"}</span></div>` +
+          `<div class="section-title"><span class="eyebrow">${showFiles ? esc(workspaceLabel) : liveMode ? "Project functions" : "Python modules"}</span></div>` +
           (showFiles
             ? tree()
-            : book
-                .filter((t) =>
-                  (templates[t].name + " " + templates[t].symbol)
-                    .toLowerCase()
-                    .includes($("filter").value.toLowerCase()),
-                )
+            : tplIds
+                .filter((t) => {
+                  const v = tplMap[t];
+                  return (
+                    v &&
+                    (v.name + " " + v.symbol)
+                      .toLowerCase()
+                      .includes($("filter").value.toLowerCase())
+                  );
+                })
                 .map(libraryItem)
                 .join("") || '<p class="empty">No matching nodes.</p>');
         $("side-actions").innerHTML =
@@ -2572,15 +2756,14 @@ def get_report():
         $("frontend-tab").setAttribute("aria-pressed", isFrontend);
         $("build-tab").setAttribute("aria-pressed", mode === "build");
         $("scene-action").hidden = isFrontend;
-        $("run").hidden = isFrontend || (liveMode && isExplore);
+        $("run").hidden = isFrontend || liveMode;
         $("open-project").hidden = !liveMode;
         $("rescan").hidden = !liveMode || !workspaceOpened;
-        $("languages").textContent =
-          liveMode && isExplore
-            ? liveLanguages.join(" · ") || "Code"
-            : isFrontend
-              ? "React · Python"
-              : "Python";
+        $("languages").textContent = liveMode
+          ? liveLanguages.join(" · ") || "Code"
+          : isFrontend
+            ? "React · Python"
+            : "Python";
         $("graph-title").textContent = isFrontend
           ? "Component graph"
           : isExplore
@@ -2674,19 +2857,23 @@ def get_report():
       }
       function palette(point) {
         palettePoint = point || null;
+        const tplMap = activeTemplates();
+        const tplIds = activeBook();
         showDialog(
-          "Add a Python node",
+          liveMode ? "Add a project node" : "Add a Python node",
           '<input id="node-search" type="search" placeholder="Search nodes…" aria-label="Search nodes"><div id="choices"></div>',
         );
         const update = () => {
           const q = $("node-search").value.toLowerCase();
           $("choices").innerHTML =
-            book
-              .filter((t) =>
-                (templates[t].name + templates[t].symbol)
-                  .toLowerCase()
-                  .includes(q),
-              )
+            tplIds
+              .filter((t) => {
+                const v = tplMap[t];
+                return (
+                  v &&
+                  (v.name + " " + v.symbol).toLowerCase().includes(q)
+                );
+              })
               .map(libraryItem)
               .join("") || '<p class="empty">No matching nodes.</p>';
         };
@@ -2705,7 +2892,30 @@ def get_report():
         invalidateRun();
         const last = build.nodes.at(-1),
           id = "b" + sequence++;
-        const n = makeNode(t, id, point?.x ?? last.x + 286, point?.y ?? last.y);
+        const x = point?.x ?? (last ? last.x + 286 : 40);
+        const y = point?.y ?? (last ? last.y : 100);
+        let n;
+        if (liveMode) {
+          const tpl = liveBuildTemplates[t];
+          if (!tpl) return;
+          n = {
+            id,
+            templateId: t,
+            name: tpl.name,
+            symbol: tpl.symbol,
+            icon: tpl.icon || "code",
+            color: tpl.color || "#94b9ed",
+            files: tpl.fileId ? [tpl.fileId] : [],
+            input: tpl.input || "data",
+            output: tpl.output || "data",
+            x,
+            y,
+            expanded: false,
+            open: [],
+          };
+        } else {
+          n = makeNode(t, id, x, y);
+        }
         build.nodes.push(n);
         build.selected = id;
         pending = null;
@@ -2807,11 +3017,72 @@ def get_report():
           highlight = null;
           grouping = false;
           picked.clear();
+          saveCustomGroups();
           $("dialog").close();
           renderSide();
           renderNodes();
           fit();
         };
+      }
+      function customGroupsKey() {
+        return workspaceRoot ? `und-web-groups:${workspaceRoot}` : null;
+      }
+      function saveCustomGroups() {
+        const key = customGroupsKey();
+        if (!key) return;
+        const groups = explore.nodes
+          .filter((n) => n.icon === "group")
+          .map((n) => ({
+            name: n.name,
+            paths: n.files.map((id) => files[id]?.path).filter(Boolean),
+          }))
+          .filter((g) => g.paths.length >= 2);
+        try {
+          if (groups.length) localStorage.setItem(key, JSON.stringify(groups));
+          else localStorage.removeItem(key);
+        } catch {}
+      }
+      function restoreCustomGroups() {
+        const key = customGroupsKey();
+        if (!key) return;
+        let saved = [];
+        try {
+          saved = JSON.parse(localStorage.getItem(key) || "[]");
+        } catch {
+          return;
+        }
+        for (const group of saved) {
+          const memberIds = (group.paths || [])
+            .map((p) => pathToFileId.get(p))
+            .filter(Boolean);
+          if (memberIds.length < 2) continue;
+          const memberSet = new Set(memberIds);
+          const anchors = explore.nodes.filter((n) =>
+            n.files.some((f) => memberSet.has(f)),
+          );
+          const first = anchors[0];
+          for (const n of anchors) {
+            n.files = n.files.filter((f) => !memberSet.has(f));
+            n.open = n.open.filter((f) => !memberSet.has(f));
+          }
+          explore.nodes = explore.nodes.filter((n) => n.files.length);
+          const pos = anchors.find((n) => !n.files.length);
+          explore.nodes.push({
+            id: "g" + sequence++,
+            name: group.name,
+            files: memberIds,
+            expanded: true,
+            open: [],
+            icon: "group",
+            color: "#9dd9ca",
+            x: pos?.x ?? first?.x ?? 40,
+            y:
+              pos?.y ??
+              (explore.nodes.length
+                ? Math.max(...explore.nodes.map((n) => n.y)) + 240
+                : 40),
+          });
+        }
       }
       async function preview() {
         switchMode("build");
@@ -2992,6 +3263,26 @@ def get_report():
         const el = e.target.closest(".node"),
           n = el && nodeBy(el.dataset.node),
           file = e.target.closest("[data-file]")?.dataset.file;
+        const emptyBtn = e.target.closest("[data-empty-action]");
+        if (emptyBtn) {
+          if (emptyBtn.dataset.emptyAction === "open") openProjectDialog();
+          else if (emptyBtn.dataset.emptyAction === "explore")
+            switchMode("explore");
+          return;
+        }
+        const liveTraceBtn = e.target.closest("[data-live-trace]");
+        if (liveTraceBtn) {
+          const traceId = liveTraceBtn.dataset.liveTrace;
+          frontend.trace = frontend.trace === traceId ? null : traceId;
+          frontend.selected = null;
+          frontend.highlight = null;
+          renderNodes();
+          if (frontend.trace) {
+            const tr = liveFrontendTraces.find((t) => t.id === frontend.trace);
+            if (tr && tr.file) openFile(tr.file, tr.line || 1);
+          }
+          return;
+        }
         const traceButton = e.target.closest("[data-trace]");
         if (traceButton) {
           const { trace, order } = traceButton.dataset;
@@ -3323,6 +3614,78 @@ def get_report():
         explore.fitted = false;
         liveCalls = data.calls || [];
         liveImports = data.imports || [];
+        restoreCustomGroups();
+
+        // Populate live Frontend tab
+        const feData = data.frontend || {};
+        liveFrontendHasData = !!feData.hasFrontend;
+        liveFrontendEmpty = feData.emptyReason || null;
+        liveFrontendEdges = feData.edges || [];
+        liveFrontendRoutes = feData.routes || [];
+        liveFrontendTraces = feData.traces || [];
+        frontend.nodes = (feData.nodes || []).map((n) => ({
+          id: n.id,
+          name: n.name,
+          role: n.role,
+          icon: n.icon || "component",
+          color: n.color || "#97c7dd",
+          files: n.files || [],
+          x: n.x,
+          y: n.y,
+          expanded: n.expanded ?? true,
+          open: [],
+        }));
+        if (liveFrontendHasData && liveFrontendTraces.length) {
+          frontend.nodes.unshift({
+            id: "fe-routes",
+            name: "Routes",
+            role: "routes",
+            icon: "browser",
+            color: "#a8d8a8",
+            files: [],
+            x: -260,
+            y: 40,
+            expanded: true,
+            open: [],
+          });
+        }
+        frontend.selected = frontend.nodes[0]?.id ?? null;
+        frontend.activeFile = null;
+        frontend.fitted = false;
+
+        // Populate live Build tab
+        const buildData = data.build || {};
+        liveBuildHasTemplates = !!buildData.hasTemplates;
+        liveBuildEmpty = buildData.emptyReason || null;
+        liveBuildTemplates = {};
+        liveBuildBook = [];
+        for (const tpl of buildData.templates || []) {
+          liveBuildTemplates[tpl.id] = tpl;
+          liveBuildBook.push(tpl.id);
+        }
+        build.nodes = (buildData.nodes || []).map((n) => ({
+          id: n.id,
+          templateId: n.templateId,
+          name: n.name,
+          symbol: n.symbol,
+          icon: n.icon || "code",
+          color: n.color || "#94b9ed",
+          files: n.files || [],
+          input: n.input || "data",
+          output: n.output || "data",
+          x: n.x,
+          y: n.y,
+          expanded: n.expanded ?? false,
+          open: [],
+        }));
+        build.edges = (buildData.edges || []).map((e) => ({
+          from: e.from,
+          to: e.to,
+          label: e.label || "calls",
+        }));
+        build.selected = build.nodes[0]?.id ?? null;
+        build.activeFile = null;
+        build.fitted = false;
 
         const preferred = !sameProject ? readPreferredMode() : mode;
         mode = sameProject

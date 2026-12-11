@@ -3130,6 +3130,12 @@ mod tests {
             "syncSessionState",
             "liveRevision",
             "delete files[key]",
+            "attachFileToExplore",
+            "saveCustomGroups",
+            "restoreCustomGroups",
+            "liveFrontendLinks",
+            "activeTemplates",
+            "canvas-empty",
         ] {
             assert!(html.contains(needle), "expected {needle} in index.html");
         }
