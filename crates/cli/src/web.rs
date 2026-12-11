@@ -6,6 +6,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::thread;
 
@@ -67,11 +68,36 @@ impl ProjectMeta {
     }
 }
 
+#[derive(Clone)]
+struct FileSymbol {
+    name: String,
+    kind: String,
+    start_line: u32,
+    end_line: Option<u32>,
+    exported: bool,
+    signature: Option<String>,
+}
+
+impl FileSymbol {
+    fn to_json(&self) -> Value {
+        json!({
+            "name": self.name,
+            "kind": self.kind,
+            "startLine": self.start_line,
+            "endLine": self.end_line,
+            "exported": self.exported,
+            "signature": self.signature,
+        })
+    }
+}
+
 struct ActiveWorkspace {
     root: PathBuf,
     canonical_root: PathBuf,
     db_path: Option<PathBuf>,
+    revision: u64,
     meta: ProjectMeta,
+    file_symbols: HashMap<String, Vec<FileSymbol>>,
     payload: String,
     files_payload: String,
 }
@@ -80,6 +106,7 @@ struct ServerState {
     active: RwLock<Option<ActiveWorkspace>>,
     bind_host: String,
     repos_path: Option<PathBuf>,
+    revision_seq: AtomicU64,
 }
 
 impl ServerState {
@@ -88,6 +115,7 @@ impl ServerState {
             active: RwLock::new(None),
             bind_host,
             repos_path: default_repos_json_path(),
+            revision_seq: AtomicU64::new(0),
         }
     }
 
@@ -97,7 +125,12 @@ impl ServerState {
             active: RwLock::new(None),
             bind_host,
             repos_path,
+            revision_seq: AtomicU64::new(0),
         }
+    }
+
+    fn next_revision(&self) -> u64 {
+        self.revision_seq.fetch_add(1, Ordering::SeqCst) + 1
     }
 
     fn open_workspace(&self, root: PathBuf, db_path: Option<PathBuf>) -> Result<String> {
@@ -106,13 +139,16 @@ impl ServerState {
         if !canonical_root.is_dir() {
             anyhow::bail!("`{}` is not a folder", root.display());
         }
-        let (payload, files_payload, meta) =
-            scan_and_build_json(&canonical_root, db_path.clone())?;
+        let revision = self.next_revision();
+        let (payload, files_payload, meta, file_symbols) =
+            scan_and_build_json(&canonical_root, db_path.clone(), revision)?;
         let workspace = ActiveWorkspace {
             root,
             canonical_root: canonical_root.clone(),
             db_path,
+            revision,
             meta,
+            file_symbols,
             payload: payload.clone(),
             files_payload,
         };
@@ -142,7 +178,9 @@ impl ServerState {
         let Some((root, canonical_root, db_path)) = target else {
             return Ok(None);
         };
-        let (payload, files_payload, meta) = scan_and_build_json(&canonical_root, db_path)?;
+        let revision = self.next_revision();
+        let (payload, files_payload, meta, file_symbols) =
+            scan_and_build_json(&canonical_root, db_path, revision)?;
         let mut guard = self
             .active
             .write()
@@ -150,12 +188,22 @@ impl ServerState {
         if let Some(current) = guard.as_mut() {
             if current.canonical_root == canonical_root {
                 current.root = root;
+                current.revision = revision;
                 current.meta = meta;
+                current.file_symbols = file_symbols;
                 current.payload = payload.clone();
                 current.files_payload = files_payload;
             }
         }
         Ok(Some(payload))
+    }
+
+    fn active_file_context(&self) -> Option<(PathBuf, u64, HashMap<String, Vec<FileSymbol>>)> {
+        self.active.read().ok().and_then(|guard| {
+            guard
+                .as_ref()
+                .map(|ws| (ws.canonical_root.clone(), ws.revision, ws.file_symbols.clone()))
+        })
     }
 
     fn graph_payload(&self) -> String {
@@ -200,6 +248,7 @@ fn empty_graph_json() -> String {
     json!({
         "live": true,
         "opened": false,
+        "revision": 0,
         "workspace": Value::Null,
         "root": Value::Null,
         "languages": [],
@@ -215,6 +264,7 @@ fn empty_graph_json() -> String {
 fn empty_files_json() -> String {
     json!({
         "opened": false,
+        "revision": 0,
         "workspace": Value::Null,
         "files": [],
     })
@@ -259,7 +309,8 @@ pub fn run(opts: WebOptions) -> Result<()> {
 fn scan_and_build_json(
     root: &Path,
     db_path: Option<PathBuf>,
-) -> Result<(String, String, ProjectMeta)> {
+    revision: u64,
+) -> Result<(String, String, ProjectMeta, HashMap<String, Vec<FileSymbol>>)> {
     let report = scan(&ScanOptions {
         root: root.to_path_buf(),
         db_path: db_path.clone(),
@@ -270,9 +321,12 @@ fn scan_and_build_json(
         None => Store::open(&report.db_path)?,
     };
     let graph = store.load_graph()?;
-    let payload = build_web_graph(root, &graph);
+    let file_symbols = extract_file_symbols(&graph);
+    let mut payload = build_web_graph(root, &graph);
+    payload["revision"] = json!(revision);
     let files_payload = json!({
         "opened": true,
+        "revision": revision,
         "workspace": payload["workspace"],
         "files": payload["projectFiles"],
     });
@@ -302,7 +356,43 @@ fn scan_and_build_json(
         serde_json::to_string(&payload)?,
         serde_json::to_string(&files_payload)?,
         meta,
+        file_symbols,
     ))
+}
+
+fn extract_file_symbols(graph: &Graph) -> HashMap<String, Vec<FileSymbol>> {
+    let mut map: HashMap<String, Vec<FileSymbol>> = HashMap::new();
+    for node in &graph.nodes {
+        if node.kind == NodeKind::File {
+            continue;
+        }
+        let Some(path) = node.path.as_deref() else {
+            continue;
+        };
+        let Some(start_line) = node.start_line else {
+            continue;
+        };
+        let norm = path.replace('\\', "/");
+        let kind = match node.kind {
+            NodeKind::Function => "function",
+            NodeKind::Class => "class",
+            NodeKind::Data => "data",
+            NodeKind::Module | NodeKind::File | NodeKind::Document | NodeKind::Config => continue,
+        }
+        .to_string();
+        map.entry(norm).or_default().push(FileSymbol {
+            name: node.name.clone(),
+            kind,
+            start_line,
+            end_line: node.end_line,
+            exported: node.exported,
+            signature: node.signature.clone(),
+        });
+    }
+    for syms in map.values_mut() {
+        syms.sort_by(|a, b| a.start_line.cmp(&b.start_line).then_with(|| a.name.cmp(&b.name)));
+    }
+    map
 }
 
 struct HttpRequest {
@@ -504,7 +594,7 @@ fn dispatch_request(req: &HttpRequest, state: &ServerState) -> HttpResponse {
             ),
         },
         ("GET", "/api/file") => {
-            let Some(canonical_root) = state.active_canonical_root() else {
+            let Some((canonical_root, revision, file_symbols)) = state.active_file_context() else {
                 return HttpResponse::json("404 Not Found", &json!({ "error": "no project open" }));
             };
             let rel = req
@@ -512,7 +602,14 @@ fn dispatch_request(req: &HttpRequest, state: &ServerState) -> HttpResponse {
                 .as_deref()
                 .and_then(|q| query_param(q, "path"))
                 .unwrap_or_default();
-            let (status, body) = read_project_file_response(&canonical_root, &rel);
+            let (status, mut body) = read_project_file_response(&canonical_root, &rel);
+            let norm_path = body["path"].as_str().unwrap_or(&rel);
+            let symbols: Vec<Value> = file_symbols
+                .get(norm_path)
+                .map(|list| list.iter().map(FileSymbol::to_json).collect())
+                .unwrap_or_default();
+            body["revision"] = json!(revision);
+            body["symbols"] = json!(symbols);
             HttpResponse::json(status, &body)
         }
         _ => HttpResponse::json(
@@ -1135,6 +1232,7 @@ fn resolve_project_file(canonical_root: &Path, rel_path: &str) -> Result<(String
     Ok((norm, safe_path))
 }
 
+#[cfg(test)]
 fn read_project_file(canonical_root: &Path, rel_path: &str) -> Result<String> {
     let (norm, safe_path) = resolve_project_file(canonical_root, rel_path)?;
     match project_file::read(&safe_path, MAX_FILE_BYTES)? {
@@ -1193,17 +1291,25 @@ fn read_project_file_response(canonical_root: &Path, rel_path: &str) -> (&'stati
     let language = language_for_path(&norm);
 
     match project_file::read(&safe_path, MAX_FILE_BYTES) {
-        Ok(Some(source)) => (
-            "200 OK",
-            json!({
-                "path": norm,
-                "source": source,
-                "size": size,
-                "language": language,
-                "binary": false,
-                "truncated": false,
-            }),
-        ),
+        Ok(Some(source)) => {
+            let loc = if source.is_empty() {
+                0
+            } else {
+                source.lines().count()
+            };
+            (
+                "200 OK",
+                json!({
+                    "path": norm,
+                    "source": source,
+                    "size": size,
+                    "loc": loc,
+                    "language": language,
+                    "binary": false,
+                    "truncated": false,
+                }),
+            )
+        }
         Ok(None) => (
             "404 Not Found",
             json!({
@@ -1290,6 +1396,8 @@ fn collect_project_files(
     root: &Path,
     graph_file_paths: &BTreeSet<String>,
     in_module_paths: &HashMap<String, String>,
+    file_locs: &HashMap<String, u32>,
+    file_modules: &HashMap<String, String>,
 ) -> Vec<Value> {
     let mut entries: BTreeMap<String, (u64, Option<String>)> = BTreeMap::new();
 
@@ -1313,10 +1421,17 @@ fn collect_project_files(
         .into_iter()
         .map(|(path, (size, language))| {
             let file_id = in_module_paths.get(&path).cloned();
+            let loc = file_locs.get(&path).copied();
+            let module = file_modules
+                .get(&path)
+                .cloned()
+                .unwrap_or_else(|| module_group_for_path(&path));
             json!({
                 "path": path,
                 "size": size,
+                "loc": loc,
                 "language": language,
+                "module": module,
                 "inGraph": file_id.is_some(),
                 "id": file_id,
             })
@@ -1338,6 +1453,8 @@ fn build_web_graph(root: &Path, graph: &Graph) -> Value {
     let mut languages: BTreeSet<String> = BTreeSet::new();
     let mut grouped_files: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut all_graph_files: BTreeSet<String> = BTreeSet::new();
+    let mut file_locs: HashMap<String, u32> = HashMap::new();
+    let mut file_modules: HashMap<String, String> = HashMap::new();
 
     for node in &graph.nodes {
         node_name.insert(node.id.as_str(), node.name.as_str());
@@ -1349,7 +1466,11 @@ fn build_web_graph(root: &Path, graph: &Graph) -> Value {
                         languages.insert(pretty.to_string());
                     }
                 }
+                if let Some(loc) = node.loc {
+                    file_locs.insert(norm.clone(), loc);
+                }
                 let group = module_group_for_path(&norm);
+                file_modules.insert(norm.clone(), group.clone());
                 grouped_files.entry(group).or_default().push(norm.clone());
                 all_graph_files.insert(norm.clone());
             }
@@ -1488,7 +1609,13 @@ fn build_web_graph(root: &Path, graph: &Graph) -> Value {
         }
     }
 
-    let project_files = collect_project_files(root, &all_graph_files, &path_to_id);
+    let project_files = collect_project_files(
+        root,
+        &all_graph_files,
+        &path_to_id,
+        &file_locs,
+        &file_modules,
+    );
 
     json!({
         "live": true,
@@ -2180,6 +2307,176 @@ mod tests {
         let a_json: Value = serde_json::from_slice(&auto_open.body).unwrap();
         assert_eq!(a_json["opened"], true);
         assert!(state.active_canonical_root().is_some());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn file_endpoint_returns_source_loc_language_symbols_and_revision() {
+        let base = std::env::temp_dir().join(format!("und-web-file-meta-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("src")).unwrap();
+        let math_path = base.join("src/math.py");
+        fs::write(
+            &math_path,
+            "def add(a, b):\n    return a + b\n\ndef multiply(a, b):\n    return a * b\n",
+        )
+        .unwrap();
+
+        let state = ServerState::new_for_test("127.0.0.1".into(), None);
+        state.open_workspace(base.clone(), None).unwrap();
+
+        let resp = dispatch_request(
+            &make_req("GET /api/file?path=src/math.py HTTP/1.1\r\nHost: 127.0.0.1:3847\r\n\r\n"),
+            &state,
+        );
+        assert_eq!(resp.status, "200 OK");
+        let data: Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(data["path"], "src/math.py");
+        assert_eq!(data["language"], "Python");
+        assert_eq!(data["loc"], 5);
+        assert_eq!(data["binary"], false);
+        assert_eq!(data["truncated"], false);
+        assert_eq!(data["revision"], 1);
+        let sym_names: Vec<&str> = data["symbols"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|s| s["name"].as_str())
+            .collect();
+        assert!(sym_names.contains(&"add"));
+        assert!(sym_names.contains(&"multiply"));
+        assert_eq!(data["symbols"][0]["kind"], "function");
+        assert_eq!(data["symbols"][0]["startLine"], 1);
+
+        // Edit file on disk and rescan -> revision bumps and new symbol appears
+        fs::write(
+            &math_path,
+            "def add(a, b):\n    return a + b\n\ndef multiply(a, b):\n    return a * b\n\ndef divide(a, b):\n    return a / b\n",
+        )
+        .unwrap();
+        let rescan = dispatch_request(
+            &make_req("POST /api/rescan HTTP/1.1\r\nHost: 127.0.0.1:3847\r\n\r\n"),
+            &state,
+        );
+        assert_eq!(rescan.status, "200 OK");
+        let rescan_json: Value = serde_json::from_slice(&rescan.body).unwrap();
+        assert_eq!(rescan_json["revision"], 2);
+
+        let resp2 = dispatch_request(
+            &make_req("GET /api/file?path=src/math.py HTTP/1.1\r\nHost: 127.0.0.1:3847\r\n\r\n"),
+            &state,
+        );
+        let data2: Value = serde_json::from_slice(&resp2.body).unwrap();
+        assert_eq!(data2["revision"], 2);
+        assert_eq!(data2["loc"], 8);
+        let sym_names2: Vec<&str> = data2["symbols"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|s| s["name"].as_str())
+            .collect();
+        assert!(sym_names2.contains(&"divide"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn file_endpoint_handles_binary_oversized_and_symlinks() {
+        let base = std::env::temp_dir().join(format!("und-web-file-safe-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        fs::write(base.join("ok.py"), "x = 1\n").unwrap();
+        fs::write(base.join("bin.dat"), [0xff, 0xfe, 0x00, 0x80]).unwrap();
+        fs::write(base.join("big.txt"), "a".repeat((MAX_FILE_BYTES as usize) + 64)).unwrap();
+
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(base.join("ok.py"), base.join("link.py")).unwrap();
+
+        let state = ServerState::new_for_test("127.0.0.1".into(), None);
+        state.open_workspace(base.clone(), None).unwrap();
+
+        // Binary file
+        let bin_resp = dispatch_request(
+            &make_req("GET /api/file?path=bin.dat HTTP/1.1\r\nHost: 127.0.0.1:3847\r\n\r\n"),
+            &state,
+        );
+        assert_eq!(bin_resp.status, "200 OK");
+        let bin_json: Value = serde_json::from_slice(&bin_resp.body).unwrap();
+        assert_eq!(bin_json["binary"], true);
+        assert!(bin_json["source"].is_null());
+
+        // Oversized file
+        let big_resp = dispatch_request(
+            &make_req("GET /api/file?path=big.txt HTTP/1.1\r\nHost: 127.0.0.1:3847\r\n\r\n"),
+            &state,
+        );
+        assert_eq!(big_resp.status, "200 OK");
+        let big_json: Value = serde_json::from_slice(&big_resp.body).unwrap();
+        assert_eq!(big_json["truncated"], true);
+        assert!(big_json["source"].is_null());
+
+        // Symlink refused
+        #[cfg(unix)]
+        {
+            let link_resp = dispatch_request(
+                &make_req("GET /api/file?path=link.py HTTP/1.1\r\nHost: 127.0.0.1:3847\r\n\r\n"),
+                &state,
+            );
+            assert_eq!(link_resp.status, "403 Forbidden");
+        }
+
+        // Traversal refused
+        let trav_resp = dispatch_request(
+            &make_req("GET /api/file?path=..%2Fetc%2Fpasswd HTTP/1.1\r\nHost: 127.0.0.1:3847\r\n\r\n"),
+            &state,
+        );
+        assert_eq!(trav_resp.status, "403 Forbidden");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn files_manifest_includes_all_files_beyond_module_cap_with_loc_and_module() {
+        let base = std::env::temp_dir().join(format!("und-web-manifest-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("src")).unwrap();
+        for i in 0..28 {
+            fs::write(
+                base.join(format!("src/f{i:02}.py")),
+                format!("def fn_{i}():\n    return {i}\n"),
+            )
+            .unwrap();
+        }
+        fs::write(base.join("README.md"), "# Demo\n").unwrap();
+
+        let state = ServerState::new_for_test("127.0.0.1".into(), None);
+        state.open_workspace(base.clone(), None).unwrap();
+
+        let files_resp = dispatch_request(
+            &make_req("GET /api/files HTTP/1.1\r\nHost: 127.0.0.1:3847\r\n\r\n"),
+            &state,
+        );
+        assert_eq!(files_resp.status, "200 OK");
+        let files_json: Value = serde_json::from_slice(&files_resp.body).unwrap();
+        assert_eq!(files_json["revision"], 1);
+        let list = files_json["files"].as_array().unwrap();
+        assert_eq!(list.len(), 29);
+
+        let in_graph_count = list.iter().filter(|f| f["inGraph"] == true).count();
+        assert_eq!(in_graph_count, MAX_FILES_PER_MODULE);
+
+        // Overflow file beyond cap is still in manifest with module & loc and readable via /api/file
+        let overflow = list.iter().find(|f| f["path"] == "src/f27.py").unwrap();
+        assert_eq!(overflow["inGraph"], false);
+        assert_eq!(overflow["module"], "src");
+        assert_eq!(overflow["loc"], 2);
+
+        let read_overflow = dispatch_request(
+            &make_req("GET /api/file?path=src/f27.py HTTP/1.1\r\nHost: 127.0.0.1:3847\r\n\r\n"),
+            &state,
+        );
+        assert_eq!(read_overflow.status, "200 OK");
 
         let _ = fs::remove_dir_all(&base);
     }
