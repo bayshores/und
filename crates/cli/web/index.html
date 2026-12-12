@@ -1424,9 +1424,9 @@
       }
       @media (min-width: 900px) {
         .welcome-view {
-          justify-content: flex-start;
-          padding: 0 24px 0 88px;
-          gap: 24px;
+          justify-content: center;
+          padding: 0 clamp(56px, 7vw, 136px);
+          gap: clamp(40px, 5vw, 88px);
         }
       }
       .welcome-left {
@@ -1759,6 +1759,8 @@
       @media (min-width: 900px) {
         .welcome-building {
           display: flex;
+          max-width: 600px;
+          max-height: 600px;
         }
       }
       .welcome-building canvas {
@@ -4938,10 +4940,11 @@ def get_report():
         const reach = Math.hypot(scene.width, scene.depth);
         const tall = sceneHeight + slab;
         const needsHeight = reach * sinTilt + tall * cosTilt;
-        const scale = Math.min(
-          width / Math.max(reach, 1),
-          height / Math.max(needsHeight, 1),
-        );
+        const scale =
+          Math.min(
+            width / Math.max(reach, 1),
+            height / Math.max(needsHeight, 1),
+          ) * 0.78;
         const middle = ((sceneHeight - slab) / 2) * cosTilt;
         const left = margin + width / 2;
         const top = margin + height / 2 + middle * scale;
