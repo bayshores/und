@@ -1813,39 +1813,14 @@
       .loading-code-card {
         position: relative;
         z-index: 2;
-        width: min(350px, 84vw);
-        background: #1b1e23;
-        border: 1px solid #353941;
-        border-radius: 10px;
-        box-shadow: 0 18px 46px rgba(0, 0, 0, 0.55);
-        overflow: hidden;
-      }
-      .loading-code-head {
-        height: 30px;
-        padding: 0 12px;
-        background: #23272e;
-        border-bottom: 1px solid #31353d;
-        display: flex;
-        align-items: center;
-        gap: 8px;
-        font-family: var(--mono);
-        font-size: 11px;
-        color: var(--dim);
-      }
-      .loading-code-dot {
-        width: 8px;
-        height: 8px;
-        border-radius: 50%;
-        background: var(--accent);
-        box-shadow: 0 0 8px rgba(184, 242, 150, 0.55);
+        padding: 10px 14px;
       }
       .loading-code-body {
-        padding: 12px 14px 14px;
         font-family: var(--mono);
-        font-size: 11.5px;
-        line-height: 1.7;
+        font-size: 13px;
+        line-height: 1.75;
         color: var(--text);
-        min-height: 132px;
+        text-shadow: 0 2px 18px rgba(0, 0, 0, 0.85);
       }
       .loading-line {
         display: flex;
@@ -1965,51 +1940,27 @@
       <div class="loading-stage" id="loading-stage">
         <svg class="loading-wires" id="loading-wires" aria-hidden="true"></svg>
         <div class="loading-code-card" aria-hidden="true">
-          <div class="loading-code-head">
-            <span class="loading-code-dot"></span>
-            <span>loader.rs</span>
-          </div>
           <div class="loading-code-body" id="loading-code-body">
             <div class="loading-line" data-line="0">
-              <span class="loading-ln">1</span
-              ><span
-                ><span class="lc-kw">async fn</span>
-                <span class="lc-fn">load_workspace</span>(root:
-                <span class="lc-ty">&amp;Path</span>) -&gt;
-                <span class="lc-ty">Graph</span> {</span
-              >
+              <span class="lc-dim">// loading project code...</span>
             </div>
             <div class="loading-line" data-line="1">
-              <span class="loading-ln">2</span
-              ><span
-                >  <span class="lc-kw">let</span> files =
-                <span class="lc-fn">walk_tree</span>(root).<span class="lc-kw"
-                  >await</span
-                >;</span
+              <span
+                ><span class="lc-kw">let</span> spaghetti =
+                <span class="lc-fn">read_every_file</span>(folder);</span
               >
             </div>
             <div class="loading-line" data-line="2">
-              <span class="loading-ln">3</span
-              ><span
-                >  <span class="lc-kw">let</span> symbols =
-                <span class="lc-fn">parse_ast</span>(&amp;files);</span
+              <span
+                ><span class="lc-kw">let</span> sense =
+                <span class="lc-fn">untangle_imports</span>(spaghetti);</span
               >
             </div>
             <div class="loading-line" data-line="3">
-              <span class="loading-ln">4</span
-              ><span
-                >  <span class="lc-kw">let</span> edges =
-                <span class="lc-fn">call_graph</span>(&amp;symbols);</span
+              <span
+                ><span class="lc-fn">draw_shiny_boxes</span>(sense);
+                <span class="lc-dim">// almost there</span></span
               >
-            </div>
-            <div class="loading-line" data-line="4">
-              <span class="loading-ln">5</span
-              ><span
-                >  <span class="lc-fn">layout_map</span>(files, edges)</span
-              >
-            </div>
-            <div class="loading-line" data-line="5">
-              <span class="loading-ln">6</span><span>}</span>
             </div>
           </div>
         </div>
@@ -2056,9 +2007,6 @@
             <span data-icon="blocks"></span><span>layout_map</span>
           </div>
           <div class="loading-orbit-desc">Builds interactive modules</div>
-        </div>
-        <div class="loading-caption">
-          <span class="loading-code-dot"></span>Loading workspace…
         </div>
       </div>
     </div>
@@ -5616,8 +5564,8 @@ def get_report():
       };
 
       // ── Initial loading screen animation ──
-      const LOADING_MIN_MS = 1500;
-      const LOADING_CYCLE_MS = 4800;
+      const LOADING_MIN_MS = 500;
+      const LOADING_CYCLE_MS = 2300;
       const loadingState = {
         active: true,
         startedAt: performance.now(),
@@ -5630,6 +5578,10 @@ def get_report():
       function easeOutCubic(x) {
         const c = Math.max(0, Math.min(1, x));
         return 1 - Math.pow(1 - c, 3);
+      }
+      function easeOutQuart(x) {
+        const c = Math.max(0, Math.min(1, x));
+        return 1 - Math.pow(1 - c, 4);
       }
       function easeInOutCubic(x) {
         const c = Math.max(0, Math.min(1, x));
@@ -5646,9 +5598,9 @@ def get_report():
           window.matchMedia &&
           window.matchMedia("(prefers-reduced-motion: reduce)").matches;
         const elapsed = now - loadingState.startedAt;
-        const t = reduceMotion ? 2200 : elapsed % LOADING_CYCLE_MS;
+        const t = reduceMotion ? 1100 : elapsed % LOADING_CYCLE_MS;
 
-        // Forward (0..1150ms): lines 0..5 appear; Reverse (3650..4800ms): lines 5..1 retract back to line 0
+        // Fast code reveal (0..360ms), hold while cards settle, then reverse (1820..2300ms) back to line 0
         const lines = Array.from(
           document.querySelectorAll("#loading-code-body .loading-line"),
         );
@@ -5656,14 +5608,13 @@ def get_report():
         for (let i = 0; i < lines.length; i++) {
           let vis = 1;
           if (i === 0) {
-            vis = easeOutCubic(Math.min(1, t / 180));
-            if (elapsed > 180) vis = 1;
+            vis = 1;
           } else {
-            const enterStart = i * 185;
-            const enterEnd = enterStart + 220;
+            const enterStart = i * 75;
+            const enterEnd = enterStart + 110;
             const revIdx = lines.length - 1 - i;
-            const exitStart = 3650 + revIdx * 180;
-            const exitEnd = exitStart + 220;
+            const exitStart = 1860 + revIdx * 90;
+            const exitEnd = exitStart + 120;
             if (t < enterStart) vis = 0;
             else if (t < enterEnd)
               vis = easeOutCubic((t - enterStart) / (enterEnd - enterStart));
@@ -5681,25 +5632,27 @@ def get_report():
           hostSpan.appendChild(loadingCaret);
         }
 
-        // Orbiting module blocks around center code card:
-        // appear 950..1650ms, gently orbit 1200..3450ms, smoothly reverse back inward 3450..4150ms
+        // Cards launch out from center (120..480ms), spin around code and ease to a complete stop by 1150ms,
+        // hold still (1150..1620ms), then smoothly reverse back to center (1620..2020ms) if still loading.
         const cards = Array.from(
           document.querySelectorAll("#loading-stage .loading-orbit-card"),
         );
         const rect = stage.getBoundingClientRect();
         const cx = rect.width / 2;
         const cy = rect.height / 2;
-        const rx = Math.min(268, Math.max(155, rect.width * 0.37));
-        const ry = Math.min(156, Math.max(118, rect.height * 0.36));
+        const rx = Math.min(260, Math.max(150, rect.width * 0.36));
+        const ry = Math.min(148, Math.max(110, rect.height * 0.34));
 
-        // Smooth forward-then-reverse spin angle
         let spin = 0;
-        if (t >= 1000 && t <= 3550) {
-          const p = (t - 1000) / (3550 - 1000);
-          spin = easeInOutCubic(p) * 0.62;
-        } else if (t > 3550 && t < 4300) {
-          const p = (t - 3550) / (4300 - 3550);
-          spin = (1 - easeInOutCubic(p)) * 0.62;
+        if (t >= 120 && t <= 1150) {
+          // Strong ease-out deceleration so the spin comes to a crisp, complete stop
+          spin = easeOutQuart((t - 120) / (1150 - 120)) * 1.15;
+        } else if (t > 1150 && t <= 1620) {
+          // Complete stop
+          spin = 1.15;
+        } else if (t > 1620 && t < 2050) {
+          // Smooth reverse back
+          spin = (1 - easeInOutCubic((t - 1620) / (2050 - 1620))) * 1.15;
         }
 
         const baseAngles = [-2.55, -0.58, 0.58, 2.55];
@@ -5707,10 +5660,10 @@ def get_report():
 
         for (let i = 0; i < cards.length; i++) {
           const card = cards[i];
-          const inStart = 950 + i * 110;
-          const inEnd = inStart + 420;
-          const outStart = 3420 + (cards.length - 1 - i) * 85;
-          const outEnd = outStart + 380;
+          const inStart = 110 + i * 45;
+          const inEnd = inStart + 260;
+          const outStart = 1620 + (cards.length - 1 - i) * 45;
+          const outEnd = outStart + 250;
 
           let p = 0;
           if (t < inStart) p = 0;
@@ -5723,7 +5676,7 @@ def get_report():
           const angle = baseAngles[i] + spin;
           const ox = Math.cos(angle) * rx * p;
           const oy = Math.sin(angle) * ry * p;
-          const sc = 0.82 + 0.18 * p;
+          const sc = 0.72 + 0.28 * p;
           card.style.opacity = p.toFixed(3);
           card.style.transform = `translate(calc(-50% + ${ox.toFixed(1)}px), calc(-50% + ${oy.toFixed(1)}px)) scale(${sc.toFixed(3)})`;
 
