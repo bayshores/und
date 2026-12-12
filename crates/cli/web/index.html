@@ -3061,7 +3061,7 @@ def get_report():
         const active = strength > 0.002;
         const mx = boardDots.x;
         const my = boardDots.y;
-        const radius = 360;
+        const radius = 640;
         const radiusSq = radius * radius;
         const baseR = 0.95;
         const reduceMotion =
@@ -3099,12 +3099,12 @@ def get_report():
           const falloff = t * t * strength;
           const push =
             !reduceMotion && dist > 0.5
-              ? falloff * (dist / (dist + 24)) * 3.5
+              ? falloff * (dist / (dist + 40)) * 2.2
               : 0;
           const px = x + (dist > 0.5 ? (dx / dist) * push : 0);
           const py = y + (dist > 0.5 ? (dy / dist) * push : 0);
-          const r = baseR + falloff * 0.35;
-          const mix = falloff * 0.26;
+          const r = baseR + falloff * 0.22;
+          const mix = falloff * 0.17;
           const cr = Math.round(52 + (236 - 52) * mix);
           const cg = Math.round(55 + (238 - 55) * mix);
           const cb = Math.round(59 + (242 - 59) * mix);
