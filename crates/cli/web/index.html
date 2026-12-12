@@ -1755,6 +1755,43 @@
         height: 100%;
         display: block;
       }
+      .settings-group {
+        display: flex;
+        flex-direction: column;
+        gap: 12px;
+      }
+      .settings-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 14px;
+        padding: 12px 14px;
+        border: 1px solid var(--line);
+        border-radius: 8px;
+        background: #17191d;
+      }
+      .settings-row-info {
+        min-width: 0;
+        display: flex;
+        flex-direction: column;
+        gap: 3px;
+      }
+      .settings-row-title {
+        font-size: 13px;
+        font-weight: 550;
+        color: var(--text);
+      }
+      .settings-row-desc {
+        font-size: 12px;
+        color: var(--dim);
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .settings-row-desc.mono {
+        font-family: var(--mono);
+        font-size: 11.5px;
+      }
     </style>
   </head>
   <body>
@@ -1876,8 +1913,15 @@
           >
             <span data-icon="blocks"></span></button
           ><button
-            id="help"
+            id="settings-tool"
             class="icon-btn push"
+            title="Settings"
+            aria-label="Settings"
+          >
+            <span data-icon="settings"></span></button
+          ><button
+            id="help"
+            class="icon-btn"
             title="Canvas controls"
             aria-label="Canvas controls"
           >
@@ -2043,6 +2087,8 @@
           "M7 3H3v4 M17 3h4v4 M3 17v4h4 M21 17v4h-4 M7 8h4v4H7z M13 12h4v4h-4z",
         check: "M4 12l5 5L20 6",
         refresh: "M21 12a9 9 0 11-2.64-6.36L21 8 M21 3v5h-5",
+        settings:
+          "M12 15a3 3 0 100-6 3 3 0 000 6z M19.4 15a1.65 1.65 0 00.33 1.82l.06.06a2 2 0 01-2.83 2.83l-.06-.06a1.65 1.65 0 00-1.82-.33 1.65 1.65 0 00-1 1.51V21a2 2 0 01-4 0v-.09a1.65 1.65 0 00-1-1.51 1.65 1.65 0 00-1.82.33l-.06.06a2 2 0 01-2.83-2.83l.06-.06a1.65 1.65 0 00.33-1.82 1.65 1.65 0 00-1.51-1H3a2 2 0 010-4h.09a1.65 1.65 0 001.51-1 1.65 1.65 0 00-.33-1.82l-.06-.06a2 2 0 012.83-2.83l.06.06a1.65 1.65 0 001.82.33H9a1.65 1.65 0 001-1.51V3a2 2 0 014 0v.09a1.65 1.65 0 001 1.51 1.65 1.65 0 001.82-.33l.06-.06a2 2 0 012.83 2.83l-.06.06a1.65 1.65 0 00-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 010 4h-.09a1.65 1.65 0 00-1.51 1z",
       };
       $("symbols").innerHTML = Object.entries(icons)
         .map(
@@ -3909,6 +3955,48 @@ def get_report():
         $("pan-tool").style.color = panTool ? "var(--accent)" : "";
         $("board").style.cursor = panTool ? "grab" : "";
       };
+      function openSettingsDialog() {
+        const currentFolder = workspaceOpened
+          ? `<div class="settings-row">
+              <div class="settings-row-info">
+                <span class="settings-row-title">Current folder</span>
+                <span class="settings-row-desc mono" title="${esc(workspaceRoot || workspaceLabel)}">${esc(workspaceRoot || workspaceLabel)}</span>
+              </div>
+              <button type="button" class="soft" id="settings-switch-folder">
+                ${icon("folder")}Change…
+              </button>
+            </div>`
+          : "";
+        showDialog(
+          "Settings",
+          `<div class="settings-group">
+            ${currentFolder}
+            <div class="settings-row">
+              <div class="settings-row-info">
+                <span class="settings-row-title">Start menu</span>
+                <span class="settings-row-desc">Return to the initial welcome screen to pick a folder or recent project.</span>
+              </div>
+              <button type="button" class="action" id="settings-return-welcome">
+                ${icon("folder")}Start menu
+              </button>
+            </div>
+          </div>`,
+        );
+        const returnBtn = $("settings-return-welcome");
+        if (returnBtn) {
+          returnBtn.onclick = () => {
+            showWelcomeScreen();
+          };
+        }
+        const switchBtn = $("settings-switch-folder");
+        if (switchBtn) {
+          switchBtn.onclick = () => {
+            openProjectDialog();
+          };
+        }
+      }
+
+      $("settings-tool").onclick = openSettingsDialog;
       $("help").onclick = () =>
         showDialog(
           "Canvas controls",
@@ -5102,6 +5190,11 @@ def get_report():
         if (e.key === "Escape" && welcomeScanAbort) {
           e.preventDefault();
           stopWelcomeScan();
+          return;
+        }
+        if (e.key === "Escape" && !welcomeScanAbort && workspaceOpened) {
+          e.preventDefault();
+          hideWelcomeScreen();
           return;
         }
         const count = Math.min(welcomeRecentList.length, 5);
