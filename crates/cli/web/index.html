@@ -1378,6 +1378,383 @@
           padding: 8px;
         }
       }
+
+      /* ── Welcome screen (mirrors desktop app's render_welcome) ── */
+      .welcome-view {
+        --w-bg: #0b0b10;
+        --w-text: #f4f6fa;
+        --w-text-secondary: #c0c8d6;
+        --w-text-muted: #929bad;
+        --w-accent: #6ba8eb;
+        --w-warning: #d9a04a;
+        --w-danger: #e0443e;
+        --w-border: rgba(255, 255, 255, 0.11);
+        --w-hover: rgba(255, 255, 255, 0.11);
+        --w-ui: "B612", Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+        --w-mono: "JetBrains Mono", "SFMono-Regular", Consolas, "Liberation Mono", monospace;
+        position: fixed;
+        inset: 0;
+        z-index: 40;
+        background: var(--w-bg);
+        color: var(--w-text);
+        font-family: var(--w-ui);
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 0 32px;
+        overflow: hidden;
+        transition: box-shadow 0.15s ease;
+      }
+      .welcome-view[hidden] {
+        display: none;
+      }
+      .welcome-view.drag-over {
+        box-shadow: inset 0 0 0 2px rgba(107, 168, 235, 0.55);
+      }
+      @media (min-width: 900px) {
+        .welcome-view {
+          justify-content: flex-start;
+          padding: 0 24px 0 88px;
+          gap: 24px;
+        }
+      }
+      .welcome-left {
+        width: 100%;
+        max-width: 440px;
+        flex-shrink: 0;
+        display: flex;
+        flex-direction: column;
+        gap: 28px;
+      }
+      @keyframes welcome-rise {
+        from {
+          opacity: 0;
+          transform: translateY(12px);
+        }
+        to {
+          opacity: 1;
+          transform: translateY(0);
+        }
+      }
+      @keyframes welcome-fade {
+        from {
+          opacity: 0;
+        }
+        to {
+          opacity: 1;
+        }
+      }
+      .welcome-view.animate-in .w-step-0 {
+        animation: welcome-rise 380ms cubic-bezier(0.22, 1, 0.36, 1) both;
+      }
+      .welcome-view.animate-in .w-step-1 {
+        animation: welcome-rise 470ms cubic-bezier(0.22, 1, 0.36, 1) both;
+      }
+      .welcome-view.animate-in .w-step-2 {
+        animation: welcome-rise 560ms cubic-bezier(0.22, 1, 0.36, 1) both;
+      }
+      .welcome-view.animate-in .w-step-3 {
+        animation: welcome-rise 650ms cubic-bezier(0.22, 1, 0.36, 1) both;
+      }
+      .welcome-view.animate-in .welcome-building {
+        animation: welcome-fade 900ms cubic-bezier(0.22, 1, 0.36, 1) both;
+      }
+      @media (prefers-reduced-motion: reduce) {
+        .welcome-view.animate-in .w-step-0,
+        .welcome-view.animate-in .w-step-1,
+        .welcome-view.animate-in .w-step-2,
+        .welcome-view.animate-in .w-step-3,
+        .welcome-view.animate-in .welcome-building {
+          animation: none;
+        }
+      }
+      .welcome-wordmark {
+        display: flex;
+        align-items: flex-start;
+        gap: 10.1px;
+      }
+      .welcome-wordmark svg {
+        width: 104.8px;
+        height: 48px;
+        color: var(--w-text);
+        display: block;
+      }
+      .welcome-cursor {
+        width: 28.2px;
+        height: 47.2px;
+        border-radius: 1px;
+        background: var(--w-accent);
+        flex-shrink: 0;
+      }
+      .welcome-tagline {
+        margin: 0;
+        font-size: 19px;
+        line-height: 27px;
+        font-weight: 400;
+        color: var(--w-text-secondary);
+      }
+      .welcome-open-row {
+        display: flex;
+        flex-direction: column;
+        gap: 14px;
+      }
+      .welcome-top-line {
+        display: flex;
+        align-items: center;
+        gap: 14px;
+      }
+      .welcome-top-line[hidden] {
+        display: none;
+      }
+      .welcome-glass-btn {
+        position: relative;
+        flex-shrink: 0;
+        height: 40px;
+        min-width: 40px;
+        padding: 0 16px;
+        border-radius: 999px;
+        font-family: var(--w-ui);
+        font-size: 15px;
+        font-weight: 400;
+        color: #ffffff;
+        background: linear-gradient(
+          180deg,
+          rgba(255, 255, 255, 0.21) 0%,
+          rgba(255, 255, 255, 0.13) 100%
+        );
+        box-shadow:
+          inset 0 1px 0.5px rgba(255, 255, 255, 0.36),
+          inset 1px 0 0.5px rgba(255, 255, 255, 0.16),
+          inset 0 -1px 0.5px rgba(0, 0, 0, 0.32),
+          0 4px 12px rgba(0, 0, 0, 0.35);
+        backdrop-filter: blur(12px);
+        -webkit-backdrop-filter: blur(12px);
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        transition: background 140ms ease, box-shadow 140ms ease, transform 120ms ease;
+      }
+      .welcome-glass-btn:hover,
+      .welcome-glass-btn:focus-visible {
+        background: linear-gradient(
+          180deg,
+          rgba(255, 255, 255, 0.28) 0%,
+          rgba(255, 255, 255, 0.18) 100%
+        );
+        box-shadow:
+          inset 0 1px 0.5px rgba(255, 255, 255, 0.48),
+          inset 1px 0 0.5px rgba(255, 255, 255, 0.22),
+          inset 0 -1px 0.5px rgba(0, 0, 0, 0.32),
+          0 5px 14px rgba(0, 0, 0, 0.42);
+      }
+      .welcome-glass-btn:active {
+        opacity: 0.85;
+        transform: scaleX(1.04) scaleY(0.95);
+      }
+      @media (prefers-reduced-motion: reduce) {
+        .welcome-glass-btn:active {
+          transform: none;
+        }
+      }
+      .welcome-glass-btn::before {
+        content: attr(data-key);
+        position: absolute;
+        left: 50%;
+        bottom: calc(100% + 7px);
+        transform: translateX(-50%) translateY(3px);
+        font-family: var(--w-ui);
+        font-size: 11px;
+        line-height: 1;
+        color: var(--w-text-secondary);
+        white-space: nowrap;
+        pointer-events: none;
+        opacity: 0;
+        transition: opacity 140ms ease, transform 140ms ease;
+      }
+      .welcome-glass-btn:hover::before,
+      .welcome-glass-btn:focus-visible::before {
+        opacity: 1;
+        transform: translateX(-50%) translateY(0);
+      }
+      .welcome-hint {
+        font-size: 13px;
+        color: var(--w-text-muted);
+      }
+      .welcome-scan-info {
+        flex: 1;
+        min-width: 0;
+        display: flex;
+        flex-direction: column;
+        gap: 3px;
+      }
+      .welcome-scan-title {
+        font-size: 15px;
+        font-weight: 700;
+        color: var(--w-text);
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .welcome-scan-stage {
+        font-size: 13px;
+        color: var(--w-text-secondary);
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .welcome-progress {
+        width: 100%;
+        height: 2px;
+        border-radius: 999px;
+        background: var(--w-border);
+        overflow: hidden;
+      }
+      .welcome-progress[hidden] {
+        display: none;
+      }
+      .welcome-progress-fill {
+        height: 100%;
+        width: 28%;
+        border-radius: 999px;
+        background: var(--w-accent);
+        transition: width 240ms ease;
+      }
+      .welcome-error {
+        font-size: 13px;
+        color: var(--w-danger);
+        line-height: 1.45;
+      }
+      .welcome-error[hidden] {
+        display: none;
+      }
+      .welcome-recent {
+        width: 100%;
+        padding-top: 10px;
+        display: flex;
+        flex-direction: column;
+      }
+      .welcome-recent[hidden] {
+        display: none;
+      }
+      .welcome-recent.reading .welcome-recent-row {
+        opacity: 0.4;
+        pointer-events: none;
+      }
+      .welcome-recent-row {
+        width: 100%;
+        min-height: 40px;
+        border-top: 1px solid var(--w-border);
+        display: flex;
+        align-items: center;
+        text-align: left;
+        padding: 0;
+      }
+      .welcome-recent-row.has-summary {
+        min-height: 60px;
+      }
+      .welcome-recent-inner {
+        flex: 1;
+        min-width: 0;
+        min-height: 32px;
+        padding: 4px 10px;
+        margin: 0 -10px;
+        border-radius: 8px;
+        display: flex;
+        flex-direction: column;
+        justify-content: center;
+        gap: 3px;
+        transition: background 110ms ease;
+      }
+      .welcome-recent-row.has-summary .welcome-recent-inner {
+        min-height: 52px;
+      }
+      .welcome-recent-row:hover .welcome-recent-inner,
+      .welcome-recent-row.selected .welcome-recent-inner {
+        background: var(--w-hover);
+      }
+      .welcome-recent-top {
+        width: 100%;
+        display: flex;
+        align-items: center;
+        gap: 12px;
+      }
+      .welcome-recent-name {
+        flex-shrink: 0;
+        font-size: 13.5px;
+        font-weight: 400;
+        color: var(--w-text);
+      }
+      .welcome-recent-path {
+        flex: 1;
+        min-width: 0;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        font-family: var(--w-mono);
+        font-size: 11.5px;
+        color: var(--w-text-muted);
+        transition: color 110ms ease;
+      }
+      .welcome-recent-row:hover .welcome-recent-path,
+      .welcome-recent-row.selected .welcome-recent-path {
+        color: var(--w-text-secondary);
+      }
+      .welcome-recent-meta {
+        flex-shrink: 0;
+        display: flex;
+        align-items: center;
+        font-size: 12px;
+        white-space: nowrap;
+      }
+      .welcome-recent-cue {
+        color: var(--w-text-secondary);
+      }
+      .welcome-recent-cue.paused {
+        color: var(--w-warning);
+      }
+      .welcome-recent-ago {
+        color: var(--w-text-muted);
+      }
+      .welcome-recent-summary {
+        width: 100%;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        font-size: 12.5px;
+        color: var(--w-text-secondary);
+      }
+      @media (max-height: 619px) {
+        .welcome-recent-row.has-summary {
+          min-height: 40px;
+        }
+        .welcome-recent-row.has-summary .welcome-recent-inner {
+          min-height: 32px;
+        }
+        .welcome-recent-summary {
+          display: none;
+        }
+      }
+      .welcome-building {
+        display: none;
+        flex: 1;
+        min-width: 0;
+        height: 100%;
+        cursor: grab;
+        position: relative;
+      }
+      .welcome-building.dragging {
+        cursor: grabbing;
+      }
+      @media (min-width: 900px) {
+        .welcome-building {
+          display: flex;
+        }
+      }
+      .welcome-building canvas {
+        width: 100%;
+        height: 100%;
+        display: block;
+      }
     </style>
   </head>
   <body>
@@ -1386,6 +1763,66 @@
       xmlns="http://www.w3.org/2000/svg"
       aria-hidden="true"
     ></svg>
+    <section
+      id="welcome-view"
+      class="welcome-view"
+      aria-label="Welcome to und"
+      hidden
+    >
+      <div class="welcome-left">
+        <div class="welcome-wordmark w-step-0" aria-label="und">
+          <svg
+            xmlns="http://www.w3.org/2000/svg"
+            viewBox="9.4922 16.2012 197.0272 90.2344"
+            aria-hidden="true"
+          >
+            <path
+              fill="currentColor"
+              d="M48.838 94.453h-.586q-.967 2.373-2.49 4.6-1.494 2.226-3.662 3.867-2.139 1.611-5.039 2.549-2.872 .967-6.709 .967-9.346 0-15.118-6.123-5.742-6.124-5.742-17.403v-39.844h13.067v37.94q0 14.765 12.832 14.765 2.519 0 4.922-.644 2.402-.674 4.306-1.992 1.934-1.348 3.076-3.311 1.143-1.992 1.143-4.746v-42.012h13.096v61.934h-13.096zM82.078 105v-61.934h13.096v10.577h.586q.967-2.403 2.461-4.629 1.494-2.227 3.662-3.838 2.168-1.612 5.039-2.578 2.871-.967 6.709-.967 9.375 0 15.117 6.123 5.771 6.123 5.771 17.402v39.844h-13.066v-37.91q0-14.766-12.861-14.766-2.52 0-4.922 .674-2.402 .645-4.336 1.963-1.904 1.318-3.047 3.369-1.113 2.022-1.113 4.658v42.012zM193.453 94.453h-.732q-2.754 5.625-7.325 8.818-4.57 3.165-11.396 3.165-10.928 0-17.402-8.145-6.475-8.174-6.475-24.258 0-16.084 6.475-24.228 6.474-8.174 17.402-8.174 6.826 0 11.396 3.193 4.571 3.164 7.325 8.819h.732v-37.442h13.066v88.799h-13.066zM179.391 95.771q2.9 0 5.419-.732 2.52-.732 4.424-2.168 1.934-1.435 3.076-3.516 1.143-2.109 1.143-5.009v-20.625q0-2.871-1.143-4.981-1.142-2.109-3.076-3.545-1.904-1.435-4.424-2.138-2.519-.733-5.419-.733-7.442 0-11.456 4.571-4.013 4.541-4.013 12.099v10.078q0 7.559 4.013 12.129 4.014 4.57 11.456 4.57z"
+            />
+          </svg>
+          <span class="welcome-cursor" aria-hidden="true"></span>
+        </div>
+        <p class="welcome-tagline w-step-1">
+          an exact map of your codebase, read from the code itself
+        </p>
+        <div class="welcome-open-row w-step-2">
+          <div id="welcome-idle-row" class="welcome-top-line">
+            <button
+              type="button"
+              id="welcome-open-folder"
+              class="welcome-glass-btn"
+              data-key="⌘O"
+            >
+              Open a folder
+            </button>
+            <span class="welcome-hint">or drop one here</span>
+          </div>
+          <div id="welcome-scan-row" class="welcome-top-line" hidden>
+            <div class="welcome-scan-info">
+              <div id="welcome-scan-title" class="welcome-scan-title"></div>
+              <div id="welcome-scan-stage" class="welcome-scan-stage"></div>
+            </div>
+            <button
+              type="button"
+              id="welcome-stop-scan"
+              class="welcome-glass-btn"
+              data-key="Esc"
+            >
+              Stop
+            </button>
+          </div>
+          <div id="welcome-progress" class="welcome-progress" hidden>
+            <div id="welcome-progress-fill" class="welcome-progress-fill"></div>
+          </div>
+          <div id="welcome-error" class="welcome-error" hidden></div>
+        </div>
+        <div id="welcome-recent" class="welcome-recent w-step-3" hidden></div>
+      </div>
+      <div id="welcome-building" class="welcome-building">
+        <canvas id="welcome-stack-canvas" aria-hidden="true"></canvas>
+      </div>
+    </section>
     <div id="app">
       <header class="topbar">
         <div class="brand">
@@ -3567,6 +4004,10 @@ def get_report():
         const nextRoot = data.root || null;
         const sameProject = liveMode && prevRoot && nextRoot && prevRoot === nextRoot;
 
+        if (data.opened !== false) {
+          hideWelcomeScreen();
+        }
+
         // Remember open file paths on same-project rescan so they reopen fresh.
         const previouslyOpenPaths = sameProject
           ? new Set(
@@ -4031,7 +4472,7 @@ def get_report():
           if (data && data.live) {
             applyLiveGraph(data);
             if (rescan) notify("Project rescanned");
-            if (!rescan && data.opened === false) openProjectDialog();
+            if (!rescan && data.opened === false) showWelcomeScreen();
             return true;
           }
         } catch {
@@ -4039,6 +4480,656 @@ def get_report():
         }
         return false;
       }
+
+      // ── Welcome screen controller & 3D Stack Building ──
+      let welcomeVisible = false;
+      let welcomeRecentList = [];
+      let welcomeSelectedIdx = null;
+      let welcomeScanAbort = null;
+      const welcomeStack = {
+        scene: null,
+        height: 0,
+        slab: 8,
+        turn: 32,
+        tilt: 27,
+        dragFrom: null,
+        lastTick: 0,
+        raf: 0,
+      };
+      const isMacPlatform = /Mac|iPhone|iPad|iPod/i.test(
+        navigator.platform || navigator.userAgent || "",
+      );
+      if ($("welcome-open-folder")) {
+        $("welcome-open-folder").dataset.key = isMacPlatform ? "⌘O" : "Ctrl O";
+      }
+
+      function welcomeReduceMotion() {
+        return (
+          window.matchMedia &&
+          window.matchMedia("(prefers-reduced-motion: reduce)").matches
+        );
+      }
+
+      function formatOpenedAgo(openedAt, nowSec) {
+        const ago = Math.max(0, nowSec - openedAt);
+        const plural = (n, unit) =>
+          n === 1 ? `1 ${unit} ago` : `${n} ${unit}s ago`;
+        if (ago <= 59) return "just now";
+        if (ago <= 3599) return plural(Math.floor(ago / 60), "minute");
+        if (ago <= 86399) return plural(Math.floor(ago / 3600), "hour");
+        if (ago <= 172799) return "yesterday";
+        if (ago <= 604799) return `${Math.floor(ago / 86400)} days ago`;
+        const d = new Date(openedAt * 1000);
+        const months = [
+          "jan",
+          "feb",
+          "mar",
+          "apr",
+          "may",
+          "jun",
+          "jul",
+          "aug",
+          "sep",
+          "oct",
+          "nov",
+          "dec",
+        ];
+        return `${months[d.getUTCMonth()]} ${d.getUTCDate()}`;
+      }
+
+      function cutWithDots(line, limit) {
+        if (line.length <= limit) return line;
+        const keep = Math.max(0, limit - 1);
+        const kept = line.slice(0, keep);
+        const cutInsideWord = line[keep] && line[keep] !== " ";
+        const lastSpace = kept.lastIndexOf(" ");
+        const whole =
+          cutInsideWord && lastSpace > 0 ? kept.slice(0, lastSpace) : kept;
+        return whole.replace(/[ ,;:.]+$/, "") + "…";
+      }
+
+      function welcomeSummaryLine(proj) {
+        if (!proj.summary) return null;
+        const line = String(proj.summary).replace(/\s+/g, " ").trim();
+        if (!line) return null;
+        const lower = line.toLowerCase();
+        if (
+          lower === String(proj.name || "").trim().toLowerCase() ||
+          lower === String(proj.abbreviatedPath || "").trim().toLowerCase() ||
+          lower === String(proj.path || "").trim().toLowerCase()
+        ) {
+          return null;
+        }
+        return cutWithDots(line, 66);
+      }
+
+      function welcomeSetError(message) {
+        const el = $("welcome-error");
+        if (!el) return;
+        if (!message) {
+          el.hidden = true;
+          el.textContent = "";
+        } else {
+          el.hidden = false;
+          el.textContent = message;
+        }
+      }
+
+      function welcomeSetScanning(folderName, stageText, fraction = 0.28) {
+        const scanning = !!folderName;
+        $("welcome-idle-row").hidden = scanning;
+        $("welcome-scan-row").hidden = !scanning;
+        $("welcome-progress").hidden = !scanning;
+        $("welcome-recent").classList.toggle("reading", scanning);
+        if (scanning) {
+          $("welcome-scan-title").textContent = `opening ${folderName}`;
+          $("welcome-scan-stage").textContent = stageText || "reading files";
+          $("welcome-progress-fill").style.width = `${Math.round(
+            Math.max(4, Math.min(100, fraction * 100)),
+          )}%`;
+          welcomeSetError("");
+        }
+      }
+
+      function renderWelcomeRecent() {
+        const container = $("welcome-recent");
+        if (!container) return;
+        const list = welcomeRecentList.slice(0, 5);
+        if (!list.length) {
+          container.hidden = true;
+          container.innerHTML = "";
+          return;
+        }
+        const nowSec = Math.floor(Date.now() / 1000);
+        container.hidden = false;
+        container.innerHTML = list
+          .map((proj, idx) => {
+            const cue =
+              proj.explainProgress === "saved"
+                ? "explained"
+                : proj.explainProgress === "paused"
+                  ? "partly explained"
+                  : null;
+            const ago =
+              typeof proj.openedAt === "number"
+                ? formatOpenedAgo(proj.openedAt, nowSec)
+                : null;
+            const agoTail = cue && ago ? `, ${ago}` : ago;
+            const summary = welcomeSummaryLine(proj);
+            const selected = welcomeSelectedIdx === idx;
+            return `<button type="button" class="welcome-recent-row${summary ? " has-summary" : ""}${selected ? " selected" : ""}" data-welcome-open="${esc(proj.path)}" data-welcome-name="${esc(proj.name)}" data-welcome-idx="${idx}" title="${esc(proj.path)}">
+              <span class="welcome-recent-inner">
+                <span class="welcome-recent-top">
+                  <span class="welcome-recent-name">${esc(proj.name)}</span>
+                  <span class="welcome-recent-path">${esc(proj.abbreviatedPath || proj.path)}</span>
+                  ${
+                    cue || agoTail
+                      ? `<span class="welcome-recent-meta">${
+                          cue
+                            ? `<span class="welcome-recent-cue${proj.explainProgress === "paused" ? " paused" : ""}">${esc(cue)}</span>`
+                            : ""
+                        }${agoTail ? `<span class="welcome-recent-ago">${esc(agoTail)}</span>` : ""}</span>`
+                      : ""
+                  }
+                </span>
+                ${summary ? `<span class="welcome-recent-summary">${esc(summary)}</span>` : ""}
+              </span>
+            </button>`;
+          })
+          .join("");
+      }
+
+      async function welcomeOpenProject(path, displayName = null) {
+        const trimmed = (path || "").trim();
+        if (!trimmed || welcomeScanAbort) return;
+        const folderName =
+          displayName || trimmed.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || trimmed;
+        const controller = new AbortController();
+        welcomeScanAbort = controller;
+        welcomeSetScanning(folderName, "reading files", 0.32);
+        const timer = setTimeout(() => {
+          if (welcomeScanAbort === controller) {
+            welcomeSetScanning(folderName, "finding which file uses which", 0.72);
+          }
+        }, 450);
+        try {
+          const res = await fetch("/api/project/open", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ path: trimmed }),
+            signal: controller.signal,
+          });
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+          welcomeSetScanning(folderName, "saving the map", 0.96);
+          applyLiveGraph(data);
+          notify(`Opened ${data.workspace || folderName}`);
+        } catch (err) {
+          if (err && err.name === "AbortError") {
+            welcomeSetError("");
+          } else {
+            welcomeSetError(err?.message || "Could not open that folder.");
+          }
+        } finally {
+          clearTimeout(timer);
+          if (welcomeScanAbort === controller) {
+            welcomeScanAbort = null;
+            welcomeSetScanning(null);
+          }
+        }
+      }
+
+      async function welcomePickFolder() {
+        if (welcomeScanAbort) return;
+        welcomeSetError("");
+        const controller = new AbortController();
+        welcomeScanAbort = controller;
+        welcomeSetScanning("folder", "waiting for folder picker…", 0.2);
+        try {
+          const res = await fetch("/api/project/pick", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ open: true }),
+            signal: controller.signal,
+          });
+          const data = await res.json().catch(() => ({}));
+          if (res.status === 501) {
+            welcomeScanAbort = null;
+            welcomeSetScanning(null);
+            await openProjectDialog();
+            const toggle = $("project-toggle-browser");
+            if (toggle && toggle.getAttribute("aria-expanded") !== "true") {
+              toggle.click();
+            }
+            return;
+          }
+          if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+          if (data.cancelled) return;
+          if (data.live) {
+            applyLiveGraph(data);
+            notify(`Opened ${data.workspace || "project"}`);
+          } else if (data.path) {
+            welcomeScanAbort = null;
+            welcomeSetScanning(null);
+            await welcomeOpenProject(data.path);
+          }
+        } catch (err) {
+          if (!err || err.name !== "AbortError") {
+            welcomeSetError(err?.message || "Could not open folder picker.");
+          }
+        } finally {
+          if (welcomeScanAbort === controller) {
+            welcomeScanAbort = null;
+            welcomeSetScanning(null);
+          }
+        }
+      }
+
+      function stopWelcomeScan() {
+        if (welcomeScanAbort) {
+          welcomeScanAbort.abort();
+          welcomeScanAbort = null;
+          welcomeSetScanning(null);
+        }
+      }
+
+      function paintWelcomeStack() {
+        const canvas = $("welcome-stack-canvas");
+        const scene = welcomeStack.scene;
+        if (!canvas || !scene) return;
+        const rect = canvas.getBoundingClientRect();
+        if (rect.width < 40 || rect.height < 40) return;
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        const pw = Math.round(rect.width * dpr);
+        const ph = Math.round(rect.height * dpr);
+        if (canvas.width !== pw || canvas.height !== ph) {
+          canvas.width = pw;
+          canvas.height = ph;
+        }
+        const ctx = canvas.getContext("2d");
+        if (!ctx) return;
+        ctx.save();
+        ctx.scale(dpr, dpr);
+        ctx.clearRect(0, 0, rect.width, rect.height);
+
+        const margin = 34;
+        const width = rect.width - 2 * margin;
+        const height = rect.height - 2 * margin;
+        if (width < 40 || height < 40) {
+          ctx.restore();
+          return;
+        }
+
+        const turnRad = (welcomeStack.turn * Math.PI) / 180;
+        const tiltRad = (welcomeStack.tilt * Math.PI) / 180;
+        const sinTurn = Math.sin(turnRad);
+        const cosTurn = Math.cos(turnRad);
+        const sinTilt = Math.sin(tiltRad);
+        const cosTilt = Math.cos(tiltRad);
+        const seesLowX = sinTurn > 0;
+        const seesLowZ = cosTurn > 0;
+
+        const slab = welcomeStack.slab || 8;
+        const sceneHeight = welcomeStack.height || 565;
+        const reach = Math.hypot(scene.width, scene.depth);
+        const tall = sceneHeight + slab;
+        const needsHeight = reach * sinTilt + tall * cosTilt;
+        const scale = Math.min(
+          width / Math.max(reach, 1),
+          height / Math.max(needsHeight, 1),
+        );
+        const middle = ((sceneHeight - slab) / 2) * cosTilt;
+        const left = margin + width / 2;
+        const top = margin + height / 2 + middle * scale;
+        const midX = scene.width / 2;
+        const midZ = scene.depth / 2;
+
+        const at = (x, y, z) => {
+          const rx = x - midX;
+          const rz = z - midZ;
+          const fx = rx * cosTurn - rz * sinTurn;
+          const fy = -(rx * sinTurn + rz * cosTurn) * sinTilt - y * cosTilt;
+          return [left + fx * scale, top + fy * scale];
+        };
+        const fillQuad = (pts, fillStyle) => {
+          ctx.beginPath();
+          ctx.moveTo(pts[0][0], pts[0][1]);
+          ctx.lineTo(pts[1][0], pts[1][1]);
+          ctx.lineTo(pts[2][0], pts[2][1]);
+          ctx.lineTo(pts[3][0], pts[3][1]);
+          ctx.closePath();
+          ctx.fillStyle = fillStyle;
+          ctx.fill();
+        };
+        const strokeRing = (pts, strokeStyle) => {
+          ctx.beginPath();
+          ctx.moveTo(pts[0][0], pts[0][1]);
+          ctx.lineTo(pts[1][0], pts[1][1]);
+          ctx.lineTo(pts[2][0], pts[2][1]);
+          ctx.lineTo(pts[3][0], pts[3][1]);
+          ctx.closePath();
+          ctx.strokeStyle = strokeStyle;
+          ctx.lineWidth = 1;
+          ctx.stroke();
+        };
+
+        // StaticNoir StackColors (exact values from crates/app-gpui/src/canvas/stack.rs)
+        const floorTops = ["#5f5b7f", "#6e596d", "#4a6970", "#575d70"];
+        const depth = scene.depth;
+        const sideZ = seesLowZ ? 0 : depth;
+        const floors = scene.floors || [];
+
+        for (let fi = floors.length - 1; fi >= 0; fi--) {
+          const floor = floors[fi];
+          if (!floor.blocks || !floor.blocks.length) continue;
+          const y = floor.base_y;
+          const x0 = floor.x0;
+          const x1 = floor.x1;
+          const sideX = seesLowX ? x0 : x1;
+
+          fillQuad(
+            [
+              at(sideX, y, 0),
+              at(sideX, y, depth),
+              at(sideX, y - slab, depth),
+              at(sideX, y - slab, 0),
+            ],
+            "rgba(255,255,255,0.051)",
+          );
+          fillQuad(
+            [
+              at(x0, y, sideZ),
+              at(x1, y, sideZ),
+              at(x1, y - slab, sideZ),
+              at(x0, y - slab, sideZ),
+            ],
+            "rgba(255,255,255,0.09)",
+          );
+          const plate = [
+            at(x0, y, 0),
+            at(x1, y, 0),
+            at(x1, y, depth),
+            at(x0, y, depth),
+          ];
+          fillQuad(plate, "rgba(255,255,255,0.043)");
+
+          const bands = scene.bands || [];
+          ctx.beginPath();
+          for (let bi = 0; bi < bands.length; bi++) {
+            const band = bands[bi];
+            if (band.x0 < x0 || band.x1 > x1) continue;
+            if (bi % 2 === 1) {
+              fillQuad(
+                [
+                  at(band.x0, y, 0),
+                  at(band.x1, y, 0),
+                  at(band.x1, y, depth),
+                  at(band.x0, y, depth),
+                ],
+                "rgba(255,255,255,0.043)",
+              );
+            }
+            if (band.x0 > x0) {
+              const p0 = at(band.x0, y, 0);
+              const p1 = at(band.x0, y, depth);
+              ctx.moveTo(p0[0], p0[1]);
+              ctx.lineTo(p1[0], p1[1]);
+            }
+          }
+          ctx.strokeStyle = "rgba(255,255,255,0.18)";
+          ctx.lineWidth = 1;
+          ctx.stroke();
+
+          strokeRing(plate, "rgba(255,255,255,0.169)");
+          strokeRing(
+            [
+              at(0, y, 0),
+              at(scene.width, y, 0),
+              at(scene.width, y, depth),
+              at(0, y, depth),
+            ],
+            "rgba(255,255,255,0.043)",
+          );
+
+          const cols = floor.columns || [];
+          const colStart = seesLowX ? cols.length - 1 : 0;
+          const colEnd = seesLowX ? -1 : cols.length;
+          const colStep = seesLowX ? -1 : 1;
+          const topFill = floorTops[fi % floorTops.length];
+
+          for (let ci = colStart; ci !== colEnd; ci += colStep) {
+            const [bStart, bEnd] = cols[ci];
+            const iStart = seesLowZ ? bEnd - 1 : bStart;
+            const iEnd = seesLowZ ? bStart - 1 : bEnd;
+            const iStep = seesLowZ ? -1 : 1;
+            for (let bi = iStart; bi !== iEnd; bi += iStep) {
+              const b = floor.blocks[bi];
+              const bx0 = b.x;
+              const bx1 = b.x + b.width;
+              const bz0 = b.z;
+              const bz1 = b.z + b.depth;
+              const y0 = y;
+              const y1 = y + b.height;
+              const bx = seesLowX ? bx0 : bx1;
+              const bz = seesLowZ ? bz0 : bz1;
+
+              const sxPts = [
+                at(bx, y0, bz0),
+                at(bx, y0, bz1),
+                at(bx, y1, bz1),
+                at(bx, y1, bz0),
+              ];
+              const sxGrad = ctx.createLinearGradient(
+                0,
+                Math.min(sxPts[2][1], sxPts[3][1]),
+                0,
+                Math.max(sxPts[0][1], sxPts[1][1]),
+              );
+              sxGrad.addColorStop(0, "#21222d");
+              sxGrad.addColorStop(1, "#15161d");
+              fillQuad(sxPts, sxGrad);
+
+              const szPts = [
+                at(bx0, y0, bz),
+                at(bx1, y0, bz),
+                at(bx1, y1, bz),
+                at(bx0, y1, bz),
+              ];
+              const szGrad = ctx.createLinearGradient(
+                0,
+                Math.min(szPts[2][1], szPts[3][1]),
+                0,
+                Math.max(szPts[0][1], szPts[1][1]),
+              );
+              szGrad.addColorStop(0, "#2c2e3c");
+              szGrad.addColorStop(1, "#1c1d27");
+              fillQuad(szPts, szGrad);
+
+              const topPts = [
+                at(bx0, y1, bz0),
+                at(bx1, y1, bz0),
+                at(bx1, y1, bz1),
+                at(bx0, y1, bz1),
+              ];
+              fillQuad(topPts, topFill);
+              strokeRing(topPts, "rgba(255,255,255,0.26)");
+            }
+          }
+        }
+        ctx.restore();
+      }
+
+      function stepWelcomeStack(now) {
+        if (!welcomeVisible) {
+          welcomeStack.raf = 0;
+          return;
+        }
+        if (welcomeStack.lastTick && !welcomeStack.dragFrom && !welcomeReduceMotion()) {
+          const dt = Math.min(0.1, (now - welcomeStack.lastTick) / 1000);
+          welcomeStack.turn = (welcomeStack.turn + dt * 7.0) % 360;
+        }
+        welcomeStack.lastTick = now;
+        paintWelcomeStack();
+        welcomeStack.raf = requestAnimationFrame(stepWelcomeStack);
+      }
+
+      function startWelcomeStackLoop() {
+        if (welcomeStack.raf) cancelAnimationFrame(welcomeStack.raf);
+        welcomeStack.lastTick = 0;
+        if (welcomeReduceMotion()) {
+          paintWelcomeStack();
+        } else {
+          welcomeStack.raf = requestAnimationFrame(stepWelcomeStack);
+        }
+      }
+
+      async function loadWelcomeData() {
+        try {
+          const [projRes, stackRes] = await Promise.all([
+            fetch("/api/projects").catch(() => null),
+            fetch("/api/welcome/stack").catch(() => null),
+          ]);
+          if (projRes && projRes.ok) {
+            const pData = await projRes.json().catch(() => ({}));
+            welcomeRecentList = (pData.recent || []).filter((p) => p.exists !== false);
+            welcomeSelectedIdx = null;
+            renderWelcomeRecent();
+          }
+          if (stackRes && stackRes.ok) {
+            const sData = await stackRes.json().catch(() => ({}));
+            if (sData && sData.scene) {
+              welcomeStack.scene = sData.scene;
+              welcomeStack.height = sData.height || 565;
+              welcomeStack.slab = sData.slab || 8;
+              if (welcomeVisible) startWelcomeStackLoop();
+            }
+          }
+        } catch {}
+      }
+
+      function showWelcomeScreen() {
+        welcomeVisible = true;
+        welcomeSelectedIdx = null;
+        welcomeSetError("");
+        welcomeSetScanning(null);
+        if ($("dialog").open) $("dialog").close();
+        $("app").hidden = true;
+        const view = $("welcome-view");
+        view.classList.remove("animate-in");
+        view.hidden = false;
+        void view.offsetWidth;
+        view.classList.add("animate-in");
+        document.title = "und";
+        loadWelcomeData();
+        if (welcomeStack.scene) startWelcomeStackLoop();
+      }
+
+      function hideWelcomeScreen() {
+        if (!welcomeVisible && $("welcome-view").hidden) return;
+        welcomeVisible = false;
+        if (welcomeStack.raf) {
+          cancelAnimationFrame(welcomeStack.raf);
+          welcomeStack.raf = 0;
+        }
+        $("welcome-view").hidden = true;
+        $("app").hidden = false;
+        requestAnimationFrame(() => {
+          if (state().fitted) fit();
+          else drawWires();
+        });
+      }
+
+      $("welcome-open-folder").onclick = welcomePickFolder;
+      $("welcome-stop-scan").onclick = stopWelcomeScan;
+      $("welcome-recent").addEventListener("click", (e) => {
+        const row = e.target.closest("[data-welcome-open]");
+        if (!row) return;
+        welcomeOpenProject(row.dataset.welcomeOpen, row.dataset.welcomeName);
+      });
+
+      const welcomeBuilding = $("welcome-building");
+      welcomeBuilding.addEventListener("pointerdown", (e) => {
+        if (e.button !== 0) return;
+        welcomeStack.dragFrom = { x: e.clientX, y: e.clientY };
+        welcomeBuilding.classList.add("dragging");
+        welcomeBuilding.setPointerCapture(e.pointerId);
+      });
+      welcomeBuilding.addEventListener("pointermove", (e) => {
+        if (!welcomeStack.dragFrom) return;
+        const dx = e.clientX - welcomeStack.dragFrom.x;
+        const dy = e.clientY - welcomeStack.dragFrom.y;
+        welcomeStack.dragFrom = { x: e.clientX, y: e.clientY };
+        welcomeStack.turn = (welcomeStack.turn + dx * 0.4) % 360;
+        welcomeStack.tilt = Math.max(12, Math.min(60, welcomeStack.tilt + dy * 0.25));
+        if (welcomeReduceMotion()) paintWelcomeStack();
+      });
+      const endWelcomeDrag = () => {
+        welcomeStack.dragFrom = null;
+        welcomeBuilding.classList.remove("dragging");
+      };
+      welcomeBuilding.addEventListener("pointerup", endWelcomeDrag);
+      welcomeBuilding.addEventListener("pointercancel", endWelcomeDrag);
+
+      const welcomeEl = $("welcome-view");
+      welcomeEl.addEventListener("dragover", (e) => {
+        e.preventDefault();
+        welcomeEl.classList.add("drag-over");
+      });
+      welcomeEl.addEventListener("dragleave", (e) => {
+        if (e.target === welcomeEl) welcomeEl.classList.remove("drag-over");
+      });
+      welcomeEl.addEventListener("drop", async (e) => {
+        e.preventDefault();
+        welcomeEl.classList.remove("drag-over");
+        await openProjectDialog();
+        const toggle = $("project-toggle-browser");
+        if (toggle && toggle.getAttribute("aria-expanded") !== "true") {
+          toggle.click();
+        }
+        setProjectDialogStatus(
+          "Browsers hide full folder paths on drop — pick or paste your folder below.",
+          false,
+        );
+      });
+
+      document.addEventListener("keydown", (e) => {
+        if (!welcomeVisible || $("dialog").open) return;
+        if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "o") {
+          e.preventDefault();
+          welcomePickFolder();
+          return;
+        }
+        if (e.key === "Escape" && welcomeScanAbort) {
+          e.preventDefault();
+          stopWelcomeScan();
+          return;
+        }
+        const count = Math.min(welcomeRecentList.length, 5);
+        if (!count || welcomeScanAbort) return;
+        if (e.key === "ArrowDown") {
+          e.preventDefault();
+          welcomeSelectedIdx =
+            welcomeSelectedIdx === null ? 0 : (welcomeSelectedIdx + 1) % count;
+          renderWelcomeRecent();
+        } else if (e.key === "ArrowUp") {
+          e.preventDefault();
+          welcomeSelectedIdx =
+            welcomeSelectedIdx === null
+              ? count - 1
+              : (welcomeSelectedIdx - 1 + count) % count;
+          renderWelcomeRecent();
+        } else if (e.key === "Enter" && welcomeSelectedIdx !== null) {
+          const item = welcomeRecentList[welcomeSelectedIdx];
+          if (item) {
+            e.preventDefault();
+            welcomeOpenProject(item.path, item.name);
+          }
+        }
+      });
+
+      window.addEventListener("resize", () => {
+        if (welcomeVisible && welcomeStack.scene) paintWelcomeStack();
+      });
 
       $("rescan").onclick = async () => {
         $("rescan").disabled = true;
