@@ -807,7 +807,9 @@ struct DesktopRecentMeta {
 
 fn read_desktop_recent_meta(repos_path: Option<&Path>) -> HashMap<String, DesktopRecentMeta> {
     let mut map = HashMap::new();
-    let Some(settings_path) = repos_path.and_then(Path::parent).map(|d| d.join("settings.json"))
+    let Some(settings_path) = repos_path
+        .and_then(Path::parent)
+        .map(|d| d.join("settings.json"))
     else {
         return map;
     };
@@ -990,8 +992,8 @@ fn handle_projects_list(state: &ServerState) -> HttpResponse {
     let active = state.active_meta().map(|m| m.to_json());
     let recent = read_recent_projects(state.repos_path.as_deref(), active_root.as_deref());
     let shortcuts = folder_shortcuts(state);
-    let last_project = read_last_web_project(state.repos_path.as_deref())
-        .map(|p| p.display().to_string());
+    let last_project =
+        read_last_web_project(state.repos_path.as_deref()).map(|p| p.display().to_string());
     HttpResponse::json(
         "200 OK",
         &json!({
@@ -3472,5 +3474,161 @@ mod tests {
         assert_eq!(f2["symbols"].as_array().unwrap().len(), 2);
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn restore_last_workspace_opens_previously_selected_folder_and_skips_missing() {
+        let base = std::env::temp_dir().join(format!("und-web-restore-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let proj = base.join("remembered-app");
+        fs::create_dir_all(&proj).unwrap();
+        fs::write(proj.join("main.rs"), "fn main() {}\n").unwrap();
+
+        let repos_file = base.join("config").join("repos.json");
+
+        // Fresh state with no saved folder stays unopened.
+        let s0 = ServerState::new_for_test("127.0.0.1".into(), Some(repos_file.clone()));
+        assert!(s0.restore_last_workspace(None).is_none());
+        assert!(s0.active_canonical_root().is_none());
+
+        // Opening a project persists lastWebProject + openedAt.
+        let open_resp = dispatch_request(
+            &make_post_json(
+                "/api/project/open",
+                &json!({ "path": proj.display().to_string() }),
+            ),
+            &s0,
+        );
+        assert_eq!(open_resp.status, "200 OK");
+        let saved: Value = serde_json::from_str(&fs::read_to_string(&repos_file).unwrap()).unwrap();
+        let canonical = fs::canonicalize(&proj).unwrap();
+        assert_eq!(
+            saved["lastWebProject"].as_str(),
+            Some(canonical.display().to_string().as_str())
+        );
+        assert!(saved["repos"][canonical.display().to_string()]["openedAt"]
+            .as_u64()
+            .is_some());
+
+        // Next launch without explicit path auto-restores the last selected folder.
+        let s1 = ServerState::new_for_test("127.0.0.1".into(), Some(repos_file.clone()));
+        let restored = s1.restore_last_workspace(None);
+        assert_eq!(restored.as_deref(), Some(canonical.as_path()));
+        let graph: Value = serde_json::from_str(&s1.graph_payload()).unwrap();
+        assert_eq!(graph["opened"], true);
+        assert_eq!(graph["workspace"], "remembered-app");
+
+        // If the remembered folder is removed from disk, startup falls back cleanly.
+        fs::remove_dir_all(&proj).unwrap();
+        let s2 = ServerState::new_for_test("127.0.0.1".into(), Some(repos_file));
+        assert!(s2.restore_last_workspace(None).is_none());
+        let graph2: Value = serde_json::from_str(&s2.graph_payload()).unwrap();
+        assert_eq!(graph2["opened"], false);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn welcome_stack_endpoint_returns_sample_and_blocks_cross_origin() {
+        let state = ServerState::new_for_test("127.0.0.1".into(), None);
+        let resp = dispatch_request(
+            &make_req("GET /api/welcome/stack HTTP/1.1\r\nHost: 127.0.0.1:3847\r\n\r\n"),
+            &state,
+        );
+        assert_eq!(resp.status, "200 OK");
+        let body: Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(body["fromProject"], false);
+        assert!(body["height"].as_f64().unwrap() > 0.0);
+        assert!(body["slab"].as_f64().unwrap() > 0.0);
+        assert!(!body["scene"]["floors"].as_array().unwrap().is_empty());
+
+        let cross = dispatch_request(
+            &make_req(
+                "GET /api/welcome/stack HTTP/1.1\r\nHost: 127.0.0.1:3847\r\nOrigin: https://evil.example\r\n\r\n",
+            ),
+            &state,
+        );
+        assert_eq!(cross.status, "403 Forbidden");
+    }
+
+    #[test]
+    fn projects_endpoint_enriches_recent_with_desktop_settings_metadata() {
+        let base = std::env::temp_dir().join(format!("und-web-enrich-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let proj = base.join("demo-repo");
+        fs::create_dir_all(&proj).unwrap();
+        let canonical = fs::canonicalize(&proj).unwrap();
+        let config_dir = base.join("config");
+        fs::create_dir_all(&config_dir).unwrap();
+        let repos_file = config_dir.join("repos.json");
+        let settings_file = config_dir.join("settings.json");
+
+        fs::write(
+            &repos_file,
+            serde_json::to_string_pretty(&json!({
+                "repos": {
+                    canonical.display().to_string(): { "visited": true }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            &settings_file,
+            serde_json::to_string_pretty(&json!({
+                "recent_projects": [{
+                    "path": canonical.display().to_string(),
+                    "name": "demo-repo",
+                    "summary": "A small CLI tool that maps modules.",
+                    "file_count": 12,
+                    "code_file_count": 8,
+                    "opened_at": 1_700_000_000u64,
+                    "explain_progress": "saved"
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let state = ServerState::new_for_test("127.0.0.1".into(), Some(repos_file));
+        let resp = dispatch_request(
+            &make_req("GET /api/projects HTTP/1.1\r\nHost: 127.0.0.1:3847\r\n\r\n"),
+            &state,
+        );
+        assert_eq!(resp.status, "200 OK");
+        let body: Value = serde_json::from_slice(&resp.body).unwrap();
+        let item = &body["recent"][0];
+        assert_eq!(item["name"], "demo-repo");
+        assert_eq!(item["summary"], "A small CLI tool that maps modules.");
+        assert_eq!(item["openedAt"], 1_700_000_000u64);
+        assert_eq!(item["explainProgress"], "saved");
+        assert!(item["abbreviatedPath"].as_str().is_some());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn index_html_exposes_welcome_screen_and_settings_hooks() {
+        let state = ServerState::new_for_test("127.0.0.1".into(), None);
+        let resp = dispatch_request(
+            &make_req("GET / HTTP/1.1\r\nHost: 127.0.0.1:3847\r\n\r\n"),
+            &state,
+        );
+        assert_eq!(resp.status, "200 OK");
+        let html = String::from_utf8(resp.body).unwrap();
+        for needle in [
+            "id=\"welcome-view\"",
+            "id=\"welcome-open-folder\"",
+            "id=\"welcome-stack-canvas\"",
+            "id=\"settings-tool\"",
+            "id=\"settings-return-welcome\"",
+            "/api/welcome/stack",
+            "an exact map of your codebase, read from the code itself",
+            "showWelcomeScreen",
+            "hideWelcomeScreen",
+            "openSettingsDialog",
+        ] {
+            assert!(html.contains(needle), "expected {needle} in index.html");
+        }
     }
 }
