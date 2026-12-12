@@ -1869,40 +1869,7 @@
         color: var(--dim);
       }
       .loading-orbit-card {
-        position: absolute;
-        left: 50%;
-        top: 50%;
-        z-index: 3;
-        width: 164px;
-        background: #1e2126;
-        border: 1px solid #353941;
-        border-radius: 8px;
-        box-shadow: 0 12px 28px rgba(0, 0, 0, 0.48);
-        overflow: hidden;
-        opacity: 0;
-        pointer-events: none;
-        will-change: transform, opacity;
-      }
-      .loading-orbit-head {
-        height: 26px;
-        padding: 0 9px;
-        display: flex;
-        align-items: center;
-        gap: 6px;
-        font-size: 11px;
-        font-weight: 600;
-        color: #16181c;
-      }
-      .loading-orbit-head .icon {
-        width: 13px;
-        height: 13px;
-        stroke-width: 2;
-      }
-      .loading-orbit-desc {
-        padding: 8px 10px 9px;
-        font-size: 11px;
-        line-height: 1.35;
-        color: #c5cad3;
+        display: none;
       }
     </style>
   </head>
@@ -5547,9 +5514,15 @@ def get_report():
 
       // ── Initial loading screen animation ──
       const LOADING_MIN_MS = 500;
-      const LOADING_COLLAPSE_MS = 420;
-      const LOADING_REVEAL_DELAY_MS = 340;
+      const LOADING_COLLAPSE_MS = 460;
+      const LOADING_REVEAL_DELAY_MS = 380;
       const LOADING_REVEAL_MS = 420;
+      const LOADING_CARDS = [
+        { title: "walk_tree", desc: "Scans folders & source files", color: "#a8d8a8" },
+        { title: "parse_ast", desc: "Reads functions & exports", color: "#94b9ed" },
+        { title: "call_graph", desc: "Links imports & live calls", color: "#beace9" },
+        { title: "layout_map", desc: "Builds interactive modules", color: "#e0bb8e" },
+      ];
       const loadingState = {
         active: true,
         phase: "spin",
@@ -5576,11 +5549,195 @@ def get_report():
         return c < 0.5 ? 4 * c * c * c : 1 - Math.pow(-2 * c + 2, 3) / 2;
       }
 
+      function drawLoadingCards(vortex, rect, rx, ry, baseAngles, angleOffset, exitRawP) {
+        if (!vortex) return;
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        const vw = Math.round(rect.width * dpr);
+        const vh = Math.round(rect.height * dpr);
+        if (vortex.width !== vw || vortex.height !== vh) {
+          vortex.width = vw;
+          vortex.height = vh;
+        }
+        const vctx = vortex.getContext("2d");
+        if (!vctx) return;
+        vctx.save();
+        vctx.scale(dpr, dpr);
+        vctx.clearRect(0, 0, rect.width, rect.height);
+
+        const cx = rect.width / 2;
+        const cy = rect.height / 2;
+        const cardW = 164;
+        const cardH = 58;
+        const halfW = cardW / 2;
+        const halfH = cardH / 2;
+
+        // morph: 0 = crisp upright card, 1 = fully spaghettified inward spiral
+        const morph = exitRawP > 0 ? easeInOutCubic(Math.min(1, exitRawP * 1.15)) : 0;
+        const collapseP = exitRawP > 0 ? easeInCubic(exitRawP) : 0;
+        const remaining = 1 - collapseP;
+        const cardAlpha = exitRawP > 0 ? Math.max(0, 1 - Math.pow(exitRawP, 3.2)) : 1;
+        const textAlpha = exitRawP > 0 ? Math.max(0, 1 - exitRawP * 4.0) : 1;
+
+        if (cardAlpha <= 0.005 || remaining <= 0.004) {
+          vctx.restore();
+          return;
+        }
+
+        const segs = 22;
+        // As morph ramps 0 -> 1, the card curves smoothly both AROUND the center (arcSpan)
+        // AND INTO the center (leading end pulls in much closer than trailing end)
+        const arcSpan = morph * 1.25;
+        const halfThickBase = halfH * (0.12 + 0.88 * remaining);
+
+        for (let i = 0; i < LOADING_CARDS.length; i++) {
+          const item = LOADING_CARDS[i];
+          const centerA = baseAngles[i] + angleOffset;
+          const cardCx = cx + Math.cos(centerA) * rx * remaining;
+          const cardCy = cy + Math.sin(centerA) * ry * remaining;
+
+          if (morph < 0.002) {
+            // Crisp upright rounded card while spinning
+            const x0 = cardCx - halfW;
+            const y0 = cardCy - halfH;
+            const r = 8;
+            vctx.save();
+            vctx.globalAlpha = cardAlpha;
+            vctx.shadowColor = "rgba(0,0,0,0.45)";
+            vctx.shadowBlur = 22;
+            vctx.shadowOffsetY = 10;
+            vctx.beginPath();
+            vctx.roundRect(x0, y0, cardW, cardH, r);
+            vctx.fillStyle = "#1e2126";
+            vctx.fill();
+            vctx.shadowColor = "transparent";
+            vctx.clip();
+
+            vctx.fillStyle = item.color;
+            vctx.fillRect(x0, y0, cardW, 24);
+
+            vctx.fillStyle = "#16181c";
+            vctx.font = '600 11px Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+            vctx.textBaseline = "middle";
+            vctx.fillText(item.title, x0 + 10, y0 + 12.5);
+
+            vctx.fillStyle = "#c5cad3";
+            vctx.font = '400 11px Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+            vctx.fillText(item.desc, x0 + 10, y0 + 41);
+
+            vctx.restore();
+            vctx.save();
+            vctx.globalAlpha = cardAlpha;
+            vctx.beginPath();
+            vctx.roundRect(x0, y0, cardW, cardH, r);
+            vctx.strokeStyle = "#353941";
+            vctx.lineWidth = 1;
+            vctx.stroke();
+            vctx.restore();
+            continue;
+          }
+
+          // Smoothly morph every point of the upright card into a curved inward spiral ribbon
+          const spine = [];
+          for (let s = 0; s <= segs; s++) {
+            const u = (s / segs) * 2 - 1; // -1 = leading end, +1 = trailing end
+            // Straight horizontal card point at morph = 0
+            const straightX = cardCx + u * halfW;
+            const straightY = cardCy;
+
+            // Curved inward-spiral point at morph = 1:
+            // Leading end (u = -1) wraps ahead in angle AND pulls sharply closer to the center;
+            // Trailing end (u = +1) trails behind in angle AND stays wider outside.
+            const a = centerA - u * arcSpan * 0.5;
+            const radialOffset = u * 0.42 * morph;
+            const rFrac = Math.max(0, remaining * (1 + radialOffset));
+            const spiralX = cx + Math.cos(a) * rx * rFrac;
+            const spiralY = cy + Math.sin(a) * ry * rFrac;
+
+            spine.push([
+              straightX + (spiralX - straightX) * morph,
+              straightY + (spiralY - straightY) * morph,
+              u,
+            ]);
+          }
+
+          const outer = [];
+          const inner = [];
+          const headerInner = [];
+          for (let s = 0; s <= segs; s++) {
+            const prev = spine[Math.max(0, s - 1)];
+            const next = spine[Math.min(segs, s + 1)];
+            let tx = next[0] - prev[0];
+            let ty = next[1] - prev[1];
+            const len = Math.hypot(tx, ty) || 1;
+            tx /= len;
+            ty /= len;
+            // Upright card has top normal (0, -1); blend smoothly into curve normal (-ty, tx)
+            let nx = 0 * (1 - morph) + -ty * morph;
+            let ny = -1 * (1 - morph) + tx * morph;
+            const nLen = Math.hypot(nx, ny) || 1;
+            nx /= nLen;
+            ny /= nLen;
+
+            const u = spine[s][2];
+            // Gently taper ends as the card stretches into a curved ribbon
+            const taper = Math.max(0.18, 1 - 0.58 * u * u * morph);
+            const h = halfThickBase * taper;
+            const x = spine[s][0];
+            const y = spine[s][1];
+            outer.push([x + nx * h, y + ny * h]);
+            inner.push([x - nx * h, y - ny * h]);
+            // Top 41% colored header band
+            const hh = h * 0.18;
+            headerInner.push([x + nx * hh, y + ny * hh]);
+          }
+
+          const tracePoly = (topPts, botPts) => {
+            vctx.beginPath();
+            vctx.moveTo(topPts[0][0], topPts[0][1]);
+            for (let s = 1; s < topPts.length; s++) {
+              vctx.lineTo(topPts[s][0], topPts[s][1]);
+            }
+            for (let s = botPts.length - 1; s >= 0; s--) {
+              vctx.lineTo(botPts[s][0], botPts[s][1]);
+            }
+            vctx.closePath();
+          };
+
+          vctx.save();
+          vctx.globalAlpha = cardAlpha;
+          tracePoly(outer, inner);
+          vctx.fillStyle = "#1e2126";
+          vctx.fill();
+          vctx.strokeStyle = "#353941";
+          vctx.lineWidth = 1;
+          vctx.stroke();
+
+          tracePoly(outer, headerInner);
+          vctx.fillStyle = item.color;
+          vctx.fill();
+
+          if (textAlpha > 0.02) {
+            vctx.globalAlpha = cardAlpha * textAlpha;
+            vctx.fillStyle = "#16181c";
+            vctx.font = '600 11px Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+            vctx.textBaseline = "middle";
+            vctx.fillText(item.title, cardCx - halfW + 10, cardCy - halfH + 12.5);
+            vctx.fillStyle = "#c5cad3";
+            vctx.font = '400 11px Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+            vctx.fillText(item.desc, cardCx - halfW + 10, cardCy - halfH + 41);
+          }
+          vctx.restore();
+        }
+
+        vctx.restore();
+      }
+
       function stepLoadingScreen(now) {
         if (!loadingState.active) return;
         const screen = $("loading-screen");
         const stage = $("loading-stage");
         const codeCard = $("loading-code-card");
+        const vortex = $("loading-vortex");
         if (!screen || !stage || !codeCard) return;
 
         const reduceMotion =
@@ -5590,9 +5747,6 @@ def get_report():
 
         const lines = Array.from(
           document.querySelectorAll("#loading-code-body .loading-line"),
-        );
-        const cards = Array.from(
-          document.querySelectorAll("#loading-stage .loading-orbit-card"),
         );
         const rect = stage.getBoundingClientRect();
         const rx = Math.min(340, Math.max(190, rect.width * 0.40));
@@ -5617,138 +5771,20 @@ def get_report():
 
           const angleOffset = reduceMotion ? 0 : elapsed * 0.00145;
           loadingState.currentAngle = angleOffset;
-          for (let i = 0; i < cards.length; i++) {
-            const angle = baseAngles[i] + angleOffset;
-            const ox = Math.cos(angle) * rx;
-            const oy = Math.sin(angle) * ry;
-            cards[i].style.opacity = "1";
-            cards[i].style.transform = `translate(calc(-50% + ${ox.toFixed(1)}px), calc(-50% + ${oy.toFixed(1)}px)) scale(1)`;
-          }
+          drawLoadingCards(vortex, rect, rx, ry, baseAngles, angleOffset, 0);
         } else {
-          // Exiting: cards curve and spaghettify around the center into a vortex, then a circular portal reveals the app
+          // Exiting: each card smoothly morphs from its upright rectangle into a curved inward spiral
+          // wrapping around AND into the center, then a circular portal expands to reveal the app.
           const dt = now - loadingState.exitStartedAt;
           const rawP = Math.max(0, Math.min(1, dt / LOADING_COLLAPSE_MS));
           const collapseP = easeInCubic(rawP);
-          const remaining = 1 - collapseP;
-          const bend = easeOutCubic(Math.min(1, rawP * 1.55));
           const spiralAngle =
-            loadingState.exitAngle + rawP * 0.75 + collapseP * 1.75;
+            loadingState.exitAngle + rawP * 0.65 + collapseP * 1.65;
 
           codeCard.style.opacity = Math.max(0, 1 - collapseP * 1.45).toFixed(3);
           codeCard.style.transform = `scale(${(1 - collapseP * 0.16).toFixed(3)})`;
 
-          // Smoothly hand off DOM cards to curved canvas ribbons in the first 70ms
-          const domOp = Math.max(0, 1 - rawP * 5.5);
-          for (let i = 0; i < cards.length; i++) {
-            if (domOp <= 0.01) {
-              cards[i].style.opacity = "0";
-            } else {
-              const angle = baseAngles[i] + spiralAngle;
-              const ox = Math.cos(angle) * rx * remaining;
-              const oy = Math.sin(angle) * ry * remaining;
-              cards[i].style.opacity = domOp.toFixed(3);
-              cards[i].style.transform = `translate(calc(-50% + ${ox.toFixed(1)}px), calc(-50% + ${oy.toFixed(1)}px)) scale(${(0.92 + 0.08 * remaining).toFixed(3)})`;
-            }
-          }
-
-          // Draw curved spaghettified ribbons wrapping around the center
-          const vortex = $("loading-vortex");
-          if (vortex) {
-            const dpr = Math.min(window.devicePixelRatio || 1, 2);
-            const vw = Math.round(rect.width * dpr);
-            const vh = Math.round(rect.height * dpr);
-            if (vortex.width !== vw || vortex.height !== vh) {
-              vortex.width = vw;
-              vortex.height = vh;
-            }
-            const vctx = vortex.getContext("2d");
-            if (vctx) {
-              vctx.save();
-              vctx.scale(dpr, dpr);
-              vctx.clearRect(0, 0, rect.width, rect.height);
-
-              const cx = rect.width / 2;
-              const cy = rect.height / 2;
-              const ribbonOp =
-                Math.min(1, rawP * 6.0) * Math.max(0, 1 - Math.pow(rawP, 2.8));
-
-              if (ribbonOp > 0.01 && remaining > 0.005) {
-                const segs = 20;
-                const arcSpan = 0.34 + bend * 1.18;
-                const halfThickBase = 26 * (0.14 + 0.86 * remaining);
-
-                for (let i = 0; i < cards.length; i++) {
-                  const color = cards[i].dataset.color || "#94b9ed";
-                  const centerA = baseAngles[i] + spiralAngle;
-                  const spine = [];
-                  for (let s = 0; s <= segs; s++) {
-                    const u = (s / segs) * 2 - 1; // -1 = leading tip, +1 = trailing tail
-                    const a = centerA - u * arcSpan * 0.5;
-                    const rFrac = Math.max(
-                      0,
-                      remaining + u * bend * 0.24 * remaining,
-                    );
-                    spine.push([
-                      cx + Math.cos(a) * rx * rFrac,
-                      cy + Math.sin(a) * ry * rFrac,
-                      u,
-                    ]);
-                  }
-
-                  const outer = [];
-                  const inner = [];
-                  const headerInner = [];
-                  for (let s = 0; s <= segs; s++) {
-                    const prev = spine[Math.max(0, s - 1)];
-                    const next = spine[Math.min(segs, s + 1)];
-                    let tx = next[0] - prev[0];
-                    let ty = next[1] - prev[1];
-                    const len = Math.hypot(tx, ty) || 1;
-                    tx /= len;
-                    ty /= len;
-                    const nx = -ty;
-                    const ny = tx;
-                    const u = spine[s][2];
-                    // Taper the ends into curved spaghetti tips
-                    const taper = Math.max(0.16, 1 - 0.62 * u * u * bend);
-                    const h = halfThickBase * taper;
-                    const x = spine[s][0];
-                    const y = spine[s][1];
-                    outer.push([x + nx * h, y + ny * h]);
-                    inner.push([x - nx * h, y - ny * h]);
-                    // Top 38% colored header band along the curved card
-                    const hh = h * 0.24;
-                    headerInner.push([x + nx * hh, y + ny * hh]);
-                  }
-
-                  const tracePoly = (topPts, botPts) => {
-                    vctx.beginPath();
-                    vctx.moveTo(topPts[0][0], topPts[0][1]);
-                    for (let s = 1; s < topPts.length; s++) {
-                      vctx.lineTo(topPts[s][0], topPts[s][1]);
-                    }
-                    for (let s = botPts.length - 1; s >= 0; s--) {
-                      vctx.lineTo(botPts[s][0], botPts[s][1]);
-                    }
-                    vctx.closePath();
-                  };
-
-                  vctx.globalAlpha = ribbonOp;
-                  tracePoly(outer, inner);
-                  vctx.fillStyle = "#1e2126";
-                  vctx.fill();
-                  vctx.strokeStyle = "#353941";
-                  vctx.lineWidth = 1;
-                  vctx.stroke();
-
-                  tracePoly(outer, headerInner);
-                  vctx.fillStyle = color;
-                  vctx.fill();
-                }
-              }
-              vctx.restore();
-            }
-          }
+          drawLoadingCards(vortex, rect, rx, ry, baseAngles, spiralAngle, rawP);
 
           if (dt >= LOADING_REVEAL_DELAY_MS) {
             const revealP = easeInOutCubic(
