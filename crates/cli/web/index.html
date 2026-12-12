@@ -1797,19 +1797,6 @@
         display: grid;
         place-items: center;
       }
-      .loading-wires {
-        position: absolute;
-        inset: 0;
-        width: 100%;
-        height: 100%;
-        pointer-events: none;
-        overflow: visible;
-      }
-      .loading-wires path {
-        fill: none;
-        stroke-width: 1.5;
-        stroke-linecap: round;
-      }
       .loading-code-card {
         position: relative;
         z-index: 2;
@@ -1909,19 +1896,6 @@
         line-height: 1.35;
         color: #c5cad3;
       }
-      .loading-caption {
-        position: absolute;
-        bottom: 14px;
-        left: 50%;
-        transform: translateX(-50%);
-        display: flex;
-        align-items: center;
-        gap: 8px;
-        font-family: var(--mono);
-        font-size: 11px;
-        color: var(--dim);
-        letter-spacing: 0.02em;
-      }
     </style>
   </head>
   <body>
@@ -1938,8 +1912,7 @@
       aria-label="Loading workspace"
     >
       <div class="loading-stage" id="loading-stage">
-        <svg class="loading-wires" id="loading-wires" aria-hidden="true"></svg>
-        <div class="loading-code-card" aria-hidden="true">
+        <div class="loading-code-card" id="loading-code-card" aria-hidden="true">
           <div class="loading-code-body" id="loading-code-body">
             <div class="loading-line" data-line="0">
               <span class="lc-dim">// loading project code...</span>
@@ -5565,10 +5538,16 @@ def get_report():
 
       // ── Initial loading screen animation ──
       const LOADING_MIN_MS = 500;
-      const LOADING_CYCLE_MS = 2300;
+      const LOADING_COLLAPSE_MS = 280;
+      const LOADING_REVEAL_DELAY_MS = 240;
+      const LOADING_REVEAL_MS = 420;
       const loadingState = {
         active: true,
+        phase: "spin",
         startedAt: performance.now(),
+        exitStartedAt: 0,
+        exitAngle: 0,
+        currentAngle: 0,
         raf: 0,
         timer: 0,
       };
@@ -5579,9 +5558,9 @@ def get_report():
         const c = Math.max(0, Math.min(1, x));
         return 1 - Math.pow(1 - c, 3);
       }
-      function easeOutQuart(x) {
+      function easeInCubic(x) {
         const c = Math.max(0, Math.min(1, x));
-        return 1 - Math.pow(1 - c, 4);
+        return c * c * c;
       }
       function easeInOutCubic(x) {
         const c = Math.max(0, Math.min(1, x));
@@ -5590,107 +5569,117 @@ def get_report():
 
       function stepLoadingScreen(now) {
         if (!loadingState.active) return;
+        const screen = $("loading-screen");
         const stage = $("loading-stage");
-        const wiresSvg = $("loading-wires");
-        if (!stage || !wiresSvg) return;
+        const codeCard = $("loading-code-card");
+        if (!screen || !stage || !codeCard) return;
 
         const reduceMotion =
           window.matchMedia &&
           window.matchMedia("(prefers-reduced-motion: reduce)").matches;
         const elapsed = now - loadingState.startedAt;
-        const t = reduceMotion ? 1100 : elapsed % LOADING_CYCLE_MS;
 
-        // Fast code reveal (0..360ms), hold while cards settle, then reverse (1820..2300ms) back to line 0
         const lines = Array.from(
           document.querySelectorAll("#loading-code-body .loading-line"),
         );
-        let lastVisible = 0;
-        for (let i = 0; i < lines.length; i++) {
-          let vis = 1;
-          if (i === 0) {
-            vis = 1;
-          } else {
-            const enterStart = i * 75;
-            const enterEnd = enterStart + 110;
-            const revIdx = lines.length - 1 - i;
-            const exitStart = 1860 + revIdx * 90;
-            const exitEnd = exitStart + 120;
-            if (t < enterStart) vis = 0;
-            else if (t < enterEnd)
-              vis = easeOutCubic((t - enterStart) / (enterEnd - enterStart));
-            else if (t <= exitStart) vis = 1;
-            else if (t < exitEnd)
-              vis = 1 - easeInOutCubic((t - exitStart) / (exitEnd - exitStart));
-            else vis = 0;
-          }
-          lines[i].style.opacity = vis.toFixed(3);
-          lines[i].style.transform = `translateY(${((1 - vis) * 4).toFixed(2)}px)`;
-          if (vis > 0.35) lastVisible = i;
-        }
-        const hostSpan = lines[lastVisible]?.lastElementChild;
-        if (hostSpan && loadingCaret.parentElement !== hostSpan) {
-          hostSpan.appendChild(loadingCaret);
-        }
-
-        // Cards launch out from center (120..480ms), spin around code and ease to a complete stop by 1150ms,
-        // hold still (1150..1620ms), then smoothly reverse back to center (1620..2020ms) if still loading.
         const cards = Array.from(
           document.querySelectorAll("#loading-stage .loading-orbit-card"),
         );
         const rect = stage.getBoundingClientRect();
-        const cx = rect.width / 2;
-        const cy = rect.height / 2;
         const rx = Math.min(260, Math.max(150, rect.width * 0.36));
         const ry = Math.min(148, Math.max(110, rect.height * 0.34));
-
-        let spin = 0;
-        if (t >= 120 && t <= 1150) {
-          // Strong ease-out deceleration so the spin comes to a crisp, complete stop
-          spin = easeOutQuart((t - 120) / (1150 - 120)) * 1.15;
-        } else if (t > 1150 && t <= 1620) {
-          // Complete stop
-          spin = 1.15;
-        } else if (t > 1620 && t < 2050) {
-          // Smooth reverse back
-          spin = (1 - easeInOutCubic((t - 1620) / (2050 - 1620))) * 1.15;
-        }
-
         const baseAngles = [-2.55, -0.58, 0.58, 2.55];
-        let wireMarkup = "";
 
-        for (let i = 0; i < cards.length; i++) {
-          const card = cards[i];
-          const inStart = 110 + i * 45;
-          const inEnd = inStart + 260;
-          const outStart = 1620 + (cards.length - 1 - i) * 45;
-          const outEnd = outStart + 250;
+        if (loadingState.phase === "spin") {
+          let lastVisible = 0;
+          for (let i = 0; i < lines.length; i++) {
+            const vis =
+              i === 0 || reduceMotion
+                ? 1
+                : easeOutCubic((elapsed - i * 55) / 110);
+            lines[i].style.opacity = vis.toFixed(3);
+            lines[i].style.transform = `translateY(${((1 - vis) * 4).toFixed(2)}px)`;
+            if (vis > 0.35) lastVisible = i;
+          }
+          const hostSpan = lines[lastVisible]?.lastElementChild;
+          if (hostSpan && loadingCaret.parentElement !== hostSpan) {
+            hostSpan.appendChild(loadingCaret);
+          }
 
-          let p = 0;
-          if (t < inStart) p = 0;
-          else if (t < inEnd) p = easeOutCubic((t - inStart) / (inEnd - inStart));
-          else if (t <= outStart) p = 1;
-          else if (t < outEnd)
-            p = 1 - easeInOutCubic((t - outStart) / (outEnd - outStart));
-          else p = 0;
+          const angleOffset = reduceMotion ? 0 : elapsed * 0.00145;
+          loadingState.currentAngle = angleOffset;
+          for (let i = 0; i < cards.length; i++) {
+            const angle = baseAngles[i] + angleOffset;
+            const ox = Math.cos(angle) * rx;
+            const oy = Math.sin(angle) * ry;
+            cards[i].style.opacity = "1";
+            cards[i].style.transform = `translate(calc(-50% + ${ox.toFixed(1)}px), calc(-50% + ${oy.toFixed(1)}px)) scale(1)`;
+          }
+        } else {
+          // Exiting: blocks pull smoothly into the center, then a circular portal expands to reveal the app
+          const dt = now - loadingState.exitStartedAt;
+          const collapseP = easeInCubic(dt / LOADING_COLLAPSE_MS);
+          const remaining = 1 - collapseP;
+          const spiralAngle = loadingState.exitAngle + collapseP * 0.65;
 
-          const angle = baseAngles[i] + spin;
-          const ox = Math.cos(angle) * rx * p;
-          const oy = Math.sin(angle) * ry * p;
-          const sc = 0.72 + 0.28 * p;
-          card.style.opacity = p.toFixed(3);
-          card.style.transform = `translate(calc(-50% + ${ox.toFixed(1)}px), calc(-50% + ${oy.toFixed(1)}px)) scale(${sc.toFixed(3)})`;
+          codeCard.style.opacity = Math.max(0, 1 - collapseP * 1.35).toFixed(3);
+          codeCard.style.transform = `scale(${(1 - collapseP * 0.14).toFixed(3)})`;
 
-          if (p > 0.04) {
-            const tx = cx + ox;
-            const ty = cy + oy;
-            const mx = (cx + tx) / 2;
-            const color = card.dataset.color || "#94b9ed";
-            wireMarkup += `<path d="M ${cx.toFixed(1)} ${cy.toFixed(1)} C ${mx.toFixed(1)} ${cy.toFixed(1)}, ${mx.toFixed(1)} ${ty.toFixed(1)}, ${tx.toFixed(1)} ${ty.toFixed(1)}" stroke="${color}" stroke-opacity="${(p * 0.42).toFixed(3)}"/>`;
+          for (let i = 0; i < cards.length; i++) {
+            const angle = baseAngles[i] + spiralAngle;
+            const ox = Math.cos(angle) * rx * remaining;
+            const oy = Math.sin(angle) * ry * remaining;
+            const sc = 0.25 + 0.75 * remaining;
+            const op = Math.max(0, 1 - collapseP * 1.15);
+            cards[i].style.opacity = op.toFixed(3);
+            cards[i].style.transform = `translate(calc(-50% + ${ox.toFixed(1)}px), calc(-50% + ${oy.toFixed(1)}px)) scale(${sc.toFixed(3)})`;
+          }
+
+          if (dt >= LOADING_REVEAL_DELAY_MS) {
+            const revealP = easeInOutCubic(
+              (dt - LOADING_REVEAL_DELAY_MS) / LOADING_REVEAL_MS,
+            );
+            const maxR =
+              Math.hypot(window.innerWidth, window.innerHeight) * 0.56;
+            const holeR = revealP * maxR;
+            const mask = `radial-gradient(circle at 50% 50%, transparent ${holeR.toFixed(1)}px, black ${(holeR + 1.5).toFixed(1)}px)`;
+            screen.style.maskImage = mask;
+            screen.style.webkitMaskImage = mask;
+            screen.style.pointerEvents = "none";
+
+            if (revealP >= 1) {
+              dismissLoadingScreen();
+              return;
+            }
           }
         }
-        wiresSvg.innerHTML = wireMarkup;
 
-        if (!reduceMotion) {
+        if (!reduceMotion || loadingState.phase !== "spin") {
+          loadingState.raf = requestAnimationFrame(stepLoadingScreen);
+        }
+      }
+
+      function startLoadingExit() {
+        if (!loadingState.active || loadingState.phase !== "spin") return;
+        const reduceMotion =
+          window.matchMedia &&
+          window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+        if (reduceMotion) {
+          dismissLoadingScreen();
+          return;
+        }
+        // Make sure the underlying app/welcome canvas is painted before the iris opens
+        if (welcomeVisible && welcomeStack.scene) {
+          paintWelcomeStack();
+        } else {
+          drawBoardDots();
+          if (state().fitted) fit();
+          else drawWires();
+        }
+        loadingState.phase = "exit";
+        loadingState.exitStartedAt = performance.now();
+        loadingState.exitAngle = loadingState.currentAngle;
+        if (!loadingState.raf) {
           loadingState.raf = requestAnimationFrame(stepLoadingScreen);
         }
       }
@@ -5707,7 +5696,12 @@ def get_report():
           loadingState.timer = 0;
         }
         const el = $("loading-screen");
-        if (el) el.hidden = true;
+        if (el) {
+          el.hidden = true;
+          el.style.maskImage = "";
+          el.style.webkitMaskImage = "";
+          el.style.pointerEvents = "";
+        }
         requestAnimationFrame(() => {
           if (welcomeVisible && welcomeStack.scene) {
             paintWelcomeStack();
@@ -5723,9 +5717,9 @@ def get_report():
         const elapsed = performance.now() - loadingState.startedAt;
         const remaining = LOADING_MIN_MS - elapsed;
         if (remaining <= 0) {
-          dismissLoadingScreen();
+          startLoadingExit();
         } else {
-          loadingState.timer = setTimeout(dismissLoadingScreen, remaining);
+          loadingState.timer = setTimeout(startLoadingExit, remaining);
         }
       }
 
