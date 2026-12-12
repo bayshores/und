@@ -5538,8 +5538,8 @@ def get_report():
 
       // ── Initial loading screen animation ──
       const LOADING_MIN_MS = 500;
-      const LOADING_COLLAPSE_MS = 280;
-      const LOADING_REVEAL_DELAY_MS = 240;
+      const LOADING_COLLAPSE_MS = 340;
+      const LOADING_REVEAL_DELAY_MS = 290;
       const LOADING_REVEAL_MS = 420;
       const loadingState = {
         active: true,
@@ -5629,10 +5629,16 @@ def get_report():
             const angle = baseAngles[i] + spiralAngle;
             const ox = Math.cos(angle) * rx * remaining;
             const oy = Math.sin(angle) * ry * remaining;
-            const sc = 0.25 + 0.75 * remaining;
-            const op = Math.max(0, 1 - collapseP * 1.15);
+            // Tidal spaghettification along the radial line into the center:
+            // rotate(rad) scale(stretchX, squashY) rotate(-rad) is seamless from collapseP = 0.
+            const rad = Math.atan2(oy, ox);
+            const spag = Math.sin(Math.min(1, collapseP) * Math.PI * 0.85);
+            const shrink = 0.18 + 0.82 * remaining;
+            const stretchX = shrink * (1 + spag * 1.9);
+            const squashY = shrink * Math.max(0.08, 1 - collapseP * 0.88);
+            const op = Math.max(0, 1 - Math.pow(collapseP, 2.2));
             cards[i].style.opacity = op.toFixed(3);
-            cards[i].style.transform = `translate(calc(-50% + ${ox.toFixed(1)}px), calc(-50% + ${oy.toFixed(1)}px)) scale(${sc.toFixed(3)})`;
+            cards[i].style.transform = `translate(calc(-50% + ${ox.toFixed(1)}px), calc(-50% + ${oy.toFixed(1)}px)) rotate(${rad.toFixed(3)}rad) scale(${stretchX.toFixed(3)}, ${squashY.toFixed(3)}) rotate(${(-rad).toFixed(3)}rad)`;
           }
 
           if (dt >= LOADING_REVEAL_DELAY_MS) {
