@@ -3608,7 +3608,7 @@ mod tests {
     }
 
     #[test]
-    fn index_html_exposes_welcome_screen_and_settings_hooks() {
+    fn index_html_exposes_welcome_screen_and_brand_home_hooks() {
         let state = ServerState::new_for_test("127.0.0.1".into(), None);
         let resp = dispatch_request(
             &make_req("GET / HTTP/1.1\r\nHost: 127.0.0.1:3847\r\n\r\n"),
@@ -3620,13 +3620,11 @@ mod tests {
             "id=\"welcome-view\"",
             "id=\"welcome-open-folder\"",
             "id=\"welcome-stack-canvas\"",
-            "id=\"settings-tool\"",
-            "id=\"settings-return-welcome\"",
+            "id=\"brand-home\"",
             "/api/welcome/stack",
             "an exact map of your codebase, read from the code itself",
             "showWelcomeScreen",
             "hideWelcomeScreen",
-            "openSettingsDialog",
         ] {
             assert!(html.contains(needle), "expected {needle} in index.html");
         }
