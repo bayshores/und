@@ -462,14 +462,17 @@
         flex: 1;
         isolation: isolate;
         background-color: #141619;
-        background-image: radial-gradient(
-          circle,
-          #34373b 0.9px,
-          transparent 1px
-        );
-        background-size: 19px 19px;
         touch-action: none;
         outline: 0;
+      }
+      .board-dots {
+        position: absolute;
+        inset: 0;
+        width: 100%;
+        height: 100%;
+        pointer-events: none;
+        z-index: 0;
+        display: block;
       }
       .world {
         position: absolute;
@@ -477,6 +480,7 @@
         top: 0;
         width: 0;
         height: 0;
+        z-index: 1;
         transform-origin: 0 0;
       }
       .wires {
@@ -1934,6 +1938,7 @@
             </div>
           </div>
           <div class="board" id="board" tabindex="0" aria-label="Module canvas">
+            <canvas id="board-dots" class="board-dots" aria-hidden="true"></canvas>
             <div class="world" id="world">
               <svg class="wires" id="wires" aria-label="Connections"></svg>
               <div id="nodes"></div>
@@ -3017,12 +3022,156 @@ def get_report():
             )
             .join("");
       }
+      const boardDots = {
+        x: -9999,
+        y: -9999,
+        target: 0,
+        strength: 0,
+        raf: 0,
+      };
+      function drawBoardDots() {
+        const canvas = $("board-dots");
+        const board = $("board");
+        if (!canvas || !board) return;
+        const w = board.clientWidth;
+        const h = board.clientHeight;
+        if (w <= 0 || h <= 0) return;
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        const pw = Math.round(w * dpr);
+        const ph = Math.round(h * dpr);
+        if (canvas.width !== pw || canvas.height !== ph) {
+          canvas.width = pw;
+          canvas.height = ph;
+        }
+        const ctx = canvas.getContext("2d");
+        if (!ctx) return;
+        ctx.save();
+        ctx.scale(dpr, dpr);
+        ctx.clearRect(0, 0, w, h);
+
+        const g = state();
+        let step = 19 * g.scale;
+        if (step < 6) step = 6;
+        const ox = (((g.x % step) + step) % step) + step * 0.5;
+        const oy = (((g.y % step) + step) % step) + step * 0.5;
+        const startX = ox > step ? ox - step : ox;
+        const startY = oy > step ? oy - step : oy;
+
+        const strength = boardDots.strength;
+        const active = strength > 0.002;
+        const mx = boardDots.x;
+        const my = boardDots.y;
+        const radius = 120;
+        const radiusSq = radius * radius;
+        const baseR = 0.95;
+        const reduceMotion =
+          window.matchMedia &&
+          window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+        // Batch all untouched dots into one fast path
+        ctx.fillStyle = "#34373b";
+        ctx.beginPath();
+        const lit = [];
+        for (let y = startY - step; y < h + step; y += step) {
+          for (let x = startX - step; x < w + step; x += step) {
+            if (active) {
+              const dx = x - mx;
+              const dy = y - my;
+              const dSq = dx * dx + dy * dy;
+              if (dSq < radiusSq) {
+                lit.push(x, y, dx, dy, Math.sqrt(dSq));
+                continue;
+              }
+            }
+            ctx.moveTo(x + baseR, y);
+            ctx.arc(x, y, baseR, 0, Math.PI * 2);
+          }
+        }
+        ctx.fill();
+
+        for (let i = 0; i < lit.length; i += 5) {
+          const x = lit[i];
+          const y = lit[i + 1];
+          const dx = lit[i + 2];
+          const dy = lit[i + 3];
+          const dist = lit[i + 4];
+          const t = 1 - dist / radius;
+          const falloff = t * t * strength;
+          const push =
+            !reduceMotion && dist > 0.5
+              ? falloff * (dist / (dist + 12)) * 14
+              : 0;
+          const px = x + (dist > 0.5 ? (dx / dist) * push : 0);
+          const py = y + (dist > 0.5 ? (dy / dist) * push : 0);
+          const r = baseR + falloff * 1.35;
+          const mix = falloff * 0.85;
+          const cr = Math.round(52 + (236 - 52) * mix);
+          const cg = Math.round(55 + (238 - 55) * mix);
+          const cb = Math.round(59 + (242 - 59) * mix);
+          ctx.fillStyle = `rgb(${cr},${cg},${cb})`;
+          ctx.beginPath();
+          ctx.arc(px, py, r, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        ctx.restore();
+      }
+      function tickBoardDots() {
+        const diff = boardDots.target - boardDots.strength;
+        if (Math.abs(diff) < 0.004) {
+          boardDots.strength = boardDots.target;
+          boardDots.raf = 0;
+          drawBoardDots();
+          return;
+        }
+        boardDots.strength += diff * 0.18;
+        drawBoardDots();
+        boardDots.raf = requestAnimationFrame(tickBoardDots);
+      }
+      function scheduleBoardDots() {
+        if (!boardDots.raf) {
+          boardDots.raf = requestAnimationFrame(tickBoardDots);
+        }
+      }
+      $("board").addEventListener("pointermove", (e) => {
+        const overBlock = !!e.target.closest(
+          ".node, .canvas-tools, .map-box, .toast, .canvas-empty",
+        );
+        if (overBlock) {
+          if (boardDots.target !== 0) {
+            boardDots.target = 0;
+            scheduleBoardDots();
+          }
+          return;
+        }
+        const rect = $("board").getBoundingClientRect();
+        boardDots.x = e.clientX - rect.left;
+        boardDots.y = e.clientY - rect.top;
+        boardDots.target = 1;
+        if (Math.abs(boardDots.target - boardDots.strength) < 0.004) {
+          boardDots.strength = 1;
+          drawBoardDots();
+        } else {
+          scheduleBoardDots();
+        }
+      });
+      $("board").addEventListener("pointerleave", () => {
+        if (boardDots.target !== 0 || boardDots.strength !== 0) {
+          boardDots.target = 0;
+          scheduleBoardDots();
+        }
+      });
+      window.addEventListener("blur", () => {
+        if (boardDots.target !== 0 || boardDots.strength !== 0) {
+          boardDots.target = 0;
+          scheduleBoardDots();
+        }
+      });
+
       function transform() {
         const g = state();
         $("world").style.transform =
           `translate(${g.x}px,${g.y}px) scale(${g.scale})`;
-        $("board").style.backgroundPosition = `${g.x}px ${g.y}px`;
-        $("board").style.backgroundSize = `${19 * g.scale}px ${19 * g.scale}px`;
+        drawBoardDots();
         $("zoom").textContent = Math.round(g.scale * 100) + "%";
       }
       function fit() {
@@ -3982,6 +4131,7 @@ def get_report():
       new ResizeObserver(() => {
         cancelAnimationFrame(resizeFrame);
         resizeFrame = requestAnimationFrame(() => {
+          drawBoardDots();
           if (state().fitted) fit();
           else drawWires();
         });
