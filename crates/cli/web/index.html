@@ -1792,8 +1792,8 @@
       }
       .loading-stage {
         position: relative;
-        width: min(760px, 94vw);
-        height: min(460px, 82vh);
+        width: min(920px, 96vw);
+        height: min(560px, 88vh);
         display: grid;
         place-items: center;
       }
@@ -5586,8 +5586,8 @@ def get_report():
           document.querySelectorAll("#loading-stage .loading-orbit-card"),
         );
         const rect = stage.getBoundingClientRect();
-        const rx = Math.min(260, Math.max(150, rect.width * 0.36));
-        const ry = Math.min(148, Math.max(110, rect.height * 0.34));
+        const rx = Math.min(340, Math.max(190, rect.width * 0.40));
+        const ry = Math.min(200, Math.max(140, rect.height * 0.38));
         const baseAngles = [-2.55, -0.58, 0.58, 2.55];
 
         if (loadingState.phase === "spin") {
