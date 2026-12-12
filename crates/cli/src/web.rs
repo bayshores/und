@@ -9,10 +9,12 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::thread;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
 use und_core::lang::{classify, FileClass};
+use und_core::layout_stack::{build_stack, stress_scene, SLAB};
 use und_core::model::{EdgeKind, Graph, NodeKind};
 use und_core::parts::PartKind;
 use und_core::path_text;
@@ -30,6 +32,8 @@ const MAX_HEADERS: usize = 64;
 const MAX_FS_ENTRIES: usize = 500;
 const MAX_EDGES_PER_KIND: usize = 120;
 const MAX_FILES_PER_MODULE: usize = 24;
+const WELCOME_STACK_MAX_BLOCKS: usize = 400;
+const WELCOME_SAMPLE_FACES: usize = 150;
 
 const MODULE_PALETTE: &[(&str, &str)] = &[
     ("#beace9", "terminal"),
@@ -253,6 +257,14 @@ impl ServerState {
             .ok()
             .and_then(|guard| guard.as_ref().map(|ws| ws.meta.clone()))
     }
+
+    fn restore_last_workspace(&self, db_path: Option<PathBuf>) -> Option<PathBuf> {
+        let last = read_last_web_project(self.repos_path.as_deref())?;
+        match self.open_workspace(last.clone(), db_path) {
+            Ok(_) => Some(last),
+            Err(_) => None,
+        }
+    }
 }
 
 fn empty_graph_json() -> String {
@@ -301,6 +313,8 @@ pub fn run(opts: WebOptions) -> Result<()> {
     let state = Arc::new(ServerState::new(opts.host.clone()));
     if let Some(root) = opts.root {
         state.open_workspace(root, opts.db_path)?;
+    } else {
+        let _ = state.restore_last_workspace(opts.db_path);
     }
 
     let addr = format!("{}:{}", opts.host, opts.port);
@@ -587,6 +601,7 @@ fn is_mutating_or_sensitive(req: &HttpRequest) -> bool {
         || req.path == "/api/projects"
         || req.path.starts_with("/api/fs/")
         || req.path.starts_with("/api/project/")
+        || req.path.starts_with("/api/welcome/")
 }
 
 fn check_local_request(req: &HttpRequest, bind_host: &str) -> Result<(), &'static str> {
@@ -625,6 +640,7 @@ fn dispatch_request(req: &HttpRequest, state: &ServerState) -> HttpResponse {
         ("GET", "/api/graph") => HttpResponse::json_raw("200 OK", state.graph_payload()),
         ("GET", "/api/files") => HttpResponse::json_raw("200 OK", state.files_payload()),
         ("GET", "/api/projects") => handle_projects_list(state),
+        ("GET", "/api/welcome/stack") => handle_welcome_stack(state),
         ("POST", "/api/project/open") => handle_project_open(req, state),
         ("POST", "/api/project/pick") => handle_project_pick(req, state, pick_folder_native),
         ("GET", "/api/fs/list") => handle_fs_list(req, state),
@@ -753,6 +769,84 @@ fn folder_shortcuts(state: &ServerState) -> Vec<Value> {
     shortcuts
 }
 
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn abbreviate_path(path: &Path) -> String {
+    if let Some(home) = user_home_dir() {
+        if let Ok(rel) = path.strip_prefix(&home) {
+            return format!("~/{}", rel.display());
+        }
+    }
+    path.display().to_string()
+}
+
+fn read_last_web_project(repos_path: Option<&Path>) -> Option<PathBuf> {
+    let path = repos_path?;
+    let raw = fs::read_to_string(path).ok()?;
+    let doc: Value = serde_json::from_str(&raw).ok()?;
+    let saved = doc
+        .get("lastWebProject")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let candidate = PathBuf::from(saved);
+    candidate.is_dir().then_some(candidate)
+}
+
+#[derive(Default)]
+struct DesktopRecentMeta {
+    summary: Option<String>,
+    opened_at: Option<u64>,
+    explain_progress: Option<String>,
+}
+
+fn read_desktop_recent_meta(repos_path: Option<&Path>) -> HashMap<String, DesktopRecentMeta> {
+    let mut map = HashMap::new();
+    let Some(settings_path) = repos_path.and_then(Path::parent).map(|d| d.join("settings.json"))
+    else {
+        return map;
+    };
+    let Ok(raw) = fs::read_to_string(settings_path) else {
+        return map;
+    };
+    let Ok(doc) = serde_json::from_str::<Value>(&raw) else {
+        return map;
+    };
+    let Some(list) = doc.get("recent_projects").and_then(Value::as_array) else {
+        return map;
+    };
+    for item in list {
+        let Some(path) = item.get("path").and_then(Value::as_str) else {
+            continue;
+        };
+        let summary = item
+            .get("summary")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let opened_at = item.get("opened_at").and_then(Value::as_u64);
+        let explain_progress = item
+            .get("explain_progress")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        map.insert(
+            path.to_string(),
+            DesktopRecentMeta {
+                summary,
+                opened_at,
+                explain_progress,
+            },
+        );
+    }
+    map
+}
+
 fn read_recent_projects(repos_path: Option<&Path>, active_root: Option<&Path>) -> Vec<Value> {
     let Some(path) = repos_path else {
         return Vec::new();
@@ -767,10 +861,11 @@ fn read_recent_projects(repos_path: Option<&Path>, active_root: Option<&Path>) -
         return Vec::new();
     };
 
+    let desktop_meta = read_desktop_recent_meta(repos_path);
     let active_str = active_root.map(|p| p.display().to_string());
-    let mut entries: Vec<(bool, bool, String, Value)> = Vec::new();
+    let mut entries: Vec<(bool, bool, u64, String, Value)> = Vec::new();
 
-    for key in repos.keys() {
+    for (key, val) in repos {
         let dir = Path::new(key);
         let exists = dir.is_dir();
         let is_git = exists && dir.join(".git").exists();
@@ -782,16 +877,33 @@ fn read_recent_projects(repos_path: Option<&Path>, active_root: Option<&Path>) -
             .unwrap_or(key.as_str())
             .to_string();
         let sort_key = name.to_ascii_lowercase();
+        let repo_opened_at = val.get("openedAt").and_then(Value::as_u64);
+        let desk = desktop_meta.get(key);
+        let opened_at = match (repo_opened_at, desk.and_then(|d| d.opened_at)) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
+        let summary = desk.and_then(|d| d.summary.clone());
+        let explain_progress = desk
+            .and_then(|d| d.explain_progress.clone())
+            .unwrap_or_else(|| "none".to_string());
+        let abbreviated = abbreviate_path(dir);
+
         entries.push((
             is_active,
             exists,
+            opened_at.unwrap_or(0),
             sort_key,
             json!({
                 "name": name,
                 "path": key,
+                "abbreviatedPath": abbreviated,
                 "exists": exists,
                 "isGit": is_git,
                 "active": is_active,
+                "openedAt": opened_at,
+                "summary": summary,
+                "explainProgress": explain_progress,
             }),
         ));
     }
@@ -799,9 +911,10 @@ fn read_recent_projects(repos_path: Option<&Path>, active_root: Option<&Path>) -
     entries.sort_by(|a, b| {
         b.0.cmp(&a.0)
             .then_with(|| b.1.cmp(&a.1))
-            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| b.2.cmp(&a.2))
+            .then_with(|| a.3.cmp(&b.3))
     });
-    entries.into_iter().map(|(_, _, _, v)| v).collect()
+    entries.into_iter().map(|(_, _, _, _, v)| v).collect()
 }
 
 fn record_recent_project(repos_path: &Path, canonical_root: &Path) -> Result<()> {
@@ -816,15 +929,18 @@ fn record_recent_project(repos_path: &Path, canonical_root: &Path) -> Result<()>
     }
 
     let key = canonical_root.display().to_string();
+    let now = unix_now();
+    doc["lastWebProject"] = json!(key);
     let repos = doc["repos"]
         .as_object_mut()
         .expect("repos ensured to be an object");
     match repos.get_mut(&key) {
         Some(existing) if existing.is_object() => {
             existing["visited"] = json!(true);
+            existing["openedAt"] = json!(now);
         }
         _ => {
-            repos.insert(key, json!({ "visited": true }));
+            repos.insert(key, json!({ "visited": true, "openedAt": now }));
         }
     }
 
@@ -838,17 +954,51 @@ fn record_recent_project(repos_path: &Path, canonical_root: &Path) -> Result<()>
     Ok(())
 }
 
+fn handle_welcome_stack(state: &ServerState) -> HttpResponse {
+    let candidate_root = state.active_canonical_root().or_else(|| {
+        let recent = read_recent_projects(state.repos_path.as_deref(), None);
+        recent
+            .into_iter()
+            .find(|p| p.get("exists").and_then(Value::as_bool) == Some(true))
+            .and_then(|p| p.get("path").and_then(Value::as_str).map(PathBuf::from))
+    });
+
+    let from_project = candidate_root.and_then(|root| {
+        let store = Store::open_existing_for_project(&root).ok()??;
+        let graph = store.load_graph().ok()?;
+        let index = GraphIndex::new(graph);
+        let scene = build_stack(&index, None, WELCOME_STACK_MAX_BLOCKS);
+        (scene.block_count() >= 4).then_some(scene)
+    });
+
+    let is_from_project = from_project.is_some();
+    let scene = from_project.unwrap_or_else(|| stress_scene(WELCOME_SAMPLE_FACES));
+    let height = scene.height();
+    HttpResponse::json(
+        "200 OK",
+        &json!({
+            "scene": scene,
+            "height": height,
+            "slab": SLAB,
+            "fromProject": is_from_project,
+        }),
+    )
+}
+
 fn handle_projects_list(state: &ServerState) -> HttpResponse {
     let active_root = state.active_canonical_root();
     let active = state.active_meta().map(|m| m.to_json());
     let recent = read_recent_projects(state.repos_path.as_deref(), active_root.as_deref());
     let shortcuts = folder_shortcuts(state);
+    let last_project = read_last_web_project(state.repos_path.as_deref())
+        .map(|p| p.display().to_string());
     HttpResponse::json(
         "200 OK",
         &json!({
             "active": active,
             "recent": recent,
             "shortcuts": shortcuts,
+            "lastProject": last_project,
         }),
     )
 }
