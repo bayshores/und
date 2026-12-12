@@ -5620,7 +5620,11 @@ def get_report():
           const dt = now - loadingState.exitStartedAt;
           const collapseP = easeInCubic(dt / LOADING_COLLAPSE_MS);
           const remaining = 1 - collapseP;
-          const spiralAngle = loadingState.exitAngle + collapseP * 0.65;
+          // Keep spinning smoothly around as cards spiral into the center
+          const spiralAngle =
+            loadingState.exitAngle +
+            (dt / LOADING_COLLAPSE_MS) * 0.55 +
+            collapseP * 1.45;
 
           codeCard.style.opacity = Math.max(0, 1 - collapseP * 1.35).toFixed(3);
           codeCard.style.transform = `scale(${(1 - collapseP * 0.14).toFixed(3)})`;
@@ -5629,16 +5633,17 @@ def get_report():
             const angle = baseAngles[i] + spiralAngle;
             const ox = Math.cos(angle) * rx * remaining;
             const oy = Math.sin(angle) * ry * remaining;
-            // Tidal spaghettification along the radial line into the center:
-            // rotate(rad) scale(stretchX, squashY) rotate(-rad) is seamless from collapseP = 0.
+            // Align spaghettification along the swirling spiral tangent (radial + swirl)
             const rad = Math.atan2(oy, ox);
+            const swirlTilt = 0.68 * (0.4 + 0.6 * remaining);
+            const axis = rad + swirlTilt;
             const spag = Math.sin(Math.min(1, collapseP) * Math.PI * 0.85);
             const shrink = 0.18 + 0.82 * remaining;
             const stretchX = shrink * (1 + spag * 1.9);
             const squashY = shrink * Math.max(0.08, 1 - collapseP * 0.88);
             const op = Math.max(0, 1 - Math.pow(collapseP, 2.2));
             cards[i].style.opacity = op.toFixed(3);
-            cards[i].style.transform = `translate(calc(-50% + ${ox.toFixed(1)}px), calc(-50% + ${oy.toFixed(1)}px)) rotate(${rad.toFixed(3)}rad) scale(${stretchX.toFixed(3)}, ${squashY.toFixed(3)}) rotate(${(-rad).toFixed(3)}rad)`;
+            cards[i].style.transform = `translate(calc(-50% + ${ox.toFixed(1)}px), calc(-50% + ${oy.toFixed(1)}px)) rotate(${axis.toFixed(3)}rad) scale(${stretchX.toFixed(3)}, ${squashY.toFixed(3)}) rotate(${(-axis).toFixed(3)}rad)`;
           }
 
           if (dt >= LOADING_REVEAL_DELAY_MS) {
