@@ -1769,6 +1769,184 @@
         height: 100%;
         display: block;
       }
+
+      /* ── Initial loading screen ── */
+      .loading-screen {
+        position: fixed;
+        inset: 0;
+        z-index: 60;
+        background-color: #141619;
+        background-image: radial-gradient(
+          circle,
+          #34373b 0.9px,
+          transparent 1px
+        );
+        background-size: 19px 19px;
+        display: grid;
+        place-items: center;
+        overflow: hidden;
+        user-select: none;
+      }
+      .loading-screen[hidden] {
+        display: none;
+      }
+      .loading-stage {
+        position: relative;
+        width: min(760px, 94vw);
+        height: min(460px, 82vh);
+        display: grid;
+        place-items: center;
+      }
+      .loading-wires {
+        position: absolute;
+        inset: 0;
+        width: 100%;
+        height: 100%;
+        pointer-events: none;
+        overflow: visible;
+      }
+      .loading-wires path {
+        fill: none;
+        stroke-width: 1.5;
+        stroke-linecap: round;
+      }
+      .loading-code-card {
+        position: relative;
+        z-index: 2;
+        width: min(350px, 84vw);
+        background: #1b1e23;
+        border: 1px solid #353941;
+        border-radius: 10px;
+        box-shadow: 0 18px 46px rgba(0, 0, 0, 0.55);
+        overflow: hidden;
+      }
+      .loading-code-head {
+        height: 30px;
+        padding: 0 12px;
+        background: #23272e;
+        border-bottom: 1px solid #31353d;
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        font-family: var(--mono);
+        font-size: 11px;
+        color: var(--dim);
+      }
+      .loading-code-dot {
+        width: 8px;
+        height: 8px;
+        border-radius: 50%;
+        background: var(--accent);
+        box-shadow: 0 0 8px rgba(184, 242, 150, 0.55);
+      }
+      .loading-code-body {
+        padding: 12px 14px 14px;
+        font-family: var(--mono);
+        font-size: 11.5px;
+        line-height: 1.7;
+        color: var(--text);
+        min-height: 132px;
+      }
+      .loading-line {
+        display: flex;
+        align-items: baseline;
+        gap: 10px;
+        white-space: pre;
+        opacity: 0;
+        transform: translateY(4px);
+        will-change: opacity, transform;
+      }
+      .loading-ln {
+        color: #5b616c;
+        width: 14px;
+        text-align: right;
+        flex-shrink: 0;
+        font-size: 10px;
+      }
+      .loading-caret {
+        display: inline-block;
+        width: 6px;
+        height: 12px;
+        margin-left: 2px;
+        vertical-align: -1.5px;
+        background: var(--accent);
+        border-radius: 1px;
+        animation: loading-blink 0.9s steps(2, start) infinite;
+      }
+      @keyframes loading-blink {
+        0%,
+        49% {
+          opacity: 1;
+        }
+        50%,
+        100% {
+          opacity: 0;
+        }
+      }
+      .lc-kw {
+        color: var(--purple);
+      }
+      .lc-fn {
+        color: var(--blue);
+      }
+      .lc-ty {
+        color: var(--mint);
+      }
+      .lc-str {
+        color: var(--gold);
+      }
+      .lc-dim {
+        color: var(--dim);
+      }
+      .loading-orbit-card {
+        position: absolute;
+        left: 50%;
+        top: 50%;
+        z-index: 3;
+        width: 164px;
+        background: #1e2126;
+        border: 1px solid #353941;
+        border-radius: 8px;
+        box-shadow: 0 12px 28px rgba(0, 0, 0, 0.48);
+        overflow: hidden;
+        opacity: 0;
+        pointer-events: none;
+        will-change: transform, opacity;
+      }
+      .loading-orbit-head {
+        height: 26px;
+        padding: 0 9px;
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        font-size: 11px;
+        font-weight: 600;
+        color: #16181c;
+      }
+      .loading-orbit-head .icon {
+        width: 13px;
+        height: 13px;
+        stroke-width: 2;
+      }
+      .loading-orbit-desc {
+        padding: 8px 10px 9px;
+        font-size: 11px;
+        line-height: 1.35;
+        color: #c5cad3;
+      }
+      .loading-caption {
+        position: absolute;
+        bottom: 14px;
+        left: 50%;
+        transform: translateX(-50%);
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        font-family: var(--mono);
+        font-size: 11px;
+        color: var(--dim);
+        letter-spacing: 0.02em;
+      }
     </style>
   </head>
   <body>
@@ -1777,6 +1955,113 @@
       xmlns="http://www.w3.org/2000/svg"
       aria-hidden="true"
     ></svg>
+    <div
+      id="loading-screen"
+      class="loading-screen"
+      role="status"
+      aria-live="polite"
+      aria-label="Loading workspace"
+    >
+      <div class="loading-stage" id="loading-stage">
+        <svg class="loading-wires" id="loading-wires" aria-hidden="true"></svg>
+        <div class="loading-code-card" aria-hidden="true">
+          <div class="loading-code-head">
+            <span class="loading-code-dot"></span>
+            <span>loader.rs</span>
+          </div>
+          <div class="loading-code-body" id="loading-code-body">
+            <div class="loading-line" data-line="0">
+              <span class="loading-ln">1</span
+              ><span
+                ><span class="lc-kw">async fn</span>
+                <span class="lc-fn">load_workspace</span>(root:
+                <span class="lc-ty">&amp;Path</span>) -&gt;
+                <span class="lc-ty">Graph</span> {</span
+              >
+            </div>
+            <div class="loading-line" data-line="1">
+              <span class="loading-ln">2</span
+              ><span
+                >  <span class="lc-kw">let</span> files =
+                <span class="lc-fn">walk_tree</span>(root).<span class="lc-kw"
+                  >await</span
+                >;</span
+              >
+            </div>
+            <div class="loading-line" data-line="2">
+              <span class="loading-ln">3</span
+              ><span
+                >  <span class="lc-kw">let</span> symbols =
+                <span class="lc-fn">parse_ast</span>(&amp;files);</span
+              >
+            </div>
+            <div class="loading-line" data-line="3">
+              <span class="loading-ln">4</span
+              ><span
+                >  <span class="lc-kw">let</span> edges =
+                <span class="lc-fn">call_graph</span>(&amp;symbols);</span
+              >
+            </div>
+            <div class="loading-line" data-line="4">
+              <span class="loading-ln">5</span
+              ><span
+                >  <span class="lc-fn">layout_map</span>(files, edges)</span
+              >
+            </div>
+            <div class="loading-line" data-line="5">
+              <span class="loading-ln">6</span><span>}</span>
+            </div>
+          </div>
+        </div>
+        <div
+          class="loading-orbit-card"
+          data-orbit="0"
+          data-color="#a8d8a8"
+          aria-hidden="true"
+        >
+          <div class="loading-orbit-head" style="background: #a8d8a8">
+            <span data-icon="folder"></span><span>walk_tree</span>
+          </div>
+          <div class="loading-orbit-desc">Scans folders &amp; source files</div>
+        </div>
+        <div
+          class="loading-orbit-card"
+          data-orbit="1"
+          data-color="#94b9ed"
+          aria-hidden="true"
+        >
+          <div class="loading-orbit-head" style="background: #94b9ed">
+            <span data-icon="code"></span><span>parse_ast</span>
+          </div>
+          <div class="loading-orbit-desc">Reads functions &amp; exports</div>
+        </div>
+        <div
+          class="loading-orbit-card"
+          data-orbit="2"
+          data-color="#beace9"
+          aria-hidden="true"
+        >
+          <div class="loading-orbit-head" style="background: #beace9">
+            <span data-icon="graph"></span><span>call_graph</span>
+          </div>
+          <div class="loading-orbit-desc">Links imports &amp; live calls</div>
+        </div>
+        <div
+          class="loading-orbit-card"
+          data-orbit="3"
+          data-color="#e0bb8e"
+          aria-hidden="true"
+        >
+          <div class="loading-orbit-head" style="background: #e0bb8e">
+            <span data-icon="blocks"></span><span>layout_map</span>
+          </div>
+          <div class="loading-orbit-desc">Builds interactive modules</div>
+        </div>
+        <div class="loading-caption">
+          <span class="loading-code-dot"></span>Loading workspace…
+        </div>
+      </div>
+    </div>
     <section
       id="welcome-view"
       class="welcome-view"
@@ -5330,10 +5615,173 @@ def get_report():
         }
       };
 
+      // ── Initial loading screen animation ──
+      const LOADING_MIN_MS = 1500;
+      const LOADING_CYCLE_MS = 4800;
+      const loadingState = {
+        active: true,
+        startedAt: performance.now(),
+        raf: 0,
+        timer: 0,
+      };
+      const loadingCaret = document.createElement("span");
+      loadingCaret.className = "loading-caret";
+
+      function easeOutCubic(x) {
+        const c = Math.max(0, Math.min(1, x));
+        return 1 - Math.pow(1 - c, 3);
+      }
+      function easeInOutCubic(x) {
+        const c = Math.max(0, Math.min(1, x));
+        return c < 0.5 ? 4 * c * c * c : 1 - Math.pow(-2 * c + 2, 3) / 2;
+      }
+
+      function stepLoadingScreen(now) {
+        if (!loadingState.active) return;
+        const stage = $("loading-stage");
+        const wiresSvg = $("loading-wires");
+        if (!stage || !wiresSvg) return;
+
+        const reduceMotion =
+          window.matchMedia &&
+          window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+        const elapsed = now - loadingState.startedAt;
+        const t = reduceMotion ? 2200 : elapsed % LOADING_CYCLE_MS;
+
+        // Forward (0..1150ms): lines 0..5 appear; Reverse (3650..4800ms): lines 5..1 retract back to line 0
+        const lines = Array.from(
+          document.querySelectorAll("#loading-code-body .loading-line"),
+        );
+        let lastVisible = 0;
+        for (let i = 0; i < lines.length; i++) {
+          let vis = 1;
+          if (i === 0) {
+            vis = easeOutCubic(Math.min(1, t / 180));
+            if (elapsed > 180) vis = 1;
+          } else {
+            const enterStart = i * 185;
+            const enterEnd = enterStart + 220;
+            const revIdx = lines.length - 1 - i;
+            const exitStart = 3650 + revIdx * 180;
+            const exitEnd = exitStart + 220;
+            if (t < enterStart) vis = 0;
+            else if (t < enterEnd)
+              vis = easeOutCubic((t - enterStart) / (enterEnd - enterStart));
+            else if (t <= exitStart) vis = 1;
+            else if (t < exitEnd)
+              vis = 1 - easeInOutCubic((t - exitStart) / (exitEnd - exitStart));
+            else vis = 0;
+          }
+          lines[i].style.opacity = vis.toFixed(3);
+          lines[i].style.transform = `translateY(${((1 - vis) * 4).toFixed(2)}px)`;
+          if (vis > 0.35) lastVisible = i;
+        }
+        const hostSpan = lines[lastVisible]?.lastElementChild;
+        if (hostSpan && loadingCaret.parentElement !== hostSpan) {
+          hostSpan.appendChild(loadingCaret);
+        }
+
+        // Orbiting module blocks around center code card:
+        // appear 950..1650ms, gently orbit 1200..3450ms, smoothly reverse back inward 3450..4150ms
+        const cards = Array.from(
+          document.querySelectorAll("#loading-stage .loading-orbit-card"),
+        );
+        const rect = stage.getBoundingClientRect();
+        const cx = rect.width / 2;
+        const cy = rect.height / 2;
+        const rx = Math.min(268, Math.max(155, rect.width * 0.37));
+        const ry = Math.min(156, Math.max(118, rect.height * 0.36));
+
+        // Smooth forward-then-reverse spin angle
+        let spin = 0;
+        if (t >= 1000 && t <= 3550) {
+          const p = (t - 1000) / (3550 - 1000);
+          spin = easeInOutCubic(p) * 0.62;
+        } else if (t > 3550 && t < 4300) {
+          const p = (t - 3550) / (4300 - 3550);
+          spin = (1 - easeInOutCubic(p)) * 0.62;
+        }
+
+        const baseAngles = [-2.55, -0.58, 0.58, 2.55];
+        let wireMarkup = "";
+
+        for (let i = 0; i < cards.length; i++) {
+          const card = cards[i];
+          const inStart = 950 + i * 110;
+          const inEnd = inStart + 420;
+          const outStart = 3420 + (cards.length - 1 - i) * 85;
+          const outEnd = outStart + 380;
+
+          let p = 0;
+          if (t < inStart) p = 0;
+          else if (t < inEnd) p = easeOutCubic((t - inStart) / (inEnd - inStart));
+          else if (t <= outStart) p = 1;
+          else if (t < outEnd)
+            p = 1 - easeInOutCubic((t - outStart) / (outEnd - outStart));
+          else p = 0;
+
+          const angle = baseAngles[i] + spin;
+          const ox = Math.cos(angle) * rx * p;
+          const oy = Math.sin(angle) * ry * p;
+          const sc = 0.82 + 0.18 * p;
+          card.style.opacity = p.toFixed(3);
+          card.style.transform = `translate(calc(-50% + ${ox.toFixed(1)}px), calc(-50% + ${oy.toFixed(1)}px)) scale(${sc.toFixed(3)})`;
+
+          if (p > 0.04) {
+            const tx = cx + ox;
+            const ty = cy + oy;
+            const mx = (cx + tx) / 2;
+            const color = card.dataset.color || "#94b9ed";
+            wireMarkup += `<path d="M ${cx.toFixed(1)} ${cy.toFixed(1)} C ${mx.toFixed(1)} ${cy.toFixed(1)}, ${mx.toFixed(1)} ${ty.toFixed(1)}, ${tx.toFixed(1)} ${ty.toFixed(1)}" stroke="${color}" stroke-opacity="${(p * 0.42).toFixed(3)}"/>`;
+          }
+        }
+        wiresSvg.innerHTML = wireMarkup;
+
+        if (!reduceMotion) {
+          loadingState.raf = requestAnimationFrame(stepLoadingScreen);
+        }
+      }
+
+      function dismissLoadingScreen() {
+        if (!loadingState.active) return;
+        loadingState.active = false;
+        if (loadingState.raf) {
+          cancelAnimationFrame(loadingState.raf);
+          loadingState.raf = 0;
+        }
+        if (loadingState.timer) {
+          clearTimeout(loadingState.timer);
+          loadingState.timer = 0;
+        }
+        const el = $("loading-screen");
+        if (el) el.hidden = true;
+        requestAnimationFrame(() => {
+          if (welcomeVisible && welcomeStack.scene) {
+            paintWelcomeStack();
+          } else {
+            drawBoardDots();
+            if (state().fitted) fit();
+            else drawWires();
+          }
+        });
+      }
+
+      function finishInitialLoad() {
+        const elapsed = performance.now() - loadingState.startedAt;
+        const remaining = LOADING_MIN_MS - elapsed;
+        if (remaining <= 0) {
+          dismissLoadingScreen();
+        } else {
+          loadingState.timer = setTimeout(dismissLoadingScreen, remaining);
+        }
+      }
+
+      loadingState.raf = requestAnimationFrame(stepLoadingScreen);
+
       renderWorkspace();
       fit();
       frontend.visited = true;
-      loadLiveGraph(false);
+      loadLiveGraph(false).finally(finishInitialLoad);
     </script>
   </body>
 </html>

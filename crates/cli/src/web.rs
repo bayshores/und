@@ -3621,6 +3621,8 @@ mod tests {
             "id=\"welcome-open-folder\"",
             "id=\"welcome-stack-canvas\"",
             "id=\"brand-home\"",
+            "id=\"loading-screen\"",
+            "dismissLoadingScreen",
             "/api/welcome/stack",
             "an exact map of your codebase, read from the code itself",
             "showWelcomeScreen",
