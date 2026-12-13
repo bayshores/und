@@ -13,11 +13,16 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
+use und_core::impact::{
+    self, format_claude_note, recent_commits, suggested_test_command, GIT_DID_NOT_RUN,
+    NOT_A_COMMIT_NAME, NOT_A_GIT_PROJECT, NO_COMMITS_YET, NO_COMMIT_CALLED,
+};
 use und_core::lang::{classify, FileClass};
 use und_core::layout_stack::{build_stack, stress_scene, SLAB};
 use und_core::model::{EdgeKind, Graph, NodeKind};
 use und_core::parts::PartKind;
 use und_core::path_text;
+use und_core::plain::plain_role_for_file;
 use und_core::project_file;
 use und_core::requests::{requests_in_store, Requests};
 use und_core::store::Store;
@@ -104,6 +109,7 @@ struct ActiveWorkspace {
     db_path: Option<PathBuf>,
     revision: u64,
     meta: ProjectMeta,
+    index: Arc<GraphIndex>,
     file_symbols: HashMap<String, Vec<FileSymbol>>,
     payload: String,
     files_payload: String,
@@ -155,6 +161,7 @@ impl ServerState {
             db_path,
             revision,
             meta: scanned.meta,
+            index: scanned.index,
             file_symbols: scanned.file_symbols,
             payload: scanned.payload,
             files_payload: scanned.files_payload,
@@ -201,6 +208,7 @@ impl ServerState {
                 current.root = root;
                 current.revision = revision;
                 current.meta = scanned.meta;
+                current.index = scanned.index;
                 current.file_symbols = scanned.file_symbols;
                 current.payload = scanned.payload;
                 current.files_payload = scanned.files_payload;
@@ -216,6 +224,18 @@ impl ServerState {
                     ws.canonical_root.clone(),
                     ws.revision,
                     ws.file_symbols.clone(),
+                )
+            })
+        })
+    }
+
+    fn active_changes_context(&self) -> Option<(PathBuf, u64, Arc<GraphIndex>)> {
+        self.active.read().ok().and_then(|guard| {
+            guard.as_ref().map(|ws| {
+                (
+                    ws.canonical_root.clone(),
+                    ws.revision,
+                    Arc::clone(&ws.index),
                 )
             })
         })
@@ -350,6 +370,7 @@ struct ScannedWorkspace {
     payload: String,
     files_payload: String,
     meta: ProjectMeta,
+    index: Arc<GraphIndex>,
     file_symbols: HashMap<String, Vec<FileSymbol>>,
 }
 
@@ -405,6 +426,7 @@ fn scan_and_build_json(
         payload: serde_json::to_string(&payload)?,
         files_payload: serde_json::to_string(&files_payload)?,
         meta,
+        index: Arc::new(index),
         file_symbols,
     })
 }
@@ -599,6 +621,8 @@ fn origin_host(origin: &str) -> Option<&str> {
 fn is_mutating_or_sensitive(req: &HttpRequest) -> bool {
     matches!(req.method.as_str(), "POST" | "PUT" | "DELETE" | "PATCH")
         || req.path == "/api/projects"
+        || req.path == "/api/changes"
+        || req.path.starts_with("/api/changes/")
         || req.path.starts_with("/api/fs/")
         || req.path.starts_with("/api/project/")
         || req.path.starts_with("/api/welcome/")
@@ -641,6 +665,8 @@ fn dispatch_request(req: &HttpRequest, state: &ServerState) -> HttpResponse {
         ("GET", "/api/files") => HttpResponse::json_raw("200 OK", state.files_payload()),
         ("GET", "/api/projects") => handle_projects_list(state),
         ("GET", "/api/welcome/stack") => handle_welcome_stack(state),
+        ("GET", "/api/changes") => handle_changes(req, state),
+        ("GET", "/api/changes/commits") => handle_changes_commits(state),
         ("POST", "/api/project/open") => handle_project_open(req, state),
         ("POST", "/api/project/pick") => handle_project_pick(req, state, pick_folder_native),
         ("GET", "/api/fs/list") => handle_fs_list(req, state),
@@ -680,6 +706,112 @@ fn dispatch_request(req: &HttpRequest, state: &ServerState) -> HttpResponse {
                 "root": state.active_root_display(),
             }),
         ),
+    }
+}
+
+fn classify_changes_error(message: &str) -> &'static str {
+    let lower = message.to_ascii_lowercase();
+    if lower.contains(NOT_A_GIT_PROJECT) || lower.contains("not a git repository") {
+        "not_git_repo"
+    } else if lower.contains(NO_COMMITS_YET) {
+        "no_commits_yet"
+    } else if lower.contains(GIT_DID_NOT_RUN) {
+        "git_missing"
+    } else if lower.contains(NOT_A_COMMIT_NAME) || lower.contains(NO_COMMIT_CALLED) {
+        "invalid_commit"
+    } else {
+        "error"
+    }
+}
+
+fn handle_changes_commits(state: &ServerState) -> HttpResponse {
+    let Some(canonical_root) = state.active_canonical_root() else {
+        return HttpResponse::json("404 Not Found", &json!({ "error": "no project open" }));
+    };
+    let commits = recent_commits(&canonical_root);
+    HttpResponse::json("200 OK", &json!({ "commits": commits }))
+}
+
+fn handle_changes(req: &HttpRequest, state: &ServerState) -> HttpResponse {
+    let Some((canonical_root, revision, index)) = state.active_changes_context() else {
+        return HttpResponse::json("404 Not Found", &json!({ "error": "no project open" }));
+    };
+    let since = req
+        .query
+        .as_deref()
+        .and_then(|q| query_param(q, "since"))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "HEAD".to_string());
+
+    let commits = recent_commits(&canonical_root);
+    match impact::changes_since(&canonical_root, &since) {
+        Ok(changes) => {
+            let result = index.impact(&since, &changes);
+            let mut test_commands: BTreeMap<String, String> = BTreeMap::new();
+            for test_path in &result.tests {
+                test_commands.insert(
+                    test_path.clone(),
+                    suggested_test_command(&canonical_root, test_path),
+                );
+            }
+            let mut claude_notes: BTreeMap<String, String> = BTreeMap::new();
+            let mut file_roles: BTreeMap<String, String> = BTreeMap::new();
+            for changed in &result.changed {
+                claude_notes.insert(
+                    changed.path.clone(),
+                    format_claude_note(&result, Some(&changed.path)),
+                );
+                if let Some(node) = index.node_index(&changed.path).map(|i| &index.nodes()[i]) {
+                    file_roles.insert(changed.path.clone(), plain_role_for_file(node));
+                }
+            }
+            for affected in &result.affected {
+                if !file_roles.contains_key(&affected.path) {
+                    if let Some(node) = index.node_index(&affected.path).map(|i| &index.nodes()[i])
+                    {
+                        file_roles.insert(affected.path.clone(), plain_role_for_file(node));
+                    }
+                }
+            }
+            let status = if result.changed.is_empty() {
+                "clean"
+            } else {
+                "has_changes"
+            };
+            HttpResponse::json(
+                "200 OK",
+                &json!({
+                    "status": status,
+                    "revision": revision,
+                    "since": result.since,
+                    "commits": commits,
+                    "impact": result,
+                    "testCommands": test_commands,
+                    "claudeNotes": claude_notes,
+                    "fileRoles": file_roles,
+                }),
+            )
+        }
+        Err(err) => {
+            let message = err.to_string();
+            let kind = classify_changes_error(&message);
+            let http_status = if kind == "invalid_commit" {
+                "400 Bad Request"
+            } else {
+                "200 OK"
+            };
+            HttpResponse::json(
+                http_status,
+                &json!({
+                    "status": kind,
+                    "revision": revision,
+                    "since": since,
+                    "commits": commits,
+                    "error": message,
+                }),
+            )
+        }
     }
 }
 
@@ -3627,8 +3759,121 @@ mod tests {
             "an exact map of your codebase, read from the code itself",
             "showWelcomeScreen",
             "hideWelcomeScreen",
+            "id=\"changes-tab\"",
+            "id=\"diff-drawer\"",
+            "/api/changes",
+            "loadChanges",
+            "renderDiffDrawer",
         ] {
             assert!(html.contains(needle), "expected {needle} in index.html");
         }
+    }
+
+    #[test]
+    fn api_changes_returns_diff_affected_tests_and_notes() {
+        let base = std::env::temp_dir().join(format!("und-web-changes-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("src")).unwrap();
+
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(["-c", "user.name=und", "-c", "user.email=und@example.com"])
+                .args(args)
+                .current_dir(&base)
+                .output()
+                .expect("git installed");
+            assert!(out.status.success(), "git {args:?}");
+        };
+
+        git(&["init", "-q", "-b", "main"]);
+        fs::write(
+            base.join("src/math.ts"),
+            "export function add(a: number, b: number) {\n  return a + b;\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            base.join("src/app.ts"),
+            "import { add } from './math';\nexport function run() {\n  return add(1, 2);\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            base.join("src/math.test.ts"),
+            "import { add } from './math';\nadd(2, 3);\n",
+        )
+        .unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "initial"]);
+
+        // Modify math.ts and add a new file.
+        fs::write(
+            base.join("src/math.ts"),
+            "export function add(a: number, b: number) {\n  return a + b + 1;\n}\n",
+        )
+        .unwrap();
+        fs::write(base.join("src/extra.ts"), "export const flag = true;\n").unwrap();
+
+        let state = ServerState::new_for_test("127.0.0.1".into(), None);
+        state.open_workspace(base.clone(), None).unwrap();
+
+        let resp = dispatch_request(
+            &make_req("GET /api/changes?since=HEAD HTTP/1.1\r\nHost: 127.0.0.1:3847\r\n\r\n"),
+            &state,
+        );
+        assert_eq!(resp.status, "200 OK");
+        let body: Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(body["status"], "has_changes");
+        assert_eq!(body["since"], "HEAD");
+        let changed = body["impact"]["changed"].as_array().unwrap();
+        assert!(changed.iter().any(|c| c["path"] == "src/math.ts"));
+        assert!(changed.iter().any(|c| c["path"] == "src/extra.ts"));
+        let affected = body["impact"]["affected"].as_array().unwrap();
+        assert!(affected.iter().any(|a| a["path"] == "src/app.ts"));
+        assert!(body["testCommands"]["src/math.test.ts"]
+            .as_str()
+            .is_some_and(|cmd| cmd.contains("vitest")));
+        assert!(body["claudeNotes"]["src/math.ts"]
+            .as_str()
+            .is_some_and(|note| note.contains("src/math.ts")));
+
+        // Flag injection must be rejected with 400 Bad Request.
+        let bad = dispatch_request(
+            &make_req("GET /api/changes?since=--exec=bad HTTP/1.1\r\nHost: 127.0.0.1:3847\r\n\r\n"),
+            &state,
+        );
+        assert_eq!(bad.status, "400 Bad Request");
+        let bad_body: Value = serde_json::from_slice(&bad.body).unwrap();
+        assert_eq!(bad_body["status"], "invalid_commit");
+
+        // Cross-origin request must be blocked with 403 Forbidden.
+        let xorigin = dispatch_request(
+            &make_req(
+                "GET /api/changes HTTP/1.1\r\nHost: 127.0.0.1:3847\r\nOrigin: https://evil.example\r\n\r\n",
+            ),
+            &state,
+        );
+        assert_eq!(xorigin.status, "403 Forbidden");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn api_changes_reports_not_git_repo_cleanly() {
+        let base = std::env::temp_dir().join(format!("und-web-nogit-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("src")).unwrap();
+        fs::write(base.join("src/index.ts"), "export const x = 1;\n").unwrap();
+
+        let state = ServerState::new_for_test("127.0.0.1".into(), None);
+        state.open_workspace(base.clone(), None).unwrap();
+
+        let resp = dispatch_request(
+            &make_req("GET /api/changes HTTP/1.1\r\nHost: 127.0.0.1:3847\r\n\r\n"),
+            &state,
+        );
+        assert_eq!(resp.status, "200 OK");
+        let body: Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(body["status"], "not_git_repo");
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

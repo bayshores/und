@@ -883,6 +883,267 @@
         color: #c1dabb;
         white-space: pre-wrap;
       }
+      .tab-badge {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        min-width: 17px;
+        height: 17px;
+        padding: 0 5px;
+        margin-left: 5px;
+        border-radius: 999px;
+        background: rgba(240, 179, 90, 0.2);
+        color: #f4c274;
+        font: 600 10.5px/1 var(--mono);
+      }
+      .changes-controls {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        padding: 6px 8px 10px;
+        border-bottom: 1px solid #353941;
+        margin-bottom: 8px;
+      }
+      .changes-select {
+        flex: 1;
+        min-width: 0;
+        background: #1b1e22;
+        color: var(--text);
+        border: 1px solid #454a54;
+        border-radius: 7px;
+        padding: 5px 8px;
+        font: 12px/1.3 var(--sans);
+      }
+      .changes-summary {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+        padding: 0 8px 8px;
+        font: 11px/1.3 var(--mono);
+        color: #a7b0be;
+      }
+      .changes-pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        padding: 2px 7px;
+        border-radius: 999px;
+        background: #272b33;
+        border: 1px solid #3c424d;
+      }
+      .changes-pill.added { color: #8fd9a8; border-color: rgba(143, 217, 168, 0.35); }
+      .changes-pill.edited { color: #f4c274; border-color: rgba(244, 194, 116, 0.35); }
+      .changes-pill.deleted { color: #f08c8c; border-color: rgba(240, 140, 140, 0.35); }
+      .changes-pill.affected { color: #94b9ed; border-color: rgba(148, 185, 237, 0.35); }
+      .changes-item {
+        width: 100%;
+        display: flex;
+        align-items: center;
+        gap: 7px;
+        padding: 6px 8px;
+        border-radius: 7px;
+        border: 1px solid transparent;
+        background: transparent;
+        color: var(--text);
+        text-align: left;
+        cursor: pointer;
+        font: 12px/1.3 var(--sans);
+      }
+      .changes-item:hover {
+        background: #2a2e36;
+      }
+      .changes-item.selected {
+        background: #2d333d;
+        border-color: #5a6475;
+      }
+      .changes-dot {
+        width: 7px;
+        height: 7px;
+        border-radius: 50%;
+        flex-shrink: 0;
+      }
+      .changes-dot.added { background: #6fd394; }
+      .changes-dot.modified,
+      .changes-dot.renamed { background: #f0b35a; }
+      .changes-dot.deleted { background: #e87777; }
+      .changes-dot.affected { background: #7aa7e8; }
+      .changes-item-main {
+        min-width: 0;
+        flex: 1;
+        display: flex;
+        flex-direction: column;
+        gap: 1px;
+      }
+      .changes-item-name {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .changes-item-sub {
+        font: 10.5px/1.25 var(--mono);
+        color: #8c95a5;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .changes-stats {
+        flex-shrink: 0;
+        display: inline-flex;
+        gap: 4px;
+        font: 10.5px/1 var(--mono);
+      }
+      .changes-stats .add { color: #8fd9a8; }
+      .changes-stats .del { color: #f08c8c; }
+      .changes-test-row {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        padding: 5px 8px;
+        border-radius: 7px;
+      }
+      .changes-test-row:hover {
+        background: #262a32;
+      }
+      .changes-empty {
+        padding: 14px 10px;
+        color: #9ba4b4;
+        font: 12.5px/1.5 var(--sans);
+      }
+      .changes-empty strong {
+        display: block;
+        color: var(--text);
+        margin-bottom: 4px;
+      }
+      .node.diff-dim {
+        opacity: 0.3;
+        transition: opacity 0.16s ease;
+      }
+      .node.diff-dim:hover {
+        opacity: 0.75;
+      }
+      .node.diff-added {
+        box-shadow: 0 0 0 1.5px #6fd394, 0 10px 28px rgba(111, 211, 148, 0.16);
+      }
+      .node.diff-edited {
+        box-shadow: 0 0 0 1.5px #f0b35a, 0 10px 28px rgba(240, 179, 90, 0.16);
+      }
+      .node.diff-affected {
+        box-shadow: 0 0 0 1.5px #7aa7e8, 0 10px 28px rgba(122, 167, 232, 0.16);
+      }
+      .node.diff-selected {
+        box-shadow: 0 0 0 2.5px #ffffff, 0 14px 36px rgba(0, 0, 0, 0.55);
+      }
+      .file-diff-pill {
+        margin-left: auto;
+        padding: 1px 5px;
+        border-radius: 4px;
+        font: 600 9.5px/1.3 var(--mono);
+        letter-spacing: 0.02em;
+      }
+      .file-diff-pill.added { background: rgba(111, 211, 148, 0.2); color: #8fd9a8; }
+      .file-diff-pill.edited { background: rgba(240, 179, 90, 0.22); color: #f4c274; }
+      .file-diff-pill.affected { background: rgba(122, 167, 232, 0.22); color: #a7c8f5; }
+      .diff-drawer {
+        background: #1b1e22;
+        border-top: 1px solid #41454b;
+        height: 40%;
+        min-height: 200px;
+        max-height: 55%;
+        display: flex;
+        flex-direction: column;
+        overflow: hidden;
+      }
+      .diff-drawer[hidden] {
+        display: none;
+      }
+      .diff-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        padding: 8px 14px;
+        border-bottom: 1px solid #32363e;
+        background: #20242a;
+        flex-shrink: 0;
+      }
+      .diff-title-wrap {
+        min-width: 0;
+        display: flex;
+        align-items: baseline;
+        gap: 8px;
+        flex-wrap: wrap;
+      }
+      .diff-title {
+        margin: 0;
+        font: 600 13px/1.3 var(--mono);
+        color: var(--text);
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .diff-role {
+        font: 11.5px/1.2 var(--sans);
+        color: #9ba4b4;
+      }
+      .diff-actions {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        flex-shrink: 0;
+      }
+      .diff-warning {
+        padding: 7px 14px;
+        background: rgba(122, 167, 232, 0.12);
+        border-bottom: 1px solid rgba(122, 167, 232, 0.25);
+        color: #b7d2f8;
+        font: 12px/1.4 var(--sans);
+        flex-shrink: 0;
+      }
+      .diff-body {
+        flex: 1;
+        overflow: auto;
+        padding: 8px 0 14px;
+        font: 11.5px/1.55 var(--mono);
+      }
+      .diff-hunk {
+        margin-bottom: 10px;
+      }
+      .diff-hunk-head {
+        padding: 3px 14px;
+        background: #252a32;
+        color: #8ea7cc;
+        font-size: 11px;
+        border-top: 1px solid #30353e;
+        border-bottom: 1px solid #30353e;
+      }
+      .diff-line {
+        display: grid;
+        grid-template-columns: 42px 42px 16px 1fr;
+        padding: 0 14px 0 8px;
+        white-space: pre;
+      }
+      .diff-line.added {
+        background: rgba(111, 211, 148, 0.14);
+        color: #ccf0d8;
+      }
+      .diff-line.deleted {
+        background: rgba(232, 119, 119, 0.14);
+        color: #f6c2c2;
+      }
+      .diff-line.context {
+        color: #b7bfcc;
+      }
+      .diff-ln {
+        color: #6b7382;
+        text-align: right;
+        padding-right: 8px;
+        user-select: none;
+      }
+      .diff-sign {
+        text-align: center;
+        user-select: none;
+        opacity: 0.8;
+      }
       .dialog {
         color: var(--text);
         background: #24272d;
@@ -2047,7 +2308,14 @@
           </button>
           <button id="explore-tab">
             <span data-icon="graph"></span>Explore</button
-          ><button id="build-tab"><span data-icon="blocks"></span>Build</button>
+          ><button id="build-tab"><span data-icon="blocks"></span>Build</button
+          ><button id="changes-tab">
+            <span data-icon="diff"></span>Changes<span
+              id="changes-badge"
+              class="tab-badge"
+              hidden
+            ></span>
+          </button>
         </nav>
         <div class="topbar-actions">
           <button id="open-project" class="soft" hidden title="Open another project">
@@ -2190,6 +2458,42 @@
             </div>
             <pre id="log" aria-live="polite"></pre>
           </section>
+          <section
+            id="diff-drawer"
+            class="diff-drawer"
+            aria-label="File diff"
+            hidden
+          >
+            <div class="diff-head">
+              <div class="diff-title-wrap">
+                <h2 id="diff-title" class="diff-title"></h2>
+                <span id="diff-role" class="diff-role"></span>
+                <span id="diff-stats" class="changes-stats"></span>
+              </div>
+              <div class="diff-actions">
+                <button id="diff-focus" class="mini-btn" title="Focus on map">
+                  Focus on map
+                </button>
+                <button
+                  id="diff-copy-note"
+                  class="mini-btn"
+                  title="Copy review note for your coding agent"
+                >
+                  Copy note for agent
+                </button>
+                <button
+                  id="close-diff"
+                  class="icon-btn"
+                  title="Close diff (Esc)"
+                  aria-label="Close diff"
+                >
+                  <span data-icon="x"></span>
+                </button>
+              </div>
+            </div>
+            <div id="diff-warning" class="diff-warning" hidden></div>
+            <div id="diff-body" class="diff-body"></div>
+          </section>
         </main>
       </div>
       <footer class="bottom">
@@ -2246,6 +2550,8 @@
           "M7 3H3v4 M17 3h4v4 M3 17v4h4 M21 17v4h-4 M7 8h4v4H7z M13 12h4v4h-4z",
         check: "M4 12l5 5L20 6",
         refresh: "M21 12a9 9 0 11-2.64-6.36L21 8 M21 3v5h-5",
+        diff: "M12 3v18 M4 8h6 M7 5v6 M14 16h6",
+        copy: "M9 9h11v11H9z M5 15H4a1 1 0 01-1-1V4a1 1 0 011-1h10a1 1 0 011 1v1",
       };
       $("symbols").innerHTML = Object.entries(icons)
         .map(
@@ -2764,8 +3070,17 @@ def get_report():
         palettePoint = null,
         edgeKind = "calls",
         highlight = null;
-      const graphs = { frontend, explore, build };
-      const state = () => graphs[mode];
+      const changesState = {
+        since: "HEAD",
+        loading: false,
+        loaded: false,
+        data: null,
+        error: null,
+        selectedFile: null,
+        requestSeq: 0,
+      };
+      const graphs = { frontend, explore, build, changes: explore };
+      const state = () => graphs[mode] || explore;
       const nodeBy = (id, g = state()) => g.nodes.find((n) => n.id === id);
       const owner = (file) => state().nodes.find((n) => n.files.includes(file));
       const short = (file) => files[file].path.split("/").pop();
@@ -2822,6 +3137,304 @@ def get_report():
           )
           .join("");
       }
+      function changeLookup() {
+        const changed = new Map();
+        const affected = new Map();
+        const impact = changesState.data?.impact;
+        if (!impact) return { changed, affected };
+        for (const f of impact.changed || []) changed.set(f.path, f);
+        for (const f of impact.affected || []) affected.set(f.path, f);
+        return { changed, affected };
+      }
+      function updateChangesBadge() {
+        const badge = $("changes-badge");
+        if (!badge) return;
+        const count = changesState.data?.impact?.changed?.length || 0;
+        if (liveMode && workspaceOpened && count > 0) {
+          badge.textContent = String(count);
+          badge.hidden = false;
+        } else {
+          badge.hidden = true;
+        }
+      }
+      async function loadChanges(since = changesState.since, { silent = false } = {}) {
+        if (!liveMode || !workspaceOpened) return;
+        const target = (since || "HEAD").trim() || "HEAD";
+        const seq = ++changesState.requestSeq;
+        changesState.since = target;
+        if (!silent) {
+          changesState.loading = true;
+          changesState.error = null;
+          if (mode === "changes") renderSide();
+        }
+        try {
+          const res = await fetch(
+            `/api/changes?since=${encodeURIComponent(target)}`,
+          );
+          const data = await res.json().catch(() => ({}));
+          if (seq !== changesState.requestSeq) return;
+          changesState.loading = false;
+          changesState.loaded = true;
+          changesState.data = data;
+          changesState.error = res.ok ? null : data.error || `HTTP ${res.status}`;
+          if (data.since) changesState.since = data.since;
+          if (
+            changesState.selectedFile &&
+            !(data.impact?.changed || []).some(
+              (f) => f.path === changesState.selectedFile,
+            )
+          ) {
+            changesState.selectedFile = null;
+          }
+          updateChangesBadge();
+          if (mode === "changes") {
+            renderSide();
+            renderNodes();
+            renderDiffDrawer();
+          }
+        } catch (err) {
+          if (seq !== changesState.requestSeq) return;
+          changesState.loading = false;
+          changesState.loaded = true;
+          changesState.error = err?.message || "Could not load git changes";
+          if (mode === "changes") renderSide();
+        }
+      }
+      function focusPathOnCanvas(path) {
+        const fileId = Object.keys(files).find((id) => files[id]?.path === path);
+        if (!fileId) return false;
+        const node = explore.nodes.find((n) => n.files.includes(fileId));
+        if (!node) return false;
+        explore.selected = node.id;
+        node.expanded = true;
+        renderNodes();
+        const r = $("board").getBoundingClientRect();
+        const el = $("nodes").querySelector(`[data-node="${node.id}"]`);
+        const w = el ? el.offsetWidth : 240;
+        const h = el ? el.offsetHeight : 140;
+        const s = Math.max(0.85, Math.min(1.15, explore.scale));
+        explore.scale = s;
+        explore.x = r.width / 2 - (node.x + w / 2) * s;
+        explore.y = r.height / 2 - (node.y + h / 2) * s;
+        explore.fitted = false;
+        camera();
+        return true;
+      }
+      function selectChangedFile(path, { focus = true } = {}) {
+        changesState.selectedFile = path;
+        renderSide();
+        renderNodes();
+        renderDiffDrawer();
+        if (focus) focusPathOnCanvas(path);
+      }
+      function closeDiffDrawer() {
+        changesState.selectedFile = null;
+        if ($("diff-drawer")) $("diff-drawer").hidden = true;
+        if (mode === "changes") {
+          renderSide();
+          renderNodes();
+        }
+      }
+      function renderDiffDrawer() {
+        const drawer = $("diff-drawer");
+        if (!drawer) return;
+        if (mode !== "changes" || !changesState.selectedFile) {
+          drawer.hidden = true;
+          return;
+        }
+        const impact = changesState.data?.impact;
+        const file = (impact?.changed || []).find(
+          (f) => f.path === changesState.selectedFile,
+        );
+        if (!file) {
+          drawer.hidden = true;
+          return;
+        }
+        drawer.hidden = false;
+        $("diff-title").textContent = file.path;
+        $("diff-role").textContent =
+          changesState.data?.fileRoles?.[file.path] || file.status;
+        $("diff-stats").innerHTML =
+          `<span class="add">+${file.added_lines || 0}</span><span class="del">-${file.deleted_lines || 0}</span>`;
+
+        const callers = (impact?.affected || []).filter((aff) => {
+          if ((aff.imports || []).includes(file.path)) return true;
+          const prefix = `${file.path}#`;
+          return (aff.uses || []).some(
+            (u) =>
+              u.id?.startsWith(prefix) ||
+              (file.symbols || []).some((s) => s.id === u.id),
+          );
+        });
+        const warn = $("diff-warning");
+        if (callers.length) {
+          const names = callers
+            .slice(0, 4)
+            .map((c) => c.path)
+            .join(", ");
+          const extra =
+            callers.length > 4 ? ` and ${callers.length - 4} more` : "";
+          warn.textContent = `Recommended before committing: ${callers.length} untouched ${callers.length === 1 ? "file uses" : "files use"} this code (${names}${extra}).`;
+          warn.hidden = false;
+        } else {
+          warn.hidden = true;
+        }
+
+        const hunks = file.diff_hunks || [];
+        if (!hunks.length) {
+          $("diff-body").innerHTML = `<div class="changes-empty"><strong>${
+            file.status === "deleted"
+              ? "File deleted"
+              : "No textual diff hunks"
+          }</strong>${
+            file.status === "deleted"
+              ? "This file was removed compared to the selected commit."
+              : "Binary file or metadata-only change."
+          }</div>`;
+          return;
+        }
+        $("diff-body").innerHTML = hunks
+          .map((hunk) => {
+            const header =
+              hunk.header ||
+              `@@ -${hunk.old_start},${hunk.old_count} +${hunk.new_start},${hunk.new_count} @@`;
+            const lines = (hunk.lines || [])
+              .map((line) => {
+                const sign =
+                  line.kind === "added"
+                    ? "+"
+                    : line.kind === "deleted"
+                      ? "-"
+                      : " ";
+                const oldN = line.old_line ?? "";
+                const newN = line.new_line ?? "";
+                return `<div class="diff-line ${esc(line.kind)}"><span class="diff-ln">${oldN}</span><span class="diff-ln">${newN}</span><span class="diff-sign">${sign}</span><span>${esc(line.text || "")}</span></div>`;
+              })
+              .join("");
+            return `<div class="diff-hunk"><div class="diff-hunk-head">${esc(header)}</div>${lines}</div>`;
+          })
+          .join("");
+      }
+      function renderChangesSidebar() {
+        if (!liveMode || !workspaceOpened) {
+          return '<div class="changes-empty"><strong>Open a local project</strong>Changes inspects your local Git repository against HEAD, a base branch, or recent commits.</div>';
+        }
+        const commits = changesState.data?.commits || [
+          {
+            rev: changesState.since || "HEAD",
+            label: "right now",
+            subject: "your edits since the last commit",
+            kind: "working",
+          },
+        ];
+        const selectOptions = commits
+          .map(
+            (c) =>
+              `<option value="${esc(c.rev)}" ${c.rev === changesState.since ? "selected" : ""}>${esc(c.label)} (${esc(c.rev)}) — ${esc(c.subject)}</option>`,
+          )
+          .join("");
+        const controls = `<div class="changes-controls"><select id="changes-commit-select" class="changes-select" aria-label="Compare against commit or branch">${selectOptions}</select><button class="icon-btn" data-changes-refresh title="Refresh changes" aria-label="Refresh changes">${icon("refresh")}</button></div>`;
+
+        if (changesState.loading && !changesState.data) {
+          return `${controls}<div class="changes-empty">Reading git diff…</div>`;
+        }
+        if (changesState.error) {
+          return `${controls}<div class="changes-empty"><strong>Could not load changes</strong>${esc(changesState.error)}</div>`;
+        }
+        const status = changesState.data?.status;
+        if (status === "not_git_repo") {
+          return `${controls}<div class="changes-empty"><strong>Not a Git repository</strong>Initialize git and make a commit to inspect changes and impact here.</div>`;
+        }
+        if (status === "no_commits_yet") {
+          return `${controls}<div class="changes-empty"><strong>No commits yet</strong>Make a first commit so und has a baseline to compare against.</div>`;
+        }
+        if (status === "clean") {
+          return `${controls}<div class="changes-empty"><strong>No changes since ${esc(changesState.since)}</strong>Your working tree matches this baseline. Pick another commit or branch above to inspect earlier work.</div>`;
+        }
+        if (status && status !== "has_changes") {
+          return `${controls}<div class="changes-empty"><strong>Git comparison unavailable</strong>${esc(changesState.data?.error || status)}</div>`;
+        }
+
+        const impact = changesState.data?.impact;
+        if (!impact) {
+          return `${controls}<div class="changes-empty">Loading changes…</div>`;
+        }
+
+        const q = ($("filter").value || "").trim().toLowerCase();
+        const matches = (p) => !q || p.toLowerCase().includes(q);
+        const changed = (impact.changed || []).filter((f) => matches(f.path));
+        const edited = changed.filter(
+          (f) => f.status === "modified" || f.status === "renamed",
+        );
+        const added = changed.filter((f) => f.status === "added");
+        const deleted = changed.filter((f) => f.status === "deleted");
+        const affected = (impact.affected || []).filter((f) => matches(f.path));
+        const tests = (impact.tests || []).filter((p) => matches(p));
+        const testCmds = changesState.data?.testCommands || {};
+
+        const summary = `<div class="changes-summary">${
+          edited.length
+            ? `<span class="changes-pill edited">${edited.length} edited</span>`
+            : ""
+        }${
+          added.length
+            ? `<span class="changes-pill added">${added.length} new</span>`
+            : ""
+        }${
+          deleted.length
+            ? `<span class="changes-pill deleted">${deleted.length} deleted</span>`
+            : ""
+        }${
+          affected.length
+            ? `<span class="changes-pill affected">${affected.length} affected</span>`
+            : ""
+        }</div>`;
+
+        const renderChangedRow = (f) => {
+          const sel = changesState.selectedFile === f.path ? "selected" : "";
+          const syms = (f.symbols || []).map((s) => s.name).slice(0, 3);
+          const sub = syms.length
+            ? syms.join(", ")
+            : changesState.data?.fileRoles?.[f.path] || f.path;
+          return `<button class="changes-item ${sel}" data-change-file="${esc(f.path)}" title="${esc(f.path)}"><span class="changes-dot ${esc(f.status)}"></span><span class="changes-item-main"><span class="changes-item-name">${esc(f.path)}</span><span class="changes-item-sub">${esc(sub)}</span></span><span class="changes-stats"><span class="add">+${f.added_lines || 0}</span><span class="del">-${f.deleted_lines || 0}</span></span></button>`;
+        };
+
+        let html = controls + summary;
+        if (edited.length) {
+          html += `<div class="section-title"><span class="eyebrow">Edited</span></div>${edited.map(renderChangedRow).join("")}`;
+        }
+        if (added.length) {
+          html += `<div class="section-title"><span class="eyebrow">New</span></div>${added.map(renderChangedRow).join("")}`;
+        }
+        if (deleted.length) {
+          html += `<div class="section-title"><span class="eyebrow">Deleted</span></div>${deleted.map(renderChangedRow).join("")}`;
+        }
+        if (affected.length) {
+          html += `<div class="section-title"><span class="eyebrow">Might be affected</span></div>${affected
+            .map((a) => {
+              const uses = (a.uses || []).map((u) => u.name).slice(0, 3);
+              const sub = uses.length
+                ? `uses ${uses.join(", ")}`
+                : (a.imports || []).length
+                  ? `imports ${a.imports.slice(0, 2).join(", ")}`
+                  : "references changed code";
+              return `<button class="changes-item" data-affected-file="${esc(a.path)}" title="${esc(a.path)}"><span class="changes-dot affected"></span><span class="changes-item-main"><span class="changes-item-name">${esc(a.path)}</span><span class="changes-item-sub">${esc(sub)}</span></span></button>`;
+            })
+            .join("")}`;
+        }
+        if (tests.length) {
+          html += `<div class="section-title"><span class="eyebrow">Tests to run</span></div>${tests
+            .map((t) => {
+              const cmd = testCmds[t] || t;
+              return `<div class="changes-test-row"><span class="changes-item-main"><span class="changes-item-name">${esc(t)}</span><span class="changes-item-sub">${esc(cmd)}</span></span><button class="mini-btn" data-copy-test="${esc(cmd)}" title="Copy test command">${icon("copy")}Copy</button></div>`;
+            })
+            .join("")}`;
+        }
+        if (!edited.length && !added.length && !deleted.length && !affected.length) {
+          html += '<p class="empty">No matching changes.</p>';
+        }
+        return html;
+      }
       function fileCard(n, f, links, split) {
         const open = n.open.includes(f);
         const traceFile =
@@ -2831,7 +3444,22 @@ def get_report():
             (f === "orderList" && frontend.trace === "list") ||
             (frontend.trace === "total" &&
               (f === "totalView" || f === "pricing")));
-        return `<div class="file-card ${open ? "open" : ""} ${traceFile ? "trace-file" : ""}"><button class="file-title" data-file="${f}" aria-expanded="${open}" title="${files[f].path}">${fileSockets(f, links)}${fileBadge(f)}${short(f)}${icon(open ? "down" : "right")}</button>${open && !split ? fileSource(f) : ""}</div>`;
+        let diffPill = "";
+        if (mode === "changes" && files[f]?.path) {
+          const { changed, affected } = changeLookup();
+          const cf = changed.get(files[f].path);
+          if (cf) {
+            const cls = cf.status === "added" ? "added" : "edited";
+            const text =
+              cf.status === "added"
+                ? `NEW +${cf.added_lines || 0}`
+                : `+${cf.added_lines || 0} -${cf.deleted_lines || 0}`;
+            diffPill = `<span class="file-diff-pill ${cls}">${text}</span>`;
+          } else if (affected.has(files[f].path)) {
+            diffPill = `<span class="file-diff-pill affected">AFFECTED</span>`;
+          }
+        }
+        return `<div class="file-card ${open ? "open" : ""} ${traceFile ? "trace-file" : ""}"><button class="file-title" data-file="${f}" aria-expanded="${open}" title="${files[f].path}">${fileSockets(f, links)}${fileBadge(f)}${short(f)}${diffPill}${icon(open ? "down" : "right")}</button>${open && !split ? fileSource(f) : ""}</div>`;
       }
       function fileSource(f) {
         const mark = mode === "frontend" ? frontend.highlight : highlight;
@@ -2946,7 +3574,7 @@ def get_report():
               label: e.label || nodeBy(e.from, build).output || "data",
             }));
         const links =
-          mode === "explore"
+          mode === "explore" || mode === "changes"
             ? dependencies()
             : liveMode
               ? liveFrontendLinks()
@@ -3009,6 +3637,9 @@ def get_report():
           drawWires();
           return;
         }
+        const diffMaps = mode === "changes" ? changeLookup() : null;
+        const hasChangesOverlay =
+          diffMaps && (diffMaps.changed.size > 0 || diffMaps.affected.size > 0);
         $("nodes").innerHTML = g.nodes
           .map((n) => {
             const incoming =
@@ -3024,7 +3655,29 @@ def get_report():
                     ? 555
                     : 294
                   : 207;
-            return `<article class="node ${traceNodeClass(n.id)} ${n.id === g.selected ? "selected" : ""} ${running === n.id ? "running" : ""} ${issues[n.id] ? "error" : ""}" data-node="${n.id}" style="--tint:${n.color};--columns:${cols};left:${n.x}px;top:${n.y}px;width:${width}px"><button class="node-head" aria-expanded="${n.expanded}" aria-label="${esc(n.name)} module"><span class="node-icon">${icon(n.icon)}</span><span class="node-name">${esc(n.name)}</span><span class="chev">${icon(n.expanded ? "down" : "right")}</span></button><div class="port-row">${incoming ? port(n, "left", incoming, mode === "build") : ""}${outgoing ? port(n, "right", outgoing, mode === "build") : ""}</div><div class="node-body">${mode === "build" ? `<div class="node-meta">${icon("code")}${esc(n.symbol || n.name)}</div>` : ""}${n.expanded && n.id === "screen" ? previewCard() : n.expanded && n.id === "fe-routes" ? liveRoutesCard() : n.expanded ? fileGrid(n, links) : ""}${issues[n.id] ? `<div class="node-note">${esc(issues[n.id])}</div>` : ""}</div></article>`;
+            let diffClass = "";
+            if (hasChangesOverlay) {
+              const paths = (n.files || [])
+                .map((fid) => files[fid]?.path)
+                .filter(Boolean);
+              const selectedMatch =
+                changesState.selectedFile &&
+                paths.includes(changesState.selectedFile);
+              const hasEdited = paths.some((p) => {
+                const c = diffMaps.changed.get(p);
+                return c && (c.status === "modified" || c.status === "renamed");
+              });
+              const hasAdded = paths.some(
+                (p) => diffMaps.changed.get(p)?.status === "added",
+              );
+              const hasAffected = paths.some((p) => diffMaps.affected.has(p));
+              if (hasEdited) diffClass = "diff-edited";
+              else if (hasAdded) diffClass = "diff-added";
+              else if (hasAffected) diffClass = "diff-affected";
+              else diffClass = "diff-dim";
+              if (selectedMatch) diffClass += " diff-selected";
+            }
+            return `<article class="node ${traceNodeClass(n.id)} ${diffClass} ${n.id === g.selected ? "selected" : ""} ${running === n.id ? "running" : ""} ${issues[n.id] ? "error" : ""}" data-node="${n.id}" style="--tint:${n.color};--columns:${cols};left:${n.x}px;top:${n.y}px;width:${width}px"><button class="node-head" aria-expanded="${n.expanded}" aria-label="${esc(n.name)} module"><span class="node-icon">${icon(n.icon)}</span><span class="node-name">${esc(n.name)}</span><span class="chev">${icon(n.expanded ? "down" : "right")}</span></button><div class="port-row">${incoming ? port(n, "left", incoming, mode === "build") : ""}${outgoing ? port(n, "right", outgoing, mode === "build") : ""}</div><div class="node-body">${mode === "build" ? `<div class="node-meta">${icon("code")}${esc(n.symbol || n.name)}</div>` : ""}${n.expanded && n.id === "screen" ? previewCard() : n.expanded && n.id === "fe-routes" ? liveRoutesCard() : n.expanded ? fileGrid(n, links) : ""}${issues[n.id] ? `<div class="node-note">${esc(issues[n.id])}</div>` : ""}</div></article>`;
           })
           .join("");
         // Leave a gap between connected nodes when opening source changes a module's footprint.
@@ -3132,11 +3785,14 @@ def get_report():
           const d = `M${a.x} ${a.y} C${c} ${a.y},${f} ${b.y},${b.x} ${b.y}`;
           return { d, internal, caption: !!(e.fromFile && e.toFile) };
         });
+        const diffMaps = mode === "changes" ? changeLookup() : null;
+        const hasChangesOverlay =
+          diffMaps && (diffMaps.changed.size > 0 || diffMaps.affected.size > 0);
         $("wires").innerHTML = links
           .map((e, i) => {
             const shape = shapes[i];
             if (!shape) return "";
-            const color =
+            let color =
               mode === "build" ? portColors[e.label] : nodeBy(e.to).color;
             const name =
               (e.fromFile ? short(e.fromFile) : nodeBy(e.from).name) +
@@ -3146,7 +3802,39 @@ def get_report():
               e.label + (e.handler ? " → " + e.handler : "");
             const tracing = mode === "frontend" && frontend.trace;
             const active = tracing && e.traces.includes(frontend.trace);
-            return `<g opacity="${tracing && !active ? 0.26 : 1}" style="color:${color}" data-wire="${i}"><title>${esc(name)}</title><path class="wire" d="${shape.d}" stroke="${color}" style="stroke-width:${active ? 3 : 2.1}"/><path class="direction" d="M-4 -3.5 L1.5 0 L-4 3.5" fill="none" stroke="${color}" stroke-width="2" pointer-events="none"/><path class="wire-target" role="button" tabindex="0" aria-label="${esc(name)}" data-edge="${i}" d="${shape.d}"/>${shape.caption ? `<g class="call-caption" data-edge="${i}"><rect rx="4"/><text x="0" y="0">${esc(e.label)}</text></g>` : ""}</g>`;
+            let opacity = tracing && !active ? 0.26 : 1;
+            let strokeWidth = active ? 3 : 2.1;
+            if (hasChangesOverlay) {
+              const fromPath = e.fromFile ? files[e.fromFile]?.path : null;
+              const toPath = e.toFile ? files[e.toFile]?.path : null;
+              const touchesChange =
+                (fromPath &&
+                  (diffMaps.changed.has(fromPath) ||
+                    diffMaps.affected.has(fromPath))) ||
+                (toPath &&
+                  (diffMaps.changed.has(toPath) ||
+                    diffMaps.affected.has(toPath)));
+              const linksImpact =
+                (fromPath &&
+                  diffMaps.affected.has(fromPath) &&
+                  toPath &&
+                  diffMaps.changed.has(toPath)) ||
+                (fromPath &&
+                  diffMaps.changed.has(fromPath) &&
+                  toPath &&
+                  diffMaps.changed.has(toPath));
+              if (linksImpact) {
+                color = "#f0b35a";
+                opacity = 1;
+                strokeWidth = 3;
+              } else if (touchesChange) {
+                opacity = 0.72;
+                strokeWidth = 2.3;
+              } else {
+                opacity = 0.14;
+              }
+            }
+            return `<g opacity="${opacity}" style="color:${color}" data-wire="${i}"><title>${esc(name)}</title><path class="wire" d="${shape.d}" stroke="${color}" style="stroke-width:${strokeWidth}"/><path class="direction" d="M-4 -3.5 L1.5 0 L-4 3.5" fill="none" stroke="${color}" stroke-width="2" pointer-events="none"/><path class="wire-target" role="button" tabindex="0" aria-label="${esc(name)}" data-edge="${i}" d="${shape.d}"/>${shape.caption ? `<g class="call-caption" data-edge="${i}"><rect rx="4"/><text x="0" y="0">${esc(e.label)}</text></g>` : ""}</g>`;
           })
           .join("");
         // Place labels and arrowheads on the actual curve, including short loops between sibling files.
@@ -3552,6 +4240,20 @@ def get_report():
         return rows(root, "", 0) || '<p class="empty">No matching files.</p>';
       }
       function renderSide() {
+        if (mode === "changes") {
+          $("sidebar").hidden = !sideVisible;
+          $("project-tool").classList.toggle("active", sideVisible);
+          $("library-tool").classList.remove("active");
+          $("side-title").textContent = "Changes";
+          $("filter").placeholder = "Filter changed files…";
+          $("side-list").innerHTML = renderChangesSidebar();
+          $("side-actions").innerHTML = "";
+          const sel = $("changes-commit-select");
+          if (sel) {
+            sel.onchange = () => loadChanges(sel.value);
+          }
+          return;
+        }
         const showFiles = mode !== "build";
         $("sidebar").hidden = !sideVisible;
         $("project-tool").classList.toggle("active", showFiles && sideVisible);
@@ -3587,12 +4289,14 @@ def get_report():
       }
       function renderWorkspace() {
         const isExplore = mode === "explore";
+        const isChanges = mode === "changes";
         $("explore-tab").setAttribute("aria-pressed", isExplore);
         const isFrontend = mode === "frontend";
         $("frontend-tab").setAttribute("aria-pressed", isFrontend);
         $("build-tab").setAttribute("aria-pressed", mode === "build");
+        $("changes-tab").setAttribute("aria-pressed", isChanges);
         $("scene-action").hidden = isFrontend;
-        $("run").hidden = isFrontend || liveMode;
+        $("run").hidden = isFrontend || isChanges || liveMode;
         $("open-project").hidden = !liveMode;
         $("rescan").hidden = !liveMode || !workspaceOpened;
         $("languages").textContent = liveMode
@@ -3602,27 +4306,32 @@ def get_report():
             : "Python";
         $("graph-title").textContent = isFrontend
           ? "Component graph"
-          : isExplore
-            ? "Module graph"
-            : "Program graph";
+          : isChanges
+            ? `Changes · ${changesState.since}`
+            : isExplore
+              ? "Module graph"
+              : "Program graph";
         $("board").setAttribute(
           "aria-label",
           isFrontend
             ? "Frontend canvas"
-            : isExplore
-              ? "Module canvas"
-              : "Program canvas",
+            : isChanges
+              ? "Changes canvas"
+              : isExplore
+                ? "Module canvas"
+                : "Program canvas",
         );
-        $("scene-action").innerHTML = isExplore
+        $("scene-action").innerHTML = isExplore || isChanges
           ? icon(edgeKind === "calls" ? "graph" : "load") + icon("down")
           : icon("plus") + "Add node";
         $("scene-action").setAttribute(
           "aria-label",
-          isExplore ? "Choose relationship type" : "Add node",
+          isExplore || isChanges ? "Choose relationship type" : "Add node",
         );
-        $("scene-action").title = isExplore
+        $("scene-action").title = isExplore || isChanges
           ? "Choose relationship type"
           : "Add node";
+        renderDiffDrawer();
         $("output").hidden = mode !== "build" || !build.outputVisible;
         renderSide();
         transform();
@@ -3668,6 +4377,10 @@ def get_report():
         space = false;
         $("filter").value = "";
         $("toast").hidden = true;
+        if (mode === "changes") {
+          sideVisible = true;
+          loadChanges(changesState.since);
+        }
         renderWorkspace();
         if (!state().visited || state().fitted) fit();
         state().visited = true;
@@ -4127,6 +4840,13 @@ def get_report():
         if (e.target.closest("[data-edge]"))
           return showEdge(+e.target.closest("[data-edge]").dataset.edge);
         if (file) {
+          if (mode === "changes" && files[file]?.path) {
+            const { changed } = changeLookup();
+            if (changed.has(files[file].path)) {
+              selectChangedFile(files[file].path, { focus: false });
+              return;
+            }
+          }
           const opened = n.open.includes(file);
           n.open = opened
             ? n.open.filter((f) => f !== file)
@@ -4177,6 +4897,24 @@ def get_report():
       $("frontend-tab").onclick = () => switchMode("frontend");
       $("explore-tab").onclick = () => switchMode("explore");
       $("build-tab").onclick = () => switchMode("build");
+      $("changes-tab").onclick = () => switchMode("changes");
+      $("close-diff").onclick = closeDiffDrawer;
+      $("diff-focus").onclick = () => {
+        if (changesState.selectedFile) {
+          focusPathOnCanvas(changesState.selectedFile);
+        }
+      };
+      $("diff-copy-note").onclick = async () => {
+        const path = changesState.selectedFile;
+        const note = path && changesState.data?.claudeNotes?.[path];
+        if (!note) return;
+        try {
+          await navigator.clipboard.writeText(note);
+          notify("Copied review note for agent");
+        } catch {
+          notify("Could not access clipboard");
+        }
+      };
       $("project-tool").onclick = () =>
         rail(mode === "frontend" ? "frontend" : "explore");
       $("library-tool").onclick = () => rail("build");
@@ -4223,6 +4961,26 @@ def get_report():
             sideVisible = false;
             renderSide();
           }
+        }
+        if (t.dataset.changeFile) {
+          selectChangedFile(t.dataset.changeFile);
+          if (innerWidth <= 760) {
+            sideVisible = false;
+            renderSide();
+          }
+        }
+        if (t.dataset.affectedFile) {
+          focusPathOnCanvas(t.dataset.affectedFile);
+          notify(`Focused affected file: ${t.dataset.affectedFile}`);
+        }
+        if (t.dataset.copyTest) {
+          navigator.clipboard
+            ?.writeText(t.dataset.copyTest)
+            .then(() => notify(`Copied: ${t.dataset.copyTest}`))
+            .catch(() => notify("Could not access clipboard"));
+        }
+        if (t.hasAttribute("data-changes-refresh")) {
+          loadChanges(changesState.since);
         }
         if (t.dataset.dir) {
           const d = t.dataset.dir;
@@ -4293,6 +5051,10 @@ def get_report():
         )
           fit();
         if (e.key === "Escape") {
+          if (mode === "changes" && changesState.selectedFile) {
+            closeDiffDrawer();
+            return;
+          }
           pending = null;
           gesture = null;
           renderNodes();
@@ -4532,13 +5294,24 @@ def get_report():
         const preferred = !sameProject ? readPreferredMode() : mode;
         mode = sameProject
           ? mode
-          : preferred && ["frontend", "explore", "build"].includes(preferred)
+          : preferred && ["frontend", "explore", "build", "changes"].includes(preferred)
             ? preferred
             : "explore";
+        if (!sameProject) {
+          changesState.since = "HEAD";
+          changesState.selectedFile = null;
+        }
+        changesState.data = null;
+        changesState.loaded = false;
+        changesState.error = null;
+        updateChangesBadge();
         renderWorkspace();
         fit();
         state().visited = true;
         syncSessionState();
+        if (workspaceOpened) {
+          loadChanges(changesState.since, { silent: mode !== "changes" });
+        }
 
         // Re-fetch any reopened files on rescan so disk edits show immediately.
         if (sameProject && previouslyOpenPaths.size) {
