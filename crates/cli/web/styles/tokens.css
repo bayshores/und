@@ -1,0 +1,62 @@
+/* Default Static Noir tokens — dynamically overwritten at runtime from
+   /api/settings (und-scene ThemeTokens) for 1:1 parity across all 6 built-in
+   and custom imported themes. */
+:root {
+  --font-ui: "B612", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  --window-bg: rgba(20, 22, 27, 0.94);
+  --window-bg-opaque: #14161b;
+  --window-border: rgba(255, 255, 255, 0.12);
+  --canvas-bg: #111318;
+  --canvas-dot: rgba(255, 255, 255, 0.08);
+
+  --surface-primary: #181b22;
+  --surface-sheet: #1a1e26;
+  --surface-elevated: #222732;
+  --surface-code: #14171e;
+  --popover-bg: #1c2029;
+
+  --control-bg: rgba(255, 255, 255, 0.06);
+  --control-active-bg: rgba(255, 255, 255, 0.14);
+  --control-hover-bg: rgba(255, 255, 255, 0.10);
+  --border-subtle: rgba(255, 255, 255, 0.09);
+  --border-strong: rgba(255, 255, 255, 0.18);
+
+  --text-primary: #eef1f6;
+  --text-secondary: #a5b0c2;
+  --text-muted: #7b8698;
+
+  --accent-primary: #6ba8eb;
+  --accent-incoming: #e6b450;
+  --accent-outgoing: #6ba8eb;
+  --accent-success: #56b881;
+  --accent-danger: #e06c65;
+  --accent-web-app: #7c93c3;
+  --accent-server: #c49b66;
+  --accent-bridge: #4eb8d0;
+  --accent-warning: #e0a342;
+  --accent-claim: #d96b59;
+
+  --primary-cta-bg: #eef1f6;
+  --primary-cta-text: #14161b;
+
+  --syntax-keyword: #b794f4;
+  --syntax-string: #68d391;
+  --syntax-function: #63b3ed;
+  --syntax-type: #4fd1c5;
+  --syntax-comment: #7b8698;
+  --syntax-code: #eef1f6;
+
+  --radius-card: 14px;
+  --radius-pill: 999px;
+  --radius-sm: 8px;
+  --ease-spring: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+html.less-motion *,
+html.less-motion *::before,
+html.less-motion *::after {
+  transition-duration: 0.001ms !important;
+  animation-duration: 0.001ms !important;
+}

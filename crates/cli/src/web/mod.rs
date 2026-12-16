@@ -1,5 +1,10 @@
 //! Local web server (`und web` / `und serve`) serving the interactive browser
-//! canvas backed by `und-core`.
+//! canvas backed by `und-core` and `und-scene`.
+
+mod api_desktop;
+mod assets;
+mod events;
+mod scene_bridge;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
@@ -7,7 +12,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -30,7 +35,7 @@ use und_core::view::GraphIndex;
 use und_core::walk;
 use und_core::{scan, ScanOptions};
 
-const INDEX_HTML: &str = include_str!("../web/index.html");
+const INDEX_HTML: &str = include_str!("../../web/index.html");
 const MAX_FILE_BYTES: u64 = 512 * 1024;
 const MAX_BODY_BYTES: usize = 256 * 1024;
 const MAX_HEADERS: usize = 64;
@@ -110,6 +115,10 @@ struct ActiveWorkspace {
     revision: u64,
     meta: ProjectMeta,
     index: Arc<GraphIndex>,
+    requests: Requests,
+    commands: Option<und_core::commands::Commands>,
+    explained: Option<und_core::explain::Explained>,
+    scene_bridge: Mutex<scene_bridge::SceneBridge>,
     file_symbols: HashMap<String, Vec<FileSymbol>>,
     payload: String,
     files_payload: String,
@@ -119,7 +128,7 @@ struct ServerState {
     active: RwLock<Option<ActiveWorkspace>>,
     bind_host: String,
     repos_path: Option<PathBuf>,
-    revision_seq: AtomicU64,
+    revision_seq: Arc<AtomicU64>,
 }
 
 impl ServerState {
@@ -128,7 +137,7 @@ impl ServerState {
             active: RwLock::new(None),
             bind_host,
             repos_path: default_repos_json_path(),
-            revision_seq: AtomicU64::new(0),
+            revision_seq: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -138,7 +147,7 @@ impl ServerState {
             active: RwLock::new(None),
             bind_host,
             repos_path,
-            revision_seq: AtomicU64::new(0),
+            revision_seq: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -155,6 +164,12 @@ impl ServerState {
         let revision = self.next_revision();
         let scanned = scan_and_build_json(&canonical_root, db_path.clone(), revision)?;
         let payload = scanned.payload.clone();
+        let bridge = scene_bridge::SceneBridge::new(
+            &scanned.index,
+            &scanned.requests,
+            scanned.commands.as_ref(),
+            scanned.explained.as_ref(),
+        );
         let workspace = ActiveWorkspace {
             root,
             canonical_root: canonical_root.clone(),
@@ -162,6 +177,10 @@ impl ServerState {
             revision,
             meta: scanned.meta,
             index: scanned.index,
+            requests: scanned.requests,
+            commands: scanned.commands,
+            explained: scanned.explained,
+            scene_bridge: Mutex::new(bridge),
             file_symbols: scanned.file_symbols,
             payload: scanned.payload,
             files_payload: scanned.files_payload,
@@ -371,6 +390,9 @@ struct ScannedWorkspace {
     files_payload: String,
     meta: ProjectMeta,
     index: Arc<GraphIndex>,
+    requests: Requests,
+    commands: Option<und_core::commands::Commands>,
+    explained: Option<und_core::explain::Explained>,
     file_symbols: HashMap<String, Vec<FileSymbol>>,
 }
 
@@ -391,8 +413,10 @@ fn scan_and_build_json(
     let graph = store.load_graph()?;
     let file_symbols = extract_file_symbols(&graph);
     let index = GraphIndex::new(graph.clone());
-    let requests = requests_in_store(&index, &store).ok();
-    let mut payload = build_web_graph_with_context(root, &graph, requests.as_ref(), Some(&index));
+    let requests = requests_in_store(&index, &store).unwrap_or_default();
+    let commands = und_core::commands::find_commands(&index, &store).ok();
+    let explained = store.explained().ok().flatten();
+    let mut payload = build_web_graph_with_context(root, &graph, Some(&requests), Some(&index));
     payload["revision"] = json!(revision);
     let files_payload = json!({
         "opened": true,
@@ -427,6 +451,9 @@ fn scan_and_build_json(
         files_payload: serde_json::to_string(&files_payload)?,
         meta,
         index: Arc::new(index),
+        requests,
+        commands,
+        explained,
         file_symbols,
     })
 }
@@ -699,6 +726,57 @@ fn dispatch_request(req: &HttpRequest, state: &ServerState) -> HttpResponse {
             body["symbols"] = json!(symbols);
             HttpResponse::json(status, &body)
         }
+        // --- 1:1 Desktop Sync: 3D Scene Engine, Themes, Syntax, Story, Quiz, Lights, Catch-Up, Search ---
+        ("GET", "/api/scene/frame") => handle_scene_frame(req, state),
+        ("POST", "/api/scene/input") => handle_scene_input(req, state),
+        ("GET", "/api/welcome/stack/frame") => handle_welcome_stack_frame(req, state),
+        ("GET", "/api/settings") => {
+            let sys_mode = parse_system_mode(req.query.as_deref());
+            HttpResponse::json("200 OK", &api_desktop::handle_get_settings(sys_mode))
+        }
+        ("POST", "/api/settings") => {
+            let sys_mode = parse_system_mode(req.query.as_deref());
+            let body: Value = serde_json::from_slice(&req.body).unwrap_or_else(|_| json!({}));
+            match api_desktop::handle_update_settings(&body, sys_mode) {
+                Ok(v) => HttpResponse::json("200 OK", &v),
+                Err(e) => HttpResponse::json("400 Bad Request", &json!({ "error": e.to_string() })),
+            }
+        }
+        ("POST", "/api/settings/theme/import") => {
+            let sys_mode = parse_system_mode(req.query.as_deref());
+            let body: Value = serde_json::from_slice(&req.body).unwrap_or_else(|_| json!({}));
+            match api_desktop::handle_import_theme(&body, sys_mode) {
+                Ok(v) => HttpResponse::json("200 OK", &v),
+                Err(e) => HttpResponse::json("400 Bad Request", &json!({ "error": e.to_string() })),
+            }
+        }
+        ("GET", "/api/file/highlighted") => handle_file_highlighted_route(req, state),
+        ("GET", "/api/pins") => handle_pins_route(state, None),
+        ("POST", "/api/pins") => {
+            let body: Value = serde_json::from_slice(&req.body).unwrap_or_else(|_| json!({}));
+            handle_pins_route(state, Some(&body))
+        }
+        ("GET", "/api/pack") => handle_pack_route(req, state),
+        ("GET", "/api/story") => handle_story_route(state),
+        ("GET", "/api/quiz") => handle_quiz_route(req, state),
+        ("GET", "/api/explain/status") => handle_explain_status_route(state),
+        ("GET", "/api/lights") => handle_lights_route(state),
+        ("POST", "/api/lights/mark") => handle_lights_mark_route(req, state),
+        ("GET", "/api/catchup") => handle_catchup_route(state),
+        ("GET", "/api/screenshots") => handle_screenshots_route(state),
+        ("GET", "/api/search") => handle_search_route(req, state),
+        ("POST", "/api/editor/open") => handle_editor_open_route(req, state),
+        ("GET", path) if path.starts_with("/web/") || path.starts_with("/assets/") => {
+            if let Some((bytes, mime)) = assets::get_asset(path) {
+                HttpResponse {
+                    status: "200 OK",
+                    content_type: mime,
+                    body: bytes.to_vec(),
+                }
+            } else {
+                HttpResponse::json("404 Not Found", &json!({ "error": "asset not found" }))
+            }
+        }
         _ => HttpResponse::json(
             "404 Not Found",
             &json!({
@@ -706,6 +784,245 @@ fn dispatch_request(req: &HttpRequest, state: &ServerState) -> HttpResponse {
                 "root": state.active_root_display(),
             }),
         ),
+    }
+}
+
+fn parse_system_mode(query: Option<&str>) -> und_scene::theme::ThemeMode {
+    match query.and_then(|q| query_param(q, "system")).as_deref() {
+        Some("light") => und_scene::theme::ThemeMode::Light,
+        _ => und_scene::theme::ThemeMode::Dark,
+    }
+}
+
+fn active_theme_for_req(req: &HttpRequest) -> und_scene::theme::ThemeTokens {
+    let sys_mode = parse_system_mode(req.query.as_deref());
+    let settings = und_scene::theme::AppSettings::load();
+    settings.resolve_theme(sys_mode)
+}
+
+fn handle_scene_frame(req: &HttpRequest, state: &ServerState) -> HttpResponse {
+    let guard = match state.active.read() {
+        Ok(g) => g,
+        Err(_) => return HttpResponse::json("500 Internal Server Error", &json!({ "error": "lock poisoned" })),
+    };
+    let Some(ws) = guard.as_ref() else {
+        return HttpResponse::json("404 Not Found", &json!({ "error": "no project open" }));
+    };
+    let w = req.query.as_deref().and_then(|q| query_param(q, "w")).and_then(|s| s.parse::<f32>().ok()).unwrap_or(1200.0).max(200.0);
+    let h = req.query.as_deref().and_then(|q| query_param(q, "h")).and_then(|s| s.parse::<f32>().ok()).unwrap_or(800.0).max(200.0);
+    let t = req.query.as_deref().and_then(|q| query_param(q, "t")).and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0);
+    let theme = active_theme_for_req(req);
+    let mut bridge = ws.scene_bridge.lock().unwrap_or_else(|e| e.into_inner());
+    let frame = bridge.render_frame(w, h, t, &theme);
+    HttpResponse::json("200 OK", &json!({
+        "frame": frame,
+        "camera": bridge.engine.camera,
+        "layout": bridge.engine.layout,
+        "wording": bridge.engine.wording,
+    }))
+}
+
+fn handle_scene_input(req: &HttpRequest, state: &ServerState) -> HttpResponse {
+    let guard = match state.active.read() {
+        Ok(g) => g,
+        Err(_) => return HttpResponse::json("500 Internal Server Error", &json!({ "error": "lock poisoned" })),
+    };
+    let Some(ws) = guard.as_ref() else {
+        return HttpResponse::json("404 Not Found", &json!({ "error": "no project open" }));
+    };
+    let input: scene_bridge::SceneInput = match serde_json::from_slice(&req.body) {
+        Ok(v) => v,
+        Err(e) => return HttpResponse::json("400 Bad Request", &json!({ "error": e.to_string() })),
+    };
+    let theme = active_theme_for_req(req);
+    let mut bridge = ws.scene_bridge.lock().unwrap_or_else(|e| e.into_inner());
+    let out = bridge.apply_input(
+        input,
+        &ws.index,
+        &ws.requests,
+        ws.commands.as_ref(),
+        ws.explained.as_ref(),
+        &theme,
+    );
+    HttpResponse::json("200 OK", &out)
+}
+
+fn handle_welcome_stack_frame(req: &HttpRequest, state: &ServerState) -> HttpResponse {
+    let w = req.query.as_deref().and_then(|q| query_param(q, "w")).and_then(|s| s.parse::<f32>().ok()).unwrap_or(520.0).max(160.0);
+    let h = req.query.as_deref().and_then(|q| query_param(q, "h")).and_then(|s| s.parse::<f32>().ok()).unwrap_or(420.0).max(160.0);
+    let turn = req.query.as_deref().and_then(|q| query_param(q, "turn")).and_then(|s| s.parse::<f32>().ok()).unwrap_or(32.0);
+    let tilt = req.query.as_deref().and_then(|q| query_param(q, "tilt")).and_then(|s| s.parse::<f32>().ok()).unwrap_or(27.0);
+    let theme = active_theme_for_req(req);
+
+    let scene = state
+        .active
+        .read()
+        .ok()
+        .and_then(|g| g.as_ref().map(|ws| build_stack(&ws.index, None, WELCOME_STACK_MAX_BLOCKS)))
+        .unwrap_or_else(|| stress_scene(WELCOME_SAMPLE_FACES));
+
+    let frame = scene_bridge::render_welcome_stack_frame(&scene, w, h, turn, tilt, &theme);
+    HttpResponse::json("200 OK", &json!({ "frame": frame }))
+}
+
+fn handle_file_highlighted_route(req: &HttpRequest, state: &ServerState) -> HttpResponse {
+    let guard = match state.active.read() {
+        Ok(g) => g,
+        Err(_) => return HttpResponse::json("500 Internal Server Error", &json!({ "error": "lock poisoned" })),
+    };
+    let Some(ws) = guard.as_ref() else {
+        return HttpResponse::json("404 Not Found", &json!({ "error": "no project open" }));
+    };
+    let rel = req.query.as_deref().and_then(|q| query_param(q, "path")).unwrap_or_default();
+    if rel.is_empty() || rel.contains("..") {
+        return HttpResponse::json("400 Bad Request", &json!({ "error": "invalid file path" }));
+    }
+    match api_desktop::handle_file_highlighted(&ws.canonical_root, ws.db_path.as_deref(), &ws.index, &rel) {
+        Ok(mut v) => {
+            let symbols: Vec<Value> = ws
+                .file_symbols
+                .get(&rel)
+                .map(|list| list.iter().map(FileSymbol::to_json).collect())
+                .unwrap_or_default();
+            v["symbols"] = json!(symbols);
+            HttpResponse::json("200 OK", &v)
+        }
+        Err(e) => HttpResponse::json("404 Not Found", &json!({ "error": e.to_string() })),
+    }
+}
+
+fn handle_pins_route(state: &ServerState, body: Option<&Value>) -> HttpResponse {
+    let guard = match state.active.read() {
+        Ok(g) => g,
+        Err(_) => return HttpResponse::json("500 Internal Server Error", &json!({ "error": "lock poisoned" })),
+    };
+    let Some(ws) = guard.as_ref() else {
+        return HttpResponse::json("404 Not Found", &json!({ "error": "no project open" }));
+    };
+    match api_desktop::handle_pins(&ws.canonical_root, ws.db_path.as_deref(), body) {
+        Ok(v) => HttpResponse::json("200 OK", &v),
+        Err(e) => HttpResponse::json("400 Bad Request", &json!({ "error": e.to_string() })),
+    }
+}
+
+fn handle_pack_route(req: &HttpRequest, state: &ServerState) -> HttpResponse {
+    let guard = match state.active.read() {
+        Ok(g) => g,
+        Err(_) => return HttpResponse::json("500 Internal Server Error", &json!({ "error": "lock poisoned" })),
+    };
+    let Some(ws) = guard.as_ref() else {
+        return HttpResponse::json("404 Not Found", &json!({ "error": "no project open" }));
+    };
+    let q = req.query.as_deref().and_then(|q| query_param(q, "q")).unwrap_or_default();
+    HttpResponse::json("200 OK", &api_desktop::handle_pack(&ws.canonical_root, ws.db_path.as_deref(), &ws.index, &q))
+}
+
+fn handle_story_route(state: &ServerState) -> HttpResponse {
+    let guard = match state.active.read() {
+        Ok(g) => g,
+        Err(_) => return HttpResponse::json("500 Internal Server Error", &json!({ "error": "lock poisoned" })),
+    };
+    let Some(ws) = guard.as_ref() else {
+        return HttpResponse::json("404 Not Found", &json!({ "error": "no project open" }));
+    };
+    HttpResponse::json("200 OK", &api_desktop::handle_story(&ws.index))
+}
+
+fn handle_quiz_route(req: &HttpRequest, state: &ServerState) -> HttpResponse {
+    let guard = match state.active.read() {
+        Ok(g) => g,
+        Err(_) => return HttpResponse::json("500 Internal Server Error", &json!({ "error": "lock poisoned" })),
+    };
+    let Some(ws) = guard.as_ref() else {
+        return HttpResponse::json("404 Not Found", &json!({ "error": "no project open" }));
+    };
+    let seed = req.query.as_deref().and_then(|q| query_param(q, "seed")).and_then(|s| s.parse::<u64>().ok()).unwrap_or(1);
+    HttpResponse::json("200 OK", &api_desktop::handle_quiz(&ws.index, seed))
+}
+
+fn handle_explain_status_route(state: &ServerState) -> HttpResponse {
+    let guard = match state.active.read() {
+        Ok(g) => g,
+        Err(_) => return HttpResponse::json("500 Internal Server Error", &json!({ "error": "lock poisoned" })),
+    };
+    let Some(ws) = guard.as_ref() else {
+        return HttpResponse::json("404 Not Found", &json!({ "error": "no project open" }));
+    };
+    HttpResponse::json("200 OK", &api_desktop::handle_explain_status(&ws.canonical_root, ws.db_path.as_deref(), &ws.index))
+}
+
+fn handle_lights_route(state: &ServerState) -> HttpResponse {
+    let guard = match state.active.read() {
+        Ok(g) => g,
+        Err(_) => return HttpResponse::json("500 Internal Server Error", &json!({ "error": "lock poisoned" })),
+    };
+    let Some(ws) = guard.as_ref() else {
+        return HttpResponse::json("404 Not Found", &json!({ "error": "no project open" }));
+    };
+    HttpResponse::json("200 OK", &api_desktop::handle_lights(&ws.canonical_root, ws.db_path.as_deref(), &ws.index))
+}
+
+fn handle_lights_mark_route(req: &HttpRequest, state: &ServerState) -> HttpResponse {
+    let guard = match state.active.read() {
+        Ok(g) => g,
+        Err(_) => return HttpResponse::json("500 Internal Server Error", &json!({ "error": "lock poisoned" })),
+    };
+    let Some(ws) = guard.as_ref() else {
+        return HttpResponse::json("404 Not Found", &json!({ "error": "no project open" }));
+    };
+    let body: Value = serde_json::from_slice(&req.body).unwrap_or_else(|_| json!({}));
+    match api_desktop::handle_lights_mark(&ws.canonical_root, ws.db_path.as_deref(), &ws.index, &body) {
+        Ok(v) => HttpResponse::json("200 OK", &v),
+        Err(e) => HttpResponse::json("400 Bad Request", &json!({ "error": e.to_string() })),
+    }
+}
+
+fn handle_catchup_route(state: &ServerState) -> HttpResponse {
+    let guard = match state.active.read() {
+        Ok(g) => g,
+        Err(_) => return HttpResponse::json("500 Internal Server Error", &json!({ "error": "lock poisoned" })),
+    };
+    let Some(ws) = guard.as_ref() else {
+        return HttpResponse::json("404 Not Found", &json!({ "error": "no project open" }));
+    };
+    HttpResponse::json("200 OK", &api_desktop::handle_catchup(&ws.canonical_root, &ws.index))
+}
+
+fn handle_screenshots_route(state: &ServerState) -> HttpResponse {
+    let guard = match state.active.read() {
+        Ok(g) => g,
+        Err(_) => return HttpResponse::json("500 Internal Server Error", &json!({ "error": "lock poisoned" })),
+    };
+    let Some(ws) = guard.as_ref() else {
+        return HttpResponse::json("404 Not Found", &json!({ "error": "no project open" }));
+    };
+    HttpResponse::json("200 OK", &api_desktop::handle_list_screenshots(&ws.canonical_root, ws.db_path.as_deref()))
+}
+
+fn handle_search_route(req: &HttpRequest, state: &ServerState) -> HttpResponse {
+    let guard = match state.active.read() {
+        Ok(g) => g,
+        Err(_) => return HttpResponse::json("500 Internal Server Error", &json!({ "error": "lock poisoned" })),
+    };
+    let Some(ws) = guard.as_ref() else {
+        return HttpResponse::json("404 Not Found", &json!({ "error": "no project open" }));
+    };
+    let q = req.query.as_deref().and_then(|q| query_param(q, "q")).unwrap_or_default();
+    HttpResponse::json("200 OK", &api_desktop::handle_search(&ws.index, &q))
+}
+
+fn handle_editor_open_route(req: &HttpRequest, state: &ServerState) -> HttpResponse {
+    let guard = match state.active.read() {
+        Ok(g) => g,
+        Err(_) => return HttpResponse::json("500 Internal Server Error", &json!({ "error": "lock poisoned" })),
+    };
+    let Some(ws) = guard.as_ref() else {
+        return HttpResponse::json("404 Not Found", &json!({ "error": "no project open" }));
+    };
+    let body: Value = serde_json::from_slice(&req.body).unwrap_or_else(|_| json!({}));
+    match api_desktop::handle_open_in_editor(&ws.canonical_root, &body) {
+        Ok(v) => HttpResponse::json("200 OK", &v),
+        Err(e) => HttpResponse::json("400 Bad Request", &json!({ "error": e.to_string() })),
     }
 }
 
@@ -1415,9 +1732,48 @@ where
 
 fn handle_connection(mut stream: TcpStream, state: &ServerState) -> Result<()> {
     let mut reader = BufReader::new(stream.try_clone()?);
-    handle_stream(&mut reader, &mut stream, state)
+    let req = match parse_http_request(&mut reader) {
+        Ok(Some(req)) => req,
+        Ok(None) => return Ok(()),
+        Err(ParseError::BadRequest(msg)) => {
+            let resp = HttpResponse::json("400 Bad Request", &json!({ "error": msg }));
+            return write_response(&mut stream, resp.status, resp.content_type, &resp.body);
+        }
+        Err(ParseError::PayloadTooLarge) => {
+            let resp = HttpResponse::json(
+                "413 Payload Too Large",
+                &json!({ "error": "request body too large" }),
+            );
+            return write_response(&mut stream, resp.status, resp.content_type, &resp.body);
+        }
+    };
+    if req.method == "GET" && req.path == "/api/events" {
+        if let Err(reason) = check_local_request(&req, &state.bind_host) {
+            let resp = HttpResponse::json("403 Forbidden", &json!({ "error": reason }));
+            return write_response(&mut stream, resp.status, resp.content_type, &resp.body);
+        }
+        let rev = Arc::clone(&state.revision_seq);
+        events::stream_events(stream, rev, || {
+            state
+                .active
+                .read()
+                .ok()
+                .and_then(|g| g.as_ref().map(|ws| ws.canonical_root.clone()))
+        });
+        return Ok(());
+    }
+    let response = dispatch_request(&req, state);
+    write_response(
+        &mut stream,
+        response.status,
+        response.content_type,
+        &response.body,
+    )
 }
 
+// Used only by HTTP wire-flow unit tests; in production `handle_connection`
+// intercepts SSE (`/api/events`) before dispatching standard requests.
+#[cfg(test)]
 fn handle_stream<R: BufRead, W: Write>(
     reader: &mut R,
     writer: &mut W,
@@ -3503,22 +3859,29 @@ mod tests {
         for needle in [
             "id=\"workspace-switcher\"",
             "id=\"open-project\"",
+            "data-tab=\"map\"",
+            "data-tab=\"story\"",
+            "data-tab=\"quiz\"",
+            "data-tab=\"changes\"",
+            "src=\"/web/app.js\"",
+        ] {
+            assert!(html.contains(needle), "expected {needle} in index.html");
+        }
+        let app_resp = dispatch_request(
+            &make_req("GET /web/app.js HTTP/1.1\r\nHost: 127.0.0.1:3847\r\n\r\n"),
+            &state,
+        );
+        assert_eq!(app_resp.status, "200 OK");
+        let app_js = String::from_utf8(app_resp.body).unwrap();
+        for needle in [
             "/api/projects",
             "/api/project/open",
             "/api/project/pick",
-            "/api/fs/list",
+            "/api/events",
             "resetWorkspaceState",
             "syncSessionState",
-            "liveRevision",
-            "delete files[key]",
-            "attachFileToExplore",
-            "saveCustomGroups",
-            "restoreCustomGroups",
-            "liveFrontendLinks",
-            "activeTemplates",
-            "canvas-empty",
         ] {
-            assert!(html.contains(needle), "expected {needle} in index.html");
+            assert!(app_js.contains(needle), "expected {needle} in /web/app.js");
         }
     }
 
@@ -3754,19 +4117,99 @@ mod tests {
             "id=\"welcome-stack-canvas\"",
             "id=\"brand-home\"",
             "id=\"loading-screen\"",
-            "dismissLoadingScreen",
-            "/api/welcome/stack",
+            "id=\"scene-canvas\"",
+            "id=\"ways-in-overlay\"",
+            "id=\"code-sheet\"",
             "an exact map of your codebase, read from the code itself",
-            "showWelcomeScreen",
-            "hideWelcomeScreen",
-            "id=\"changes-tab\"",
-            "id=\"diff-drawer\"",
-            "/api/changes",
-            "loadChanges",
-            "renderDiffDrawer",
         ] {
             assert!(html.contains(needle), "expected {needle} in index.html");
         }
+        let welcome_js = dispatch_request(
+            &make_req("GET /web/views/welcome.js HTTP/1.1\r\nHost: 127.0.0.1:3847\r\n\r\n"),
+            &state,
+        );
+        assert_eq!(welcome_js.status, "200 OK");
+        assert!(String::from_utf8(welcome_js.body)
+            .unwrap()
+            .contains("/api/welcome/stack/frame"));
+    }
+
+    #[test]
+    fn desktop_parity_scene_settings_story_quiz_search_and_assets_work() {
+        let base = std::env::temp_dir().join(format!("und-web-sync-parity-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("src")).unwrap();
+        fs::write(
+            base.join("src/app.ts"),
+            "export function bootApp() {\n  return computeScore(42);\n}\nexport function computeScore(n: number) {\n  return n * 2;\n}\n",
+        )
+        .unwrap();
+
+        let state = ServerState::new_for_test("127.0.0.1".into(), None);
+        state.open_workspace(base.clone(), None).unwrap();
+
+        // Embedded fonts & brand assets
+        let font_resp = dispatch_request(
+            &make_req("GET /assets/fonts/B612-Regular.ttf HTTP/1.1\r\nHost: 127.0.0.1:3847\r\n\r\n"),
+            &state,
+        );
+        assert_eq!(font_resp.status, "200 OK");
+        assert!(!font_resp.body.is_empty());
+
+        // Settings & 6 built-in themes
+        let set_resp = dispatch_request(
+            &make_req("GET /api/settings?system=dark HTTP/1.1\r\nHost: 127.0.0.1:3847\r\n\r\n"),
+            &state,
+        );
+        assert_eq!(set_resp.status, "200 OK");
+        let set_json: Value = serde_json::from_slice(&set_resp.body).unwrap();
+        assert!(set_json["themes"].as_array().unwrap().len() >= 6);
+
+        // 3D Scene Frame (und-scene DrawOp stream)
+        let frame_resp = dispatch_request(
+            &make_req("GET /api/scene/frame?w=1024&h=768&t=1.0 HTTP/1.1\r\nHost: 127.0.0.1:3847\r\n\r\n"),
+            &state,
+        );
+        assert_eq!(frame_resp.status, "200 OK");
+        let frame_json: Value = serde_json::from_slice(&frame_resp.body).unwrap();
+        assert!(!frame_json["frame"]["ops"].as_array().unwrap().is_empty());
+
+        // Interactive camera input
+        let input_resp = dispatch_request(
+            &make_post_json("/api/scene/input", &json!({ "kind": "orbit", "dx": 12.0, "dy": -4.0 })),
+            &state,
+        );
+        assert_eq!(input_resp.status, "200 OK");
+
+        // Highlighted file + plain glosses
+        let file_resp = dispatch_request(
+            &make_req("GET /api/file/highlighted?path=src/app.ts HTTP/1.1\r\nHost: 127.0.0.1:3847\r\n\r\n"),
+            &state,
+        );
+        assert_eq!(file_resp.status, "200 OK");
+        let file_json: Value = serde_json::from_slice(&file_resp.body).unwrap();
+        assert!(!file_json["lines"].as_array().unwrap().is_empty());
+
+        // Story, Quiz, Search
+        let story_resp = dispatch_request(
+            &make_req("GET /api/story HTTP/1.1\r\nHost: 127.0.0.1:3847\r\n\r\n"),
+            &state,
+        );
+        assert_eq!(story_resp.status, "200 OK");
+        let quiz_resp = dispatch_request(
+            &make_req("GET /api/quiz?seed=1 HTTP/1.1\r\nHost: 127.0.0.1:3847\r\n\r\n"),
+            &state,
+        );
+        assert_eq!(quiz_resp.status, "200 OK");
+        let search_resp = dispatch_request(
+            &make_req("GET /api/search?q=bootApp HTTP/1.1\r\nHost: 127.0.0.1:3847\r\n\r\n"),
+            &state,
+        );
+        assert_eq!(search_resp.status, "200 OK");
+        let search_json: Value = serde_json::from_slice(&search_resp.body).unwrap();
+        assert!(search_json["results"].as_array().unwrap().iter().any(|r| r["name"] == "bootApp"));
+
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

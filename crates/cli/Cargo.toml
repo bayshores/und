@@ -4,7 +4,6 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 description = "An exact map of your codebase, read from the code with tree-sitter, so you can explain your own project."
 readme = "../../README.md"
 keywords = ["codebase", "code-map", "tree-sitter", "visualization", "static-analysis"]
@@ -39,8 +38,10 @@ anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 # Ctrl-C during `und explain --run` stops the agent instead of und.
 ctrlc = "3.4"
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 und-core.workspace = true
+und-scene.workspace = true
 
 [dev-dependencies]
 # The explain tools' tests read every table of graph.db to prove they
