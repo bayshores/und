@@ -31,6 +31,7 @@ tree-sitter-python = "0.25"
 tree-sitter-rust = "0.24"
 tree-sitter-typescript = "0.23"
 und-core.workspace = true
+und-scene.workspace = true
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 
 # The window's tests open it in memory and press keys and click in it,
@@ -38,6 +39,7 @@ ureq = { version = "3", default-features = false, features = ["rustls"] }
 [dev-dependencies]
 gpui = { version = "0.2.2", features = ["runtime_shaders", "test-support"] }
 tiny_http = "0.12"
+und-scene = { path = "../scene", features = ["test-support"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6"

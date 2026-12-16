@@ -5533,7 +5533,9 @@ impl Render for ShellWindow {
             .track_focus(&self.root_focus)
             .relative()
             .size_full()
-            .bg(theme.window_surface(use_glass))
+            .bg(crate::theme::ThemeTokensGpui::window_surface_gpui(
+                &theme, use_glass,
+            ))
             .text_color(rgb(theme.text_primary))
             .font_family(FONT_UI_FAMILY)
             .flex()

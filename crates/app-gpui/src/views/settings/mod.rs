@@ -575,7 +575,7 @@ impl SettingsPopover {
             return Vec::new();
         }
         vec![BoxShadow {
-            color: theme.active_ring_color().into(),
+            color: crate::theme::ThemeTokensGpui::active_ring_color_gpui(theme).into(),
             offset: point(px(0.0), px(0.0)),
             blur_radius: px(0.0),
             spread_radius: px(2.0),

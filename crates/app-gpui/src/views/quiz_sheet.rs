@@ -789,7 +789,7 @@ fn render_quiz_code_proof(proof: &QuizCodeProof, theme: &ThemeTokens) -> AnyElem
             // Full dedented code line across the full card width (scrollable
             // horizontally for very long lines) so the proving symbol is never
             // clipped by an inline right-side gloss.
-            let styled = dedented.styled_text(theme);
+            let styled = crate::syntax::HighlightedLineGpui::styled_text(&dedented, theme);
 
             div()
                 .min_w_full()

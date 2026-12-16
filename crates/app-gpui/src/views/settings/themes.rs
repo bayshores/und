@@ -145,7 +145,7 @@ fn render_swatch(
     let card_element_id = SharedString::from(format!("theme-swatch-{}", swatch.name));
     let keyed = popover.cursor == Some(Pick::Theme(swatch.id.clone(), swatch.mode));
     let ring_color = if is_active || keyed {
-        active_theme.active_ring_color()
+        crate::theme::ThemeTokensGpui::active_ring_color_gpui(active_theme)
     } else {
         rgba(0x0000_0000)
     };

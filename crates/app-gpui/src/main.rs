@@ -35,7 +35,7 @@ use gpui::{actions, App, Application, KeyBinding, Menu, MenuItem};
 
 use crate::assets::UndAssets;
 use crate::state::{ActiveTab, LaunchOverrides};
-use crate::theme::{AppSettings, ThemeId, ThemeMode, ThemeStore, ThemeTokens};
+use crate::theme::{AppSettings, ThemeId, ThemeStore, ThemeTokens};
 use crate::views::welcome::open_shell_window;
 
 actions!(
@@ -200,7 +200,8 @@ fn main() {
                 eprintln!("und: could not register bundled fonts: {err}");
             }
 
-            let initial_mode = ThemeMode::from_window_appearance(cx.window_appearance());
+            let initial_mode =
+                crate::theme::theme_mode_from_window_appearance(cx.window_appearance());
             let mut store = ThemeStore::new(settings, initial_mode, glass.uses_translucency());
             if let Some(ref override_id) = args.theme_override {
                 if let Some(tokens) = ThemeTokens::builtin(override_id) {
