@@ -150,18 +150,25 @@ impl FrameView {
 
     #[inline]
     pub fn at(&self, x: f32, y: f32, z: f32) -> Point<f32> {
-        let (px, py) = self.projection.project(x - self.middle.0, y, z - self.middle.1);
+        let (px, py) = self
+            .projection
+            .project(x - self.middle.0, y, z - self.middle.1);
         point(self.left + px * self.scale, self.top + py * self.scale)
     }
 
     #[inline]
     pub fn depth(&self, x: f32, z: f32) -> f32 {
-        self.projection.distance(x - self.middle.0, z - self.middle.1)
+        self.projection
+            .distance(x - self.middle.0, z - self.middle.1)
     }
 
     /// Projects the 3 visible faces of a `Box3` (top, x-side, z-side) in screen space.
     /// `lift_px` shifts the box vertically in screen pixels (positive = upward).
-    pub fn box_faces(&self, b: &Box3, lift_px: f32) -> (Vec<Point<f32>>, Vec<Point<f32>>, Vec<Point<f32>>) {
+    pub fn box_faces(
+        &self,
+        b: &Box3,
+        lift_px: f32,
+    ) -> (Vec<Point<f32>>, Vec<Point<f32>>, Vec<Point<f32>>) {
         let x0 = b.x;
         let x1 = b.x + b.width;
         let y0 = b.y;
@@ -175,12 +182,7 @@ impl FrameView {
             pt
         };
 
-        let top = vec![
-            p(x0, y1, z0),
-            p(x1, y1, z0),
-            p(x1, y1, z1),
-            p(x0, y1, z1),
-        ];
+        let top = vec![p(x0, y1, z0), p(x1, y1, z0), p(x1, y1, z1), p(x0, y1, z1)];
 
         // Side across z (faces viewer at low z or high z depending on turn)
         let z_face_val = if self.projection.sees_low_z() { z0 } else { z1 };

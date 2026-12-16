@@ -5,4 +5,5 @@ pub mod camera;
 pub mod colors;
 pub mod draw_op;
 pub mod engine;
+pub mod motion;
 pub mod stack_frame;

@@ -89,7 +89,10 @@ pub fn build_stack_frame(
 
     let at = |x: f32, y: f32, z: f32| -> Point<f32> {
         let (px, py) = proj.project(x - mid_x, y, z - mid_z);
-        point(cx + camera.pan_x + px * scale, cy + camera.pan_y + py * scale)
+        point(
+            cx + camera.pan_x + px * scale,
+            cy + camera.pan_y + py * scale,
+        )
     };
 
     let mut ops = Vec::with_capacity(scene.floors.len() * 32);
@@ -226,6 +229,7 @@ pub fn build_stack_frame(
         bg: rgb(theme.canvas_bg).to_css_rgba(),
         dot: String::new(),
         headline: String::new(),
+        headline_pieces: Vec::new(),
         subtitle: None,
         ops,
         hits: Vec::new(),
@@ -256,23 +260,24 @@ mod tests {
             .filter(|(_, f)| !f.blocks.is_empty())
             .map(|(i, _)| i)
             .collect();
-        assert!(non_empty.len() >= 2, "stress_scene should have >= 2 non-empty floors");
+        assert!(
+            non_empty.len() >= 2,
+            "stress_scene should have >= 2 non-empty floors"
+        );
 
         let theme = ThemeTokens::static_noir();
-        let frame = build_stack_frame(
-            &scene,
-            StackCamera::default(),
-            800.0,
-            600.0,
-            &theme,
-        );
+        let frame = build_stack_frame(&scene, StackCamera::default(), 800.0, 600.0, &theme);
         assert!(!frame.ops.is_empty());
         assert!(frame.dot.is_empty());
 
         let colors = StackColors::of(&theme);
         let top_fi = non_empty[0];
         let bottom_fi = *non_empty.last().unwrap();
-        assert_ne!(top_fi % 4, bottom_fi % 4, "top and bottom floors should have distinct tint indices");
+        assert_ne!(
+            top_fi % 4,
+            bottom_fi % 4,
+            "top and bottom floors should have distinct tint indices"
+        );
 
         let bottom_top_css = colors.tops[bottom_fi % 4].to_css_rgba();
         let top_top_css = colors.tops[top_fi % 4].to_css_rgba();

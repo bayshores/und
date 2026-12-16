@@ -62,11 +62,15 @@ pub enum DrawOp {
     StyledLine {
         text: String,
         runs: Vec<(usize, String)>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        bold_runs: Vec<bool>,
         at: Point<f32>,
         size: f32,
         line_height: f32,
         weight: f32,
         mono: bool,
+        #[serde(default)]
+        align_center: bool,
     },
     /// Framed screenshot or icon image.
     Image {
@@ -202,6 +206,14 @@ pub enum CursorKind {
     Grabbing,
 }
 
+/// A styled span in the top headline.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeadlinePiece {
+    pub text: String,
+    pub color: String,
+    pub bold: bool,
+}
+
 /// Complete compiled frame ready to paint on HTML5 `<canvas>` or GPUI.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SceneFrame {
@@ -210,6 +222,8 @@ pub struct SceneFrame {
     pub bg: String,
     pub dot: String,
     pub headline: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub headline_pieces: Vec<HeadlinePiece>,
     pub subtitle: Option<String>,
     pub ops: Vec<DrawOp>,
     pub hits: Vec<HitRegion>,
