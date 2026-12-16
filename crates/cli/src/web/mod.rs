@@ -165,6 +165,7 @@ impl ServerState {
         let scanned = scan_and_build_json(&canonical_root, db_path.clone(), revision)?;
         let payload = scanned.payload.clone();
         let bridge = scene_bridge::SceneBridge::new(
+            scanned.meta.name.clone(),
             &scanned.index,
             &scanned.requests,
             scanned.commands.as_ref(),
@@ -729,6 +730,7 @@ fn dispatch_request(req: &HttpRequest, state: &ServerState) -> HttpResponse {
         // --- 1:1 Desktop Sync: 3D Scene Engine, Themes, Syntax, Story, Quiz, Lights, Catch-Up, Search ---
         ("GET", "/api/scene/frame") => handle_scene_frame(req, state),
         ("POST", "/api/scene/input") => handle_scene_input(req, state),
+        ("GET", "/api/session") => handle_session_route(state),
         ("GET", "/api/welcome/stack/frame") => handle_welcome_stack_frame(req, state),
         ("GET", "/api/settings") => {
             let sys_mode = parse_system_mode(req.query.as_deref());
@@ -803,29 +805,77 @@ fn active_theme_for_req(req: &HttpRequest) -> und_scene::theme::ThemeTokens {
 fn handle_scene_frame(req: &HttpRequest, state: &ServerState) -> HttpResponse {
     let guard = match state.active.read() {
         Ok(g) => g,
-        Err(_) => return HttpResponse::json("500 Internal Server Error", &json!({ "error": "lock poisoned" })),
+        Err(_) => {
+            return HttpResponse::json(
+                "500 Internal Server Error",
+                &json!({ "error": "lock poisoned" }),
+            )
+        }
     };
     let Some(ws) = guard.as_ref() else {
         return HttpResponse::json("404 Not Found", &json!({ "error": "no project open" }));
     };
-    let w = req.query.as_deref().and_then(|q| query_param(q, "w")).and_then(|s| s.parse::<f32>().ok()).unwrap_or(1200.0).max(200.0);
-    let h = req.query.as_deref().and_then(|q| query_param(q, "h")).and_then(|s| s.parse::<f32>().ok()).unwrap_or(800.0).max(200.0);
-    let t = req.query.as_deref().and_then(|q| query_param(q, "t")).and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0);
+    let w = req
+        .query
+        .as_deref()
+        .and_then(|q| query_param(q, "w"))
+        .and_then(|s| s.parse::<f32>().ok())
+        .unwrap_or(1200.0)
+        .max(200.0);
+    let h = req
+        .query
+        .as_deref()
+        .and_then(|q| query_param(q, "h"))
+        .and_then(|s| s.parse::<f32>().ok())
+        .unwrap_or(800.0)
+        .max(200.0);
+    let t = req
+        .query
+        .as_deref()
+        .and_then(|q| query_param(q, "t"))
+        .and_then(|s| s.parse::<f32>().ok())
+        .unwrap_or(0.0);
+    let reduce_motion = req
+        .query
+        .as_deref()
+        .and_then(|q| query_param(q, "reduce_motion"))
+        .map(|v| v == "1" || v == "true")
+        .unwrap_or(false)
+        || und_scene::theme::AppSettings::load().less_motion;
     let theme = active_theme_for_req(req);
     let mut bridge = ws.scene_bridge.lock().unwrap_or_else(|e| e.into_inner());
-    let frame = bridge.render_frame(w, h, t, &theme);
-    HttpResponse::json("200 OK", &json!({
-        "frame": frame,
-        "camera": bridge.engine.camera,
-        "layout": bridge.engine.layout,
-        "wording": bridge.engine.wording,
-    }))
+    let frame = bridge.render_frame(w, h, t, reduce_motion, &theme);
+    HttpResponse::json(
+        "200 OK",
+        &json!({
+            "frame": frame,
+            "camera": bridge.engine.camera,
+            "layout": bridge.engine.layout,
+            "wording": bridge.engine.wording,
+        }),
+    )
+}
+
+fn handle_session_route(state: &ServerState) -> HttpResponse {
+    let guard = state.active.read().ok();
+    let ws = guard.as_ref().and_then(|g| g.as_ref());
+    let val = api_desktop::handle_session(
+        ws.map(|w| w.canonical_root.as_path()),
+        ws.map(|w| w.meta.name.as_str()),
+        ws.and_then(|w| w.explained.as_ref()),
+    );
+    HttpResponse::json("200 OK", &val)
 }
 
 fn handle_scene_input(req: &HttpRequest, state: &ServerState) -> HttpResponse {
     let guard = match state.active.read() {
         Ok(g) => g,
-        Err(_) => return HttpResponse::json("500 Internal Server Error", &json!({ "error": "lock poisoned" })),
+        Err(_) => {
+            return HttpResponse::json(
+                "500 Internal Server Error",
+                &json!({ "error": "lock poisoned" }),
+            )
+        }
     };
     let Some(ws) = guard.as_ref() else {
         return HttpResponse::json("404 Not Found", &json!({ "error": "no project open" }));
@@ -848,17 +898,42 @@ fn handle_scene_input(req: &HttpRequest, state: &ServerState) -> HttpResponse {
 }
 
 fn handle_welcome_stack_frame(req: &HttpRequest, state: &ServerState) -> HttpResponse {
-    let w = req.query.as_deref().and_then(|q| query_param(q, "w")).and_then(|s| s.parse::<f32>().ok()).unwrap_or(520.0).max(160.0);
-    let h = req.query.as_deref().and_then(|q| query_param(q, "h")).and_then(|s| s.parse::<f32>().ok()).unwrap_or(420.0).max(160.0);
-    let turn = req.query.as_deref().and_then(|q| query_param(q, "turn")).and_then(|s| s.parse::<f32>().ok()).unwrap_or(32.0);
-    let tilt = req.query.as_deref().and_then(|q| query_param(q, "tilt")).and_then(|s| s.parse::<f32>().ok()).unwrap_or(27.0);
+    let w = req
+        .query
+        .as_deref()
+        .and_then(|q| query_param(q, "w"))
+        .and_then(|s| s.parse::<f32>().ok())
+        .unwrap_or(520.0)
+        .max(160.0);
+    let h = req
+        .query
+        .as_deref()
+        .and_then(|q| query_param(q, "h"))
+        .and_then(|s| s.parse::<f32>().ok())
+        .unwrap_or(420.0)
+        .max(160.0);
+    let turn = req
+        .query
+        .as_deref()
+        .and_then(|q| query_param(q, "turn"))
+        .and_then(|s| s.parse::<f32>().ok())
+        .unwrap_or(32.0);
+    let tilt = req
+        .query
+        .as_deref()
+        .and_then(|q| query_param(q, "tilt"))
+        .and_then(|s| s.parse::<f32>().ok())
+        .unwrap_or(27.0);
     let theme = active_theme_for_req(req);
 
     let scene = state
         .active
         .read()
         .ok()
-        .and_then(|g| g.as_ref().map(|ws| build_stack(&ws.index, None, WELCOME_STACK_MAX_BLOCKS)))
+        .and_then(|g| {
+            g.as_ref()
+                .map(|ws| build_stack(&ws.index, None, WELCOME_STACK_MAX_BLOCKS))
+        })
         .unwrap_or_else(|| stress_scene(WELCOME_SAMPLE_FACES));
 
     let frame = scene_bridge::render_welcome_stack_frame(&scene, w, h, turn, tilt, &theme);
@@ -868,16 +943,30 @@ fn handle_welcome_stack_frame(req: &HttpRequest, state: &ServerState) -> HttpRes
 fn handle_file_highlighted_route(req: &HttpRequest, state: &ServerState) -> HttpResponse {
     let guard = match state.active.read() {
         Ok(g) => g,
-        Err(_) => return HttpResponse::json("500 Internal Server Error", &json!({ "error": "lock poisoned" })),
+        Err(_) => {
+            return HttpResponse::json(
+                "500 Internal Server Error",
+                &json!({ "error": "lock poisoned" }),
+            )
+        }
     };
     let Some(ws) = guard.as_ref() else {
         return HttpResponse::json("404 Not Found", &json!({ "error": "no project open" }));
     };
-    let rel = req.query.as_deref().and_then(|q| query_param(q, "path")).unwrap_or_default();
+    let rel = req
+        .query
+        .as_deref()
+        .and_then(|q| query_param(q, "path"))
+        .unwrap_or_default();
     if rel.is_empty() || rel.contains("..") {
         return HttpResponse::json("400 Bad Request", &json!({ "error": "invalid file path" }));
     }
-    match api_desktop::handle_file_highlighted(&ws.canonical_root, ws.db_path.as_deref(), &ws.index, &rel) {
+    match api_desktop::handle_file_highlighted(
+        &ws.canonical_root,
+        ws.db_path.as_deref(),
+        &ws.index,
+        &rel,
+    ) {
         Ok(mut v) => {
             let symbols: Vec<Value> = ws
                 .file_symbols
@@ -894,7 +983,12 @@ fn handle_file_highlighted_route(req: &HttpRequest, state: &ServerState) -> Http
 fn handle_pins_route(state: &ServerState, body: Option<&Value>) -> HttpResponse {
     let guard = match state.active.read() {
         Ok(g) => g,
-        Err(_) => return HttpResponse::json("500 Internal Server Error", &json!({ "error": "lock poisoned" })),
+        Err(_) => {
+            return HttpResponse::json(
+                "500 Internal Server Error",
+                &json!({ "error": "lock poisoned" }),
+            )
+        }
     };
     let Some(ws) = guard.as_ref() else {
         return HttpResponse::json("404 Not Found", &json!({ "error": "no project open" }));
@@ -908,19 +1002,36 @@ fn handle_pins_route(state: &ServerState, body: Option<&Value>) -> HttpResponse 
 fn handle_pack_route(req: &HttpRequest, state: &ServerState) -> HttpResponse {
     let guard = match state.active.read() {
         Ok(g) => g,
-        Err(_) => return HttpResponse::json("500 Internal Server Error", &json!({ "error": "lock poisoned" })),
+        Err(_) => {
+            return HttpResponse::json(
+                "500 Internal Server Error",
+                &json!({ "error": "lock poisoned" }),
+            )
+        }
     };
     let Some(ws) = guard.as_ref() else {
         return HttpResponse::json("404 Not Found", &json!({ "error": "no project open" }));
     };
-    let q = req.query.as_deref().and_then(|q| query_param(q, "q")).unwrap_or_default();
-    HttpResponse::json("200 OK", &api_desktop::handle_pack(&ws.canonical_root, ws.db_path.as_deref(), &ws.index, &q))
+    let q = req
+        .query
+        .as_deref()
+        .and_then(|q| query_param(q, "q"))
+        .unwrap_or_default();
+    HttpResponse::json(
+        "200 OK",
+        &api_desktop::handle_pack(&ws.canonical_root, ws.db_path.as_deref(), &ws.index, &q),
+    )
 }
 
 fn handle_story_route(state: &ServerState) -> HttpResponse {
     let guard = match state.active.read() {
         Ok(g) => g,
-        Err(_) => return HttpResponse::json("500 Internal Server Error", &json!({ "error": "lock poisoned" })),
+        Err(_) => {
+            return HttpResponse::json(
+                "500 Internal Server Error",
+                &json!({ "error": "lock poisoned" }),
+            )
+        }
     };
     let Some(ws) = guard.as_ref() else {
         return HttpResponse::json("404 Not Found", &json!({ "error": "no project open" }));
@@ -931,47 +1042,83 @@ fn handle_story_route(state: &ServerState) -> HttpResponse {
 fn handle_quiz_route(req: &HttpRequest, state: &ServerState) -> HttpResponse {
     let guard = match state.active.read() {
         Ok(g) => g,
-        Err(_) => return HttpResponse::json("500 Internal Server Error", &json!({ "error": "lock poisoned" })),
+        Err(_) => {
+            return HttpResponse::json(
+                "500 Internal Server Error",
+                &json!({ "error": "lock poisoned" }),
+            )
+        }
     };
     let Some(ws) = guard.as_ref() else {
         return HttpResponse::json("404 Not Found", &json!({ "error": "no project open" }));
     };
-    let seed = req.query.as_deref().and_then(|q| query_param(q, "seed")).and_then(|s| s.parse::<u64>().ok()).unwrap_or(1);
+    let seed = req
+        .query
+        .as_deref()
+        .and_then(|q| query_param(q, "seed"))
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(1);
     HttpResponse::json("200 OK", &api_desktop::handle_quiz(&ws.index, seed))
 }
 
 fn handle_explain_status_route(state: &ServerState) -> HttpResponse {
     let guard = match state.active.read() {
         Ok(g) => g,
-        Err(_) => return HttpResponse::json("500 Internal Server Error", &json!({ "error": "lock poisoned" })),
+        Err(_) => {
+            return HttpResponse::json(
+                "500 Internal Server Error",
+                &json!({ "error": "lock poisoned" }),
+            )
+        }
     };
     let Some(ws) = guard.as_ref() else {
         return HttpResponse::json("404 Not Found", &json!({ "error": "no project open" }));
     };
-    HttpResponse::json("200 OK", &api_desktop::handle_explain_status(&ws.canonical_root, ws.db_path.as_deref(), &ws.index))
+    HttpResponse::json(
+        "200 OK",
+        &api_desktop::handle_explain_status(&ws.canonical_root, ws.db_path.as_deref(), &ws.index),
+    )
 }
 
 fn handle_lights_route(state: &ServerState) -> HttpResponse {
     let guard = match state.active.read() {
         Ok(g) => g,
-        Err(_) => return HttpResponse::json("500 Internal Server Error", &json!({ "error": "lock poisoned" })),
+        Err(_) => {
+            return HttpResponse::json(
+                "500 Internal Server Error",
+                &json!({ "error": "lock poisoned" }),
+            )
+        }
     };
     let Some(ws) = guard.as_ref() else {
         return HttpResponse::json("404 Not Found", &json!({ "error": "no project open" }));
     };
-    HttpResponse::json("200 OK", &api_desktop::handle_lights(&ws.canonical_root, ws.db_path.as_deref(), &ws.index))
+    HttpResponse::json(
+        "200 OK",
+        &api_desktop::handle_lights(&ws.canonical_root, ws.db_path.as_deref(), &ws.index),
+    )
 }
 
 fn handle_lights_mark_route(req: &HttpRequest, state: &ServerState) -> HttpResponse {
     let guard = match state.active.read() {
         Ok(g) => g,
-        Err(_) => return HttpResponse::json("500 Internal Server Error", &json!({ "error": "lock poisoned" })),
+        Err(_) => {
+            return HttpResponse::json(
+                "500 Internal Server Error",
+                &json!({ "error": "lock poisoned" }),
+            )
+        }
     };
     let Some(ws) = guard.as_ref() else {
         return HttpResponse::json("404 Not Found", &json!({ "error": "no project open" }));
     };
     let body: Value = serde_json::from_slice(&req.body).unwrap_or_else(|_| json!({}));
-    match api_desktop::handle_lights_mark(&ws.canonical_root, ws.db_path.as_deref(), &ws.index, &body) {
+    match api_desktop::handle_lights_mark(
+        &ws.canonical_root,
+        ws.db_path.as_deref(),
+        &ws.index,
+        &body,
+    ) {
         Ok(v) => HttpResponse::json("200 OK", &v),
         Err(e) => HttpResponse::json("400 Bad Request", &json!({ "error": e.to_string() })),
     }
@@ -980,41 +1127,71 @@ fn handle_lights_mark_route(req: &HttpRequest, state: &ServerState) -> HttpRespo
 fn handle_catchup_route(state: &ServerState) -> HttpResponse {
     let guard = match state.active.read() {
         Ok(g) => g,
-        Err(_) => return HttpResponse::json("500 Internal Server Error", &json!({ "error": "lock poisoned" })),
+        Err(_) => {
+            return HttpResponse::json(
+                "500 Internal Server Error",
+                &json!({ "error": "lock poisoned" }),
+            )
+        }
     };
     let Some(ws) = guard.as_ref() else {
         return HttpResponse::json("404 Not Found", &json!({ "error": "no project open" }));
     };
-    HttpResponse::json("200 OK", &api_desktop::handle_catchup(&ws.canonical_root, &ws.index))
+    HttpResponse::json(
+        "200 OK",
+        &api_desktop::handle_catchup(&ws.canonical_root, &ws.index),
+    )
 }
 
 fn handle_screenshots_route(state: &ServerState) -> HttpResponse {
     let guard = match state.active.read() {
         Ok(g) => g,
-        Err(_) => return HttpResponse::json("500 Internal Server Error", &json!({ "error": "lock poisoned" })),
+        Err(_) => {
+            return HttpResponse::json(
+                "500 Internal Server Error",
+                &json!({ "error": "lock poisoned" }),
+            )
+        }
     };
     let Some(ws) = guard.as_ref() else {
         return HttpResponse::json("404 Not Found", &json!({ "error": "no project open" }));
     };
-    HttpResponse::json("200 OK", &api_desktop::handle_list_screenshots(&ws.canonical_root, ws.db_path.as_deref()))
+    HttpResponse::json(
+        "200 OK",
+        &api_desktop::handle_list_screenshots(&ws.canonical_root, ws.db_path.as_deref()),
+    )
 }
 
 fn handle_search_route(req: &HttpRequest, state: &ServerState) -> HttpResponse {
     let guard = match state.active.read() {
         Ok(g) => g,
-        Err(_) => return HttpResponse::json("500 Internal Server Error", &json!({ "error": "lock poisoned" })),
+        Err(_) => {
+            return HttpResponse::json(
+                "500 Internal Server Error",
+                &json!({ "error": "lock poisoned" }),
+            )
+        }
     };
     let Some(ws) = guard.as_ref() else {
         return HttpResponse::json("404 Not Found", &json!({ "error": "no project open" }));
     };
-    let q = req.query.as_deref().and_then(|q| query_param(q, "q")).unwrap_or_default();
+    let q = req
+        .query
+        .as_deref()
+        .and_then(|q| query_param(q, "q"))
+        .unwrap_or_default();
     HttpResponse::json("200 OK", &api_desktop::handle_search(&ws.index, &q))
 }
 
 fn handle_editor_open_route(req: &HttpRequest, state: &ServerState) -> HttpResponse {
     let guard = match state.active.read() {
         Ok(g) => g,
-        Err(_) => return HttpResponse::json("500 Internal Server Error", &json!({ "error": "lock poisoned" })),
+        Err(_) => {
+            return HttpResponse::json(
+                "500 Internal Server Error",
+                &json!({ "error": "lock poisoned" }),
+            )
+        }
     };
     let Some(ws) = guard.as_ref() else {
         return HttpResponse::json("404 Not Found", &json!({ "error": "no project open" }));
@@ -4150,7 +4327,9 @@ mod tests {
 
         // Embedded fonts & brand assets
         let font_resp = dispatch_request(
-            &make_req("GET /assets/fonts/B612-Regular.ttf HTTP/1.1\r\nHost: 127.0.0.1:3847\r\n\r\n"),
+            &make_req(
+                "GET /assets/fonts/B612-Regular.ttf HTTP/1.1\r\nHost: 127.0.0.1:3847\r\n\r\n",
+            ),
             &state,
         );
         assert_eq!(font_resp.status, "200 OK");
@@ -4167,7 +4346,9 @@ mod tests {
 
         // 3D Scene Frame (und-scene DrawOp stream)
         let frame_resp = dispatch_request(
-            &make_req("GET /api/scene/frame?w=1024&h=768&t=1.0 HTTP/1.1\r\nHost: 127.0.0.1:3847\r\n\r\n"),
+            &make_req(
+                "GET /api/scene/frame?w=1024&h=768&t=1.0 HTTP/1.1\r\nHost: 127.0.0.1:3847\r\n\r\n",
+            ),
             &state,
         );
         assert_eq!(frame_resp.status, "200 OK");
@@ -4176,7 +4357,10 @@ mod tests {
 
         // Interactive camera input
         let input_resp = dispatch_request(
-            &make_post_json("/api/scene/input", &json!({ "kind": "orbit", "dx": 12.0, "dy": -4.0 })),
+            &make_post_json(
+                "/api/scene/input",
+                &json!({ "kind": "orbit", "dx": 12.0, "dy": -4.0 }),
+            ),
             &state,
         );
         assert_eq!(input_resp.status, "200 OK");
@@ -4207,7 +4391,11 @@ mod tests {
         );
         assert_eq!(search_resp.status, "200 OK");
         let search_json: Value = serde_json::from_slice(&search_resp.body).unwrap();
-        assert!(search_json["results"].as_array().unwrap().iter().any(|r| r["name"] == "bootApp"));
+        assert!(search_json["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["name"] == "bootApp"));
 
         let _ = fs::remove_dir_all(&base);
     }

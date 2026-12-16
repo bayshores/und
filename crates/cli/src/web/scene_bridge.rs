@@ -23,6 +23,7 @@ pub struct SceneBridge {
 
 impl SceneBridge {
     pub fn new(
+        project_name: String,
         index: &GraphIndex,
         requests: &Requests,
         commands: Option<&Commands>,
@@ -36,9 +37,10 @@ impl SceneBridge {
             },
             _ => LayoutKind::Exact,
         };
-        Self {
-            engine: SceneEngine::build(index, requests, commands, explained, initial_layout),
-        }
+        let mut engine = SceneEngine::build(index, requests, commands, explained, initial_layout);
+        engine.project_name = project_name;
+        engine.rebuild_scene(index, requests, commands, explained, initial_layout);
+        Self { engine }
     }
 
     pub fn render_frame(
@@ -46,8 +48,10 @@ impl SceneBridge {
         width: f32,
         height: f32,
         t: f32,
+        reduce_motion: bool,
         theme: &ThemeTokens,
     ) -> SceneFrame {
+        self.engine.reduce_motion = reduce_motion;
         self.engine.build_frame(width, height, t, theme)
     }
 
@@ -63,6 +67,9 @@ impl SceneBridge {
         let width = input.width.unwrap_or(1200.0).max(200.0);
         let height = input.height.unwrap_or(800.0).max(200.0);
         let t = input.t.unwrap_or(0.0);
+        if let Some(rm) = input.reduce_motion {
+            self.engine.reduce_motion = rm;
+        }
 
         let mut clicked = None;
         match input.kind.as_str() {
@@ -204,6 +211,7 @@ pub struct SceneInput {
     pub width: Option<f32>,
     pub height: Option<f32>,
     pub t: Option<f32>,
+    pub reduce_motion: Option<bool>,
     pub x: Option<f32>,
     pub y: Option<f32>,
     pub dx: Option<f32>,

@@ -24,7 +24,7 @@ use und_core::voice::Voice;
 use und_scene::sound::Loudness;
 use und_scene::syntax::highlight_source;
 use und_scene::theme::{
-    AppSettings, EditorPreference, ThemeId, ThemeMode, ThemeTokens,
+    AgentChoice, AppSettings, EditorPreference, ThemeId, ThemeMode, ThemeTokens,
 };
 use und_scene::theme_import::import_theme_bytes;
 
@@ -411,8 +411,8 @@ pub fn handle_explain_status(root: &Path, db_path: Option<&Path>, index: &GraphI
                 .iter()
                 .enumerate()
                 .map(|(i, f)| {
-                    let hidden = !exp.recipe.show.is_empty()
-                        && !exp.recipe.show.iter().any(|k| k == &f.key);
+                    let hidden =
+                        !exp.recipe.show.is_empty() && !exp.recipe.show.iter().any(|k| k == &f.key);
                     json!({
                         "index": i,
                         "key": f.key,
@@ -612,7 +612,10 @@ pub fn handle_search(index: &GraphIndex, query: &str) -> Value {
     let q = query.trim().to_ascii_lowercase();
     let mut results: Vec<(i32, Value)> = Vec::new();
     for node in index.nodes() {
-        if !matches!(node.kind, NodeKind::File | NodeKind::Function | NodeKind::Class) {
+        if !matches!(
+            node.kind,
+            NodeKind::File | NodeKind::Function | NodeKind::Class
+        ) {
             continue;
         }
         let path = node.path.as_deref().unwrap_or("");
@@ -620,7 +623,11 @@ pub fn handle_search(index: &GraphIndex, query: &str) -> Value {
         let path_l = path.to_ascii_lowercase();
 
         let score = if q.is_empty() {
-            if node.kind == NodeKind::File { 10 } else { 5 }
+            if node.kind == NodeKind::File {
+                10
+            } else {
+                5
+            }
         } else if name_l == q {
             100
         } else if name_l.starts_with(&q) {
@@ -680,6 +687,78 @@ pub fn handle_open_in_editor(root: &Path, body: &Value) -> Result<Value> {
 
     launched?;
     Ok(json!({ "ok": true, "path": rel, "line": line }))
+}
+
+/// `GET /api/session` — active project metadata, folder subtitle, agent snapshot, and motion preference.
+pub fn handle_session(
+    root: Option<&Path>,
+    project_name: Option<&str>,
+    explained: Option<&und_core::explain::Explained>,
+) -> Value {
+    let settings = AppSettings::load();
+    let (agent_id, agent_name) = match &settings.agent {
+        AgentChoice::Off => ("off".to_string(), "Off".to_string()),
+        AgentChoice::Known(id) => {
+            let name = agents::KNOWN
+                .iter()
+                .find(|a| a.id == id)
+                .map(|a| a.name.to_string())
+                .unwrap_or_else(|| id.clone());
+            (id.clone(), name)
+        }
+        AgentChoice::Command(cmd) => {
+            let name = cmd.first().cloned().unwrap_or_else(|| "Custom".to_string());
+            ("command".to_string(), name)
+        }
+        AgentChoice::Auto => {
+            if let Some(last) = settings.last_agent.as_deref() {
+                let name = agents::KNOWN
+                    .iter()
+                    .find(|a| a.id == last)
+                    .map(|a| a.name.to_string())
+                    .unwrap_or_else(|| last.to_string());
+                (last.to_string(), name)
+            } else if let Some(first) = agents::KNOWN.first() {
+                (first.id.to_string(), first.name.to_string())
+            } else {
+                ("auto".to_string(), "Auto".to_string())
+            }
+        }
+    };
+
+    let name = project_name
+        .map(str::to_string)
+        .or_else(|| {
+            root.and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                .map(str::to_string)
+        })
+        .unwrap_or_default();
+
+    let folder_subtitle = root
+        .and_then(|p| {
+            let s = p.display().to_string();
+            s.rsplit('/').next().map(str::to_string)
+        })
+        .filter(|s| !s.is_empty() && s != &name);
+
+    let trail_active = root
+        .and_then(|r| und_core::trail::Trail::of_project(r).ok().flatten())
+        .and_then(|t| t.sessions().ok())
+        .map(|s| !s.is_empty())
+        .unwrap_or(false);
+
+    json!({
+        "project_name": name,
+        "folder_subtitle": folder_subtitle,
+        "less_motion": settings.less_motion,
+        "explained": explained.is_some(),
+        "agent_snapshot": {
+            "id": agent_id,
+            "name": agent_name,
+            "active": trail_active,
+        },
+    })
 }
 
 fn spawn_editor(bin: &str, args: &[&str]) -> Result<()> {
