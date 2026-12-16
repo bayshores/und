@@ -142,12 +142,30 @@ export function paintSceneFrame(canvas, frame, onImageLoaded = () => {}) {
       }
       case "styled_line": {
         const family = op.mono ? '"JetBrains Mono", monospace' : '"B612", sans-serif';
-        ctx.font = `${op.weight || 400} ${op.size || 12}px ${family}`;
+        const baseWeight = op.weight || 400;
+        const size = op.size || 12;
         ctx.textBaseline = "top";
         ctx.textAlign = "left";
+        const runs = op.runs || [];
+        const boldRuns = op.bold_runs || [];
         let x = op.at.x;
+        if (op.align_center) {
+          let totalW = 0;
+          let off = 0;
+          for (let i = 0; i < runs.length; i++) {
+            const [len] = runs[i];
+            const w = boldRuns[i] ? 700 : baseWeight;
+            ctx.font = `${w} ${size}px ${family}`;
+            totalW += ctx.measureText(op.text.slice(off, off + len)).width;
+            off += len;
+          }
+          x -= totalW * 0.5;
+        }
         let offset = 0;
-        for (const [len, color] of op.runs || []) {
+        for (let i = 0; i < runs.length; i++) {
+          const [len, color] = runs[i];
+          const w = boldRuns[i] ? 700 : baseWeight;
+          ctx.font = `${w} ${size}px ${family}`;
           const slice = op.text.slice(offset, offset + len);
           ctx.fillStyle = color;
           ctx.fillText(slice, x, op.at.y);
@@ -202,13 +220,26 @@ export class SceneCanvasController {
     this.lastY = 0;
     this.t0 = performance.now();
     this.inFlight = false;
-    this.animTimer = null;
+    this.animRaf = null;
+    this.pulseActive = false;
 
     this._bindEvents();
   }
 
+  _reduceMotion() {
+    return (
+      document.documentElement.classList.contains("less-motion") ||
+      (window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches)
+    );
+  }
+
   _qs() {
-    return `system=${encodeURIComponent(this.getSystemMode())}`;
+    const rm = this._reduceMotion() ? 1 : 0;
+    return `system=${encodeURIComponent(this.getSystemMode())}&reduce_motion=${rm}`;
+  }
+
+  resetClock() {
+    this.t0 = performance.now();
   }
 
   _dims() {
@@ -220,22 +251,28 @@ export class SceneCanvasController {
   }
 
   async refresh() {
+    if (this.refreshInFlight) return;
+    this.refreshInFlight = true;
     const { width, height, t } = this._dims();
     try {
-      const res = await fetch(`/api/scene/frame?w=${width}&h=${height}&t=${t.toFixed(2)}&${this._qs()}`);
+      const res = await fetch(`/api/scene/frame?w=${width}&h=${height}&t=${t.toFixed(3)}&${this._qs()}`);
       if (!res.ok) return;
       const data = await res.json();
       this._applyFrame(data.frame);
-    } catch (_) {}
+    } catch (_) {
+    } finally {
+      this.refreshInFlight = false;
+    }
   }
 
   async sendInput(payload) {
     const { width, height, t } = this._dims();
+    const reduce_motion = this._reduceMotion();
     try {
       const res = await fetch(`/api/scene/input?${this._qs()}`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ width, height, t, ...payload }),
+        body: JSON.stringify({ width, height, t, reduce_motion, ...payload }),
       });
       if (!res.ok) return null;
       const data = await res.json();
@@ -258,18 +295,30 @@ export class SceneCanvasController {
   }
 
   startPulse() {
-    if (this.animTimer) return;
-    this.animTimer = setInterval(() => {
-      if (!this.dragging && this.lastFrame && this.lastFrame.needs_anim_frame && !document.hidden) {
+    if (this.pulseActive) return;
+    this.pulseActive = true;
+    const tick = () => {
+      if (!this.pulseActive) return;
+      if (
+        !this.dragging &&
+        !this.inFlight &&
+        !document.hidden &&
+        !this._reduceMotion() &&
+        this.lastFrame &&
+        this.lastFrame.needs_anim_frame
+      ) {
         this.refresh();
       }
-    }, 120);
+      this.animRaf = requestAnimationFrame(tick);
+    };
+    this.animRaf = requestAnimationFrame(tick);
   }
 
   stopPulse() {
-    if (this.animTimer) {
-      clearInterval(this.animTimer);
-      this.animTimer = null;
+    this.pulseActive = false;
+    if (this.animRaf) {
+      cancelAnimationFrame(this.animRaf);
+      this.animRaf = null;
     }
   }
 

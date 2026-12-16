@@ -21,10 +21,15 @@ import {
 const state = {
   opened: false,
   workspaceName: "",
+  folderSubtitle: "",
+  agentName: "Claude Code",
   activeTab: "map",
   settingsData: null,
   walk: null,
   eventSource: null,
+  history: [],
+  historyIndex: -1,
+  navigatingHistory: false,
 };
 
 function getSystemMode() {
@@ -46,15 +51,74 @@ function resetWorkspaceState() {
   waysIn.hide();
 }
 
+function pushHistory(entry) {
+  if (state.navigatingHistory) return;
+  const cur = state.history[state.historyIndex];
+  if (cur && JSON.stringify(cur) === JSON.stringify(entry)) return;
+  state.history = state.history.slice(0, state.historyIndex + 1);
+  state.history.push(entry);
+  state.historyIndex = state.history.length - 1;
+  syncHistoryButtons();
+}
+
+function syncHistoryButtons() {
+  const backBtn = document.getElementById("nav-back");
+  const fwdBtn = document.getElementById("nav-forward");
+  if (backBtn) backBtn.disabled = state.historyIndex <= 0;
+  if (fwdBtn) fwdBtn.disabled = state.historyIndex >= state.history.length - 1;
+}
+
+function stepHistory(delta) {
+  const nextIdx = state.historyIndex + delta;
+  if (nextIdx < 0 || nextIdx >= state.history.length) return;
+  state.historyIndex = nextIdx;
+  syncHistoryButtons();
+  const entry = state.history[nextIdx];
+  state.navigatingHistory = true;
+  try {
+    if (entry.type === "tab") setTab(entry.tab);
+  } finally {
+    state.navigatingHistory = false;
+  }
+}
+
 function syncSessionState() {
   const toolbarEl = document.getElementById("toolbar");
   if (toolbarEl) toolbarEl.classList.toggle("hidden", !state.opened);
   const nameEl = document.getElementById("workspace-name");
-  if (nameEl) nameEl.textContent = state.opened ? state.workspaceName : "Projects";
+  if (nameEl) nameEl.textContent = state.opened ? state.workspaceName : "";
+  const subEl = document.getElementById("workspace-sub");
+  if (subEl) {
+    subEl.textContent = state.opened && state.folderSubtitle ? state.folderSubtitle : "";
+    subEl.style.display = state.opened && state.folderSubtitle ? "block" : "none";
+  }
+  const agentEl = document.getElementById("agent-label");
+  if (agentEl) agentEl.textContent = state.agentName || "Agent";
+
+  const tabs = ["map", "story", "quiz", "changes"];
+  const activeIdx = Math.max(0, tabs.indexOf(state.activeTab));
+  const pill = document.getElementById("tab-gliding-pill");
+  if (pill) {
+    pill.style.transform = `translateX(${activeIdx * 76}px)`;
+  }
+
   for (const btn of document.querySelectorAll(".tab-btn[data-tab]")) {
     btn.classList.toggle("active", btn.dataset.tab === state.activeTab);
     btn.disabled = !state.opened;
   }
+  syncHistoryButtons();
+}
+
+async function syncSessionMetadata() {
+  try {
+    const res = await fetch("/api/session");
+    if (!res.ok) return;
+    const data = await res.json();
+    if (data.project_name) state.workspaceName = data.project_name;
+    state.folderSubtitle = data.folder_subtitle || "";
+    if (data.agent_snapshot?.name) state.agentName = data.agent_snapshot.name;
+    syncSessionState();
+  } catch (_) {}
 }
 
 // Instantiate views
@@ -65,23 +129,32 @@ const codeSheetEl = document.getElementById("code-sheet");
 const modalBackdropEl = document.getElementById("modal-backdrop");
 const canvasEl = document.getElementById("scene-canvas");
 const headlineTitleEl = document.getElementById("canvas-headline-title");
-const headlineSubEl = document.getElementById("canvas-headline-sub");
 
 function hideSideSheet() {
   sideSheetEl.classList.add("hidden");
 }
 
+function renderHeadline(frame) {
+  if (!headlineTitleEl) return;
+  const pieces = frame.headline_pieces;
+  if (Array.isArray(pieces) && pieces.length > 0) {
+    headlineTitleEl.textContent = "";
+    for (const p of pieces) {
+      const span = document.createElement("span");
+      span.textContent = p.text;
+      if (p.color) span.style.color = p.color;
+      span.style.fontWeight = p.bold ? "700" : "400";
+      headlineTitleEl.appendChild(span);
+    }
+  } else {
+    headlineTitleEl.textContent = frame.headline || "";
+  }
+}
+
 const sceneCtrl = new SceneCanvasController(canvasEl, {
   getSystemMode,
   onFrame: (frame) => {
-    if (headlineTitleEl) headlineTitleEl.textContent = frame.headline || "";
-    if (headlineSubEl) {
-      const st = frame.stats || {};
-      headlineSubEl.textContent =
-        st.blocks > 0
-          ? `${st.layout} · ${st.grounds} parts · ${st.blocks} blocks${st.bridges ? ` · ${st.bridges} bridges` : ""}`
-          : "";
-    }
+    renderHeadline(frame);
   },
   onHitClick: (hit) => {
     playSound("select");
@@ -226,32 +299,41 @@ function renderWalkBar() {
   }
 
   bar.innerHTML = `
-    <button class="glass-pill" id="act-explain">Explain &amp; Layouts</button>
-    <button class="glass-pill" id="act-lights">Lights On</button>
-    <button class="glass-pill" id="act-catchup">Catch-Up</button>
-    <button class="quiet-pill" id="act-reset">Reset view <span class="kbd">R</span></button>
+    <button class="glass-action-pill" id="act-see-happens">See what happens</button>
+    <button class="glass-action-pill" id="act-what-it-does">What it does</button>
+    <button class="glass-action-pill" id="act-quiz-me">Quiz me</button>
   `;
-  bar.querySelector("#act-explain").onclick = () => {
+  for (const pill of bar.querySelectorAll(".glass-action-pill")) {
+    pill.addEventListener("pointermove", (e) => {
+      const r = pill.getBoundingClientRect();
+      pill.style.setProperty("--light-x", `${e.clientX - r.left}px`);
+      pill.style.setProperty("--light-y", `${e.clientY - r.top}px`);
+    });
+  }
+  bar.querySelector("#act-see-happens").onclick = () => {
+    playSound("view");
+    const firstBridge = (sceneCtrl.lastFrame?.hits || []).find(
+      (h) => h.target?.kind === "bridge"
+    );
+    if (firstBridge) {
+      startBridgeWalk(firstBridge.target);
+    } else {
+      setTab("story");
+    }
+  };
+  bar.querySelector("#act-what-it-does").onclick = () => {
     playSound("view");
     explainSheet.openExplain();
   };
-  bar.querySelector("#act-lights").onclick = () => {
-    playSound("view");
-    explainSheet.openLights();
-  };
-  bar.querySelector("#act-catchup").onclick = () => {
-    playSound("view");
-    explainSheet.openCatchUp();
-  };
-  bar.querySelector("#act-reset").onclick = () => {
-    playSound("press");
-    sceneCtrl.sendInput({ kind: "reset_camera" });
+  bar.querySelector("#act-quiz-me").onclick = () => {
+    setTab("quiz");
   };
 }
 
 function setTab(tab) {
   if (!state.opened) return;
   state.activeTab = tab;
+  pushHistory({ type: "tab", tab });
   playSound("view");
   syncSessionState();
   waysIn.hide();
@@ -279,8 +361,12 @@ async function openProject(path) {
   resetWorkspaceState();
   state.opened = true;
   state.workspaceName = data.workspace || path.split("/").pop();
+  state.history = [{ type: "tab", tab: "map" }];
+  state.historyIndex = 0;
   welcomeView.stopSpin();
   welcomeEl.classList.add("hidden");
+  sceneCtrl.resetClock();
+  await syncSessionMetadata();
   syncSessionState();
   renderWalkBar();
   await sceneCtrl.refresh();
@@ -327,8 +413,12 @@ async function loadCurrentWorkspace(showWays = false) {
   if (data.opened) {
     state.opened = true;
     state.workspaceName = data.workspace || "Project";
+    state.history = [{ type: "tab", tab: "map" }];
+    state.historyIndex = 0;
     welcomeView.stopSpin();
     welcomeEl.classList.add("hidden");
+    sceneCtrl.resetClock();
+    await syncSessionMetadata();
     syncSessionState();
     renderWalkBar();
     await sceneCtrl.refresh();
@@ -352,7 +442,8 @@ async function toggleProjectSwitcher() {
   document.getElementById("theme-popover").classList.add("hidden");
   const res = await fetch("/api/projects");
   const data = res.ok ? await res.json() : { recent: [] };
-  pop.style.left = "110px";
+  pop.style.left = "auto";
+  pop.style.right = "96px";
   pop.innerHTML = `
     <button class="menu-item" id="sw-open-folder"><strong>+ Open folder…</strong></button>
     <div style="height:1px;background:var(--border-subtle);margin:4px 0"></div>
@@ -428,21 +519,42 @@ function connectEvents() {
 }
 
 // Bind Toolbar & Global Keyboard Shortcuts
+document.getElementById("nav-back").onclick = () => stepHistory(-1);
+document.getElementById("nav-forward").onclick = () => stepHistory(1);
 document.getElementById("brand-home").onclick = () => showWelcome();
 document.getElementById("workspace-switcher").onclick = () => toggleProjectSwitcher();
 document.getElementById("open-project").onclick = () => pickFolder();
+document.getElementById("btn-agent").onclick = () => {
+  playSound("press");
+  settingsModal.open("general");
+};
 document.getElementById("btn-search").onclick = () => {
   playSound("press");
   searchModal.open();
-};
-document.getElementById("btn-theme").onclick = () => {
-  playSound("press");
-  toggleThemePopover();
 };
 document.getElementById("btn-settings").onclick = () => {
   playSound("press");
   settingsModal.open("general");
 };
+
+// Subtle foreground parallax for headline and bottom action bar (BUTTON_PARALLAX = 4px, TEXT_PARALLAX = 2px)
+const workspaceShell = document.getElementById("workspace-shell");
+if (workspaceShell) {
+  workspaceShell.addEventListener("pointermove", (e) => {
+    if (
+      document.documentElement.classList.contains("less-motion") ||
+      (window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches)
+    ) {
+      return;
+    }
+    const nx = (e.clientX / Math.max(1, window.innerWidth) - 0.5) * 2;
+    const ny = (e.clientY / Math.max(1, window.innerHeight) - 0.5) * 2;
+    workspaceShell.style.setProperty("--btn-px", `${(nx * 4).toFixed(2)}px`);
+    workspaceShell.style.setProperty("--btn-py", `${(ny * 4).toFixed(2)}px`);
+    workspaceShell.style.setProperty("--text-px", `${(nx * 2).toFixed(2)}px`);
+    workspaceShell.style.setProperty("--text-py", `${(ny * 2).toFixed(2)}px`);
+  });
+}
 
 for (const btn of document.querySelectorAll(".tab-btn[data-tab]")) {
   btn.onclick = () => setTab(btn.dataset.tab);
@@ -453,7 +565,8 @@ window.addEventListener("click", (e) => {
     document.getElementById("switcher-popover").classList.add("hidden");
   }
   if (!e.target.closest("#theme-popover") && !e.target.closest("#btn-theme")) {
-    document.getElementById("theme-popover").classList.add("hidden");
+    const tp = document.getElementById("theme-popover");
+    if (tp) tp.classList.add("hidden");
   }
 });
 

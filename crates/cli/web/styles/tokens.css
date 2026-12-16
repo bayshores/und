@@ -60,3 +60,10 @@ html.less-motion *::after {
   transition-duration: 0.001ms !important;
   animation-duration: 0.001ms !important;
 }
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    transition-duration: 0.001ms !important;
+    animation-duration: 0.001ms !important;
+  }
+}

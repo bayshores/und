@@ -17,18 +17,22 @@
 
     <header id="toolbar" class="hidden">
       <div class="toolbar-left">
+        <div class="history-capsule" role="group" aria-label="Navigation history">
+          <button class="history-btn" id="nav-back" title="Back" disabled>‹</button>
+          <button class="history-btn" id="nav-forward" title="Forward" disabled>›</button>
+        </div>
         <button class="brand-btn" id="brand-home" title="Home">
           <img src="/assets/und-mark.svg" alt="und" />
-          <span>und</span>
         </button>
-        <button class="glass-pill" id="workspace-switcher">
-          <span id="workspace-name">Projects</span>
-          <span style="opacity:0.6">▾</span>
-        </button>
-        <button class="quiet-pill" id="open-project" title="Open project folder">Open…</button>
+        <div class="project-identity" id="project-identity">
+          <span class="project-title" id="workspace-name"></span>
+          <span class="project-sub mono" id="workspace-sub"></span>
+        </div>
+        <button hidden id="open-project" title="Open project folder" aria-hidden="true">Open…</button>
       </div>
 
       <nav class="tab-capsule" aria-label="Workspace views">
+        <div class="tab-gliding-pill" id="tab-gliding-pill"></div>
         <button class="tab-btn active" data-tab="map">Map</button>
         <button class="tab-btn" data-tab="story">Story</button>
         <button class="tab-btn" data-tab="quiz">Quiz</button>
@@ -36,15 +40,13 @@
       </nav>
 
       <div class="toolbar-right">
-        <button class="glass-pill" id="btn-search" title="Search files &amp; symbols">
-          <span>Search</span>
-          <span class="kbd">⌘K</span>
+        <button class="agent-pill" id="btn-agent" title="Active coding agent">
+          <span class="agent-icon" aria-hidden="true">◈</span>
+          <span class="agent-label" id="agent-label">Claude Code</span>
         </button>
-        <button class="quiet-pill" id="btn-theme" title="Switch theme">Theme</button>
-        <button class="quiet-pill" id="btn-settings" title="Settings">
-          <span>Settings</span>
-          <span class="kbd">⌘,</span>
-        </button>
+        <button class="glass-pill" id="btn-search" title="Find a file (⌘K)">Find a file</button>
+        <button class="glass-pill" id="workspace-switcher" title="Switch project">Projects</button>
+        <button class="glass-pill" id="btn-settings" title="Settings (⌘,)">Settings</button>
       </div>
     </header>
 
@@ -52,7 +54,6 @@
       <canvas id="scene-canvas"></canvas>
       <div class="canvas-headline">
         <h1 id="canvas-headline-title"></h1>
-        <p id="canvas-headline-sub"></p>
       </div>
       <div class="canvas-action-bar" id="canvas-action-bar"></div>
     </main>
