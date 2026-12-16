@@ -6572,6 +6572,7 @@ dependencies = [
  "tree-sitter-rust",
  "tree-sitter-typescript",
  "und-core",
+ "und-scene",
  "ureq",
 ]
 
@@ -6585,8 +6586,10 @@ dependencies = [
  "image",
  "libc",
  "rusqlite",
+ "serde",
  "serde_json",
  "und-core",
+ "und-scene",
 ]
 
 [[package]]
@@ -6611,6 +6614,23 @@ dependencies = [
  "tree-sitter-rust",
  "tree-sitter-typescript",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "und-scene"
+version = "0.2.4"
+dependencies = [
+ "anyhow",
+ "dirs 7.0.0",
+ "plist",
+ "serde",
+ "serde_json",
+ "tree-sitter",
+ "tree-sitter-go",
+ "tree-sitter-python",
+ "tree-sitter-rust",
+ "tree-sitter-typescript",
+ "und-core",
 ]
 
 [[package]]

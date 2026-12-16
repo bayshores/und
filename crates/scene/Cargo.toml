@@ -1,0 +1,26 @@
+[package]
+name = "und-scene"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Window-independent 3D scene engine, themes, settings, and syntax tokens shared between und desktop and web."
+publish = false
+
+[features]
+# Enables isolated thread-local config directories during downstream tests
+# (such as und-app-gpui tests) so tests never touch the user's real config dir.
+test-support = []
+
+[dependencies]
+anyhow = "1"
+dirs = "7"
+plist = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tree-sitter = "0.27"
+tree-sitter-go = "0.25"
+tree-sitter-python = "0.25"
+tree-sitter-rust = "0.24"
+tree-sitter-typescript = "0.23"
+und-core.workspace = true
