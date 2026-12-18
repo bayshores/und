@@ -2280,6 +2280,7 @@ fn dense_eight_stacks_hierarchy_story_exclusion_and_zero_orbit_teleportation() {
         size: gpui::size(430.0_f32.min(room.0 * 0.46), 66.0),
     };
     let mut prev_pos: HashMap<i64, Pt> = HashMap::new();
+    let mut prev_anchors: Vec<(i64, Pt)> = Vec::new();
     for step in 0..72 {
         let camera = StackCamera {
             turn: FIRST_CAMERA.turn + step as f32 * 5.0,
@@ -2301,11 +2302,21 @@ fn dense_eight_stacks_hierarchy_story_exclusion_and_zero_orbit_teleportation() {
                     screens: &dense_screens,
                     tab_focus: Some(&story_focus),
                     orbiting: true,
+                    screen_anchors: &prev_anchors,
                     ..Default::default()
                 },
             },
             &measure,
         );
+        let view = frame.view.expect("Story orbit frame has view");
+        let block_hulls: Vec<Vec<Pt>> = picture
+            .scene
+            .grounds
+            .iter()
+            .flat_map(|g| g.slabs.iter())
+            .flat_map(|s| s.blocks.iter())
+            .map(|b| box_outline(&view, &b.area))
+            .collect();
         let (expanded, pins) = inspect_visual_rects(&frame);
         assert!(
             expanded.len() <= MAX_EXPANDED_CARDS && !expanded.is_empty(),
@@ -2327,6 +2338,12 @@ fn dense_eight_stacks_hierarchy_story_exclusion_and_zero_orbit_teleportation() {
             }
         }
         for &(id, rect) in &expanded {
+            for hull in &block_hulls {
+                assert!(
+                    !rect_meets_outline(&rect, hull),
+                    "Story orbit step {step}: expanded card {id} overlaps a 3D block hull"
+                );
+            }
             if let Some(prev) = prev_pos.get(&id) {
                 let jump = (rect.origin.x - prev.x).hypot(rect.origin.y - prev.y);
                 assert!(
@@ -2337,11 +2354,13 @@ fn dense_eight_stacks_hierarchy_story_exclusion_and_zero_orbit_teleportation() {
             }
             prev_pos.insert(id, rect.origin);
         }
+        prev_anchors = frame.screen_goals;
     }
 
     // 4. Map tab orbit drag (5-degree steps across 360 degrees):
-    //    ZERO teleportation (> 60px) and ZERO overlaps.
+    //    ZERO teleportation (> 60px), ZERO card-on-3D-block overlaps, and ZERO visual overlaps.
     let mut map_prev_pos: HashMap<i64, Pt> = HashMap::new();
+    let mut map_prev_anchors: Vec<(i64, Pt)> = Vec::new();
     for step in 0..72 {
         let camera = StackCamera {
             turn: FIRST_CAMERA.turn + step as f32 * 5.0,
@@ -2362,11 +2381,21 @@ fn dense_eight_stacks_hierarchy_story_exclusion_and_zero_orbit_teleportation() {
                 mode: PartsMode {
                     screens: &dense_screens,
                     orbiting: true,
+                    screen_anchors: &map_prev_anchors,
                     ..Default::default()
                 },
             },
             &measure,
         );
+        let view = frame.view.expect("Map orbit frame has view");
+        let block_hulls: Vec<Vec<Pt>> = picture
+            .scene
+            .grounds
+            .iter()
+            .flat_map(|g| g.slabs.iter())
+            .flat_map(|s| s.blocks.iter())
+            .map(|b| box_outline(&view, &b.area))
+            .collect();
         let (expanded, pins) = inspect_visual_rects(&frame);
         assert!(expanded.len() <= MAX_EXPANDED_CARDS && !expanded.is_empty());
         let all_rects: Vec<(i64, Bounds<f32>)> =
@@ -2380,6 +2409,12 @@ fn dense_eight_stacks_hierarchy_story_exclusion_and_zero_orbit_teleportation() {
             }
         }
         for &(id, rect) in &expanded {
+            for hull in &block_hulls {
+                assert!(
+                    !rect_meets_outline(&rect, hull),
+                    "Map orbit step {step}: expanded card {id} overlaps a 3D block hull"
+                );
+            }
             if let Some(prev) = map_prev_pos.get(&id) {
                 let jump = (rect.origin.x - prev.x).hypot(rect.origin.y - prev.y);
                 assert!(
@@ -2390,6 +2425,7 @@ fn dense_eight_stacks_hierarchy_story_exclusion_and_zero_orbit_teleportation() {
             }
             map_prev_pos.insert(id, rect.origin);
         }
+        map_prev_anchors = frame.screen_goals;
     }
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -2695,6 +2731,438 @@ fn multi_notebook_consolidates_per_file_with_zero_label_overlaps_across_orbit_an
         "expected Story beat 1 key files to include lead notebook, got: {:?}",
         stop1.key_files
     );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn orbit_zoom_and_callout_stay_clear_of_blocks_bridges_and_labels() {
+    use crate::canvas::parts::{StoryFocus, TabFocus};
+    use crate::canvas::stack::StackCamera;
+
+    let dir = std::env::temp_dir().join(format!(
+        "und-screens-orbit-zoom-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("modules")).unwrap();
+    std::fs::write(
+        dir.join("modules/superstar_moves.py"),
+        "def find_moves():\n    return []\n\ndef compare_moves():\n    return find_moves()\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("modules/eda_plots.py"),
+        "def plot_lebron_vs_other_players():\n    return None\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("modules/final_analysis.py"),
+        "def lebron_vs_other_superstars():\n    return None\n",
+    )
+    .unwrap();
+
+    let nb_json = |title: &str, call: &str| {
+        serde_json::json!({
+            "cells": [
+                {"cell_type": "markdown", "source": [format!("# {title}\n")]},
+                {"cell_type": "code", "source": ["from modules.superstar_moves import compare_moves\ncompare_moves()\n"], "outputs": []},
+                {"cell_type": "markdown", "source": ["## Exploratory Data Analysis\n"]},
+                {"cell_type": "code", "source": [format!("{call}\n")], "outputs": []},
+                {"cell_type": "markdown", "source": ["## Results and Modeling\n"]},
+                {"cell_type": "code", "source": ["x = 1 + 1\n"], "outputs": []}
+            ],
+            "metadata": {},
+            "nbformat": 4,
+            "nbformat_minor": 5
+        })
+        .to_string()
+    };
+    std::fs::write(
+        dir.join("01-DataCheckpoint.ipynb"),
+        nb_json(
+            "Data Cleaning",
+            "from modules.eda_plots import plot_lebron_vs_other_players\nplot_lebron_vs_other_players()",
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("02-EDACheckpoint.ipynb"),
+        nb_json(
+            "Exploratory Analysis",
+            "from modules.eda_plots import plot_lebron_vs_other_players\nplot_lebron_vs_other_players()",
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("03-FinalProject.ipynb"),
+        nb_json(
+            "Final Modeling",
+            "from modules.final_analysis import lebron_vs_other_superstars\nlebron_vs_other_superstars()",
+        ),
+    )
+    .unwrap();
+
+    let db = dir.join(".und").join("graph.db");
+    und_core::scan(&ScanOptions {
+        root: dir.clone(),
+        db_path: Some(db.clone()),
+        force: true,
+    })
+    .unwrap();
+    let store = Store::open(&db).unwrap();
+    let index = GraphIndex::new(store.load_graph().unwrap());
+    let picture = PartsPicture::from_store(&index, &store, "Group036_FA26", &dir)
+        .expect("notebook project produces a 3D PartsPicture");
+
+    let plot_img = test_screen_image([118, 178, 245]);
+    let mut screens: Vec<LoadedScreen> = Vec::new();
+    let mut next_id = 1i64;
+    for ground in &picture.scene.grounds {
+        if ground.kind != und_core::parts::PartKind::Notebook {
+            continue;
+        }
+        for slab in &ground.slabs {
+            for block in &slab.blocks {
+                let node = &index.nodes()[block.node];
+                for k in 0..4 {
+                    let is_table = k % 2 == 0;
+                    screens.push(LoadedScreen {
+                        id: next_id,
+                        node: block.node,
+                        fallback_node: Some(slab.file),
+                        target_id: node.id.clone(),
+                        file: index.nodes()[slab.file].id.clone(),
+                        start_line: node.start_line,
+                        end_line: node.end_line,
+                        function_name: node.name.clone(),
+                        place: format!("{}#cell-{}", index.nodes()[slab.file].id, k + 1),
+                        kind: if is_table {
+                            ArtifactKind::Table
+                        } else {
+                            ArtifactKind::Plot
+                        },
+                        source: Source::NotebookOutput,
+                        caption: Some(
+                            "fitted line: expected change in win% = 0.193 + (-0.386) x last season's win%"
+                                .to_string(),
+                        ),
+                        cell_ref: Some(format!("cell:{k}:0")),
+                        label: None,
+                        out_of_date: false,
+                        image: (!is_table).then(|| plot_img.clone()),
+                        table: is_table.then(|| TableSnapshot {
+                            caption: None,
+                            headers: vec!["team".into(), "win_pct".into()],
+                            rows: vec![vec!["LAL".into(), "0.64".into()]],
+                            total_rows: 10,
+                            total_cols: 2,
+                        }),
+                    });
+                    next_id += 1;
+                }
+            }
+        }
+    }
+
+    let theme = ThemeTokens::static_noir();
+    let colors = PartsColors::of(&theme);
+    let measure = FontMeasure::new(&fonts_folder());
+    let story_focus = TabFocus::Story(StoryFocus {
+        step: 0,
+        ..StoryFocus::default()
+    });
+
+    let audit_frame = |label: &str,
+                       room: (f32, f32),
+                       camera: StackCamera,
+                       orbiting: bool,
+                       is_story: bool,
+                       prev_anchors: &[(i64, Pt)]| {
+        let frame = build_frame(
+            &FrameInput {
+                scene: &picture.scene,
+                words: &picture.words,
+                camera,
+                colors: &colors,
+                size: room,
+                t: 30.0,
+                reduce_motion: true,
+                pointer: None,
+                press: None,
+                follow: [None; 3],
+                mode: PartsMode {
+                    screens: &screens,
+                    general: picture.general,
+                    tab_focus: is_story.then_some(&story_focus),
+                    orbiting,
+                    screen_anchors: prev_anchors,
+                    ..Default::default()
+                },
+            },
+            &measure,
+        );
+        let view = frame.view.expect("frame has view");
+        let block_hulls: Vec<Vec<Pt>> = picture
+            .scene
+            .grounds
+            .iter()
+            .flat_map(|g| g.slabs.iter())
+            .flat_map(|s| s.blocks.iter())
+            .map(|b| box_outline(&view, &b.area))
+            .collect();
+        let bridge_hulls: Vec<Vec<Pt>> = picture
+            .scene
+            .bridges
+            .iter()
+            .map(|b| box_outline(&view, &b.area))
+            .collect();
+
+        let mut expanded: HashMap<i64, Bounds<f32>> = HashMap::new();
+        let mut pins: Vec<(i64, Bounds<f32>)> = Vec::new();
+        let mut callout_texts: Vec<(i64, Bounds<f32>)> = Vec::new();
+        let mut labels: Vec<(String, Bounds<f32>)> = Vec::new();
+
+        for op in &frame.ops {
+            match op {
+                DrawOp::Rect {
+                    bounds,
+                    border: Some(_),
+                    what: Thing::Screen(id),
+                    ..
+                } => {
+                    if bounds.size.height >= 50.0 {
+                        expanded.insert(*id, *bounds);
+                    } else if (bounds.size.height - PIN_HEIGHT).abs() < 1.0 {
+                        pins.push((*id, *bounds));
+                    }
+                }
+                DrawOp::Text {
+                    size,
+                    what: Thing::Screen(id),
+                    ..
+                } if *size >= 14.0 => {
+                    if let Some(b) = op_bounds(op, &measure) {
+                        callout_texts.push((*id, b));
+                    }
+                }
+                DrawOp::Text {
+                    text,
+                    what:
+                        Thing::GroundName(_) | Thing::FileName(_) | Thing::BlockName(_) | Thing::Tag(_),
+                    ..
+                } => {
+                    if let Some(b) = op_bounds(op, &measure) {
+                        labels.push((text.clone(), b));
+                    }
+                }
+                DrawOp::Rect {
+                    bounds,
+                    what: Thing::Tag(_),
+                    ..
+                } => {
+                    labels.push(("tag-pill".to_string(), *bounds));
+                }
+                _ => {}
+            }
+        }
+
+        // Expanded cards must NEVER overlap any 3D block, bridge, label, or pin.
+        for (&id, rect) in &expanded {
+            for hull in &block_hulls {
+                assert!(
+                    !rect_meets_outline(rect, hull),
+                    "{label}: expanded card {id} ({rect:?}) overlaps a 3D block hull"
+                );
+            }
+            for hull in &bridge_hulls {
+                assert!(
+                    !rect_meets_outline(rect, hull),
+                    "{label}: expanded card {id} ({rect:?}) overlaps a 3D bridge hull"
+                );
+            }
+            for (lbl, lr) in &labels {
+                assert!(
+                    !overlaps(rect, lr, 0.0),
+                    "{label}: expanded card {id} ({rect:?}) overlaps label `{lbl}` ({lr:?})"
+                );
+            }
+            for &(pid, pr) in &pins {
+                assert!(
+                    !overlaps(rect, &pr, 0.0),
+                    "{label}: expanded card {id} overlaps compact pin {pid}"
+                );
+            }
+        }
+
+        // Compact pins must NEVER overlap any 3D block, bridge, label, or other pin.
+        for (i, &(pid, pr)) in pins.iter().enumerate() {
+            for hull in &block_hulls {
+                assert!(
+                    !rect_meets_outline(&pr, hull),
+                    "{label}: compact pin {pid} ({pr:?}) overlaps a 3D block hull"
+                );
+            }
+            for hull in &bridge_hulls {
+                assert!(
+                    !rect_meets_outline(&pr, hull),
+                    "{label}: compact pin {pid} ({pr:?}) overlaps a 3D bridge hull"
+                );
+            }
+            for (lbl, lr) in &labels {
+                assert!(
+                    !overlaps(&pr, lr, 0.0),
+                    "{label}: compact pin {pid} ({pr:?}) overlaps label `{lbl}` ({lr:?})"
+                );
+            }
+            for &(other_id, other_rect) in &pins[i + 1..] {
+                assert!(
+                    !overlaps(&pr, &other_rect, 0.0),
+                    "{label}: compact pin {pid} overlaps compact pin {other_id}"
+                );
+            }
+        }
+
+        // Screen callout text must NEVER appear during orbit, NEVER be orphaned
+        // without its expanded card, NEVER detach > 160px from its card, and
+        // NEVER overlap blocks, labels, cards, or pins.
+        if orbiting {
+            assert!(
+                callout_texts.is_empty(),
+                "{label}: screen callout must stay hidden while orbiting"
+            );
+        }
+        let mut callout_union: HashMap<i64, Bounds<f32>> = HashMap::new();
+        for &(cid, tb) in &callout_texts {
+            let card = expanded.get(&cid).unwrap_or_else(|| {
+                panic!("{label}: orphaned screen callout for hidden card {cid}")
+            });
+            for hull in &block_hulls {
+                assert!(
+                    !rect_meets_outline(&tb, hull),
+                    "{label}: callout for card {cid} overlaps a 3D block hull"
+                );
+            }
+            for (lbl, lr) in &labels {
+                assert!(
+                    !overlaps(&tb, lr, 0.0),
+                    "{label}: callout for card {cid} overlaps label `{lbl}`"
+                );
+            }
+            for &(pid, pr) in &pins {
+                assert!(
+                    !overlaps(&tb, &pr, 0.0),
+                    "{label}: callout for card {cid} overlaps compact pin {pid}"
+                );
+            }
+            assert!(
+                !overlaps(&tb, card, 0.0),
+                "{label}: callout for card {cid} overlaps its own card"
+            );
+            callout_union
+                .entry(cid)
+                .and_modify(|u| {
+                    let x0 = u.origin.x.min(tb.origin.x);
+                    let y0 = u.origin.y.min(tb.origin.y);
+                    let x1 = (u.origin.x + u.size.width).max(tb.origin.x + tb.size.width);
+                    let y1 = (u.origin.y + u.size.height).max(tb.origin.y + tb.size.height);
+                    *u = Bounds {
+                        origin: point(x0, y0),
+                        size: gpui::size(x1 - x0, y1 - y0),
+                    };
+                })
+                .or_insert(tb);
+        }
+        for (cid, cb) in &callout_union {
+            let card = expanded[cid];
+            let dx = if cb.origin.x > card.origin.x + card.size.width {
+                cb.origin.x - (card.origin.x + card.size.width)
+            } else if card.origin.x > cb.origin.x + cb.size.width {
+                card.origin.x - (cb.origin.x + cb.size.width)
+            } else {
+                0.0
+            };
+            let dy = if cb.origin.y > card.origin.y + card.size.height {
+                cb.origin.y - (card.origin.y + card.size.height)
+            } else if card.origin.y > cb.origin.y + cb.size.height {
+                card.origin.y - (cb.origin.y + cb.size.height)
+            } else {
+                0.0
+            };
+            let gap = dx.hypot(dy);
+            assert!(
+                gap <= 160.0,
+                "{label}: callout for card {cid} detached {gap:.1}px (> 160px) from card {card:?} -> {cb:?}"
+            );
+        }
+
+        frame.screen_goals
+    };
+
+    // Full 360-degree Map orbit (dragging + settled), Story orbit, deep zoom, and pan.
+    let mut prev_map_anchors: Vec<(i64, Pt)> = Vec::new();
+    for deg in (0..360).step_by(15) {
+        let cam = StackCamera {
+            turn: FIRST_CAMERA.turn + deg as f32,
+            ..FIRST_CAMERA
+        };
+        prev_map_anchors = audit_frame(
+            &format!("map-orbit-{deg}"),
+            (1280.0, 740.0),
+            cam,
+            true,
+            false,
+            &prev_map_anchors,
+        );
+        if deg % 45 == 0 {
+            audit_frame(
+                &format!("map-settled-{deg}"),
+                (1280.0, 740.0),
+                cam,
+                false,
+                false,
+                &[],
+            );
+        }
+        audit_frame(
+            &format!("story-orbit-{deg}"),
+            (1280.0, 520.0),
+            cam,
+            true,
+            true,
+            &[],
+        );
+    }
+
+    // Deep zoom (2.0x and 2.4x) and off-screen pan must stay 100% overlap-free
+    // and cleanly omit cards/callouts when blocks fill the viewport or anchor leaves.
+    for &(z, turn, pan_x, pan_y) in &[
+        (2.0_f32, 45.0_f32, 0.0_f32, 0.0_f32),
+        (2.4, 45.0, 0.0, 0.0),
+        (2.4, 90.0, 0.0, 0.0),
+        (2.4, 135.0, -140.0, 80.0),
+        (1.0, 45.0, -450.0, 0.0),
+        (1.0, 45.0, 450.0, 0.0),
+    ] {
+        let cam = StackCamera {
+            turn,
+            zoom: z,
+            pan_x,
+            pan_y,
+            ..FIRST_CAMERA
+        };
+        audit_frame(
+            &format!("map-zoom-{z}-t{turn}-pan{pan_x}"),
+            (1280.0, 740.0),
+            cam,
+            false,
+            false,
+            &[],
+        );
+    }
 
     let _ = std::fs::remove_dir_all(&dir);
 }
