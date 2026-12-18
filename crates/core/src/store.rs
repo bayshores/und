@@ -13,7 +13,7 @@
 //! are kept apart from the exact facts above, so a caller always knows
 //! which words an AI wrote.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Result};
@@ -617,6 +617,7 @@ impl Store {
                  fallback_file TEXT,
                  table_json TEXT
              );
+             CREATE INDEX IF NOT EXISTS screens_file_source ON screens(file, source);
              CREATE TABLE IF NOT EXISTS feature_edits (
                  key TEXT NOT NULL,
                  field TEXT NOT NULL,
@@ -1782,7 +1783,13 @@ impl Store {
     /// Stores a visual artifact's row (`screens::add` / `add_visual` / `add_table_visual`).
     pub(crate) fn add_screen(&self, screen: &crate::screens::Screen) -> Result<i64> {
         self.own()?;
-        if self.screens_v2 {
+        let id = self.insert_screen_row(screen)?;
+        self.mark_changed()?;
+        Ok(id)
+    }
+
+    fn insert_screen_row(&self, screen: &crate::screens::Screen) -> Result<i64> {
+        if self.screens_label && self.screens_v2 {
             self.conn.execute(
                 "INSERT INTO screens (
                      image_hash, function, file, file_hash, source, label, added_at,
@@ -1805,23 +1812,83 @@ impl Store {
                 ],
             )?;
         } else {
-            self.conn.execute(
-                "INSERT INTO screens (image_hash, function, file, file_hash, source, label, added_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![
-                    screen.image_hash,
-                    screen.function,
-                    screen.file,
-                    screen.file_hash,
-                    screen.source.as_str(),
-                    screen.label,
-                    screen.added_at
-                ],
-            )?;
+            let needs_v2 = screen.kind != crate::screens::ArtifactKind::UiScreen
+                || screen.caption.is_some()
+                || screen.cell_ref.is_some()
+                || screen.fallback_file.is_some()
+                || screen.table_json.is_some();
+            if needs_v2 {
+                bail!("the screens table could not be upgraded to store visual artifacts");
+            }
+            if self.screens_label {
+                self.conn.execute(
+                    "INSERT INTO screens (image_hash, function, file, file_hash, source, label, added_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![
+                        screen.image_hash,
+                        screen.function,
+                        screen.file,
+                        screen.file_hash,
+                        screen.source.as_str(),
+                        screen.label,
+                        screen.added_at
+                    ],
+                )?;
+            } else {
+                self.conn.execute(
+                    "INSERT INTO screens (image_hash, function, file, file_hash, source, added_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![
+                        screen.image_hash,
+                        screen.function,
+                        screen.file,
+                        screen.file_hash,
+                        screen.source.as_str(),
+                        screen.added_at
+                    ],
+                )?;
+            }
         }
-        let id = self.conn.last_insert_rowid();
-        self.mark_changed()?;
-        Ok(id)
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    /// Returns the subset of `ids` that exist as attachable (non-module) nodes
+    /// in `nodes`, queried in batches to avoid N+1 lookups during sync.
+    pub(crate) fn existing_attachable_nodes(&self, ids: &[&str]) -> Result<HashSet<String>> {
+        let mut unique: Vec<&str> = Vec::new();
+        let mut seen: HashSet<&str> = HashSet::new();
+        for &id in ids {
+            if seen.insert(id) {
+                unique.push(id);
+            }
+        }
+        let mut found = HashSet::new();
+        for chunk in unique.chunks(200) {
+            let placeholders = vec!["?"; chunk.len()].join(", ");
+            let sql = format!(
+                "SELECT id FROM nodes WHERE kind != 'module' AND id IN ({placeholders})"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter().copied()), |row| {
+                row.get::<_, String>(0)
+            })?;
+            for row in rows {
+                found.insert(row?);
+            }
+        }
+        Ok(found)
+    }
+
+    /// True when `file` currently has at least one `notebook_output` row.
+    pub(crate) fn has_notebook_visuals_for_file(&self, file: &str) -> Result<bool> {
+        if !self.mine {
+            return Ok(false);
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT 1 FROM screens WHERE file = ?1 AND source = 'notebook_output' LIMIT 1",
+        )?;
+        let mut rows = stmt.query(params![file])?;
+        Ok(rows.next()?.is_some())
     }
 
     /// True when `file` already has at least one `notebook_output` visual row
@@ -1845,18 +1912,86 @@ impl Store {
         Ok(saw_any)
     }
 
-    /// Removes all automatically extracted `notebook_output` rows for `file`
-    /// without touching user- or agent-added visuals.
-    pub(crate) fn remove_notebook_visuals_for_file(&self, file: &str) -> Result<usize> {
+    fn collect_notebook_image_hashes(&self, file: &str) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT image_hash FROM screens
+             WHERE file = ?1 AND source = 'notebook_output' AND image_hash != ''",
+        )?;
+        let rows = stmt.query_map(params![file], |row| row.get::<_, String>(0))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    fn unreferenced_image_hashes(&self, candidates: Vec<String>) -> Result<Vec<String>> {
+        if candidates.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self
+            .conn
+            .prepare("SELECT 1 FROM screens WHERE image_hash = ?1 LIMIT 1")?;
+        let mut orphaned = Vec::new();
+        for hash in candidates {
+            let mut rows = stmt.query(params![&hash])?;
+            if rows.next()?.is_none() {
+                orphaned.push(hash);
+            }
+        }
+        Ok(orphaned)
+    }
+
+    /// Atomically removes all automatically extracted `notebook_output` rows
+    /// for `file` without touching user- or agent-added visuals, returning
+    /// `(removed_count, orphaned_image_hashes)` where each returned hash is no
+    /// longer referenced by any remaining row in `screens`.
+    pub(crate) fn delete_notebook_visuals_for_file(
+        &self,
+        file: &str,
+    ) -> Result<(usize, Vec<String>)> {
         self.own()?;
+        let tx = ImmediateTx::begin(&self.conn)?;
+        let old_hashes = self.collect_notebook_image_hashes(file)?;
         let removed = self.conn.execute(
             "DELETE FROM screens WHERE file = ?1 AND source = 'notebook_output'",
             params![file],
         )?;
+        let orphaned = self.unreferenced_image_hashes(old_hashes)?;
         if removed > 0 {
             self.mark_changed()?;
         }
-        Ok(removed)
+        tx.commit()?;
+        Ok((removed, orphaned))
+    }
+
+    /// Removes all automatically extracted `notebook_output` rows for `file`
+    /// without touching user- or agent-added visuals.
+    pub(crate) fn remove_notebook_visuals_for_file(&self, file: &str) -> Result<usize> {
+        self.delete_notebook_visuals_for_file(file)
+            .map(|(removed, _)| removed)
+    }
+
+    /// Atomically replaces all `notebook_output` rows for `file` with `rows`
+    /// in a single `BEGIN IMMEDIATE` transaction, returning any previous
+    /// `image_hash` values that are no longer referenced by any remaining row.
+    pub(crate) fn replace_notebook_visuals(
+        &self,
+        file: &str,
+        rows: &[crate::screens::Screen],
+    ) -> Result<Vec<String>> {
+        self.own()?;
+        let tx = ImmediateTx::begin(&self.conn)?;
+        let old_hashes = self.collect_notebook_image_hashes(file)?;
+        let removed = self.conn.execute(
+            "DELETE FROM screens WHERE file = ?1 AND source = 'notebook_output'",
+            params![file],
+        )?;
+        for screen in rows {
+            self.insert_screen_row(screen)?;
+        }
+        let orphaned = self.unreferenced_image_hashes(old_hashes)?;
+        if removed > 0 || !rows.is_empty() {
+            self.mark_changed()?;
+        }
+        tx.commit()?;
+        Ok(orphaned)
     }
 
     /// Every visual artifact row, oldest first; none in a map someone else
@@ -2958,6 +3093,37 @@ impl RunOutcome {
         ]
         .into_iter()
         .find(|outcome| outcome.as_str() == text)
+    }
+}
+
+/// RAII guard for a `BEGIN IMMEDIATE` transaction on a shared `&Connection`
+/// (rolls back automatically on drop unless `commit` succeeds).
+struct ImmediateTx<'a> {
+    conn: &'a Connection,
+    committed: bool,
+}
+
+impl<'a> ImmediateTx<'a> {
+    fn begin(conn: &'a Connection) -> rusqlite::Result<Self> {
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        Ok(Self {
+            conn,
+            committed: false,
+        })
+    }
+
+    fn commit(mut self) -> rusqlite::Result<()> {
+        self.conn.execute_batch("COMMIT")?;
+        self.committed = true;
+        Ok(())
+    }
+}
+
+impl Drop for ImmediateTx<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = self.conn.execute_batch("ROLLBACK");
+        }
     }
 }
 

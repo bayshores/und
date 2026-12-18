@@ -1022,9 +1022,11 @@ fn baseline_profile_heavy_scenes() {
         ("webapp", repo.join("fixtures/webapp")),
         ("notebook-ds", repo.join("fixtures/notebook-ds")),
     ];
-    let cogs = PathBuf::from("/Users/seane/Code/cogs108/Group036_FA26");
-    if cogs.exists() {
-        targets.push(("cogs108", cogs));
+    if let Some(extra) = std::env::var_os("UND_PERF_EXTRA_REPO") {
+        let path = PathBuf::from(extra);
+        if path.exists() {
+            targets.push(("extra-repo", path));
+        }
     }
 
     for (name, root) in targets {

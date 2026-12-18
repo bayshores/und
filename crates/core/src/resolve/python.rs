@@ -9,7 +9,7 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use super::tsjs::{dir_of, ImportTarget};
+use super::tsjs::{dir_of, join_dirs, join_normalized, ImportTarget};
 
 /// Folder names that projects commonly use as the place Python looks in.
 const SOURCE_ROOTS: &[&str] = &["src", "lib", "python", "app", "modules"];
@@ -104,12 +104,14 @@ impl PythonResolver {
                 return ImportTarget::File(path);
             }
             for root in extra_roots {
-                if let Some(path) = self.module_file(&join(folder, root), &parts) {
+                if let Some(path) =
+                    join_normalized(folder, root).and_then(|dir| self.module_file(&dir, &parts))
+                {
                     return ImportTarget::File(path);
                 }
             }
             for root in SOURCE_ROOTS {
-                if let Some(path) = self.module_file(&join(folder, root), &parts) {
+                if let Some(path) = self.module_file(&join_dirs(folder, root), &parts) {
                     return ImportTarget::File(path);
                 }
             }
@@ -129,7 +131,7 @@ impl PythonResolver {
     /// The file for module `parts` inside `folder`: either `a/b.py` or the
     /// package file `a/b/__init__.py`.
     fn module_file(&self, folder: &str, parts: &[&str]) -> Option<String> {
-        let module = join(folder, &parts.join("/"));
+        let module = join_dirs(folder, &parts.join("/"));
         let candidates = if module.is_empty() {
             vec!["__init__.py".to_string()]
         } else {
@@ -138,14 +140,6 @@ impl PythonResolver {
         candidates
             .into_iter()
             .find(|path| self.files.contains(path))
-    }
-}
-
-fn join(a: &str, b: &str) -> String {
-    match (a.is_empty(), b.is_empty()) {
-        (true, _) => b.to_string(),
-        (_, true) => a.to_string(),
-        _ => format!("{a}/{b}"),
     }
 }
 
@@ -239,5 +233,39 @@ mod tests {
         assert_eq!(r.resolve("shop.pay.card", "cart.py"), file("pay/card.py"));
         assert_eq!(r.resolve("shop", "cart.py"), file("__init__.py"));
         assert_eq!(r.resolve("shop.nothing", "cart.py"), ImportTarget::Missing);
+    }
+
+    #[test]
+    fn resolves_extra_sys_path_roots_including_parent_dirs() {
+        let paths: Vec<String> = [
+            "notebooks/analysis.ipynb",
+            "helpers/charts.py",
+            "modules/metrics.py",
+            "utils.py",
+        ]
+        .iter()
+        .map(|p| p.to_string())
+        .collect();
+        let r = PythonResolver::load(Path::new("/code/ds"), &paths);
+        assert_eq!(
+            r.resolve_with_roots("charts", "notebooks/analysis.ipynb", &["../helpers".into()]),
+            file("helpers/charts.py")
+        );
+        assert_eq!(
+            r.resolve_with_roots("utils", "notebooks/analysis.ipynb", &["..".into()]),
+            file("utils.py")
+        );
+        assert_eq!(
+            r.resolve("metrics", "notebooks/analysis.ipynb"),
+            file("modules/metrics.py")
+        );
+        assert_eq!(
+            r.resolve_with_roots(
+                "missing_pkg",
+                "notebooks/analysis.ipynb",
+                &["../../outside".into()],
+            ),
+            ImportTarget::External
+        );
     }
 }

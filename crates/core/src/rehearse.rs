@@ -7,7 +7,7 @@
 //! its name, so no answer key rests on a guess.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use serde::Serialize;
 
@@ -303,6 +303,18 @@ impl Maker<'_> {
         let right_role = role_of(right);
         let mut pool = pool.to_vec();
         rng.shuffle(&mut pool);
+        let file_ok = |candidate: usize, taken: &[usize]| -> bool {
+            if !self.distinct_files {
+                return true;
+            }
+            let cand_file = self.index.file_of[candidate];
+            cand_file.is_some()
+                && cand_file != right_file
+                && cand_file != subject_file
+                && taken
+                    .iter()
+                    .all(|&other| self.index.file_of[other] != cand_file)
+        };
         let mut taken: Vec<usize> = Vec::new();
         let mut taken_roles: Vec<Option<String>> = vec![right_role];
         let mut fallback: Vec<usize> = Vec::new();
@@ -310,21 +322,10 @@ impl Maker<'_> {
             if taken.len() == CHOICES - 1 {
                 break;
             }
-            let cand_file = self.index.file_of[candidate];
-            let file_ok = if self.distinct_files {
-                cand_file.is_some()
-                    && cand_file != right_file
-                    && cand_file != subject_file
-                    && taken
-                        .iter()
-                        .all(|&other| self.index.file_of[other] != cand_file)
-            } else {
-                true
-            };
             let fresh = candidate != right
                 && self.index.nodes[candidate].name != self.index.nodes[right].name
                 && taken.iter().all(|&other| label(other) != label(candidate));
-            if !fresh || !file_ok || !is_wrong(candidate) {
+            if !fresh || !file_ok(candidate, &taken) || !is_wrong(candidate) {
                 continue;
             }
             let cand_role = role_of(candidate);
@@ -344,19 +345,8 @@ impl Maker<'_> {
             if taken.len() == CHOICES - 1 {
                 break;
             }
-            let cand_file = self.index.file_of[candidate];
-            let file_ok = if self.distinct_files {
-                cand_file.is_some()
-                    && cand_file != right_file
-                    && cand_file != subject_file
-                    && taken
-                        .iter()
-                        .all(|&other| self.index.file_of[other] != cand_file)
-            } else {
-                true
-            };
             let fresh = taken.iter().all(|&other| label(other) != label(candidate));
-            if fresh && file_ok {
+            if fresh && file_ok(candidate, &taken) {
                 taken.push(candidate);
             }
         }
@@ -664,22 +654,31 @@ impl GraphIndex {
 
         let mut conceptual = self.explained_questions(exp, count, seed, options);
         // Aim to blend ~2/3 conceptual questions and ~1/3 exact code-link questions
-        // when both are available, while still filling up to `count` from whichever
-        // pool has questions.
+        // when both are available, backfilling from whichever pool still has items
+        // so rounds are never cut short unnecessarily.
         let ast_pool = self.rehearse_with_options(count, seed, options, read);
         if ast_pool.is_empty() {
             conceptual.truncate(count);
             return conceptual;
         }
-        let conceptual_target = if conceptual.len() < count {
-            conceptual.len()
-        } else {
-            ((count * 2) + 1) / 3
-        };
+        let ast_target = ast_pool.len().min(count / 3);
+        let conceptual_target = count.saturating_sub(ast_target).min(conceptual.len());
+        let overflow_conceptual = conceptual.split_off(conceptual_target);
+
         let mut out: Vec<Question> = Vec::with_capacity(count);
-        let mut concept_iter = conceptual.into_iter().take(conceptual_target);
+        let mut concept_iter = conceptual.into_iter();
+        let overflow_iter = overflow_conceptual.into_iter();
         let mut ast_iter = ast_pool.into_iter();
         let mut seen: HashSet<(String, String)> = HashSet::new();
+
+        let try_push = |out: &mut Vec<Question>,
+                        seen: &mut HashSet<(String, String)>,
+                        q: Question| {
+            let right = q.choices[q.answer].id.clone();
+            if seen.insert((q.node.clone(), right)) {
+                out.push(q);
+            }
+        };
 
         // Interleave 2 conceptual + 1 AST so rounds feel varied and engaging.
         while out.len() < count {
@@ -689,23 +688,24 @@ impl GraphIndex {
                     break;
                 }
                 if let Some(q) = concept_iter.next() {
-                    let right = q.choices[q.answer].id.clone();
-                    if seen.insert((q.node.clone(), right)) {
-                        out.push(q);
-                    }
+                    try_push(&mut out, &mut seen, q);
                 }
             }
             if out.len() < count {
                 if let Some(q) = ast_iter.next() {
-                    let right = q.choices[q.answer].id.clone();
-                    if seen.insert((q.node.clone(), right)) {
-                        out.push(q);
-                    }
+                    try_push(&mut out, &mut seen, q);
                 }
             }
             if out.len() == before {
                 break;
             }
+        }
+        // Backfill any remaining slots from unused conceptual overflow or AST questions.
+        for q in overflow_iter.chain(ast_iter) {
+            if out.len() >= count {
+                break;
+            }
+            try_push(&mut out, &mut seen, q);
         }
         out
     }
@@ -767,6 +767,15 @@ impl GraphIndex {
                 })
         };
 
+        let shuffle_with_answer =
+            |rng: &mut Rng, mut wrong: Vec<Choice>, right: Choice| -> Option<(Vec<Choice>, usize)> {
+                let right_id = right.id.clone();
+                wrong.push(right);
+                rng.shuffle(&mut wrong);
+                let answer = wrong.iter().position(|c| c.id == right_id)?;
+                Some((wrong, answer))
+            };
+
         // 1. "which part handles <feature.about>?"
         let mut feature_part_qs: Vec<Question> = Vec::new();
         let mut features_order: Vec<usize> = (0..explained.features.len()).collect();
@@ -782,8 +791,11 @@ impl GraphIndex {
             };
             let owned_files: HashSet<&str> = feature.files.iter().map(String::as_str).collect();
             let right_id = self.nodes[right_file].id.clone();
+            let right_role =
+                crate::plain::plain_role_for_file(&self.nodes[right_file]).to_ascii_lowercase();
 
-            // Prefer distractors that are lead files of OTHER features, then other non-test files.
+            // Prefer distractors that are lead files of OTHER features, then other non-test files,
+            // preferring distinct plain display roles before falling back to colliding roles.
             let mut candidates: Vec<usize> = explained
                 .features
                 .iter()
@@ -805,21 +817,36 @@ impl GraphIndex {
             candidates.extend(extra);
 
             let mut wrong_files: Vec<usize> = Vec::new();
+            let mut fallback_files: Vec<usize> = Vec::new();
             let mut seen_ids: HashSet<String> = HashSet::from([right_id.clone()]);
+            let mut seen_roles: HashSet<String> = HashSet::from([right_role]);
             for cand in candidates {
                 if wrong_files.len() == CHOICES - 1 {
                     break;
                 }
                 let id = self.nodes[cand].id.clone();
-                if seen_ids.insert(id) {
-                    wrong_files.push(cand);
+                if !seen_ids.insert(id) {
+                    continue;
                 }
+                let cand_role =
+                    crate::plain::plain_role_for_file(&self.nodes[cand]).to_ascii_lowercase();
+                if seen_roles.insert(cand_role) {
+                    wrong_files.push(cand);
+                } else {
+                    fallback_files.push(cand);
+                }
+            }
+            for cand in fallback_files {
+                if wrong_files.len() == CHOICES - 1 {
+                    break;
+                }
+                wrong_files.push(cand);
             }
             if wrong_files.len() < CHOICES - 1 {
                 continue;
             }
 
-            let mut choices: Vec<Choice> = wrong_files
+            let wrong_choices: Vec<Choice> = wrong_files
                 .into_iter()
                 .map(|f| {
                     let path = self.nodes[f].id.clone();
@@ -830,13 +857,15 @@ impl GraphIndex {
                     }
                 })
                 .collect();
-            choices.push(Choice {
-                label: right_id.clone(),
-                id: right_id.clone(),
-                file: Some(right_id.clone()),
-            });
-            rng.shuffle(&mut choices);
-            let Some(answer) = choices.iter().position(|c| c.id == right_id) else {
+            let Some((choices, answer)) = shuffle_with_answer(
+                &mut rng,
+                wrong_choices,
+                Choice {
+                    label: right_id.clone(),
+                    id: right_id.clone(),
+                    file: Some(right_id.clone()),
+                },
+            ) else {
                 continue;
             };
 
@@ -846,15 +875,11 @@ impl GraphIndex {
             };
             let explanation = match options.voice {
                 Voice::Spoken => format!(
-                    "{} is part of {}, starting in {}",
-                    right_id,
-                    feature.name.to_lowercase(),
-                    right_id
+                    "{right_id} handles {about} as part of {}",
+                    feature.name.to_lowercase()
                 ),
                 Voice::Written => format!(
-                    "{} handles {} as part of {}.",
-                    right_id,
-                    about,
+                    "{right_id} handles {about} as part of {}.",
                     feature.name.to_lowercase()
                 ),
             };
@@ -864,16 +889,39 @@ impl GraphIndex {
                 choices,
                 answer,
                 explanation,
-                node: format!("feature:{}", feature.key),
+                node: right_id,
                 view: self.home_view_of(right_file),
             });
         }
 
         // 2. "in <feature>, what happens right after <stage>?"
+        // Precompute `effective_stages()` once per feature instead of per inner iteration.
+        let stages_by_feature: Vec<Vec<crate::explain::FeatureStage>> = explained
+            .features
+            .iter()
+            .map(crate::explain::Feature::effective_stages)
+            .collect();
+        let all_stage_candidates: Vec<(String, usize, usize)> = stages_by_feature
+            .iter()
+            .flat_map(|stages| stages.iter())
+            .filter_map(|st| {
+                let lbl = st.title.trim().to_lowercase();
+                if lbl.is_empty() {
+                    return None;
+                }
+                let at = st
+                    .functions
+                    .first()
+                    .and_then(|id| self.by_id.get(id).copied())?;
+                let file = self.file_of[at]?;
+                Some((lbl, at, file))
+            })
+            .collect();
+
         let mut next_stage_qs: Vec<Question> = Vec::new();
         for &f_idx in &features_order {
             let feature = &explained.features[f_idx];
-            let stages = feature.effective_stages();
+            let stages = &stages_by_feature[f_idx];
             if stages.len() < 2 {
                 continue;
             }
@@ -898,47 +946,38 @@ impl GraphIndex {
                 if options.distinct_files && prev_file == next_file {
                     continue;
                 }
+                let prev_title = prev_stage.title.trim().to_lowercase();
                 let next_label = next_stage.title.trim().to_lowercase();
                 if next_label.is_empty() {
                     continue;
                 }
 
-                // Collect distractors from other stages or other files.
+                // Collect distractors from shuffled stages across features, excluding both
+                // `next_label` and `prev_title` so the prompt's stage is never offered.
                 let mut distractors: Vec<Choice> = Vec::new();
                 let mut used_files: HashSet<usize> = HashSet::from([prev_file, next_file]);
-                let mut used_labels: HashSet<String> = HashSet::from([next_label.clone()]);
+                let mut used_labels: HashSet<String> =
+                    HashSet::from([next_label.clone(), prev_title.clone()]);
 
-                // First: other stages across other features.
-                for other_f in &explained.features {
-                    for st in other_f.effective_stages() {
-                        if distractors.len() == CHOICES - 1 {
-                            break;
-                        }
-                        let lbl = st.title.trim().to_lowercase();
-                        if lbl.is_empty() || used_labels.contains(&lbl) {
-                            continue;
-                        }
-                        let Some(at) = st
-                            .functions
-                            .first()
-                            .and_then(|id| self.by_id.get(id).copied())
-                        else {
-                            continue;
-                        };
-                        let Some(file) = self.file_of[at] else {
-                            continue;
-                        };
-                        if options.distinct_files && used_files.contains(&file) {
-                            continue;
-                        }
-                        used_files.insert(file);
-                        used_labels.insert(lbl.clone());
-                        distractors.push(Choice {
-                            label: lbl,
-                            id: self.nodes[at].id.clone(),
-                            file: Some(self.nodes[file].id.clone()),
-                        });
+                let mut stage_pool = all_stage_candidates.clone();
+                rng.shuffle(&mut stage_pool);
+                for (lbl, at, file) in stage_pool {
+                    if distractors.len() == CHOICES - 1 {
+                        break;
                     }
+                    if used_labels.contains(&lbl) {
+                        continue;
+                    }
+                    if options.distinct_files && used_files.contains(&file) {
+                        continue;
+                    }
+                    used_files.insert(file);
+                    used_labels.insert(lbl.clone());
+                    distractors.push(Choice {
+                        label: lbl,
+                        id: self.nodes[at].id.clone(),
+                        file: Some(self.nodes[file].id.clone()),
+                    });
                 }
                 // Fill remaining distractors from non-test files with distinct plain roles.
                 let mut extra_files = non_test_files.clone();
@@ -968,18 +1007,18 @@ impl GraphIndex {
                 }
 
                 let right_id = self.nodes[next_at].id.clone();
-                let mut choices = distractors;
-                choices.push(Choice {
-                    label: next_label.clone(),
-                    id: right_id.clone(),
-                    file: Some(self.nodes[next_file].id.clone()),
-                });
-                rng.shuffle(&mut choices);
-                let Some(answer) = choices.iter().position(|c| c.id == right_id) else {
+                let Some((choices, answer)) = shuffle_with_answer(
+                    &mut rng,
+                    distractors,
+                    Choice {
+                        label: next_label.clone(),
+                        id: right_id,
+                        file: Some(self.nodes[next_file].id.clone()),
+                    },
+                ) else {
                     continue;
                 };
 
-                let prev_title = prev_stage.title.trim().to_lowercase();
                 let feat_name = feature.name.to_lowercase();
                 let prompt = match options.voice {
                     Voice::Spoken => {
@@ -1016,49 +1055,46 @@ impl GraphIndex {
         // 3. "if you change <hub>, which feature is affected?"
         let mut hub_impact_qs: Vec<Question> = Vec::new();
         if explained.features.len() >= CHOICES {
-            // Compute exact file-level dependencies so we never mark an actually
-            // dependent feature as a wrong choice.
-            let mut file_uses: HashMap<usize, HashSet<usize>> = HashMap::new();
-            for (edge, &(src, dst)) in self.edges.iter().zip(&self.edge_ends) {
-                if edge.kind == EdgeKind::TestedBy {
-                    continue;
-                }
-                if let (Some(f_src), Some(f_dst)) = (self.file_of[src], self.file_of[dst]) {
-                    if f_src != f_dst {
-                        file_uses.entry(f_src).or_default().insert(f_dst);
-                    }
-                }
-            }
-
-            let feature_uses_file = |feature: &crate::explain::Feature, hub_file: usize| -> bool {
-                let hub_path = &self.nodes[hub_file].id;
-                if feature.files.iter().any(|p| p == hub_path) {
-                    return true;
-                }
-                feature.files.iter().any(|p| {
-                    self.by_id
-                        .get(p)
-                        .and_then(|&f| file_uses.get(&f))
-                        .is_some_and(|deps| deps.contains(&hub_file))
-                })
-            };
+            // Reuse `GraphIndex::file_links()` and compute transitive reverse
+            // reachability from each hub so transitively dependent features are
+            // never offered as "unaffected" wrong choices.
+            let (file_used_by, _) = self.file_links();
 
             let mut candidate_hubs: Vec<usize> = non_test_files.clone();
             candidate_hubs.sort_by_key(|&f| (std::cmp::Reverse(self.users[f]), f));
             for hub_file in candidate_hubs.into_iter().take(12) {
-                let affected: Vec<&crate::explain::Feature> = explained
+                let mut dependents: HashSet<usize> = HashSet::from([hub_file]);
+                let mut queue: VecDeque<usize> = VecDeque::from([hub_file]);
+                while let Some(cur) = queue.pop_front() {
+                    if let Some(callers) = file_used_by.get(&cur) {
+                        for &caller in callers {
+                            if dependents.insert(caller) {
+                                queue.push_back(caller);
+                            }
+                        }
+                    }
+                }
+                let feature_affected = |feature: &crate::explain::Feature| -> bool {
+                    feature
+                        .files
+                        .iter()
+                        .any(|p| self.by_id.get(p).is_some_and(|f| dependents.contains(f)))
+                };
+
+                let mut affected: Vec<&crate::explain::Feature> = explained
                     .features
                     .iter()
-                    .filter(|f| feature_uses_file(f, hub_file))
+                    .filter(|f| feature_affected(f))
                     .collect();
                 let unaffected: Vec<&crate::explain::Feature> = explained
                     .features
                     .iter()
-                    .filter(|f| !feature_uses_file(f, hub_file))
+                    .filter(|f| !feature_affected(f))
                     .collect();
                 if affected.is_empty() || unaffected.len() < CHOICES - 1 {
                     continue;
                 }
+                rng.shuffle(&mut affected);
                 let Some(right_feature) = affected.first().copied() else {
                     continue;
                 };
@@ -1113,14 +1149,15 @@ impl GraphIndex {
 
                 let right_path = self.nodes[right_file].id.clone();
                 let right_label = right_feature.name.to_lowercase();
-                let mut choices = wrong_choices;
-                choices.push(Choice {
-                    label: right_label.clone(),
-                    id: right_path.clone(),
-                    file: Some(right_path.clone()),
-                });
-                rng.shuffle(&mut choices);
-                let Some(answer) = choices.iter().position(|c| c.id == right_path) else {
+                let Some((choices, answer)) = shuffle_with_answer(
+                    &mut rng,
+                    wrong_choices,
+                    Choice {
+                        label: right_label.clone(),
+                        id: right_path.clone(),
+                        file: Some(right_path.clone()),
+                    },
+                ) else {
                     continue;
                 };
 
@@ -1819,6 +1856,19 @@ mod tests {
             assert_eq!(unique_ids.len(), 4, "duplicate choice ids in {q:?}");
             assert_eq!(unique_labels.len(), 4, "duplicate choice labels in {q:?}");
             assert_eq!(unique_files.len(), 4, "duplicate choice files in {q:?}");
+            assert!(
+                index.node_index(&q.node).is_some(),
+                "Question::node must be a real GraphIndex node id: {q:?}"
+            );
+            if q.kind == "feature_part" {
+                let right_id = &q.choices[q.answer].id;
+                assert_eq!(
+                    q.explanation.matches(right_id.as_str()).count(),
+                    1,
+                    "feature_part explanation must not repeat {right_id}: {}",
+                    q.explanation
+                );
+            }
         }
 
         // None explained falls back cleanly to standard rehearse_distinct_files.

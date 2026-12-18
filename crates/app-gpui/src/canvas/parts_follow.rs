@@ -138,11 +138,25 @@ pub struct Way {
 impl Way {
     /// Returns `(stage_index, stage)` owning `stop`, if layered stages exist.
     pub fn stage_for_stop(&self, stop: usize) -> Option<(usize, &WalkStage)> {
-        self.stages
+        if self.stages.is_empty() {
+            return None;
+        }
+        if let Some(found) = self
+            .stages
             .iter()
             .enumerate()
             .find(|(_, s)| stop >= s.stop_range.0 && stop <= s.stop_range.1)
-            .or_else(|| self.stages.last().map(|s| (self.stages.len() - 1, s)))
+        {
+            return Some(found);
+        }
+        if stop < self.stages[0].stop_range.0 {
+            return Some((0, &self.stages[0]));
+        }
+        self.stages
+            .iter()
+            .enumerate()
+            .rfind(|(_, s)| s.stop_range.0 <= stop)
+            .or_else(|| self.stages.first().map(|s| (0, s)))
     }
 
     /// `true` when this walk has conceptual stages (`How it works` layered view).
@@ -500,22 +514,27 @@ pub fn walks_of(
                     })
                     .collect()
             };
-            let mut stops: Vec<WayStop> = feature
-                .body
-                .way
-                .iter()
-                .filter(|stop| fresh(&stop.at))
-                .filter_map(|stop| {
-                    let node = index.node_index(&stop.at)?;
-                    Some(stop_at(
-                        node,
-                        stop.line,
-                        stop.text.clone(),
-                        notes_at(&stop.at),
-                    ))
-                })
-                .collect();
-            if stops.is_empty() {
+            let mut way_to_stop: Vec<Option<usize>> = Vec::with_capacity(feature.body.way.len());
+            let mut stops: Vec<WayStop> = Vec::with_capacity(feature.body.way.len());
+            for stop in &feature.body.way {
+                if !fresh(&stop.at) {
+                    way_to_stop.push(None);
+                    continue;
+                }
+                let Some(node) = index.node_index(&stop.at) else {
+                    way_to_stop.push(None);
+                    continue;
+                };
+                way_to_stop.push(Some(stops.len()));
+                stops.push(stop_at(
+                    node,
+                    stop.line,
+                    stop.text.clone(),
+                    notes_at(&stop.at),
+                ));
+            }
+            let from_way = !stops.is_empty();
+            if !from_way {
                 // Its blocks in the order of the agent's functions.
                 stops = feature
                     .body
@@ -530,6 +549,7 @@ pub fn walks_of(
                     .collect();
             }
             let max_stop = stops.len().saturating_sub(1);
+            let way_map = from_way.then_some(way_to_stop.as_slice());
             let stages: Vec<WalkStage> = if stops.is_empty() {
                 Vec::new()
             } else {
@@ -537,13 +557,12 @@ pub fn walks_of(
                     .effective_stages()
                     .into_iter()
                     .map(|stage| {
-                        let start = stage.stop_range.0.min(max_stop);
-                        let end = stage.stop_range.1.max(start).min(max_stop);
+                        let stop_range = remap_stage_range(stage.stop_range, way_map, max_stop);
                         WalkStage {
                             title: stage.title,
                             summary: stage.summary,
                             functions: stage.functions,
-                            stop_range: (start, end),
+                            stop_range,
                         }
                     })
                     .collect()
@@ -560,6 +579,49 @@ pub fn walks_of(
             }
         })
         .collect()
+}
+
+/// Remaps a half-open `FeatureStage::stop_range` (`start..end` into
+/// `feature.body.way`) into an inclusive `(first, last)` stop range into the
+/// surviving `Way::stops`, compensating for stale or unresolved stops dropped
+/// while building the walk.
+fn remap_stage_range(
+    raw: (usize, usize),
+    way_to_stop: Option<&[Option<usize>]>,
+    max_stop: usize,
+) -> (usize, usize) {
+    if let Some(map) = way_to_stop {
+        let len = map.len();
+        let lo = raw.0.min(len);
+        let hi = raw.1.clamp(lo, len);
+        if hi > lo {
+            let mut first: Option<usize> = None;
+            let mut last: Option<usize> = None;
+            for &mapped in map[lo..hi].iter().flatten() {
+                first.get_or_insert(mapped);
+                last = Some(mapped);
+            }
+            if let (Some(a), Some(b)) = (first, last) {
+                return (a, b);
+            }
+        }
+        let fallback = map[lo..]
+            .iter()
+            .flatten()
+            .copied()
+            .next()
+            .or_else(|| map[..lo].iter().rev().flatten().copied().next())
+            .unwrap_or(0)
+            .min(max_stop);
+        return (fallback, fallback);
+    }
+    let start = raw.0.min(max_stop);
+    let end = if raw.1 > raw.0 {
+        (raw.1 - 1).min(max_stop).max(start)
+    } else {
+        start
+    };
+    (start, end)
 }
 
 /// The lines `from..=to` of `text`, counted from 1.
@@ -1712,5 +1774,49 @@ mod tests {
         assert!(exact.stops.last().unwrap().notes.is_empty());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stage_ranges_remap_half_open_and_filtered_stops() {
+        // Half-open [0, 1) and [1, 2) become disjoint inclusive (0, 0) and (1, 1).
+        let full = [Some(0), Some(1)];
+        assert_eq!(remap_stage_range((0, 1), Some(&full), 1), (0, 0));
+        assert_eq!(remap_stage_range((1, 2), Some(&full), 1), (1, 1));
+
+        // Dropping stale stop 0 shifts remaining stops down cleanly.
+        let filtered = [None, Some(0), Some(1), Some(2)];
+        assert_eq!(remap_stage_range((0, 2), Some(&filtered), 2), (0, 0));
+        assert_eq!(remap_stage_range((2, 4), Some(&filtered), 2), (1, 2));
+        // A stage whose stops were all dropped anchors to the nearest surviving stop.
+        assert_eq!(remap_stage_range((0, 1), Some(&filtered), 2), (0, 0));
+
+        // stage_for_stop handles exact ranges, leading offsets, gaps, and trailing stops.
+        let way = Way {
+            source: WaySource::Feature("demo".to_string()),
+            title: "demo".to_string(),
+            about: None,
+            from_start: true,
+            stops: Vec::new(),
+            stages: vec![
+                WalkStage {
+                    title: "first".to_string(),
+                    summary: "s1".to_string(),
+                    functions: Vec::new(),
+                    stop_range: (1, 1),
+                },
+                WalkStage {
+                    title: "second".to_string(),
+                    summary: "s2".to_string(),
+                    functions: Vec::new(),
+                    stop_range: (3, 4),
+                },
+            ],
+            agent: None,
+        };
+        assert_eq!(way.stage_for_stop(0).map(|(i, _)| i), Some(0));
+        assert_eq!(way.stage_for_stop(1).map(|(i, _)| i), Some(0));
+        assert_eq!(way.stage_for_stop(2).map(|(i, _)| i), Some(0));
+        assert_eq!(way.stage_for_stop(3).map(|(i, _)| i), Some(1));
+        assert_eq!(way.stage_for_stop(9).map(|(i, _)| i), Some(1));
     }
 }

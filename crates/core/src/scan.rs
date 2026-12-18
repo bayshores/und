@@ -9,7 +9,11 @@ use anyhow::{Context, Result};
 use rayon::prelude::*;
 
 use crate::body_hash::body_hashes;
-use crate::extract::{extract, notebook::extract_notebook, EXTRACTOR_VERSION};
+use crate::extract::{
+    extract,
+    notebook::{extract_notebook, stitch_python_source},
+    EXTRACTOR_VERSION,
+};
 use crate::lang::{FileClass, Lang};
 use crate::manifest::{read_manifests, read_readmes};
 use crate::model::FileFacts;
@@ -63,7 +67,8 @@ pub struct ScanReport {
     pub files: Vec<FileSummary>,
     /// Files we could not read, with the reason.
     pub problems: Vec<(String, String)>,
-    /// Classified files left out because they exceed 1 MB.
+    /// Classified files left out because they exceed their per-class size
+    /// limit (`MAX_FILE_BYTES`, or `MAX_NOTEBOOK_BYTES` for `.ipynb`).
     pub skipped_large: Vec<String>,
     /// Code files left out because they contain binary bytes (a NUL byte in
     /// the first 8 KB or invalid UTF-8).
@@ -523,25 +528,6 @@ fn scan_inner(
                 }
                 FileOutcome::Code(outcome)
             }
-            FileClass::Dataset => {
-                if let (Some(prev), Some(mtime_ns)) = (cached_other.get(&file.path), file.mtime_ns)
-                {
-                    if prev.size == file.size
-                        && prev.mtime_ns == Some(mtime_ns)
-                        && stat_safe(mtime_ns, prev_scan_started_ns)
-                    {
-                        return FileOutcome::Other {
-                            loc: prev.loc,
-                            read_from_disk: false,
-                        };
-                    }
-                }
-                let loc = dataset_line_estimate(&root.join(&file.path), &file.path);
-                FileOutcome::Other {
-                    loc,
-                    read_from_disk: true,
-                }
-            }
             _ => {
                 if let (Some(prev), Some(mtime_ns)) = (cached_other.get(&file.path), file.mtime_ns)
                 {
@@ -555,9 +541,13 @@ fn scan_inner(
                         };
                     }
                 }
-                let loc = std::fs::read(root.join(&file.path))
-                    .ok()
-                    .map(|bytes| crate::extract::count_lines(&String::from_utf8_lossy(&bytes)));
+                let loc = if file.class == FileClass::Dataset {
+                    dataset_line_estimate(&root.join(&file.path), &file.path)
+                } else {
+                    std::fs::read(root.join(&file.path))
+                        .ok()
+                        .map(|bytes| crate::extract::count_lines(&String::from_utf8_lossy(&bytes)))
+                };
                 FileOutcome::Other {
                     loc,
                     read_from_disk: true,
@@ -913,8 +903,7 @@ fn scan_inner(
 /// for binary columnar formats (`.parquet`/`.feather`).
 fn dataset_line_estimate(path: &Path, rel_path: &str) -> Option<u32> {
     use std::io::Read;
-    let lower = rel_path.to_ascii_lowercase();
-    if lower.ends_with(".parquet") || lower.ends_with(".feather") {
+    if crate::lang::is_binary_dataset(rel_path) {
         return None;
     }
     let meta = std::fs::metadata(path).ok()?;
@@ -981,7 +970,13 @@ fn process_code_file(
     if let Some(cached) = cached {
         if cached.hash == hash {
             if let Ok(facts) = serde_json::from_str::<FileFacts>(&cached.facts_json) {
-                let body_hashes = body_hashes(source, &facts.defs);
+                let body_hashes = match &cached.body_hashes {
+                    Some(hashes) if hashes.len() == facts.defs.len() => hashes.clone(),
+                    _ if lang == Lang::Notebook => stitch_python_source(source)
+                        .map(|stitched| body_hashes(&stitched, &facts.defs))
+                        .unwrap_or_else(|| vec![None; facts.defs.len()]),
+                    _ => body_hashes(source, &facts.defs),
+                };
                 return CodeOutcome::Parsed(Box::new(Processed {
                     hash,
                     facts,
@@ -994,21 +989,24 @@ fn process_code_file(
         }
     }
 
-    let (facts, notebook_visuals) = if lang == Lang::Notebook {
+    let (facts, body_hashes, notebook_visuals) = if lang == Lang::Notebook {
         match extract_notebook(source) {
             Ok(extracted) => {
-                let visuals = extracted.visual_inputs(&file.path);
-                (extracted.facts, visuals)
+                let (facts, stitched, visuals) = extracted.into_visual_inputs(&file.path);
+                let hashes = body_hashes(&stitched, &facts.defs);
+                (facts, hashes, visuals)
             }
             Err(e) => return CodeOutcome::Failed(format!("could not parse notebook: {e}")),
         }
     } else {
         match extract(grammar, source) {
-            Ok(facts) => (facts, Vec::new()),
+            Ok(facts) => {
+                let hashes = body_hashes(source, &facts.defs);
+                (facts, hashes, Vec::new())
+            }
             Err(e) => return CodeOutcome::Failed(format!("could not parse: {e}")),
         }
     };
-    let body_hashes = body_hashes(source, &facts.defs);
     CodeOutcome::Parsed(Box::new(Processed {
         hash,
         facts,

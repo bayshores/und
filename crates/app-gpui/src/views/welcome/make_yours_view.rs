@@ -74,7 +74,7 @@ pub(in crate::views) struct MakeYoursScreen {
     /// person's typed sentence or the agent's overhead).
     base_recipe_tokens: u64,
     /// One-shot timer waking the blinking caret on the typed line.
-    caret_wake: Option<(Instant, gpui::Task<()>)>,
+    caret_wake: crate::anim::wake::WakeTimer,
     /// Last observed window activation state.
     was_window_active: Cell<bool>,
 }
@@ -100,19 +100,8 @@ impl MakeYoursScreen {
         } else if !active && was {
             let now = self.now_ms();
             self.tracker.cancel_press(now);
-            self.caret_wake = None;
+            self.caret_wake.clear();
         }
-    }
-
-    fn has_caret_wake_near(&self, target: Instant) -> bool {
-        self.caret_wake.as_ref().is_some_and(|(at, _)| {
-            let diff = if *at >= target {
-                at.saturating_duration_since(target)
-            } else {
-                target.saturating_duration_since(*at)
-            };
-            diff < Duration::from_millis(20)
-        })
     }
 }
 
@@ -190,8 +179,7 @@ impl ShellWindow {
             }
         }
 
-        self.themes_open = false;
-        self.themes_closing = false;
+        self.close_all_overlays_now();
         self.make_yours = Some(MakeYoursScreen {
             screen,
             scenes,
@@ -203,7 +191,7 @@ impl ShellWindow {
             clock: crate::clock::now(),
             memo: Rc::new(RefCell::new(MakeYoursMemo::default())),
             base_recipe_tokens,
-            caret_wake: None,
+            caret_wake: crate::anim::wake::WakeTimer::new(),
             was_window_active: Cell::new(false),
         });
         cx.notify();
@@ -436,33 +424,20 @@ impl ShellWindow {
             window_active && (buttons_move || entrance_moving || was_moving || press_moving);
         if needs_frame {
             if let Some(my) = self.make_yours.as_mut() {
-                my.caret_wake = None;
+                my.caret_wake.clear();
             }
             crate::anim::request_next_frame(window, cx, "make_yours");
         } else if window_active && !reduce_motion && typing {
             let delay = crate::anim::motion::next_caret_flip_delay(t);
-            let target = crate::clock::now() + delay;
-            if self
-                .make_yours
-                .as_ref()
-                .is_some_and(|my| !my.has_caret_wake_near(target))
-            {
-                let handle = cx.entity().downgrade();
-                let task = cx.spawn(async move |_, cx| {
-                    cx.background_executor().timer(delay).await;
-                    let _ = handle.update(cx, |this, cx| {
-                        if let Some(my) = this.make_yours.as_mut() {
-                            my.caret_wake = None;
-                        }
-                        cx.notify();
-                    });
+            if let Some(my) = self.make_yours.as_mut() {
+                my.caret_wake.arm_after(delay, cx, |this| {
+                    if let Some(my) = this.make_yours.as_mut() {
+                        my.caret_wake.clear();
+                    }
                 });
-                if let Some(my) = self.make_yours.as_mut() {
-                    my.caret_wake = Some((target, task));
-                }
             }
         } else if let Some(my) = self.make_yours.as_mut() {
-            my.caret_wake = None;
+            my.caret_wake.clear();
         }
         let colors = PartsColors::of(theme);
         let paint_memo = memo.clone();

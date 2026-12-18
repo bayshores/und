@@ -877,136 +877,196 @@ pub struct ModeNow {
     pub screen_anchors: Vec<(i64, Pt)>,
 }
 
+fn opt_rc_ptr_eq<T>(a: &Option<Rc<T>>, b: &Option<Rc<T>>) -> bool {
+    match (a, b) {
+        (Some(x), Some(y)) => Rc::ptr_eq(x, y),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+fn opt_rc_vec_ptr_eq<T>(a: &Option<Vec<Rc<T>>>, b: &Option<Vec<Rc<T>>>) -> bool {
+    match (a, b) {
+        (Some(xs), Some(ys)) => {
+            xs.len() == ys.len() && xs.iter().zip(ys.iter()).all(|(x, y)| Rc::ptr_eq(x, y))
+        }
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+#[inline]
+fn pt_bits_eq(a: Pt, b: Pt) -> bool {
+    a.x.to_bits() == b.x.to_bits() && a.y.to_bits() == b.y.to_bits()
+}
+
 impl ModeNow {
     /// `true` when no time-dependent animation inside `ModeNow` is in flight,
     /// so the built `DrawOp` list can be safely reused across non-canvas repaints
     /// (toolbar hover, Settings/Search/Lightbox overlays, agent shine, etc.).
-    pub fn is_settled_for_cache(&self) -> bool {
+    pub fn is_settled_for_cache(&self, reduce_motion: bool) -> bool {
+        let lights_settled = self.lights_since.is_none_or(|since| {
+            reduce_motion
+                || since
+                    >= crate::canvas::lights::LIGHT_STEP
+                        * self.lights.as_ref().map_or(0, |c| c.view.lit.len()) as f32
+                        + crate::canvas::lights::LIGHT_LEN
+                        + 0.8
+        });
         self.reframe.is_none()
             && self.hiding.is_none()
             && self.closing.is_none()
             && self.transition.is_none()
             && self.hover_morph.is_none()
-            && self.walk_explain.is_none()
-            && self.edit.as_ref().is_none_or(|e| e.typing.is_none())
+            && (reduce_motion || self.walk_explain.is_none())
+            && self
+                .edit
+                .as_ref()
+                .is_none_or(|e| reduce_motion || e.typing.is_none())
             && self.lift_times.0.is_none()
             && self.lift_times.1.is_none()
+            && self.follow.is_none_or(|(_, _, since, came)| {
+                reduce_motion || (since >= 1.0 && (came.is_none() || since >= LIGHT_TRIP + 0.1))
+            })
             && self
-                .follow
-                .is_none_or(|(_, _, since, came)| came.is_none() && since >= 1.0)
-            && self.tray.0.is_none_or(|since| since >= 1.0)
+                .tray
+                .0
+                .is_none_or(|since| reduce_motion || since >= 1.0)
             && self.tray.1.is_none()
             && self
                 .block_code
                 .as_ref()
-                .is_none_or(|(_, _, since, closing)| !closing && *since >= 1.0)
+                .is_none_or(|(_, _, since, closing)| !closing && (reduce_motion || *since >= 1.0))
             && self
                 .walk_view
                 .is_none_or(|(_, _, share)| share >= 1.0 || share <= 0.0)
-            && self.lights_since.is_none()
+            && lights_settled
     }
 
-    /// 128-bit double-seeded fingerprint covering every visual field of `ModeNow`
-    /// so any state change deterministically invalidates the cached frame.
-    pub fn cache_fingerprint(&self) -> (u64, u64) {
-        use std::hash::{DefaultHasher, Hash, Hasher};
-        fn hash_with_seed(mode: &ModeNow, seed: u64) -> u64 {
-            let mut h = DefaultHasher::new();
-            seed.hash(&mut h);
-            format!("{:?}", mode.selected).hash(&mut h);
-            mode.follow.map(|(w, s, _, c)| (w, s, c)).hash(&mut h);
-            mode.follow_scroll.hash(&mut h);
-            mode.hide_walk_tray.hash(&mut h);
-            mode.lesson_way
-                .as_ref()
-                .map(|r| Rc::as_ptr(r) as usize)
-                .hash(&mut h);
-            mode.change_way
-                .as_ref()
-                .map(|r| Rc::as_ptr(r) as usize)
-                .hash(&mut h);
-            mode.file_key.hash(&mut h);
-            mode.walk_changed.hash(&mut h);
-            mode.by_feature.hash(&mut h);
-            mode.next_request.hash(&mut h);
-            mode.prev_request.hash(&mut h);
-            mode.in_sequence.hash(&mut h);
-            mode.found
-                .as_ref()
-                .map(|r| Rc::as_ptr(r) as usize)
-                .hash(&mut h);
-            mode.walk_view
-                .map(|(w, s, sh)| (w, s, sh.to_bits()))
-                .hash(&mut h);
-            mode.run.as_ref().map(|r| format!("{r:?}")).hash(&mut h);
-            mode.edit.as_ref().map(|e| format!("{e:?}")).hash(&mut h);
-            mode.hid.hash(&mut h);
-            mode.held.as_ref().map(Vec::len).hash(&mut h);
-            mode.carrying.hash(&mut h);
-            mode.buttons.len().hash(&mut h);
-            for (k, b) in &mode.buttons {
-                k.hash(&mut h);
-                b.lit.to_bits().hash(&mut h);
-                b.sink.to_bits().hash(&mut h);
-                b.cannot_since.map(f32::to_bits).hash(&mut h);
+    /// Zero-allocation exact structural equality across every visual field of
+    /// two settled `ModeNow` values. Compares `Rc`-backed fields via
+    /// `Rc::ptr_eq` (caller keeps `Rc`s alive in `CachedFrameKey` to prevent
+    /// ABA reuse) and destructures exhaustively so new fields cannot silently
+    /// bypass cache invalidation.
+    pub fn settled_eq(&self, other: &Self) -> bool {
+        let Self {
+            selected,
+            follow,
+            follow_scroll,
+            hide_walk_tray,
+            lesson_way,
+            change_way,
+            file_key,
+            walk_changed,
+            by_feature,
+            reframe,
+            next_request,
+            prev_request,
+            in_sequence,
+            found,
+            walk_view,
+            run,
+            edit,
+            hiding,
+            hid,
+            closing,
+            lift_times,
+            held,
+            carrying,
+            buttons,
+            items,
+            transition,
+            walkless_grounds,
+            hover_feature,
+            hover_morph,
+            pointed_inert,
+            tray,
+            block_code,
+            glass,
+            offer_back,
+            fresh_asked,
+            lights_on,
+            lights_since,
+            lights,
+            walk_explain,
+            pending_screen,
+            candidate_picker,
+            screen_warning,
+            stopped_missing,
+            can_continue,
+            just_saved,
+            tab_focus,
+            walk_warning_expanded,
+            note_sides,
+            orbiting,
+            screen_anchors,
+        } = self;
+
+        selected == &other.selected
+            && follow.map(|(w, s, _, c)| (w, s, c)) == other.follow.map(|(w, s, _, c)| (w, s, c))
+            && follow_scroll == &other.follow_scroll
+            && hide_walk_tray == &other.hide_walk_tray
+            && opt_rc_ptr_eq(lesson_way, &other.lesson_way)
+            && opt_rc_ptr_eq(change_way, &other.change_way)
+            && file_key == &other.file_key
+            && walk_changed == &other.walk_changed
+            && by_feature == &other.by_feature
+            && reframe.is_some() == other.reframe.is_some()
+            && next_request == &other.next_request
+            && prev_request == &other.prev_request
+            && in_sequence == &other.in_sequence
+            && opt_rc_ptr_eq(found, &other.found)
+            && walk_view.map(|(w, s, sh)| (w, s, sh.to_bits()))
+                == other.walk_view.map(|(w, s, sh)| (w, s, sh.to_bits()))
+            && run == &other.run
+            && edit == &other.edit
+            && hiding.is_some() == other.hiding.is_some()
+            && hid == &other.hid
+            && closing.is_some() == other.closing.is_some()
+            && (lift_times.0.is_some(), lift_times.1.is_some())
+                == (other.lift_times.0.is_some(), other.lift_times.1.is_some())
+            && opt_rc_vec_ptr_eq(held, &other.held)
+            && carrying == &other.carrying
+            && buttons == &other.buttons
+            && items == &other.items
+            && transition.is_some() == other.transition.is_some()
+            && walkless_grounds == &other.walkless_grounds
+            && hover_feature == &other.hover_feature
+            && hover_morph.is_some() == other.hover_morph.is_some()
+            && pointed_inert == &other.pointed_inert
+            && (tray.0.is_some(), tray.1.is_some())
+                == (other.tray.0.is_some(), other.tray.1.is_some())
+            && match (block_code, &other.block_code) {
+                (Some((c1, sc1, _, cl1)), Some((c2, sc2, _, cl2))) => {
+                    Rc::ptr_eq(c1, c2) && sc1 == sc2 && cl1 == cl2
+                }
+                (None, None) => true,
+                _ => false,
             }
-            mode.items.len().hash(&mut h);
-            for (t, b) in &mode.items {
-                format!("{t:?}").hash(&mut h);
-                b.lit.to_bits().hash(&mut h);
-                b.sink.to_bits().hash(&mut h);
-                b.cannot_since.map(f32::to_bits).hash(&mut h);
-            }
-            mode.walkless_grounds.hash(&mut h);
-            mode.hover_feature.hash(&mut h);
-            mode.pointed_inert.hash(&mut h);
-            mode.block_code
-                .as_ref()
-                .map(|(c, sc, _, cl)| (Rc::as_ptr(c) as usize, *sc, *cl))
-                .hash(&mut h);
-            mode.glass.at.x.to_bits().hash(&mut h);
-            mode.glass.at.y.to_bits().hash(&mut h);
-            mode.glass.presence.to_bits().hash(&mut h);
-            mode.glass.parallax.x.to_bits().hash(&mut h);
-            mode.glass.parallax.y.to_bits().hash(&mut h);
-            mode.offer_back.hash(&mut h);
-            mode.fresh_asked.hash(&mut h);
-            mode.lights_on.hash(&mut h);
-            mode.lights
-                .as_ref()
-                .map(|r| Rc::as_ptr(r) as usize)
-                .hash(&mut h);
-            mode.pending_screen
-                .as_ref()
-                .map(|p| format!("{p:?}"))
-                .hash(&mut h);
-            mode.candidate_picker
-                .as_ref()
-                .map(|p| (p.chosen, p.candidates.len()))
-                .hash(&mut h);
-            mode.screen_warning.hash(&mut h);
-            mode.stopped_missing.hash(&mut h);
-            mode.can_continue.hash(&mut h);
-            mode.just_saved.hash(&mut h);
-            mode.tab_focus
-                .as_ref()
-                .map(|r| Rc::as_ptr(r) as usize)
-                .hash(&mut h);
-            mode.walk_warning_expanded.hash(&mut h);
-            mode.note_sides.hash(&mut h);
-            mode.orbiting.hash(&mut h);
-            mode.screen_anchors.len().hash(&mut h);
-            for &(id, pt) in &mode.screen_anchors {
-                id.hash(&mut h);
-                pt.x.to_bits().hash(&mut h);
-                pt.y.to_bits().hash(&mut h);
-            }
-            h.finish()
-        }
-        (
-            hash_with_seed(self, 0x9E37_79B9_7F4A_7C15),
-            hash_with_seed(self, 0xBF58_476D_1CE4_E5B9),
-        )
+            && pt_bits_eq(glass.at, other.glass.at)
+            && glass.presence.to_bits() == other.glass.presence.to_bits()
+            && pt_bits_eq(glass.parallax, other.glass.parallax)
+            && offer_back == &other.offer_back
+            && fresh_asked == &other.fresh_asked
+            && lights_on == &other.lights_on
+            && lights_since.is_some() == other.lights_since.is_some()
+            && opt_rc_ptr_eq(lights, &other.lights)
+            && walk_explain == &other.walk_explain
+            && pending_screen == &other.pending_screen
+            && candidate_picker == &other.candidate_picker
+            && screen_warning == &other.screen_warning
+            && stopped_missing == &other.stopped_missing
+            && can_continue == &other.can_continue
+            && just_saved == &other.just_saved
+            && opt_rc_ptr_eq(tab_focus, &other.tab_focus)
+            && walk_warning_expanded == &other.walk_warning_expanded
+            && note_sides == &other.note_sides
+            && orbiting == &other.orbiting
+            && screen_anchors.len() == other.screen_anchors.len()
+            && screen_anchors
+                .iter()
+                .zip(other.screen_anchors.iter())
+                .all(|((id1, p1), (id2, p2))| id1 == id2 && pt_bits_eq(*p1, *p2))
     }
 }
 
@@ -1364,6 +1424,8 @@ pub struct FollowState {
     /// The sentence that says the way changed with a saved file, until
     /// the next step (or for the rest of a lesson walk).
     pub(crate) changed: Option<&'static str>,
+    /// True when the active stop's warning/note pill is expanded.
+    pub(crate) warning_expanded: bool,
 }
 
 /// A file's lesson being walked (`WayAt::Lesson`), together with the code
@@ -1621,13 +1683,14 @@ struct ViewTransition {
     began: Instant,
 }
 
-/// What the last painted frame left for the next one and for the mouse.
-/// Exact cache key for reusing a settled 3D `Frame`'s `DrawOp`s across
-/// non-canvas window repaints (toolbar hover, Settings/Search/Lightbox overlays,
-/// caret blinks, metallic shine).
-#[derive(Clone, PartialEq)]
+/// Exact structural cache key for reusing a settled 3D `Frame`'s `DrawOp`s
+/// across non-canvas window repaints (toolbar hover, Settings/Search/Lightbox
+/// overlays, agent shine, etc.). Holds cloned `Rc`s so `Rc::ptr_eq` cannot
+/// suffer ABA pointer reuse, and compares `ModeNow` directly with zero
+/// `format!` allocations or hash-collision risk.
+#[derive(Clone)]
 pub(crate) struct CachedFrameKey {
-    pub picture_ptr: usize,
+    pub picture: Rc<PartsPicture>,
     pub camera_bits: [u32; 5],
     pub room_bits: [u32; 2],
     pub scale_bits: u32,
@@ -1635,7 +1698,72 @@ pub(crate) struct CachedFrameKey {
     pub colors: crate::canvas::parts_frame::PartsColors,
     pub pointer_bits: Option<[u32; 2]>,
     pub follow_bits: [Option<[u32; 2]>; 3],
-    pub mode_fp: (u64, u64),
+    pub mode: ModeNow,
+}
+
+impl CachedFrameKey {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        picture: Rc<PartsPicture>,
+        camera: StackCamera,
+        room: (f32, f32),
+        scale: f32,
+        reduce_motion: bool,
+        colors: crate::canvas::parts_frame::PartsColors,
+        pointer: Option<Pt>,
+        follow: [Option<Pt>; 3],
+        mode: ModeNow,
+    ) -> Self {
+        Self {
+            picture,
+            camera_bits: [
+                camera.turn.to_bits(),
+                camera.tilt.to_bits(),
+                camera.pan_x.to_bits(),
+                camera.pan_y.to_bits(),
+                camera.zoom.to_bits(),
+            ],
+            room_bits: [room.0.to_bits(), room.1.to_bits()],
+            scale_bits: scale.to_bits(),
+            reduce_motion,
+            colors,
+            pointer_bits: pointer.map(|p| [p.x.to_bits(), p.y.to_bits()]),
+            follow_bits: follow.map(|opt| opt.map(|p| [p.x.to_bits(), p.y.to_bits()])),
+            mode,
+        }
+    }
+
+    /// Zero-allocation structural match against the current frame's inputs.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn matches(
+        &self,
+        picture: &Rc<PartsPicture>,
+        camera: StackCamera,
+        room: (f32, f32),
+        scale: f32,
+        reduce_motion: bool,
+        colors: &crate::canvas::parts_frame::PartsColors,
+        pointer: Option<Pt>,
+        follow: [Option<Pt>; 3],
+        mode: &ModeNow,
+    ) -> bool {
+        Rc::ptr_eq(&self.picture, picture)
+            && self.camera_bits
+                == [
+                    camera.turn.to_bits(),
+                    camera.tilt.to_bits(),
+                    camera.pan_x.to_bits(),
+                    camera.pan_y.to_bits(),
+                    camera.zoom.to_bits(),
+                ]
+            && self.room_bits == [room.0.to_bits(), room.1.to_bits()]
+            && self.scale_bits == scale.to_bits()
+            && self.reduce_motion == reduce_motion
+            && self.colors == *colors
+            && self.pointer_bits == pointer.map(|p| [p.x.to_bits(), p.y.to_bits()])
+            && self.follow_bits == follow.map(|opt| opt.map(|p| [p.x.to_bits(), p.y.to_bits()]))
+            && self.mode.settled_eq(mode)
+    }
 }
 
 #[derive(Default)]
@@ -1647,7 +1775,7 @@ pub struct PartsMemo {
     pub origin: Option<Pt>,
     follow: [Option<Follow>; 3],
     screen_follow: Vec<(i64, Follow)>,
-    note_sides: [Option<bool>; 3],
+    pub(crate) note_sides: [Option<bool>; 3],
     last_paint: Option<Instant>,
     /// The notes still move toward their dots.
     pub following: bool,
@@ -1703,48 +1831,56 @@ impl PartsMemo {
             .last_paint
             .map_or(0.0, |last| now.duration_since(last).as_secs_f32().min(0.1));
         self.last_paint = Some(now);
-        self.take_dt(view, hits, notes, origin, reduce_motion, room, dt);
-        let mut next_screens: Vec<(i64, Follow)> = Vec::with_capacity(screen_goals.len());
-        let mut screens_moving = false;
-        for &(id, goal) in screen_goals {
-            let mut spring = self
-                .screen_follow
-                .iter()
-                .find(|&&(prev_id, _)| prev_id == id)
-                .map(|&(_, f)| f)
-                .unwrap_or(Follow {
-                    x: Spring::new(goal.x),
-                    y: Spring::new(goal.y),
-                });
-            if reduce_motion || snap_screens {
-                spring.x = Spring::new(goal.x);
-                spring.y = Spring::new(goal.y);
-            } else {
-                spring.x.step(goal.x, dt, SPRING_NOTE_FOLLOW, false);
-                spring.y.step(goal.y, dt, SPRING_NOTE_FOLLOW, false);
-                let settled =
-                    spring.x.is_settled(goal.x, 0.25) && spring.y.is_settled(goal.y, 0.25);
-                if settled {
-                    spring.x = Spring::new(goal.x);
-                    spring.y = Spring::new(goal.y);
-                } else {
-                    screens_moving = true;
-                }
-            }
-            next_screens.push((id, spring));
-        }
-        self.screen_follow = next_screens;
-        self.following |= screens_moving;
+        self.take_dt_with_screens(
+            view,
+            hits,
+            notes,
+            screen_goals,
+            snap_screens,
+            origin,
+            reduce_motion,
+            room,
+            dt,
+        );
     }
 
     /// `take` with a given time since the last frame: the clip test steps
     /// the springs at a fixed rate.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn take_dt(
         &mut self,
         view: Option<FrameView>,
         hits: Vec<Hit>,
         notes: Vec<NoteOut>,
+        origin: Pt,
+        reduce_motion: bool,
+        room: (f32, f32),
+        dt: f32,
+    ) {
+        self.take_dt_with_screens(
+            view,
+            hits,
+            notes,
+            &[],
+            false,
+            origin,
+            reduce_motion,
+            room,
+            dt,
+        );
+    }
+
+    /// Unified spring-stepping entry point for both note callout leaders and
+    /// expanded 3D visual card anchors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn take_dt_with_screens(
+        &mut self,
+        view: Option<FrameView>,
+        hits: Vec<Hit>,
+        notes: Vec<NoteOut>,
+        screen_goals: &[(i64, Pt)],
+        snap_screens: bool,
         origin: Pt,
         reduce_motion: bool,
         room: (f32, f32),
@@ -1767,8 +1903,37 @@ impl PartsMemo {
             follow[slot] = Some(spring);
             note_sides[slot] = Some(note.on_left);
         }
+        let mut next_screens: Vec<(i64, Follow)> = Vec::with_capacity(screen_goals.len());
+        for &(id, goal) in screen_goals {
+            let mut spring = self
+                .screen_follow
+                .iter()
+                .find(|&&(prev_id, _)| prev_id == id)
+                .map(|&(_, f)| f)
+                .unwrap_or(Follow {
+                    x: Spring::new(goal.x),
+                    y: Spring::new(goal.y),
+                });
+            if reduce_motion || snap_screens {
+                spring.x = Spring::new(goal.x);
+                spring.y = Spring::new(goal.y);
+            } else {
+                spring.x.step(goal.x, dt, SPRING_NOTE_FOLLOW, false);
+                spring.y.step(goal.y, dt, SPRING_NOTE_FOLLOW, false);
+                let settled =
+                    spring.x.is_settled(goal.x, 0.25) && spring.y.is_settled(goal.y, 0.25);
+                if settled {
+                    spring.x = Spring::new(goal.x);
+                    spring.y = Spring::new(goal.y);
+                } else {
+                    following = true;
+                }
+            }
+            next_screens.push((id, spring));
+        }
         self.follow = follow;
         self.note_sides = note_sides;
+        self.screen_follow = next_screens;
         self.following = following;
         self.view = view;
         self.hits = hits;
@@ -1966,8 +2131,6 @@ pub struct PartsState {
     pub lights: Option<Rc<LightsCache>>,
     /// The person's own words typed at the last stop of a feature's walk.
     pub walk_explain: WalkExplain,
-    /// True when the active walkthrough stop's warning/note pill is expanded.
-    pub walk_warning_expanded: bool,
     /// Point-at-code state while adding a screenshot (#285).
     pub pending_screen: Option<crate::canvas::screens::PendingScreen>,
     /// Project screenshot candidate picker (#286).
@@ -2059,7 +2222,6 @@ impl PartsState {
             lights_since: None,
             lights: None,
             walk_explain: WalkExplain::default(),
-            walk_warning_expanded: false,
             pending_screen: None,
             candidate_picker: None,
             screen_warning: None,
@@ -2237,6 +2399,7 @@ impl PartsState {
                         } else {
                             follow.changed
                         },
+                        warning_expanded: follow.warning_expanded && !changed && stop == follow.stop,
                         ..follow
                     })
                 }),
@@ -3210,13 +3373,25 @@ impl PartsState {
             camera_before,
             began,
             changed: None,
+            warning_expanded: false,
         });
         self.selected = None;
         if !was_following {
             self.pointed = None;
         }
         self.walk_explain = WalkExplain::default();
-        self.walk_warning_expanded = false;
+    }
+
+    /// Toggles whether the active walkthrough stop's warning/note pill is expanded.
+    pub fn toggle_walk_warning_expanded(&mut self) {
+        if let Some(follow) = self.follow.as_mut() {
+            follow.warning_expanded = !follow.warning_expanded;
+        }
+    }
+
+    /// `true` when a walkthrough is active and its stop's warning/note pill is expanded.
+    pub fn walk_warning_expanded(&self) -> bool {
+        self.follow.is_some_and(|f| f.warning_expanded)
     }
 
     /// Returns the active code tray's `(relative_path, line)` when a walk step
@@ -3880,8 +4055,8 @@ impl PartsState {
         if follow.way != WayAt::Lesson {
             follow.changed = None;
         }
+        follow.warning_expanded = false;
         self.walk_explain.refused = None;
-        self.walk_warning_expanded = false;
         true
     }
 
@@ -4371,7 +4546,6 @@ impl PartsState {
         self.lesson = None;
         self.change = None;
         self.walk_explain = WalkExplain::default();
-        self.walk_warning_expanded = false;
         if matches!(follow.way, WayAt::Lesson | WayAt::Change) {
             self.tray_left = None;
         } else {
@@ -4959,7 +5133,7 @@ impl PartsState {
             can_continue: !has_tab_focus && self.can_continue(),
             just_saved: !has_tab_focus && self.just_saved,
             tab_focus: self.tab_focus.clone(),
-            walk_warning_expanded: self.walk_warning_expanded,
+            walk_warning_expanded: !has_tab_focus && self.walk_warning_expanded(),
             note_sides: self.memo.borrow().note_sides,
             orbiting: self.drag.is_some(),
             screen_anchors: self.memo.borrow().screen_anchors(),
@@ -6790,7 +6964,7 @@ mod feature_screens {
             "warning pill has a clickable hit target"
         );
         // Expanding the pill reveals the full warning sentence in `colors.claim`.
-        state.walk_warning_expanded = true;
+        state.toggle_walk_warning_expanded();
         let expanded = self::frame(&state, picture);
         let warning = expanded.ops.iter().find_map(|op| match op {
             DrawOp::Text {

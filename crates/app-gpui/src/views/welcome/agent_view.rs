@@ -229,7 +229,7 @@ pub(in crate::views) struct AgentScreen {
     /// What explaining the open project costs with no agent's own tokens,
     /// and how many calls it makes: worked out off the main thread.
     pub(in crate::views) cost: Option<(usize, usize)>,
-    wake_task: Option<(Instant, gpui::Task<()>)>,
+    wake_task: crate::anim::wake::WakeTimer,
 }
 
 impl AgentScreen {
@@ -242,7 +242,7 @@ impl AgentScreen {
             line: None,
             memo: Rc::new(RefCell::new(AgentMemo::default())),
             cost: None,
-            wake_task: None,
+            wake_task: crate::anim::wake::WakeTimer::new(),
         }
     }
 
@@ -265,8 +265,7 @@ impl ShellWindow {
     /// Opens the screen.
     pub(in crate::views) fn open_agent_screen(&mut self, cx: &mut Context<Self>) {
         refresh_agents(cx);
-        self.themes_open = false;
-        self.themes_closing = false;
+        self.close_all_overlays_now();
         self.agent_screen = Some(AgentScreen::new());
         self.work_out_cost(cx);
         cx.notify();
@@ -377,7 +376,7 @@ impl ShellWindow {
             window_active && (buttons_move || press.is_some() || entrance_moving || bridge_moving);
         if needs_frame {
             if let Some(screen) = self.agent_screen.as_mut() {
-                screen.wake_task = None;
+                screen.wake_task.clear();
             }
             crate::anim::request_next_frame(window, cx, "agent_pick");
         } else if window_active && !reduce_motion {
@@ -393,39 +392,18 @@ impl ShellWindow {
                 }
             }
             if let Some(delay) = next_delay {
-                let target = crate::clock::now() + delay;
-                let already_armed = self
-                    .agent_screen
-                    .as_ref()
-                    .and_then(|s| s.wake_task.as_ref())
-                    .is_some_and(|(at, _)| {
-                        let diff = if *at >= target {
-                            at.saturating_duration_since(target)
-                        } else {
-                            target.saturating_duration_since(*at)
-                        };
-                        diff < Duration::from_millis(20)
+                if let Some(screen) = self.agent_screen.as_mut() {
+                    screen.wake_task.arm_after(delay, cx, |this| {
+                        if let Some(screen) = this.agent_screen.as_mut() {
+                            screen.wake_task.clear();
+                        }
                     });
-                if !already_armed {
-                    let handle = cx.entity().downgrade();
-                    let task = cx.spawn(async move |_, cx| {
-                        cx.background_executor().timer(delay).await;
-                        let _ = handle.update(cx, |this, cx| {
-                            if let Some(screen) = this.agent_screen.as_mut() {
-                                screen.wake_task = None;
-                            }
-                            cx.notify();
-                        });
-                    });
-                    if let Some(screen) = self.agent_screen.as_mut() {
-                        screen.wake_task = Some((target, task));
-                    }
                 }
             } else if let Some(screen) = self.agent_screen.as_mut() {
-                screen.wake_task = None;
+                screen.wake_task.clear();
             }
         } else if let Some(screen) = self.agent_screen.as_mut() {
-            screen.wake_task = None;
+            screen.wake_task.clear();
         }
         let colors = PartsColors::of(theme);
         let paint_memo = memo.clone();

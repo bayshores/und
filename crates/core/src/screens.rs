@@ -104,6 +104,14 @@ pub enum ArtifactKind {
 }
 
 impl ArtifactKind {
+    /// Visual artifact kinds that store an image file on the shelf (as opposed
+    /// to `ArtifactKind::Table`, which stores a structured `TableSnapshot`).
+    pub const IMAGE_KINDS: &'static [ArtifactKind] = &[
+        ArtifactKind::UiScreen,
+        ArtifactKind::Plot,
+        ArtifactKind::Diagram,
+    ];
+
     pub fn as_str(self) -> &'static str {
         match self {
             ArtifactKind::UiScreen => "ui_screen",
@@ -113,6 +121,10 @@ impl ArtifactKind {
         }
     }
 
+    pub fn is_image(self) -> bool {
+        Self::IMAGE_KINDS.contains(&self)
+    }
+
     pub fn from_name(text: &str) -> Option<ArtifactKind> {
         match text.trim().to_ascii_lowercase().as_str() {
             "ui_screen" | "screen" | "screenshot" => Some(ArtifactKind::UiScreen),
@@ -120,6 +132,25 @@ impl ArtifactKind {
             "table" | "dataframe" => Some(ArtifactKind::Table),
             "diagram" => Some(ArtifactKind::Diagram),
             _ => None,
+        }
+    }
+
+    /// Infers a sensible image `ArtifactKind` from a project image file path
+    /// (files under `plots/`, `figures/`, or `charts/` become `Plot`, files
+    /// under `diagrams/` become `Diagram`, everything else defaults to
+    /// `UiScreen`).
+    pub fn infer_from_path(path: &Path) -> ArtifactKind {
+        let lower = path.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+        let mut dirs = lower.split('/').rev().skip(1);
+        if dirs
+            .clone()
+            .any(|seg| matches!(seg, "plots" | "figures" | "charts"))
+        {
+            ArtifactKind::Plot
+        } else if dirs.any(|seg| seg == "diagrams") {
+            ArtifactKind::Diagram
+        } else {
+            ArtifactKind::UiScreen
         }
     }
 }
@@ -188,8 +219,6 @@ pub enum Source {
     Project,
     /// Automatically extracted from a Jupyter notebook cell output during scan.
     NotebookOutput,
-    /// Automatically discovered from a project image file.
-    ProjectAuto,
 }
 
 impl Source {
@@ -199,7 +228,6 @@ impl Source {
             Source::Agent => "agent",
             Source::Project => "project",
             Source::NotebookOutput => "notebook_output",
-            Source::ProjectAuto => "project_auto",
         }
     }
 
@@ -210,7 +238,6 @@ impl Source {
             Source::Agent,
             Source::Project,
             Source::NotebookOutput,
-            Source::ProjectAuto,
         ]
         .into_iter()
         .find(|source| source.as_str() == text)
@@ -272,6 +299,20 @@ impl Screen {
     pub fn display_caption(&self) -> Option<&str> {
         self.caption.as_deref().filter(|s| !s.is_empty())
     }
+
+    /// Parses the 0-based notebook cell index from `self.cell_ref`
+    /// (for example `"cell:12:0"` -> `Some(12)`).
+    pub fn cell_index(&self) -> Option<usize> {
+        parse_cell_index(self.cell_ref.as_deref())
+    }
+}
+
+/// Parses the 0-based notebook cell index from a `cell_ref` such as `"cell:12:0"`.
+pub fn parse_cell_index(cell_ref: Option<&str>) -> Option<usize> {
+    let raw = cell_ref?.trim();
+    let rest = raw.strip_prefix("cell:")?;
+    let first = rest.split(':').next()?;
+    first.parse::<usize>().ok()
 }
 
 /// Optional metadata when storing a visual artifact via `add_visual`,
@@ -479,6 +520,7 @@ pub fn add_visual(
     target: &str,
     opts: AddVisualOptions<'_>,
 ) -> Result<Screen> {
+    check_image_kind(opts.kind)?;
     let name = image
         .file_name()
         .map(|name| name.to_string_lossy().to_string())
@@ -545,6 +587,7 @@ pub fn add_visual_bytes(
     target: &str,
     opts: AddVisualOptions<'_>,
 ) -> Result<Screen> {
+    check_image_kind(opts.kind)?;
     let (map, file, file_hash) = check_target(store, target)?;
     if bytes.len() as u64 > FILE_LIMIT {
         return Err(too_large("the image"));
@@ -571,6 +614,19 @@ pub fn add_table_visual(
     opts: AddVisualOptions<'_>,
 ) -> Result<Screen> {
     let (_map, file, file_hash) = check_target(store, target)?;
+    let mut screen = build_table_screen(target, &file, &file_hash, table, opts, now_ms())?;
+    screen.id = store.add_screen(&screen)?;
+    Ok(screen)
+}
+
+fn build_table_screen(
+    target: &str,
+    file: &str,
+    file_hash: &str,
+    table: &TableSnapshot,
+    opts: AddVisualOptions<'_>,
+    added_at: i64,
+) -> Result<Screen> {
     let bounded = table.clone().bounded();
     let table_json = bounded.to_json()?;
     let caption = opts
@@ -580,32 +636,40 @@ pub fn add_table_visual(
     let fallback_file = opts
         .fallback_file
         .map(str::to_string)
-        .or_else(|| Some(file.clone()));
-    let mut screen = Screen {
+        .or_else(|| Some(file.to_string()));
+    Ok(Screen {
         id: 0,
         image_hash: String::new(),
         function: target.to_string(),
-        file,
-        file_hash,
+        file: file.to_string(),
+        file_hash: file_hash.to_string(),
         source: opts.source.unwrap_or(Source::NotebookOutput),
         label: opts.label.and_then(self::label),
-        added_at: now_ms(),
+        added_at,
         image: PathBuf::new(),
         kind: ArtifactKind::Table,
         caption,
         cell_ref: opts.cell_ref.and_then(clean_cell_ref),
         fallback_file,
         table_json: Some(table_json),
-    };
-    screen.id = store.add_screen(&screen)?;
-    Ok(screen)
+    })
+}
+
+/// Removes all automatically extracted `notebook_output` visuals for `file`
+/// from `store` and deletes any shelf PNGs that are no longer referenced by
+/// another visual row. Existing user- and agent-added visuals are preserved.
+pub fn remove_notebook_visuals(store: &Store, shelf: &Shelf, file: &str) -> Result<usize> {
+    let map = own_map(store)?;
+    let (removed, orphaned) = store.delete_notebook_visuals_for_file(file)?;
+    unlink_shelf_images(shelf, &map, &orphaned);
+    Ok(removed)
 }
 
 /// Synchronizes automatically extracted notebook outputs (`Source::NotebookOutput`)
-/// for `file`. Existing user/agent visuals are preserved untouched; previous
-/// auto-extracted outputs for `file` are replaced when `file_hash` changes.
-/// Invalid or oversized individual images are skipped cleanly so a scan never
-/// fails because of one bad cell output.
+/// for `file` in a single atomic database transaction, deleting any shelf PNGs
+/// orphaned by the replacement. Existing user/agent visuals are preserved
+/// untouched. Invalid or oversized individual cell images are skipped cleanly so
+/// a scan never fails because of one bad cell output.
 pub fn sync_notebook_visuals(
     store: &Store,
     shelf: Option<&Shelf>,
@@ -616,14 +680,24 @@ pub fn sync_notebook_visuals(
     if !store.is_mine() {
         return Ok(0);
     }
-    if store.notebook_visuals_match_hash(file, file_hash)? {
+    if artifacts.is_empty() {
+        if !store.has_notebook_visuals_for_file(file)? {
+            return Ok(0);
+        }
+    } else if store.notebook_visuals_match_hash(file, file_hash)? {
         return Ok(0);
     }
     let map = own_map(store)?;
-    store.remove_notebook_visuals_for_file(file)?;
-    let mut stored = 0usize;
+    let target_ids: Vec<&str> = artifacts
+        .iter()
+        .map(|item| item.target_node.as_str())
+        .collect();
+    let valid_targets = store.existing_attachable_nodes(&target_ids)?;
+    let added_at = now_ms();
+
+    let mut prepared: Vec<Screen> = Vec::with_capacity(artifacts.len());
     for item in artifacts {
-        let target = if store.node_file(&item.target_node)?.is_some() {
+        let target = if valid_targets.contains(&item.target_node) {
             item.target_node.as_str()
         } else {
             file
@@ -639,57 +713,104 @@ pub fn sync_notebook_visuals(
         match &item.payload {
             NotebookVisualPayload::Image(bytes) => {
                 let Some(shelf) = shelf else { continue };
-                if bytes.len() as u64 > FILE_LIMIT {
+                if bytes.len() as u64 > FILE_LIMIT || !item.kind.is_image() {
                     continue;
                 }
-                if store_image(
-                    store,
-                    shelf,
-                    bytes,
-                    "notebook output",
-                    &map,
-                    target,
-                    file,
-                    file_hash,
-                    opts,
-                )
-                .is_ok()
-                {
-                    stored += 1;
-                }
+                let (image_hash, path) =
+                    match write_clean_png_to_shelf(shelf, &map, bytes, "notebook output") {
+                        Ok(pair) => pair,
+                        Err(err) if err.downcast_ref::<NotAdded>().is_some() => continue,
+                        Err(err) => return Err(err),
+                    };
+                prepared.push(build_image_screen(
+                    image_hash, path, target, file, file_hash, opts, added_at,
+                ));
             }
             NotebookVisualPayload::Table(table) => {
-                let bounded = table.clone().bounded();
-                let Ok(table_json) = bounded.to_json() else {
-                    continue;
-                };
-                let caption = opts
-                    .caption
-                    .and_then(self::caption)
-                    .or_else(|| bounded.caption.clone());
-                let screen = Screen {
-                    id: 0,
-                    image_hash: String::new(),
-                    function: target.to_string(),
-                    file: file.to_string(),
-                    file_hash: file_hash.to_string(),
-                    source: Source::NotebookOutput,
-                    label: None,
-                    added_at: now_ms(),
-                    image: PathBuf::new(),
-                    kind: ArtifactKind::Table,
-                    caption,
-                    cell_ref: clean_cell_ref(&item.cell_ref),
-                    fallback_file: Some(file.to_string()),
-                    table_json: Some(table_json),
-                };
-                if store.add_screen(&screen).is_ok() {
-                    stored += 1;
-                }
+                prepared.push(build_table_screen(
+                    target, file, file_hash, table, opts, added_at,
+                )?);
             }
         }
     }
-    Ok(stored)
+
+    let orphaned = store.replace_notebook_visuals(file, &prepared)?;
+    if let Some(shelf) = shelf {
+        unlink_shelf_images(shelf, &map, &orphaned);
+        if !prepared.is_empty() {
+            screen_sweep::note_seen(shelf, &map, store.path(), added_at);
+        }
+    }
+    Ok(prepared.len())
+}
+
+fn check_image_kind(kind: ArtifactKind) -> Result<()> {
+    if !kind.is_image() {
+        return Err(refuse(
+            "table visuals hold structured data rather than an image file, so und did not add it. use `ui_screen`, `plot`, or `diagram` for an image".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn write_clean_png_to_shelf(
+    shelf: &Shelf,
+    map: &str,
+    bytes: &[u8],
+    name: &str,
+) -> Result<(String, PathBuf)> {
+    let png = clean_png(bytes, name)?;
+    let image_hash = blake3::hash(&png).to_hex().to_string();
+    let path = shelf
+        .image_path(map, &image_hash)?
+        .context("a hash und made itself")?;
+    // Stored once: the name is the content's hash.
+    let there = std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file());
+    if !there {
+        write_bytes(&path, &png)?;
+    }
+    Ok((image_hash, path))
+}
+
+fn build_image_screen(
+    image_hash: String,
+    image: PathBuf,
+    function: &str,
+    file: &str,
+    file_hash: &str,
+    opts: AddVisualOptions<'_>,
+    added_at: i64,
+) -> Screen {
+    Screen {
+        id: 0,
+        image_hash,
+        function: function.to_string(),
+        file: file.to_string(),
+        file_hash: file_hash.to_string(),
+        source: opts.source.unwrap_or(Source::Person),
+        label: opts.label.and_then(self::label),
+        added_at,
+        image,
+        kind: opts.kind,
+        caption: opts.caption.and_then(self::caption),
+        cell_ref: opts.cell_ref.and_then(clean_cell_ref),
+        fallback_file: opts
+            .fallback_file
+            .map(str::to_string)
+            .or_else(|| Some(file.to_string())),
+        table_json: None,
+    }
+}
+
+fn unlink_shelf_images(shelf: &Shelf, map: &str, hashes: &[String]) {
+    for hash in hashes {
+        if hash.is_empty() {
+            continue;
+        }
+        if let Ok(Some(path)) = shelf.image_path(map, hash) {
+            let _ = und_folder::remove(&path);
+        }
+    }
 }
 
 fn now_ms() -> i64 {
@@ -729,35 +850,17 @@ fn store_image(
     file_hash: &str,
     opts: AddVisualOptions<'_>,
 ) -> Result<Screen> {
-    let png = clean_png(bytes, name)?;
-    let image_hash = blake3::hash(&png).to_hex().to_string();
-    let path = shelf
-        .image_path(map, &image_hash)?
-        .context("a hash und made itself")?;
-    // Stored once: the name is the content's hash.
-    let there = std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file());
-    if !there {
-        write_bytes(&path, &png)?;
-    }
-    let mut screen = Screen {
-        id: 0,
+    check_image_kind(opts.kind)?;
+    let (image_hash, path) = write_clean_png_to_shelf(shelf, map, bytes, name)?;
+    let mut screen = build_image_screen(
         image_hash,
-        function: function.to_string(),
-        file: file.to_string(),
-        file_hash: file_hash.to_string(),
-        source: opts.source.unwrap_or(Source::Person),
-        label: opts.label.and_then(self::label),
-        added_at: now_ms(),
-        image: path,
-        kind: opts.kind,
-        caption: opts.caption.and_then(self::caption),
-        cell_ref: opts.cell_ref.and_then(clean_cell_ref),
-        fallback_file: opts
-            .fallback_file
-            .map(str::to_string)
-            .or_else(|| Some(file.to_string())),
-        table_json: None,
-    };
+        path,
+        function,
+        file,
+        file_hash,
+        opts,
+        now_ms(),
+    );
     screen.id = store.add_screen(&screen)?;
     screen_sweep::note_seen(shelf, map, store.path(), screen.added_at);
     Ok(screen)

@@ -11,6 +11,12 @@ publish = false
 name = "und-gpui"
 path = "src/main.rs"
 
+[features]
+default = []
+# Opt-in offscreen Metal PNG capture CLI (`--qa-capture`), kept out of
+# shipped production binaries.
+qa-capture = []
+
 [dependencies]
 anyhow = "1"
 dirs = "7"

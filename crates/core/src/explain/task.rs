@@ -105,6 +105,30 @@ pub struct Estimate {
     pub total: usize,
 }
 
+impl Estimate {
+    /// Combines token counts into an `Estimate`, rounding `total` to the nearest 100.
+    pub(super) fn from_parts(
+        task_a: usize,
+        tasks_b: usize,
+        features: usize,
+        answers: usize,
+        agent: usize,
+        calls: usize,
+    ) -> Estimate {
+        let sum = task_a + tasks_b + answers + agent;
+        Estimate {
+            task_a,
+            tasks_b,
+            features,
+            assumed: false,
+            answers,
+            agent,
+            calls,
+            total: (sum + 50) / 100 * 100,
+        }
+    }
+}
+
 /// Tokens of a text, counted as und counts them: characters / 4.
 pub(crate) fn tokens(text: &str) -> usize {
     text.chars().count().div_ceil(4)
@@ -139,11 +163,7 @@ pub(super) fn data_line(raw: &str, limit: usize) -> String {
 /// The first sentence of a text, on one line.
 fn first_sentence(text: &str) -> String {
     let text = data_line(text, usize::MAX);
-    let end = text
-        .char_indices()
-        .find(|&(at, c)| matches!(c, '.' | '!' | '?') && text[at + 1..].starts_with(' '))
-        .map_or(text.len(), |(at, _)| at + 1);
-    cut(&text[..end], ABOUT_FILE_LIMIT)
+    cut(crate::manifest::first_sentence(&text), ABOUT_FILE_LIMIT)
 }
 
 // ---------------------------------------------------------------------------
@@ -548,11 +568,8 @@ fn project_name(store: &Store) -> Result<String> {
     {
         return Ok(name);
     }
-    let folder = store
-        .path()
-        .parent()
-        .filter(|dir| dir.file_name().is_some_and(|name| name == DATA_DIR))
-        .and_then(Path::parent)
+    let folder = project_root_of(store)
+        .as_deref()
         .and_then(Path::file_name)
         .map(|name| name.to_string_lossy().to_string());
     Ok(folder.unwrap_or_else(|| "this project".to_string()))
@@ -638,7 +655,7 @@ fn manifest_description(root: &Path, hashes: &HashMap<String, String>) -> Option
             }
         }
     }
-    for path in ["Cargo.toml", "pyproject.toml"] {
+    for (path, wanted_section) in [("Cargo.toml", "package"), ("pyproject.toml", "project")] {
         let Some(hash) = hashes.get(path) else {
             continue;
         };
@@ -646,14 +663,33 @@ fn manifest_description(root: &Path, hashes: &HashMap<String, String>) -> Option
             continue;
         };
         let text = String::from_utf8_lossy(&bytes);
+        let mut section = "";
         for line in text.lines() {
             let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            if trimmed.starts_with('[') && !trimmed.starts_with("[[") {
+                if let Some(end) = trimmed.find(']') {
+                    section = trimmed[1..end].trim();
+                }
+                continue;
+            }
+            if section != wanted_section {
+                continue;
+            }
             if let Some(rest) = trimmed.strip_prefix("description") {
                 let rest = rest.trim_start();
                 if let Some(after_eq) = rest.strip_prefix('=') {
-                    let value = after_eq.trim().trim_matches('"').trim_matches('\'').trim();
-                    if !value.is_empty() {
-                        return Some(value.to_string());
+                    let raw_val = after_eq.trim();
+                    let unquoted = raw_val
+                        .strip_prefix('"')
+                        .and_then(|s| s.strip_suffix('"'))
+                        .or_else(|| raw_val.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+                        .unwrap_or(raw_val)
+                        .trim();
+                    if !unquoted.is_empty() {
+                        return Some(unquoted.to_string());
                     }
                 }
             }
@@ -982,6 +1018,16 @@ pub(super) fn code_text_within(
     let mut files = SourceFiles::new(root, hashes);
     let mut shown: BTreeSet<usize> = BTreeSet::new();
     let mut not_shown: Vec<String> = Vec::new();
+    let mut not_shown_bytes: usize = 0;
+    const NOT_SHOWN_HEADER: &str = "\n# Not shown\n";
+    let push_not_shown =
+        |list: &mut Vec<String>, bytes: &mut usize, line: String| {
+            if list.is_empty() {
+                *bytes += NOT_SHOWN_HEADER.len();
+            }
+            *bytes += line.len() + 1;
+            list.push(line);
+        };
     text.push_str("\n# Code\n");
     for id in functions {
         let Some(at) = index.node_index(id) else {
@@ -990,18 +1036,26 @@ pub(super) fn code_text_within(
         let node = &index.nodes()[at];
         if !matches!(node.kind, NodeKind::Function | NodeKind::Class) {
             if node.kind == NodeKind::File && hashes.contains_key(&node.id) {
-                not_shown.push(format!(
-                    "{}  a whole file; its functions are not shown",
-                    data_line(&node.id, 200)
-                ));
+                push_not_shown(
+                    &mut not_shown,
+                    &mut not_shown_bytes,
+                    format!(
+                        "{}  a whole file; its functions are not shown",
+                        data_line(&node.id, 200)
+                    ),
+                );
             }
             continue;
         }
         if shown.len() >= FUNCTIONS_SHOWN {
-            not_shown.push(format!(
-                "{}  more than {FUNCTIONS_SHOWN} functions; its code is not shown",
-                data_line(&node.id, 200)
-            ));
+            push_not_shown(
+                &mut not_shown,
+                &mut not_shown_bytes,
+                format!(
+                    "{}  more than {FUNCTIONS_SHOWN} functions; its code is not shown",
+                    data_line(&node.id, 200)
+                ),
+            );
             continue;
         }
         let (Some(start), Some(end)) = (node.start_line, node.end_line) else {
@@ -1013,7 +1067,11 @@ pub(super) fn code_text_within(
         let lines = match files.lines(file) {
             Ok(lines) => lines,
             Err(reason) => {
-                not_shown.push(format!("{}  {reason}", data_line(&node.id, 200)));
+                push_not_shown(
+                    &mut not_shown,
+                    &mut not_shown_bytes,
+                    format!("{}  {reason}", data_line(&node.id, 200)),
+                );
                 continue;
             }
         };
@@ -1021,7 +1079,7 @@ pub(super) fn code_text_within(
         let first = start.max(1) as usize;
         let last = (end as usize).min(lines.len());
         let width = last.to_string().len();
-        let remaining_budget = max_chars.saturating_sub(text.len());
+        let remaining_budget = max_chars.saturating_sub(text.len() + not_shown_bytes);
         for number in first..=last {
             if number - first >= LINES_SHOWN {
                 let more = last - number + 1;
@@ -1049,18 +1107,27 @@ pub(super) fn code_text_within(
             block.push_str(&rendered);
         }
         if block.is_empty() {
-            not_shown.push(format!(
-                "{}  left out to keep the task short; its code is not shown",
-                data_line(&node.id, 200)
-            ));
+            push_not_shown(
+                &mut not_shown,
+                &mut not_shown_bytes,
+                format!(
+                    "{}  left out to keep the task short; its code is not shown",
+                    data_line(&node.id, 200)
+                ),
+            );
             continue;
         }
         shown.insert(at);
         text.push_str(&block);
     }
-    if !not_shown.is_empty() {
-        text.push_str("\n# Not shown\n");
+    if !not_shown.is_empty()
+        && text.len() + NOT_SHOWN_HEADER.len() + not_shown[0].len() < max_chars
+    {
+        text.push_str(NOT_SHOWN_HEADER);
         for line in &not_shown {
+            if text.len() + line.len() + 1 > max_chars {
+                break;
+            }
             text.push_str(line);
             text.push('\n');
         }
@@ -1209,19 +1276,14 @@ fn add_up(task_a: usize, tasks_b: &[usize], agent_overhead: usize) -> Estimate {
     let answers =
         FEATURE_ANSWER_TOKENS * FEATURES_ASSUMED + STOP_ANSWER_TOKENS * STOPS_ASSUMED * features;
     let calls = 1 + features;
-    let agent = agent_overhead * calls;
-    let tasks_b: usize = tasks_b.iter().sum();
-    let sum = task_a + tasks_b + answers + agent;
-    Estimate {
+    Estimate::from_parts(
         task_a,
-        tasks_b,
+        tasks_b.iter().sum(),
         features,
-        assumed: false,
         answers,
-        agent,
+        agent_overhead * calls,
         calls,
-        total: (sum + 50) / 100 * 100,
-    }
+    )
 }
 
 #[cfg(test)]

@@ -14,9 +14,6 @@ pub enum Lang {
     Notebook,
 }
 
-/// Alias for `Lang` used by newer callers.
-pub type Language = Lang;
-
 impl Lang {
     pub fn as_str(self) -> &'static str {
         match self {
@@ -129,6 +126,23 @@ pub fn classify(path: &str) -> Option<FileClass> {
         "json" | "jsonc" | "yaml" | "yml" | "toml" | "ini" | "env" => FileClass::Config,
 
         _ => return None,
+    })
+}
+
+/// True when `ext` (case-insensitive, without leading dot) is a structured
+/// dataset file extension recognized by `classify`.
+pub fn is_dataset_ext(ext: &str) -> bool {
+    ext.eq_ignore_ascii_case("csv")
+        || ext.eq_ignore_ascii_case("tsv")
+        || ext.eq_ignore_ascii_case("parquet")
+        || ext.eq_ignore_ascii_case("feather")
+}
+
+/// True when `path` is a binary columnar dataset format whose row count cannot
+/// be estimated by counting line breaks.
+pub fn is_binary_dataset(path: &str) -> bool {
+    path.rsplit_once('.').is_some_and(|(_, ext)| {
+        ext.eq_ignore_ascii_case("parquet") || ext.eq_ignore_ascii_case("feather")
     })
 }
 

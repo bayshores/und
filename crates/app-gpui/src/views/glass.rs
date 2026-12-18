@@ -12,8 +12,8 @@ use std::collections::HashMap;
 use gpui::prelude::FluentBuilder;
 use gpui::{
     canvas, div, hsla, point, px, rgb, rgba, AnimationExt, AnyElement, BoxShadow, ClickEvent, Div,
-    FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement, SharedString, Stateful,
-    StatefulInteractiveElement, Styled, Window,
+    FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString,
+    Stateful, StatefulInteractiveElement, Styled, Window,
 };
 
 use crate::anim::button::ButtonBeat;
@@ -28,6 +28,9 @@ use crate::canvas::parts_tray::paint_glass_surface_rim;
 use crate::platform;
 use crate::theme::{ThemeMode, ThemeTokens};
 
+/// Cross-platform top titlebar height (matches `toolbar.rs`).
+#[allow(dead_code)] // Consumed in Wave 2 by toolbar, search_modal, visual_lightbox.
+pub const TITLEBAR_HEIGHT: f32 = 52.0;
 /// Standard sidebar action pill height (matches `frame.rs`).
 pub const PILL_HEIGHT_ACTION: f32 = 34.0;
 /// Top toolbar pill height (matches `toolbar.rs`).
@@ -341,6 +344,162 @@ pub fn glass_code_well(theme: &ThemeTokens, accent_bar: Option<u32>) -> Div {
                     .bg(rgb(color_hex)),
             )
         })
+}
+
+/// Dimmed full-window modal backdrop anchored below [`TITLEBAR_HEIGHT`].
+/// Dismisses via `on_close` on left click and swallows scroll wheel events
+/// while open (`!closing`).
+#[allow(dead_code)] // Consumed in Wave 2 by search_modal and visual_lightbox.
+pub fn glass_modal_backdrop(
+    id: impl Into<SharedString>,
+    scrim: Hsla,
+    closing: bool,
+    on_close: impl Fn(&mut Window, &mut gpui::App) + 'static,
+) -> Stateful<Div> {
+    div()
+        .id(id.into())
+        .absolute()
+        .top(px(TITLEBAR_HEIGHT))
+        .left_0()
+        .right_0()
+        .bottom_0()
+        .bg(scrim)
+        .flex()
+        .justify_center()
+        .when(!closing, |el| {
+            el.on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                on_close(window, cx);
+            })
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+        })
+}
+
+/// Floating Liquid Glass sheet container (`surface_sheet` backing, drop shadow,
+/// `.occlude()`, and `GlassSurfaceTone::Card` specular rim) shared by Ask bar
+/// and bottom Story bar.
+pub fn glass_floating_sheet(
+    id: impl Into<SharedString>,
+    debug_name: &'static str,
+    width: f32,
+    radius: f32,
+    theme: &ThemeTokens,
+) -> Stateful<Div> {
+    div()
+        .id(id.into())
+        .debug_selector(move || debug_name.to_string())
+        .relative()
+        .occlude()
+        .w(px(width))
+        .max_w_full()
+        .rounded(px(radius))
+        .overflow_hidden()
+        .bg(rgb(theme.surface_sheet))
+        .shadow(vec![BoxShadow {
+            color: rgba(0x0000_0048).into(),
+            offset: point(px(0.0), px(12.0)),
+            blur_radius: px(28.0),
+            spread_radius: px(-4.0),
+        }])
+        .child(glass_surface_layer(
+            radius,
+            theme.mode,
+            GlassSurfaceTone::Card,
+        ))
+}
+
+/// Compact clickable Liquid Glass capsule chip (`ToolbarCapsule` hairline rim),
+/// used for Ask anchor/quick chips and Story key-file chips.
+pub fn glass_chip(
+    id: impl Into<SharedString>,
+    height: f32,
+    pad_x: f32,
+    bg: Hsla,
+    hover_bg: Hsla,
+    hover_text: Option<u32>,
+    theme: &ThemeTokens,
+) -> Stateful<Div> {
+    div()
+        .id(id.into())
+        .relative()
+        .overflow_hidden()
+        .h(px(height))
+        .px(px(pad_x))
+        .rounded_full()
+        .bg(bg)
+        .cursor_pointer()
+        .hover(move |s| {
+            let s = s.bg(hover_bg);
+            match hover_text {
+                Some(color_hex) => s.text_color(rgb(color_hex)),
+                None => s,
+            }
+        })
+        .active(|s| s.opacity(0.85))
+        .flex()
+        .items_center()
+        .child(glass_surface_layer(
+            999.0,
+            theme.mode,
+            GlassSurfaceTone::ToolbarCapsule,
+        ))
+}
+
+/// Restrained Liquid Glass pill for top toolbar controls (`Find`, `Projects`,
+/// `Settings`) sitting on `theme.window_bg_opaque`.
+#[allow(dead_code)] // Consumed in Wave 2 by toolbar.rs.
+pub fn glass_toolbar_pill(
+    id: &'static str,
+    label: impl Into<SharedString>,
+    active: bool,
+    bold: bool,
+    emphasize_ink: bool,
+    pad_x: f32,
+    theme: &ThemeTokens,
+) -> Stateful<Div> {
+    let style = if active {
+        GlassPillStyle::ToolbarActive
+    } else {
+        GlassPillStyle::ToolbarSubtle
+    };
+    let ink: Hsla = if active || emphasize_ink {
+        glass_pill_ink(theme.window_bg_opaque, style, theme)
+    } else {
+        rgb(theme.text_secondary).into()
+    };
+    let weight = if bold {
+        FontWeight::BOLD
+    } else {
+        FontWeight::NORMAL
+    };
+    let mut el = div()
+        .id(id)
+        .debug_selector(move || id.to_string())
+        .relative()
+        .overflow_hidden()
+        .h(px(PILL_HEIGHT_TOOLBAR))
+        .px(px(pad_x))
+        .rounded_full()
+        .cursor_pointer()
+        .flex()
+        .items_center()
+        .justify_center()
+        .font_family(FONT_UI_FAMILY)
+        .text_size(px(12.5))
+        .font_weight(weight)
+        .text_color(ink)
+        .active(|s| s.opacity(0.78))
+        .on_hover(|_, window, _| window.refresh())
+        .child(glass_pill_surface(
+            theme.window_bg_opaque,
+            style,
+            theme,
+            true,
+        ))
+        .child(div().relative().whitespace_nowrap().child(label.into()));
+    if !emphasize_ink {
+        el = el.hover(|s| s.text_color(rgb(theme.text_primary)));
+    }
+    el
 }
 
 /// Standalone Liquid Glass pill button (used by `frame.rs` for sidebar actions,
@@ -685,7 +844,7 @@ pub fn animated_glass_switch(
 }
 
 /// Canonical single-line Settings row: guaranteed `flex_shrink_0()`, uniform
-/// `min_h(48px)`, `px(18px)`, `py(9px)`, hairline top divider, shared left edge,
+/// `min_h(52px)`, `px(18px)`, `py(9px)`, hairline top divider, shared left edge,
 /// and >= 6px vertical clearance around its pill track.
 pub fn setting_row(
     debug_name: &'static str,

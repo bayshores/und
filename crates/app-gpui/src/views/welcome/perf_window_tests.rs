@@ -529,7 +529,7 @@ fn perf_zero_idle_ticks_and_zero_idle_root_renders(cx: &mut TestAppContext) {
             view.open_search(window, cx);
         });
         settle_entrance_animations(cx);
-        assert!(window.read_with(cx, |view, _| view.project.as_ref().unwrap().search_open));
+        assert!(window.read_with(cx, |view, _| view.overlays.search.is_visible()));
         assert_zero_idle_for_2s(cx, "Search Modal (inactive)");
     }
 
@@ -943,7 +943,7 @@ fn perf_zero_idle_ticks_across_story_quiz_settings_notebook_and_agent(cx: &mut T
         (SettingsSection::General, "Settings General (active idle)"),
     ] {
         window.update(cx, |view, cx| {
-            if !view.themes_open {
+            if !view.overlays.themes.is_visible() {
                 view.open_settings(section, cx);
             } else {
                 view.themes_popover.update(cx, |panel, cx| {
@@ -956,8 +956,7 @@ fn perf_zero_idle_ticks_across_story_quiz_settings_notebook_and_agent(cx: &mut T
         assert_zero_idle_for_2s(cx, name);
     }
     window.update(cx, |view, cx| {
-        view.themes_open = false;
-        view.themes_closing = false;
+        view.overlays.themes.close_now();
         cx.notify();
     });
     settle_entrance_animations(cx);
@@ -1036,8 +1035,7 @@ fn perf_hover_sweep_frame_cache_and_quiz_proof_no_storm(cx: &mut TestAppContext)
     );
 
     window.update(cx, |view, cx| {
-        view.themes_open = false;
-        view.themes_closing = false;
+        view.overlays.themes.close_now();
         cx.notify();
     });
     settle_entrance_animations(cx);

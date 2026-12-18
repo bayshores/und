@@ -5,7 +5,7 @@
 //! Whenever optional AI enrichment (`Node::summary`, `GroupName`) is present,
 //! the richer AI text automatically takes precedence.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde::Serialize;
 
@@ -524,14 +524,28 @@ fn plain_language_name(lang: &str) -> &str {
 /// project edge matched that line.
 fn external_import_name(raw_line: &str) -> Option<String> {
     let line = raw_line.trim();
-    // JS/TS: `import ... from "react"`
-    if line.starts_with("import ") {
-        if let Some((_, after_from)) = line.split_once(" from ") {
+    // JS/TS: `import ... from "react"` or Python: `import os` / `import pandas as pd`
+    if let Some(rest) = line.strip_prefix("import ") {
+        if let Some((_, after_from)) = rest.split_once(" from ") {
             let quoted = after_from.trim().trim_end_matches(';').trim();
             let pkg = quoted.trim_matches(|c| c == '"' || c == '\'');
             if !pkg.is_empty() && !pkg.starts_with('.') {
                 return Some(pkg.to_string());
             }
+            return None;
+        }
+        // Python bare import: `import os`, `import pandas as pd`, `import urllib.request`
+        let token = rest
+            .split(|c: char| c.is_whitespace() || c == ',' || c == ';')
+            .next()
+            .unwrap_or("")
+            .trim();
+        let pkg = token.split('.').next().unwrap_or("");
+        if !pkg.is_empty()
+            && !matches!(pkg, "type")
+            && pkg.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            return Some(pkg.to_string());
         }
     }
     // Rust: `use serde::Serialize;`
@@ -541,7 +555,7 @@ fn external_import_name(raw_line: &str) -> Option<String> {
             return Some(head.to_string());
         }
     }
-    // Python: `import os` or `from fastapi import FastAPI`
+    // Python: `from fastapi import FastAPI`
     if let Some(rest) = line.strip_prefix("from ") {
         let pkg = rest.split_whitespace().next()?;
         if !pkg.is_empty() && !pkg.starts_with('.') {
@@ -549,6 +563,72 @@ fn external_import_name(raw_line: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// Disambiguate colliding display labels across `(base_label, relative_path, optional_hint)`
+/// triples.
+///
+/// Unique labels (compared case-insensitively) are returned unchanged. When two or more items
+/// share the same base label, each colliding item receives the shortest unique qualifier
+/// (`"<label> · <qualifier>"`), preferring:
+/// 1. distinct non-path hints (such as symbol or part names) when every colliding item has one,
+/// 2. innermost non-generic folder name (e.g. `app-gpui` vs `core`),
+/// 3. progressively deeper trailing folder suffixes (`made/week1` vs `practice/week1`),
+/// 4. file names when colliding items share the same folder (`utils.ts` vs `helpers.ts`),
+/// 5. per-item best-effort fallback.
+pub fn disambiguate_labels_with_hints(items: &[(&str, &str, Option<&str>)]) -> Vec<String> {
+    if items.is_empty() {
+        return Vec::new();
+    }
+
+    let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (idx, (label, _, _)) in items.iter().enumerate() {
+        groups
+            .entry(label.trim().to_ascii_lowercase())
+            .or_default()
+            .push(idx);
+    }
+
+    let mut out: Vec<String> = items.iter().map(|(label, _, _)| (*label).to_string()).collect();
+    for indices in groups.values() {
+        if indices.len() < 2 {
+            continue;
+        }
+
+        // Pass 0: distinct non-path hints (e.g. symbol or part names).
+        let hints: Vec<&str> = indices
+            .iter()
+            .map(|&idx| {
+                let (label, path, hint) = items[idx];
+                match hint.map(str::trim) {
+                    Some(h)
+                        if !h.is_empty()
+                            && h != path
+                            && !h.eq_ignore_ascii_case(label.trim())
+                            && !h.contains('/') =>
+                    {
+                        h
+                    }
+                    _ => "",
+                }
+            })
+            .collect();
+        if all_unique_and_nonempty_str(&hints) {
+            for (&idx, hint) in indices.iter().zip(hints) {
+                out[idx] = format!("{} · {}", items[idx].0, hint);
+            }
+            continue;
+        }
+
+        let paths: Vec<&str> = indices.iter().map(|&idx| items[idx].1).collect();
+        let qualifiers = shortest_unique_qualifiers(&paths);
+        for (&idx, qualifier) in indices.iter().zip(qualifiers) {
+            if !qualifier.is_empty() {
+                out[idx] = format!("{} · {}", items[idx].0, qualifier);
+            }
+        }
+    }
+    out
 }
 
 /// Disambiguate colliding display labels across a list of `(base_label, relative_path)` pairs.
@@ -559,50 +639,38 @@ fn external_import_name(raw_line: &str) -> Option<String> {
 /// trailing folder segments, and falling back to the file name when two colliding items share
 /// the exact same folder.
 pub fn disambiguate_labels(items: &[(String, String)]) -> Vec<String> {
-    if items.is_empty() {
-        return Vec::new();
-    }
+    let borrowed: Vec<(&str, &str, Option<&str>)> = items
+        .iter()
+        .map(|(label, path)| (label.as_str(), path.as_str(), None))
+        .collect();
+    disambiguate_labels_with_hints(&borrowed)
+}
 
-    let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-    for (idx, (label, _)) in items.iter().enumerate() {
-        groups
-            .entry(label.trim().to_ascii_lowercase())
-            .or_default()
-            .push(idx);
+fn all_unique_and_nonempty_str(candidates: &[&str]) -> bool {
+    if candidates.iter().any(|c| c.is_empty()) {
+        return false;
     }
+    let unique: BTreeSet<String> = candidates.iter().map(|c| c.to_ascii_lowercase()).collect();
+    unique.len() == candidates.len()
+}
 
-    let mut out: Vec<String> = items.iter().map(|(label, _)| label.clone()).collect();
-    for indices in groups.values() {
-        if indices.len() < 2 {
-            continue;
-        }
-        let qualifiers = shortest_unique_qualifiers(
-            &indices
-                .iter()
-                .map(|&idx| items[idx].1.as_str())
-                .collect::<Vec<_>>(),
-        );
-        for (&idx, qualifier) in indices.iter().zip(qualifiers) {
-            if !qualifier.is_empty() {
-                out[idx] = format!("{} · {}", items[idx].0, qualifier);
-            }
-        }
+fn all_unique_and_nonempty(candidates: &[String]) -> bool {
+    if candidates.iter().any(String::is_empty) {
+        return false;
     }
-    out
+    let unique: BTreeSet<String> = candidates.iter().map(|c| c.to_ascii_lowercase()).collect();
+    unique.len() == candidates.len()
 }
 
 /// Computes the shortest unique folder (or file-name) qualifier for each path in a colliding group.
 fn shortest_unique_qualifiers(paths: &[&str]) -> Vec<String> {
-    let dir_segments: Vec<Vec<String>> = paths
+    let normalized_paths: Vec<String> = paths.iter().map(|p| p.replace('\\', "/")).collect();
+
+    let dir_segments: Vec<Vec<&str>> = normalized_paths
         .iter()
-        .map(|path| {
-            let normalized = path.replace('\\', "/");
+        .map(|normalized| {
             let trimmed = normalized.trim_matches('/');
-            let mut parts: Vec<String> = trimmed
-                .split('/')
-                .filter(|seg| !seg.is_empty())
-                .map(ToOwned::to_owned)
-                .collect();
+            let mut parts: Vec<&str> = trimmed.split('/').filter(|seg| !seg.is_empty()).collect();
             if !parts.is_empty() {
                 parts.pop(); // drop file name, keep parent folders
             }
@@ -610,22 +678,10 @@ fn shortest_unique_qualifiers(paths: &[&str]) -> Vec<String> {
         })
         .collect();
 
-    let file_names: Vec<String> = paths
+    let file_names: Vec<&str> = normalized_paths
         .iter()
-        .map(|path| {
-            let normalized = path.replace('\\', "/");
-            normalized.rsplit('/').next().unwrap_or(path).to_string()
-        })
+        .map(|normalized| normalized.rsplit('/').next().unwrap_or(normalized.as_str()))
         .collect();
-
-    let all_unique_and_nonempty = |candidates: &[String]| -> bool {
-        if candidates.iter().any(|c| c.is_empty()) {
-            return false;
-        }
-        let unique: std::collections::BTreeSet<String> =
-            candidates.iter().map(|c| c.to_ascii_lowercase()).collect();
-        unique.len() == candidates.len()
-    };
 
     // Pass 1: innermost non-generic folder name (e.g. `app-gpui` vs `core`).
     let meaningful: Vec<String> = dir_segments
@@ -634,7 +690,7 @@ fn shortest_unique_qualifiers(paths: &[&str]) -> Vec<String> {
             segs.iter()
                 .rev()
                 .find(|seg| !GENERIC_FOLDERS.contains(&seg.to_ascii_lowercase().as_str()))
-                .cloned()
+                .map(|seg| (*seg).to_string())
                 .unwrap_or_default()
         })
         .collect();
@@ -662,67 +718,139 @@ fn shortest_unique_qualifiers(paths: &[&str]) -> Vec<String> {
     }
 
     // Pass 3: file names when colliding labels live in the same folder (e.g. `utils.ts` vs `helpers.ts`).
-    if all_unique_and_nonempty(&file_names) {
-        return file_names;
+    if all_unique_and_nonempty_str(&file_names) {
+        return file_names.into_iter().map(ToOwned::to_owned).collect();
     }
 
-    // Pass 4: per-item best-effort fallback (preferring innermost meaningful folder, else relative path).
-    paths
-        .iter()
+    // Pass 4: O(K) per-item best-effort fallback (preferring unique meaningful folder,
+    // else unique directory path, else normalized relative path).
+    let mut meaningful_counts: HashMap<String, usize> = HashMap::new();
+    for m in &meaningful {
+        if !m.is_empty() {
+            *meaningful_counts.entry(m.to_ascii_lowercase()).or_insert(0) += 1;
+        }
+    }
+    let dir_joined: Vec<String> = dir_segments.iter().map(|segs| segs.join("/")).collect();
+    let mut dir_counts: HashMap<String, usize> = HashMap::new();
+    for dir in &dir_joined {
+        if !dir.is_empty() {
+            *dir_counts.entry(dir.to_ascii_lowercase()).or_insert(0) += 1;
+        }
+    }
+
+    normalized_paths
+        .into_iter()
         .enumerate()
-        .map(|(i, path)| {
-            if !meaningful[i].is_empty() {
-                let count = meaningful
-                    .iter()
-                    .filter(|m| m.eq_ignore_ascii_case(&meaningful[i]))
-                    .count();
-                if count == 1 {
-                    return meaningful[i].clone();
-                }
+        .map(|(i, normalized)| {
+            if !meaningful[i].is_empty()
+                && meaningful_counts
+                    .get(&meaningful[i].to_ascii_lowercase())
+                    .copied()
+                    == Some(1)
+            {
+                return meaningful[i].clone();
             }
-            let dir = dir_segments[i].join("/");
-            if !dir.is_empty() {
-                let dir_count = dir_segments
-                    .iter()
-                    .filter(|segs| segs.join("/").eq_ignore_ascii_case(&dir))
-                    .count();
-                if dir_count == 1 {
-                    return dir;
-                }
+            if !dir_joined[i].is_empty()
+                && dir_counts
+                    .get(&dir_joined[i].to_ascii_lowercase())
+                    .copied()
+                    == Some(1)
+            {
+                return dir_joined[i].clone();
             }
-            path.replace('\\', "/")
+            normalized
         })
         .collect()
+}
+
+/// Truncates `text` to at most `max_chars` characters, appending `…` when shortened.
+pub fn truncate_ellipsis(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    if max_chars == 1 {
+        return "…".to_string();
+    }
+    let keep = max_chars - 1;
+    let end = text
+        .char_indices()
+        .nth(keep)
+        .map(|(idx, _)| idx)
+        .unwrap_or(text.len());
+    format!("{}…", text[..end].trim_end())
 }
 
 /// Shortens a file path to at most `max_chars` characters by replacing the middle
 /// with `…`, keeping the leading context and trailing folder/file name legible.
 pub fn middle_truncate_path(path: &str, max_chars: usize) -> String {
-    let chars: Vec<char> = path.chars().collect();
-    if chars.len() <= max_chars {
-        return path.to_string();
-    }
     if max_chars == 0 {
         return String::new();
+    }
+    let normalized = path.replace('\\', "/");
+    let total_chars = normalized.chars().count();
+    if total_chars <= max_chars {
+        return normalized;
     }
     if max_chars == 1 {
         return "…".to_string();
     }
     if max_chars <= 4 {
+        let chars: Vec<char> = normalized.chars().collect();
         let tail: String = chars[chars.len() - (max_chars - 1)..].iter().collect();
         return format!("…{tail}");
     }
 
-    let budget = max_chars - 1; // 1 char reserved for `…`
-    let normalized = path.replace('\\', "/");
-    let norm_chars: Vec<char> = normalized.chars().collect();
+    // Segment-aware truncation first: preserve clean path boundaries (`first/…/parent/file`
+    // or `first/…/file` or `…/parent/file`) whenever they fit within `max_chars`.
+    let segments: Vec<&str> = normalized.split('/').filter(|s| !s.is_empty()).collect();
+    if segments.len() >= 3 {
+        let first = segments[0];
+        let first_len = first.chars().count();
+        let tail_two = format!(
+            "{}/{}",
+            segments[segments.len() - 2],
+            segments[segments.len() - 1]
+        );
+        let tail_two_len = tail_two.chars().count();
+        if first_len + 3 + tail_two_len <= max_chars {
+            return format!("{first}/…/{tail_two}");
+        }
+    }
+    if segments.len() >= 2 {
+        let first = segments[0];
+        let first_len = first.chars().count();
+        let file_name = segments[segments.len() - 1];
+        let file_len = file_name.chars().count();
+        if first_len <= max_chars / 2 && first_len + 3 + file_len <= max_chars {
+            return format!("{first}/…/{file_name}");
+        }
+    }
+    if segments.len() >= 3 {
+        let tail_two = format!(
+            "{}/{}",
+            segments[segments.len() - 2],
+            segments[segments.len() - 1]
+        );
+        if 2 + tail_two.chars().count() <= max_chars {
+            return format!("…/{tail_two}");
+        }
+    }
+    if segments.len() >= 2 {
+        let file_name = segments[segments.len() - 1];
+        if 2 + file_name.chars().count() <= max_chars {
+            return format!("…/{file_name}");
+        }
+    }
 
-    // Favor the trailing end (~2/3) so file name and parent folder remain visible.
+    // Character-level fallback when even a single segment is longer than `max_chars`.
+    let budget = max_chars - 1; // 1 char reserved for `…`
+    let norm_chars: Vec<char> = normalized.chars().collect();
     let mut tail_len = (budget * 2).div_ceil(3);
     let mut head_len = budget.saturating_sub(tail_len);
 
-    // If the file name alone is shorter than tail_len, try snapping the tail start
-    // to a `/` boundary near `norm_chars.len() - tail_len` when it keeps enough text.
     let tail_start_raw = norm_chars.len() - tail_len;
     if let Some(rel_slash) = norm_chars[tail_start_raw..].iter().position(|&c| c == '/') {
         let snapped_tail_len = norm_chars.len() - (tail_start_raw + rel_slash);
@@ -941,5 +1069,50 @@ mod tests {
         assert!(cut.contains('…'));
         assert!(cut.ends_with("themes.rs"), "tail lost in: {cut}");
         assert!(cut.starts_with("crates"), "head lost in: {cut}");
+
+        let quiz_path = "crates/app-gpui/src/views/quiz_sheet.rs";
+        let quiz_cut = middle_truncate_path(quiz_path, 30);
+        assert!(quiz_cut.ends_with("views/quiz_sheet.rs"), "{quiz_cut}");
+        assert!(quiz_cut.chars().count() <= 30, "{quiz_cut}");
+    }
+
+    #[test]
+    fn disambiguate_with_hints_truncate_ellipsis_and_python_imports() {
+        let hinted = disambiguate_labels_with_hints(&[
+            ("scans", "crates/core/src/scan.rs", Some("scan_repo")),
+            ("scans", "crates/cli/src/scan.rs", Some("scan_diff")),
+            ("data store", "crates/core/src/store.rs", Some("Store")),
+        ]);
+        assert_eq!(
+            hinted,
+            vec!["scans · scan_repo", "scans · scan_diff", "data store"]
+        );
+
+        let fallback_folder = disambiguate_labels_with_hints(&[
+            ("scans", "crates/core/src/scan.rs", Some("crates/core/src/scan.rs")),
+            ("scans", "crates/cli/src/scan.rs", Some("crates/cli/src/scan.rs")),
+        ]);
+        assert_eq!(fallback_folder, vec!["scans · core", "scans · cli"]);
+
+        assert_eq!(truncate_ellipsis("view · app-gpui", 28), "view · app-gpui");
+        assert_eq!(truncate_ellipsis("hello", 0), "");
+        assert_eq!(truncate_ellipsis("hello", 1), "…");
+        let clipped = truncate_ellipsis("super-long-module-name · another-folder", 20);
+        assert!(clipped.ends_with('…'));
+        assert!(clipped.chars().count() <= 20);
+
+        assert_eq!(external_import_name("import os"), Some("os".to_string()));
+        assert_eq!(
+            external_import_name("import pandas as pd"),
+            Some("pandas".to_string())
+        );
+        assert_eq!(
+            external_import_name("import urllib.request"),
+            Some("urllib".to_string())
+        );
+        assert_eq!(
+            external_import_name("import { x } from './local';"),
+            None
+        );
     }
 }

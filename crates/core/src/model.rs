@@ -68,11 +68,11 @@ pub struct FileFacts {
     pub cobra: Option<CobraFacts>,
     /// Dataset file paths read or written by this file (for example
     /// `pd.read_csv("data/clean.csv")` or `df.to_csv(...)`).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub data_files: Vec<DataFileRef>,
     /// Extra local Python module search directories added dynamically at
     /// runtime via `sys.path.insert(...)` / `sys.path.append(...)`.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub python_sys_paths: Vec<String>,
 }
 
@@ -297,6 +297,42 @@ impl DefKind {
     }
 }
 
+/// Heuristic analytical pipeline stage inferred for a notebook section.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PipelineStage {
+    Data,
+    Clean,
+    Explore,
+    Analyze,
+    Model,
+    Results,
+}
+
+impl PipelineStage {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PipelineStage::Data => "data",
+            PipelineStage::Clean => "clean",
+            PipelineStage::Explore => "explore",
+            PipelineStage::Analyze => "analyze",
+            PipelineStage::Model => "model",
+            PipelineStage::Results => "results",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            PipelineStage::Data => "Data",
+            PipelineStage::Clean => "Clean",
+            PipelineStage::Explore => "Explore",
+            PipelineStage::Analyze => "Analyze",
+            PipelineStage::Model => "Model",
+            PipelineStage::Results => "Results",
+        }
+    }
+}
+
 /// One definition (a function, class, method, ...) inside a file.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Def {
@@ -322,10 +358,9 @@ pub struct Def {
     /// it (Go and Rust). It tells us what `store` is in `store := Open()`.
     #[serde(default)]
     pub returns: Option<String>,
-    /// Pipeline stage label for `DefKind::NotebookSection` (e.g. `"data"`,
-    /// `"clean"`, `"explore"`, `"analyze"`, `"model"`, `"results"`).
-    #[serde(default)]
-    pub stage: Option<String>,
+    /// Pipeline stage for `DefKind::NotebookSection`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage: Option<PipelineStage>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -491,6 +526,11 @@ pub struct Node {
 }
 
 impl Node {
+    /// True when this node represents a Jupyter notebook file (`.ipynb`).
+    pub fn is_notebook(&self) -> bool {
+        self.kind == NodeKind::File && self.subkind.as_deref() == Some("notebook")
+    }
+
     /// True when this node represents a structured dataset file (`.csv`,
     /// `.tsv`, `.parquet`, `.feather`).
     pub fn is_dataset(&self) -> bool {
@@ -505,6 +545,14 @@ impl Node {
                 .subkind
                 .as_deref()
                 .is_some_and(|s| s == "notebook_section" || s.starts_with("notebook_section:"))
+    }
+
+    /// Encodes the `Node::subkind` value for a `DefKind::NotebookSection` node.
+    pub fn notebook_section_subkind(stage: Option<PipelineStage>) -> String {
+        match stage {
+            Some(stage) => format!("notebook_section:{}", stage.as_str()),
+            None => "notebook_section".to_string(),
+        }
     }
 
     /// Pipeline stage label (`"data"`, `"clean"`, `"explore"`, `"analyze"`,

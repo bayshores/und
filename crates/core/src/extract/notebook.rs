@@ -12,46 +12,12 @@ use anyhow::{anyhow, Result};
 use serde_json::Value;
 
 use crate::lang::Grammar;
-use crate::model::{DataAccess, DataFileRef, Def, DefKind, FileFacts};
+use crate::model::{Def, DefKind, FileFacts};
+pub use crate::model::PipelineStage;
 use crate::screens::{
     caption as clean_caption, ArtifactKind, NotebookVisualInput, NotebookVisualPayload,
     TableSnapshot, FILE_LIMIT, MAX_TABLE_COLS, MAX_TABLE_ROWS,
 };
-
-/// Heuristic analytical pipeline stage inferred for a notebook section.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum PipelineStage {
-    Data,
-    Clean,
-    Explore,
-    Analyze,
-    Model,
-    Results,
-}
-
-impl PipelineStage {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            PipelineStage::Data => "data",
-            PipelineStage::Clean => "clean",
-            PipelineStage::Explore => "explore",
-            PipelineStage::Analyze => "analyze",
-            PipelineStage::Model => "model",
-            PipelineStage::Results => "results",
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            PipelineStage::Data => "Data",
-            PipelineStage::Clean => "Clean",
-            PipelineStage::Explore => "Explore",
-            PipelineStage::Analyze => "Analyze",
-            PipelineStage::Model => "Model",
-            PipelineStage::Results => "Results",
-        }
-    }
-}
 
 /// Maps 1-based stitched virtual Python line numbers back to the original
 /// notebook cell index and 1-based line inside that cell.
@@ -88,6 +54,8 @@ impl VirtualLineMap {
 pub struct ExtractedNotebookArtifact {
     /// Section definition name inside the notebook (empty if none).
     pub section_name: String,
+    /// Index of the owning `NotebookSection` inside `NotebookExtraction::facts.defs`.
+    pub section_def_index: Option<usize>,
     pub cell_index: usize,
     pub output_index: usize,
     pub kind: ArtifactKind,
@@ -99,33 +67,114 @@ pub struct ExtractedNotebookArtifact {
 #[derive(Debug, Clone)]
 pub struct NotebookExtraction {
     pub facts: FileFacts,
+    /// Stitched virtual Python source whose line numbers match `facts.defs`.
+    pub stitched_python: String,
     pub line_map: VirtualLineMap,
     pub artifacts: Vec<ExtractedNotebookArtifact>,
 }
 
 impl NotebookExtraction {
-    /// Converts extracted artifacts into `NotebookVisualInput` items ready for
-    /// `screens::sync_notebook_visuals`, resolving each item's target node id
-    /// against `notebook_path`.
-    pub fn visual_inputs(&self, notebook_path: &str) -> Vec<NotebookVisualInput> {
-        self.artifacts
-            .iter()
+    /// Consumes `self` and returns `(facts, stitched_python, visuals)` without
+    /// cloning embedded image payloads, resolving each visual's target node id
+    /// via the linker's exact `def_ids` disambiguation rules.
+    pub fn into_visual_inputs(
+        self,
+        notebook_path: &str,
+    ) -> (FileFacts, String, Vec<NotebookVisualInput>) {
+        let def_ids = crate::resolve::def_ids(notebook_path, &self.facts);
+        let visuals = self
+            .artifacts
+            .into_iter()
             .map(|item| {
-                let target_node = if item.section_name.is_empty() {
-                    notebook_path.to_string()
-                } else {
-                    format!("{notebook_path}#{}", item.section_name)
-                };
+                let target_node = item
+                    .section_def_index
+                    .and_then(|idx| def_ids.get(idx))
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        if item.section_name.is_empty() {
+                            notebook_path.to_string()
+                        } else {
+                            format!("{notebook_path}#{}", item.section_name)
+                        }
+                    });
                 NotebookVisualInput {
                     target_node,
                     kind: item.kind,
-                    caption: item.caption.clone(),
+                    caption: item.caption,
                     cell_ref: format!("cell:{}:{}", item.cell_index, item.output_index),
-                    payload: item.payload.clone(),
+                    payload: item.payload,
                 }
             })
-            .collect()
+            .collect();
+        (self.facts, self.stitched_python, visuals)
     }
+}
+
+/// Reads the source text of a notebook cell (or the first code cell when
+/// `cell_idx` is `None`), along with a synthetic filename reflecting the cell's
+/// language (for example `"cell.py"` or `"cell.md"`) for syntax highlighting.
+pub fn cell_source(notebook_json: &str, cell_idx: Option<usize>) -> Option<(String, &'static str)> {
+    let root: Value = serde_json::from_str(notebook_json).ok()?;
+    let cells = root.get("cells")?.as_array()?;
+    let cell = match cell_idx {
+        Some(idx) => cells.get(idx)?,
+        None => cells
+            .iter()
+            .find(|c| c.get("cell_type").and_then(Value::as_str) == Some("code"))?,
+    };
+    let source = cell.get("source")?;
+    let text = match source {
+        Value::String(s) => s.clone(),
+        Value::Array(_) => json_text(Some(source)),
+        _ => return None,
+    };
+    let cell_type = cell
+        .get("cell_type")
+        .and_then(Value::as_str)
+        .unwrap_or("code");
+    let filename = if cell_type == "markdown" {
+        "cell.md"
+    } else {
+        let lang = root
+            .get("metadata")
+            .and_then(|m| m.get("language_info"))
+            .and_then(|l| l.get("name"))
+            .and_then(Value::as_str)
+            .unwrap_or("python");
+        match lang.to_ascii_lowercase().as_str() {
+            "rust" => "cell.rs",
+            "typescript" => "cell.ts",
+            "javascript" => "cell.js",
+            "go" | "golang" => "cell.go",
+            _ => "cell.py",
+        }
+    };
+    Some((text, filename))
+}
+
+/// Rebuilds only the stitched virtual Python buffer for a notebook (without
+/// tree-sitter parsing or base64 output decoding) so `body_hashes` can be
+/// recomputed on cache hits in the exact virtual line coordinates.
+pub(crate) fn stitch_python_source(source: &str) -> Option<String> {
+    let root: Value = serde_json::from_str(source).ok()?;
+    let cells = root.get("cells")?.as_array()?;
+    let mut stitched = String::new();
+    for cell in cells {
+        if cell.get("cell_type").and_then(Value::as_str) != Some("code") {
+            continue;
+        }
+        let text = json_text(cell.get("source"));
+        let cell_lines: Vec<&str> = text.lines().collect();
+        if !cell_lines.iter().any(|l| !l.trim().is_empty()) {
+            continue;
+        }
+        for line in cell_lines {
+            stitched.push_str(&sanitize_python_cell_line(line));
+            stitched.push('\n');
+        }
+        stitched.push('\n');
+    }
+    Some(stitched)
 }
 
 struct SectionDraft {
@@ -166,7 +215,6 @@ pub fn extract_notebook(source: &str) -> Result<NotebookExtraction> {
     let mut active_section: Option<usize> = None;
     let mut heading_changed_since_code = true;
 
-    let mut data_files: Vec<DataFileRef> = Vec::new();
     let mut artifacts: Vec<ExtractedNotebookArtifact> = Vec::new();
 
     for (cell_index, cell) in cells.iter().enumerate() {
@@ -227,7 +275,6 @@ pub fn extract_notebook(source: &str) -> Result<NotebookExtraction> {
             }
         };
 
-        let cell_start_vline = next_vline;
         for (idx_in_cell, line) in cell_lines.iter().enumerate() {
             let sanitized = sanitize_python_cell_line(line);
             stitched.push_str(&sanitized);
@@ -242,17 +289,14 @@ pub fn extract_notebook(source: &str) -> Result<NotebookExtraction> {
         next_vline += 1;
 
         let cell_end_vline = next_vline.saturating_sub(1);
-        let section = &mut sections[sec_idx];
-        section.end_line = cell_end_vline;
-        if section.code_sample.len() < 4096 {
-            section.code_sample.push_str(&text);
-            section.code_sample.push('\n');
+        {
+            let section = &mut sections[sec_idx];
+            section.end_line = cell_end_vline;
+            if section.code_sample.len() < 4096 {
+                section.code_sample.push_str(&text);
+                section.code_sample.push('\n');
+            }
         }
-        let section_name = section.name.clone();
-        let section_heading = section.heading.clone();
-
-        // Detect dataset file reads/writes inside this cell.
-        extract_data_file_refs(&text, cell_start_vline, &mut data_files);
 
         // Extract embedded cell outputs (plots + DataFrame tables).
         if let Some(outputs) = cell.get("outputs").and_then(Value::as_array) {
@@ -260,15 +304,16 @@ pub fn extract_notebook(source: &str) -> Result<NotebookExtraction> {
             extract_cell_outputs(
                 outputs,
                 cell_index,
-                &section_name,
-                &section_heading,
+                sec_idx,
+                &sections[sec_idx],
                 title_hint.as_deref(),
                 &mut artifacts,
             );
         }
     }
 
-    // Run stitched Python code through the standard Python extractor.
+    // Run stitched Python code through the standard Python extractor (which
+    // also extracts AST-based dataset references and `sys.path` directories).
     let mut facts = if stitched.trim().is_empty() {
         FileFacts::default()
     } else {
@@ -278,16 +323,17 @@ pub fn extract_notebook(source: &str) -> Result<NotebookExtraction> {
     // Preserve a readable notebook-level doc summary from Markdown title/lead.
     facts.doc = match (notebook_title, notebook_summary) {
         (Some(title), Some(summary)) if !summary.eq_ignore_ascii_case(&title) => {
-            Some(truncate_text(&format!("{title} — {summary}"), 300))
+            Some(super::truncate(&format!("{title} — {summary}"), 300))
         }
-        (Some(title), _) => Some(truncate_text(&title, 300)),
-        (None, Some(summary)) => Some(truncate_text(&summary, 300)),
+        (Some(title), _) => Some(super::truncate(&title, 300)),
+        (None, Some(summary)) => Some(super::truncate(&summary, 300)),
         (None, None) => facts.doc,
     };
     facts.loc = Some(line_map.len() as u32);
 
     // Append NotebookSection definitions and re-parent top-level refs & dataset
     // accesses whose virtual lines belong to each section.
+    let sections_base = facts.defs.len();
     let mut section_def_indices: Vec<(u32, u32, usize)> = Vec::with_capacity(sections.len());
     for sec in sections {
         let stage = classify_stage(&sec.heading, &sec.code_sample);
@@ -304,9 +350,12 @@ pub fn extract_notebook(source: &str) -> Result<NotebookExtraction> {
             doc: sec.doc,
             owner: None,
             returns: None,
-            stage: Some(stage.as_str().to_string()),
+            stage: Some(stage),
         });
         section_def_indices.push((sec.start_line, sec.end_line, def_idx));
+    }
+    for item in &mut artifacts {
+        item.section_def_index = item.section_def_index.map(|sec_idx| sections_base + sec_idx);
     }
 
     let section_for_line = |line: u32| -> Option<usize> {
@@ -321,16 +370,15 @@ pub fn extract_notebook(source: &str) -> Result<NotebookExtraction> {
             r.in_def = section_for_line(r.line);
         }
     }
-    for dref in &mut data_files {
+    for dref in &mut facts.data_files {
         if dref.in_def.is_none() {
             dref.in_def = section_for_line(dref.line);
         }
     }
-    facts.data_files = data_files;
-    facts.python_sys_paths = extract_sys_path_dirs(&stitched);
 
     Ok(NotebookExtraction {
         facts,
+        stitched_python: stitched,
         line_map,
         artifacts,
     })
@@ -417,7 +465,7 @@ fn parse_markdown_cell(text: &str) -> (Option<String>, Option<String>, Option<St
     } else {
         let joined = para_lines.join(" ");
         let trimmed = joined.trim();
-        (!trimmed.is_empty()).then(|| truncate_text(trimmed, 240))
+        (!trimmed.is_empty()).then(|| super::truncate(trimmed, 240))
     };
 
     (first_h1, last_heading, first_para)
@@ -662,121 +710,24 @@ pub fn classify_stage(heading: &str, code: &str) -> PipelineStage {
     PipelineStage::Analyze
 }
 
-/// Detects local folders added to Python's module search path via
-/// `sys.path.insert(..., "dir")` or `sys.path.append("dir")` (including
-/// `Path("dir")` wrappers).
-fn extract_sys_path_dirs(code: &str) -> Vec<String> {
-    let mut dirs = Vec::new();
-    for line in code.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('#') || !trimmed.contains("sys.path.") {
-            continue;
-        }
-        if !(trimmed.contains("sys.path.insert") || trimmed.contains("sys.path.append")) {
-            continue;
-        }
-        for lit in extract_string_literals(trimmed) {
-            let norm = normalize_data_path(&lit).trim_end_matches('/').to_string();
-            if !norm.is_empty()
-                && !norm.starts_with('/')
-                && !norm.contains("..")
-                && !dirs.contains(&norm)
-            {
-                dirs.push(norm);
-            }
-        }
-    }
-    dirs
-}
-
 fn has_any(haystack: &str, needles: &[&str]) -> bool {
     needles.iter().any(|needle| haystack.contains(needle))
 }
 
-/// Scans Python cell lines for dataset path literals passed to common data I/O
-/// functions (`read_csv`, `to_csv`, `read_parquet`, `to_parquet`, `read_feather`,
-/// `read_table`, `read_excel`, or quoted `.csv`/`.tsv`/`.parquet`/`.feather` paths).
-fn extract_data_file_refs(code: &str, cell_start_vline: u32, out: &mut Vec<DataFileRef>) {
-    let mut seen: std::collections::HashSet<(String, DataAccess)> =
-        std::collections::HashSet::new();
-    for (idx, line) in code.lines().enumerate() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        let vline = cell_start_vline + idx as u32;
-        let lower = trimmed.to_ascii_lowercase();
-        let is_write = has_any(
-            &lower,
-            &[
-                "to_csv",
-                "to_parquet",
-                "to_feather",
-                "to_excel",
-                "to_json",
-                "write_csv",
-                "write_parquet",
-            ],
-        );
-        let is_read_call = has_any(
-            &lower,
-            &[
-                "read_csv",
-                "read_parquet",
-                "read_feather",
-                "read_table",
-                "read_excel",
-                "scan_csv",
-                "scan_parquet",
-            ],
-        );
-        for literal in extract_string_literals(trimmed) {
-            let norm = normalize_data_path(&literal);
-            let Some(ext) = norm.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()) else {
-                continue;
-            };
-            let is_dataset_ext = matches!(ext.as_str(), "csv" | "tsv" | "parquet" | "feather");
-            let is_raw_data_txt = ext == "txt" && (is_read_call || norm.contains("data/"));
-            if !is_dataset_ext && !is_raw_data_txt {
-                continue;
-            }
-            let access = if is_write {
-                DataAccess::Write
-            } else {
-                DataAccess::Read
-            };
-            if seen.insert((norm.clone(), access)) {
-                out.push(DataFileRef {
-                    path: norm,
-                    access,
-                    line: vline,
-                    in_def: None,
-                });
-            }
-        }
-    }
-}
-
-fn normalize_data_path(raw: &str) -> String {
-    let replaced = raw.trim().replace('\\', "/");
-    replaced.strip_prefix("./").unwrap_or(&replaced).to_string()
-}
-
-/// Extracts single- or double-quoted string literals from one line of Python.
-fn extract_string_literals(line: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let bytes = line.as_bytes();
+/// Extracts the first single- or double-quoted literal from `text`, ignoring
+/// triple quotes, comments, and `{...}` format strings.
+fn first_quoted_literal(text: &str) -> Option<&str> {
+    let bytes = text.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
         let q = bytes[i];
+        if q == b'#' {
+            break;
+        }
         if q != b'"' && q != b'\'' {
-            if q == b'#' {
-                break;
-            }
             i += 1;
             continue;
         }
-        // Skip triple-quote markers cleanly.
         if bytes.get(i + 1) == Some(&q) && bytes.get(i + 2) == Some(&q) {
             i += 3;
             continue;
@@ -789,9 +740,9 @@ fn extract_string_literals(line: &str) -> Vec<String> {
                 continue;
             }
             if bytes[i] == q {
-                let slice = &line[start..i];
+                let slice = &text[start..i];
                 if !slice.is_empty() && !slice.contains('{') && !slice.contains('\n') {
-                    out.push(slice.to_string());
+                    return Some(slice);
                 }
                 i += 1;
                 break;
@@ -799,7 +750,7 @@ fn extract_string_literals(line: &str) -> Vec<String> {
             i += 1;
         }
     }
-    out
+    None
 }
 
 /// Looks for a `plt.title("...")`, `set_title("...")`, or `suptitle("...")`
@@ -810,8 +761,8 @@ fn extract_plot_title_hint(code: &str) -> Option<String> {
         for marker in ["set_title(", "suptitle(", "plt.title("] {
             if let Some(pos) = lower.find(marker) {
                 let rest = &line[pos + marker.len()..];
-                if let Some(lit) = extract_string_literals(rest).into_iter().next() {
-                    if let Some(clean) = clean_caption(&lit) {
+                if let Some(lit) = first_quoted_literal(rest) {
+                    if let Some(clean) = clean_caption(lit) {
                         return Some(clean);
                     }
                 }
@@ -827,11 +778,13 @@ fn extract_plot_title_hint(code: &str) -> Option<String> {
 fn extract_cell_outputs(
     outputs: &[Value],
     cell_index: usize,
-    section_name: &str,
-    section_heading: &str,
+    sec_idx: usize,
+    section: &SectionDraft,
     title_hint: Option<&str>,
     out: &mut Vec<ExtractedNotebookArtifact>,
 ) {
+    let section_name = section.name.as_str();
+    let section_heading = section.heading.as_str();
     let mut last_stream_line: Option<String> = None;
 
     for (output_index, output) in outputs.iter().enumerate() {
@@ -873,6 +826,7 @@ fn extract_cell_outputs(
                             .or_else(|| clean_caption(section_heading));
                         out.push(ExtractedNotebookArtifact {
                             section_name: section_name.to_string(),
+                            section_def_index: Some(sec_idx),
                             cell_index,
                             output_index,
                             kind: ArtifactKind::Plot,
@@ -899,11 +853,12 @@ fn extract_cell_outputs(
                 table.caption = cap.clone();
                 out.push(ExtractedNotebookArtifact {
                     section_name: section_name.to_string(),
+                    section_def_index: Some(sec_idx),
                     cell_index,
                     output_index,
                     kind: ArtifactKind::Table,
                     caption: cap,
-                    payload: NotebookVisualPayload::Table(table.bounded()),
+                    payload: NotebookVisualPayload::Table(table),
                 });
                 extracted_table = true;
             }
@@ -920,6 +875,7 @@ fn extract_cell_outputs(
                     table.caption = cap.clone();
                     out.push(ExtractedNotebookArtifact {
                         section_name: section_name.to_string(),
+                        section_def_index: Some(sec_idx),
                         cell_index,
                         output_index,
                         kind: ArtifactKind::Table,
@@ -937,7 +893,7 @@ fn extract_cell_outputs(
 /// into a bounded `TableSnapshot`.
 pub fn parse_html_table(html: &str) -> Option<TableSnapshot> {
     let lower = html.to_ascii_lowercase();
-    let table_start = lower.find("<table")?;
+    let table_start = find_open_tag(&lower, "table")?;
     let table_end = lower[table_start..]
         .find("</table>")
         .map(|off| table_start + off + "</table>".len())
@@ -945,25 +901,32 @@ pub fn parse_html_table(html: &str) -> Option<TableSnapshot> {
     let slice = &html[table_start..table_end];
     let slice_lower = &lower[table_start..table_end];
 
-    let caption = extract_tag_inner(slice, slice_lower, "caption")
-        .map(|s| strip_html_tags(&s))
+    let caption = extract_tag_span(slice, slice_lower, "caption")
+        .map(|(_, _, inner)| strip_html_tags(&inner))
         .and_then(|s| clean_caption(&s));
 
-    let thead = extract_tag_inner(slice, slice_lower, "thead");
-    let tbody = extract_tag_inner(slice, slice_lower, "tbody");
+    let thead = extract_tag_span(slice, slice_lower, "thead");
+    let tbody = extract_tag_span(slice, slice_lower, "tbody");
 
     let mut header_rows: Vec<Vec<String>> = Vec::new();
-    if let Some(th) = thead {
-        header_rows = extract_html_rows(&th, 4);
+    if let Some((_, _, ref th)) = thead {
+        header_rows = extract_html_rows(th, 4).0;
     }
-    let body_rows: Vec<Vec<String>> = if let Some(tb) = tbody {
-        extract_html_rows(&tb, MAX_TABLE_ROWS + 64)
+    let (body_rows, total_rows): (Vec<Vec<String>>, usize) = if let Some((_, _, ref tb)) = tbody {
+        extract_html_rows(tb, MAX_TABLE_ROWS)
+    } else if let Some((th_start, th_end, _)) = thead {
+        // Strip the `<thead>...</thead>` region so header rows are not duplicated
+        // into `body_rows` when `<tbody>` is omitted.
+        let without_thead = format!("{}{}", &slice[..th_start], &slice[th_end..]);
+        extract_html_rows(&without_thead, MAX_TABLE_ROWS)
     } else {
-        let mut all_rows = extract_html_rows(slice, MAX_TABLE_ROWS + 64);
+        let (mut all_rows, total_found) = extract_html_rows(slice, MAX_TABLE_ROWS + 1);
         if header_rows.is_empty() && all_rows.len() >= 2 {
             header_rows.push(all_rows.remove(0));
+            (all_rows, total_found.saturating_sub(1))
+        } else {
+            (all_rows, total_found)
         }
-        all_rows
     };
 
     // Merge multi-row pandas `<thead>` (e.g. column names on row 0, index
@@ -988,7 +951,6 @@ pub fn parse_html_table(html: &str) -> Option<TableSnapshot> {
         }
     }
 
-    let total_rows = body_rows.len();
     let total_cols = headers
         .len()
         .max(body_rows.iter().map(Vec::len).max().unwrap_or(0));
@@ -1010,39 +972,58 @@ pub fn parse_html_table(html: &str) -> Option<TableSnapshot> {
         }
     }
 
-    let capped_rows: Vec<Vec<String>> = body_rows
-        .into_iter()
-        .take(MAX_TABLE_ROWS)
-        .map(|row| row.into_iter().take(MAX_TABLE_COLS).collect())
-        .collect();
-    let capped_headers: Vec<String> = headers.into_iter().take(MAX_TABLE_COLS).collect();
-
-    Some(TableSnapshot {
-        caption,
-        headers: capped_headers,
-        rows: capped_rows,
-        total_rows,
-        total_cols,
-    })
+    Some(
+        TableSnapshot {
+            caption,
+            headers,
+            rows: body_rows,
+            total_rows,
+            total_cols,
+        }
+        .bounded(),
+    )
 }
 
-fn extract_tag_inner(html: &str, lower: &str, tag: &str) -> Option<String> {
-    let open = format!("<{tag}");
+/// Finds the byte offset of `<tag` where the next byte is `>`, `/`, or ASCII
+/// whitespace (so `<tr` never matches `<track>` and `<th` never matches
+/// `<thead>`).
+fn find_open_tag(lower: &str, tag: &str) -> Option<usize> {
+    let needle = format!("<{tag}");
+    let mut offset = 0;
+    while let Some(rel) = lower[offset..].find(&needle) {
+        let start = offset + rel;
+        let after = start + needle.len();
+        let boundary_ok = lower
+            .as_bytes()
+            .get(after)
+            .is_none_or(|&b| b == b'>' || b == b'/' || b.is_ascii_whitespace());
+        if boundary_ok {
+            return Some(start);
+        }
+        offset = after;
+    }
+    None
+}
+
+/// Returns `(tag_start, tag_end_exclusive, inner_html)` for the first
+/// `<tag ...>...</tag>` element in `html`.
+fn extract_tag_span(html: &str, lower: &str, tag: &str) -> Option<(usize, usize, String)> {
     let close = format!("</{tag}>");
-    let start = lower.find(&open)?;
+    let start = find_open_tag(lower, tag)?;
     let open_end = lower[start..].find('>')? + start + 1;
-    let end = lower[open_end..].find(&close)? + open_end;
-    Some(html[open_end..end].to_string())
+    let close_start = lower[open_end..].find(&close)? + open_end;
+    let tag_end = close_start + close.len();
+    Some((start, tag_end, html[open_end..close_start].to_string()))
 }
 
-fn extract_html_rows(html: &str, max_rows: usize) -> Vec<Vec<String>> {
+/// Extracts up to `max_rows` parsed rows from `html` while returning the exact
+/// total number of non-empty `<tr>` rows present.
+fn extract_html_rows(html: &str, max_rows: usize) -> (Vec<Vec<String>>, usize) {
     let lower = html.to_ascii_lowercase();
     let mut rows = Vec::new();
+    let mut total_rows = 0usize;
     let mut pos = 0;
-    while rows.len() < max_rows {
-        let Some(tr_rel) = lower[pos..].find("<tr") else {
-            break;
-        };
+    while let Some(tr_rel) = find_open_tag(&lower[pos..], "tr") {
         let tr_start = pos + tr_rel;
         let Some(open_end_rel) = lower[tr_start..].find('>') else {
             break;
@@ -1052,14 +1033,22 @@ fn extract_html_rows(html: &str, max_rows: usize) -> Vec<Vec<String>> {
             .find("</tr>")
             .map(|off| content_start + off)
             .unwrap_or(html.len());
-        let row_html = &html[content_start..content_end];
-        let cells = extract_html_cells(row_html, MAX_TABLE_COLS + 8);
-        if !cells.is_empty() {
-            rows.push(cells);
+        if rows.len() < max_rows {
+            let cells = extract_html_cells(&html[content_start..content_end], MAX_TABLE_COLS + 8);
+            if !cells.is_empty() {
+                total_rows += 1;
+                rows.push(cells);
+            }
+        } else {
+            let row_lower = &lower[content_start..content_end];
+            if find_open_tag(row_lower, "td").is_some() || find_open_tag(row_lower, "th").is_some()
+            {
+                total_rows += 1;
+            }
         }
         pos = (content_end + 5).min(html.len());
     }
-    rows
+    (rows, total_rows)
 }
 
 fn extract_html_cells(row_html: &str, max_cols: usize) -> Vec<String> {
@@ -1067,8 +1056,8 @@ fn extract_html_cells(row_html: &str, max_cols: usize) -> Vec<String> {
     let mut cells = Vec::new();
     let mut pos = 0;
     while cells.len() < max_cols && pos < lower.len() {
-        let next_th = lower[pos..].find("<th");
-        let next_td = lower[pos..].find("<td");
+        let next_th = find_open_tag(&lower[pos..], "th");
+        let next_td = find_open_tag(&lower[pos..], "td");
         let (rel, close_tag) = match (next_th, next_td) {
             (Some(a), Some(b)) if a <= b => (a, "</th>"),
             (Some(_), Some(b)) => (b, "</td>"),
@@ -1316,19 +1305,10 @@ pub(crate) fn decode_base64_bounded(input: &str, max_bytes: usize) -> Option<Vec
     Some(out)
 }
 
-fn truncate_text(text: &str, limit: usize) -> String {
-    if text.chars().count() <= limit {
-        text.to_string()
-    } else {
-        let mut out: String = text.chars().take(limit - 1).collect();
-        out.push('…');
-        out
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::DataAccess;
 
     #[test]
     fn base64_decodes_valid_and_rejects_corrupt() {
@@ -1463,5 +1443,103 @@ mod tests {
         assert_eq!(extracted.artifacts[1].kind, ArtifactKind::Table);
         // Line map maps virtual lines back to cell indices.
         assert_eq!(extracted.line_map.lookup(1), Some((2, 1)));
+    }
+
+    #[test]
+    fn html_table_handles_thead_without_tbody_tag_boundaries_and_exact_row_count() {
+        let mut rows_html = String::new();
+        for i in 0..(MAX_TABLE_ROWS + 25) {
+            rows_html.push_str(&format!("<tr><td>{i}</td><td>val-{i}</td></tr>"));
+        }
+        let html = format!(
+            "<table><track src=\"x\"/><thead><tr><th>ID</th><th>Name</th></tr></thead>{rows_html}</table>"
+        );
+        let table = parse_html_table(&html).expect("table");
+        assert_eq!(table.headers, vec!["ID", "Name"]);
+        assert_eq!(table.rows.len(), MAX_TABLE_ROWS);
+        assert_eq!(table.rows[0], vec!["0", "val-0"]);
+        assert_eq!(table.total_rows, MAX_TABLE_ROWS + 25);
+    }
+
+    #[test]
+    fn ast_python_extraction_handles_multiline_io_and_parent_sys_path() {
+        let nb = serde_json::json!({
+            "nbformat": 4,
+            "nbformat_minor": 4,
+            "metadata": {},
+            "cells": [
+                {
+                    "cell_type": "code",
+                    "source": [
+                        "import sys\n",
+                        "sys.path.insert(0, \"..\")\n",
+                        "sys.path.append(\"../helpers\")\n",
+                        "df = pd.read_csv(\n",
+                        "    \"../data/raw.csv\"\n",
+                        ")\n",
+                        "df.to_csv(\n",
+                        "    \"../data/clean.csv\",\n",
+                        "    index=False,\n",
+                        ")\n"
+                    ],
+                    "outputs": []
+                }
+            ]
+        });
+        let extracted = extract_notebook(&nb.to_string()).expect("extract");
+        assert_eq!(extracted.facts.python_sys_paths, vec!["..", "../helpers"]);
+        assert!(extracted
+            .facts
+            .data_files
+            .iter()
+            .any(|d| d.path == "../data/raw.csv" && d.access == DataAccess::Read));
+        assert!(extracted
+            .facts
+            .data_files
+            .iter()
+            .any(|d| d.path == "../data/clean.csv" && d.access == DataAccess::Write));
+    }
+
+    #[test]
+    fn into_visual_inputs_disambiguates_section_colliding_with_function_name() {
+        let nb = serde_json::json!({
+            "nbformat": 4,
+            "nbformat_minor": 4,
+            "metadata": {},
+            "cells": [
+                {
+                    "cell_type": "code",
+                    "source": ["def Setup():\n", "    return 1\n"],
+                    "outputs": [
+                        {
+                            "output_type": "display_data",
+                            "data": {
+                                "text/html": "<table><thead><tr><th>A</th><th>B</th></tr></thead><tbody><tr><td>1</td><td>2</td></tr></tbody></table>"
+                            }
+                        }
+                    ]
+                }
+            ]
+        });
+        let extracted = extract_notebook(&nb.to_string()).expect("extract");
+        let (_facts, _stitched, visuals) = extracted.into_visual_inputs("nb.ipynb");
+        assert_eq!(visuals.len(), 1);
+        assert_eq!(visuals[0].target_node, "nb.ipynb#Setup~2");
+    }
+
+    #[test]
+    fn cell_source_returns_cell_text_and_language_filename() {
+        let nb = serde_json::json!({
+            "nbformat": 4,
+            "metadata": { "language_info": { "name": "python" } },
+            "cells": [
+                { "cell_type": "markdown", "source": ["# Title\n"] },
+                { "cell_type": "code", "source": ["x = 1\n", "y = 2\n"] }
+            ]
+        });
+        let raw = nb.to_string();
+        assert_eq!(cell_source(&raw, None), Some(("x = 1\ny = 2\n".into(), "cell.py")));
+        assert_eq!(cell_source(&raw, Some(0)), Some(("# Title\n".into(), "cell.md")));
+        assert_eq!(cell_source(&raw, Some(99)), None);
     }
 }

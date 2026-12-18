@@ -409,11 +409,18 @@ impl Server {
             }
         };
         let kind = match arg("kind") {
-            Some(raw) => ArtifactKind::from_name(raw).ok_or_else(|| {
-                anyhow::anyhow!(
-                    "`kind` must be `ui_screen`, `plot`, `table`, or `diagram` (got `{raw}`)."
-                )
-            })?,
+            Some(raw) => {
+                let parsed = ArtifactKind::from_name(raw).ok_or_else(|| {
+                    anyhow::anyhow!("`kind` must be {} (got `{raw}`).", image_kind_list())
+                })?;
+                if !parsed.is_image() {
+                    bail!(
+                        "`{tool}` attaches an image file, so `kind` must be {} (got `{raw}`). Native data tables are extracted automatically from notebooks.",
+                        image_kind_list()
+                    );
+                }
+                parsed
+            }
             None => ArtifactKind::UiScreen,
         };
         let caption = arg("caption");
@@ -549,7 +556,23 @@ fn initialize(params: &Value) -> Value {
     })
 }
 
+fn image_kind_list() -> String {
+    let names: Vec<String> = ArtifactKind::IMAGE_KINDS
+        .iter()
+        .map(|kind| format!("`{}`", kind.as_str()))
+        .collect();
+    match names.as_slice() {
+        [] => String::new(),
+        [one] => one.clone(),
+        [rest @ .., last] => format!("{}, or {last}", rest.join(", ")),
+    }
+}
+
 fn tools() -> Value {
+    let image_kinds: Vec<&'static str> = ArtifactKind::IMAGE_KINDS
+        .iter()
+        .map(|kind| kind.as_str())
+        .collect();
     let name_schema = json!({
         "type": "object",
         "properties": {
@@ -662,7 +685,7 @@ fn tools() -> Value {
                     },
                     "kind": {
                         "type": "string",
-                        "enum": ["ui_screen", "plot", "table", "diagram"],
+                        "enum": image_kinds,
                         "description": "Kind of visual artifact (defaults to `ui_screen`)."
                     },
                     "caption": {

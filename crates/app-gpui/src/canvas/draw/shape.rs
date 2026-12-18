@@ -12,7 +12,7 @@
 //! Points are plain screen pixels (`Point<f32>`), so the geometry can be
 //! tested without a window.
 
-use gpui::{point, px, Background, Path, Point, Window};
+use gpui::{point, px, Background, Hsla, Path, Point, Window};
 
 /// A point on screen, in pixels.
 pub type Pt = Point<f32>;
@@ -217,15 +217,25 @@ fn try_convex_small(outer: &[Pt]) -> Option<([Pt; 3], Option<[Pt; 3]>)> {
     }
 }
 
+/// Appends triangles covering `outer` directly into `out`, using a
+/// zero-allocation fast path for 3-vertex and strictly convex 4-vertex
+/// polygons.
+pub fn triangulate_into(outer: &[Pt], out: &mut Vec<[Pt; 3]>) {
+    if let Some((t0, t1)) = try_convex_small(outer) {
+        out.push(t0);
+        if let Some(t1) = t1 {
+            out.push(t1);
+        }
+        return;
+    }
+    out.extend(triangulate_with_holes(outer, &[]));
+}
+
 /// Triangles that exactly cover a simple polygon, convex or not.
 pub fn triangulate(outer: &[Pt]) -> Vec<[Pt; 3]> {
-    if let Some((t0, t1)) = try_convex_small(outer) {
-        return match t1 {
-            Some(t1) => vec![t0, t1],
-            None => vec![t0],
-        };
-    }
-    triangulate_with_holes(outer, &[])
+    let mut out = Vec::with_capacity(outer.len().saturating_sub(2).max(2));
+    triangulate_into(outer, &mut out);
+    out
 }
 
 /// Triangles that exactly cover a simple polygon minus its holes. The
@@ -293,6 +303,92 @@ pub fn paint_triangles_at(
 /// Paints triangles as one shape. Does nothing when there are none.
 pub fn paint_triangles(window: &mut Window, triangles: &[[Pt; 3]], color: impl Into<Background>) {
     paint_triangles_at(window, point(0.0, 0.0), triangles, color);
+}
+
+/// Batches consecutive triangles or polygons whose colors fall within the same
+/// smooth opacity/color band into a single GPU path submission, avoiding
+/// per-segment `Path` and temporary `Vec` allocations.
+pub struct TriangleBatch {
+    origin: Pt,
+    tris: Vec<[Pt; 3]>,
+    color: Option<Hsla>,
+}
+
+impl TriangleBatch {
+    /// Creates an empty batch shifted by `origin`, pre-allocating space for
+    /// `capacity` triangles.
+    pub fn new(origin: Pt, capacity: usize) -> Self {
+        Self {
+            origin,
+            tris: Vec::with_capacity(capacity),
+            color: None,
+        }
+    }
+
+    #[inline]
+    fn same_band(a: Hsla, b: Hsla, alpha_tol: f32) -> bool {
+        (a.a - b.a).abs() < alpha_tol
+            && (a.h - b.h).abs() < 0.01
+            && (a.s - b.s).abs() < 0.01
+            && (a.l - b.l).abs() < 0.01
+    }
+
+    /// Appends pre-built `triangles` tinted with `color`, flushing the current
+    /// GPU path first if `color` leaves the active tolerance band.
+    pub fn push_triangles(
+        &mut self,
+        window: &mut Window,
+        triangles: &[[Pt; 3]],
+        color: Hsla,
+        alpha_tol: f32,
+    ) {
+        if triangles.is_empty() {
+            return;
+        }
+        if !self
+            .color
+            .is_some_and(|cur| Self::same_band(cur, color, alpha_tol))
+        {
+            self.flush(window);
+            self.color = Some(color);
+        }
+        self.tris.extend_from_slice(triangles);
+    }
+
+    /// Triangulates `polygon` directly into the batch without allocating for
+    /// 3-vertex and strictly convex 4-vertex polygons, flushing first if
+    /// `color` leaves the active tolerance band.
+    #[allow(dead_code)]
+    pub fn push_polygon(
+        &mut self,
+        window: &mut Window,
+        polygon: &[Pt],
+        color: Hsla,
+        alpha_tol: f32,
+    ) {
+        if polygon.len() < 3 {
+            return;
+        }
+        if !self
+            .color
+            .is_some_and(|cur| Self::same_band(cur, color, alpha_tol))
+        {
+            self.flush(window);
+            self.color = Some(color);
+        }
+        triangulate_into(polygon, &mut self.tris);
+    }
+
+    /// Submits any buffered triangles to `window` as one GPU path and clears
+    /// the buffer.
+    pub fn flush(&mut self, window: &mut Window) {
+        if let Some(color) = self.color.take() {
+            if !self.tris.is_empty() {
+                paint_triangles_at(window, self.origin, &self.tris, color);
+                self.tris.clear();
+            }
+        }
+    }
 }
 
 /// Fills a polygon shifted by `origin` without allocating an offset copy of
@@ -525,5 +621,16 @@ pub(crate) mod tests {
             / 2.0;
         assert!((area - 20.0).abs() < 1e-4);
         assert!(line_triangles(point(1.0, 1.0), point(1.0, 1.0), 2.0).is_none());
+    }
+
+    #[test]
+    fn triangulate_into_appends_convex_and_concave_rings() {
+        let square = ring(&[(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)]);
+        let tri = ring(&[(20.0, 0.0), (30.0, 0.0), (25.0, 10.0)]);
+        let mut out = Vec::new();
+        triangulate_into(&square, &mut out);
+        assert_eq!(out.len(), 2);
+        triangulate_into(&tri, &mut out);
+        assert_eq!(out.len(), 3);
     }
 }

@@ -140,17 +140,7 @@ pub fn lesson_estimate(
 
 /// The arithmetic of `lesson_estimate`.
 fn add_up_lesson(input_tokens: usize, answer_tokens: usize, agent_overhead: usize) -> Estimate {
-    let sum = input_tokens + answer_tokens + agent_overhead;
-    Estimate {
-        task_a: 0,
-        tasks_b: input_tokens,
-        features: 0,
-        assumed: false,
-        answers: answer_tokens,
-        agent: agent_overhead,
-        calls: 1,
-        total: (sum + 50) / 100 * 100,
-    }
+    Estimate::from_parts(0, input_tokens, 0, answer_tokens, agent_overhead, 1)
 }
 
 #[cfg(test)]

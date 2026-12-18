@@ -22,8 +22,8 @@ use tree_sitter::{Language, Node, Parser, Query, QueryCursor, StreamingIterator}
 
 use crate::lang::Grammar;
 use crate::model::{
-    CliCommand, CobraFacts, CobraLiteral, CommandHandler, Def, DefKind, FileFacts, Ref, RefKind,
-    VarType,
+    CliCommand, CobraFacts, CobraLiteral, CommandHandler, DataFileRef, Def, DefKind, FileFacts,
+    Ref, RefKind, VarType,
 };
 
 /// Raise this number whenever extraction changes what it produces. Cached
@@ -489,6 +489,21 @@ pub fn extract(grammar: Grammar, source: &str) -> Result<FileFacts> {
         }
     }
 
+    if grammar == Grammar::Python {
+        let (raw_data_files, sys_paths) =
+            python::extract_data_and_sys_paths(tree.root_node(), bytes);
+        facts.data_files = raw_data_files
+            .into_iter()
+            .map(|raw| DataFileRef {
+                path: raw.path,
+                access: raw.access,
+                line: raw.line,
+                in_def: innermost_def(raw.byte),
+            })
+            .collect();
+        facts.python_sys_paths = sys_paths;
+    }
+
     raw_binds.sort_by_key(|raw| raw.byte);
     raw_binds.dedup_by(|b, a| a.byte == b.byte && a.bind.field == b.bind.field);
     facts.var_types = raw_binds.into_iter().map(|raw| raw.bind).collect();
@@ -583,7 +598,7 @@ pub(crate) fn string_value(node: Node, bytes: &[u8]) -> String {
         .to_string()
 }
 
-fn truncate(s: &str, max_chars: usize) -> String {
+pub(crate) fn truncate(s: &str, max_chars: usize) -> String {
     match s.char_indices().nth(max_chars) {
         Some((index, _)) => format!("{}…", &s[..index]),
         None => s.to_string(),

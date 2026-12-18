@@ -515,6 +515,22 @@ fn fit_runs(
     out
 }
 
+/// Re-merges adjacent `(char, SyntaxToken)` entries with matching tokens into
+/// contiguous `(String, SyntaxToken)` runs.
+fn coalesce_runs(chars: &[(char, SyntaxToken)]) -> Vec<(String, SyntaxToken)> {
+    let mut out: Vec<(String, SyntaxToken)> = Vec::new();
+    for &(ch, tok) in chars {
+        if let Some((last_text, last_tok)) = out.last_mut() {
+            if *last_tok == tok {
+                last_text.push(ch);
+                continue;
+            }
+        }
+        out.push((ch.to_string(), tok));
+    }
+    out
+}
+
 /// Soft-wraps syntax-colored code runs across up to `max_rows` visual rows
 /// inside `[x0, max_x]`, indenting continuation rows at `wrap_x`. Splits at
 /// whitespace or punctuation boundaries when possible, falling back to
@@ -540,12 +556,20 @@ fn wrap_runs(
         return vec![(x0, runs.to_vec())];
     }
 
-    // Flatten into (char, token) so we can find clean word/punctuation breaks
-    // without losing syntax highlighting spans.
-    let chars: Vec<(char, SyntaxToken)> = runs
-        .iter()
-        .flat_map(|(text, token)| text.chars().map(move |ch| (ch, *token)))
-        .collect();
+    // Flatten into (char, token) + precomputed UTF-8 byte offsets into
+    // `full_text` so binary-search width probes allocate zero Strings.
+    let mut chars: Vec<(char, SyntaxToken)> = Vec::with_capacity(full_text.len());
+    let mut byte_starts: Vec<usize> = Vec::with_capacity(full_text.len() + 1);
+    let mut byte_pos = 0usize;
+    for (text, token) in runs {
+        for ch in text.chars() {
+            byte_starts.push(byte_pos);
+            byte_pos += ch.len_utf8();
+            chars.push((ch, *token));
+        }
+    }
+    byte_starts.push(byte_pos);
+
     let mut rows: Vec<(f32, Vec<(String, SyntaxToken)>)> = Vec::new();
     let mut cursor = 0usize;
     let mut row_idx = 0usize;
@@ -567,42 +591,45 @@ fn wrap_runs(
         }
         let is_last = row_idx + 1 >= max_rows;
         if is_last {
-            let mut rem: Vec<(String, SyntaxToken)> = Vec::new();
-            for &(ch, tok) in &chars[cursor..] {
-                if let Some((last_text, last_tok)) = rem.last_mut() {
-                    if *last_tok == tok {
-                        last_text.push(ch);
-                        continue;
-                    }
-                }
-                rem.push((ch.to_string(), tok));
-            }
+            let rem = coalesce_runs(&chars[cursor..]);
             rows.push((start_x, fit_runs(&rem, start_x, max_x, weight, measure)));
             break;
         }
 
-        // Measure how many characters fit on this row.
-        let mut line_str = String::new();
-        let mut fit_end = cursor;
-        let mut last_break: Option<usize> = None;
-        for (offset, &(ch, _)) in chars[cursor..].iter().enumerate() {
-            line_str.push(ch);
-            if measure.width(&line_str, CODE_SIZE, weight, true) > avail + 0.01 {
-                break;
+        // Binary-search how many characters fit on this row (O(log L) probes
+        // instead of O(L) prefix shaping).
+        let base_byte = byte_starts[cursor];
+        let mut fit_end = if measure.width(&full_text[base_byte..], CODE_SIZE, weight, true)
+            <= avail + 0.01
+        {
+            chars.len()
+        } else {
+            let mut lo = 0usize;
+            let mut hi = (chars.len() - cursor).saturating_sub(1);
+            while lo < hi {
+                let mid = (lo + hi).div_ceil(2);
+                let candidate = &full_text[base_byte..byte_starts[cursor + mid]];
+                if measure.width(candidate, CODE_SIZE, weight, true) <= avail + 0.01 {
+                    lo = mid;
+                } else {
+                    hi = mid - 1;
+                }
             }
-            fit_end = cursor + offset + 1;
-            if matches!(
-                ch,
-                ' ' | ',' | '(' | ')' | '[' | ']' | '{' | '}' | '.' | '/' | ':' | ';' | '='
-            ) {
-                last_break = Some(fit_end);
-            }
-        }
+            cursor + lo
+        };
+
         if fit_end == cursor {
             // Even one char didn't fit; emit at least one char so we make progress.
             fit_end = (cursor + 1).min(chars.len());
         } else if fit_end < chars.len() {
             // Prefer breaking at a delimiter if it keeps at least half the row filled.
+            let last_break = (cursor..fit_end).rev().find_map(|i| {
+                matches!(
+                    chars[i].0,
+                    ' ' | ',' | '(' | ')' | '[' | ']' | '{' | '}' | '.' | '/' | ':' | ';' | '='
+                )
+                .then_some(i + 1)
+            });
             if let Some(brk) = last_break {
                 if brk > cursor && (brk - cursor) * 2 >= (fit_end - cursor) {
                     fit_end = brk;
@@ -610,17 +637,7 @@ fn wrap_runs(
             }
         }
 
-        let mut row_runs: Vec<(String, SyntaxToken)> = Vec::new();
-        for &(ch, tok) in &chars[cursor..fit_end] {
-            if let Some((last_text, last_tok)) = row_runs.last_mut() {
-                if *last_tok == tok {
-                    last_text.push(ch);
-                    continue;
-                }
-            }
-            row_runs.push((ch.to_string(), tok));
-        }
-        rows.push((start_x, row_runs));
+        rows.push((start_x, coalesce_runs(&chars[cursor..fit_end])));
         cursor = fit_end;
         row_idx += 1;
     }
@@ -1582,26 +1599,8 @@ pub(crate) fn paint_glass_surface_rim(
     let n = outline.len();
     // Batch consecutive rim segments in the same smooth opacity band into a
     // single GPU path so each glass surface submits ~8-12 paths instead of 36-54.
-    let mut primary_tris: Vec<[Pt; 3]> = Vec::with_capacity(16);
-    let mut primary_alpha: Option<f32> = None;
-    let primary_base = match mode {
-        crate::theme::ThemeMode::Dark => white,
-        crate::theme::ThemeMode::Light => black,
-    };
-    let mut glint_tris: Vec<[Pt; 3]> = Vec::new();
-    let mut glint_alpha: Option<f32> = None;
-
-    let flush = |window: &mut gpui::Window,
-                 tris: &mut Vec<[Pt; 3]>,
-                 alpha: &mut Option<f32>,
-                 base: Hsla| {
-        if let Some(a) = alpha.take() {
-            if !tris.is_empty() {
-                crate::canvas::draw::shape::paint_triangles(window, tris, base.opacity(a));
-                tris.clear();
-            }
-        }
-    };
+    let mut primary = crate::canvas::draw::shape::TriangleBatch::new(point(0.0, 0.0), 16);
+    let mut glint_batch = crate::canvas::draw::shape::TriangleBatch::new(point(0.0, 0.0), 16);
 
     for k in 0..n {
         let (a, b) = (outline[k], outline[(k + 1) % n]);
@@ -1616,37 +1615,25 @@ pub(crate) fn paint_glass_surface_rim(
                 let light =
                     0.10 + 0.55 * toward.max(0.0).powf(1.6) + 0.18 * (-toward).max(0.0).powf(2.2);
                 let alpha = (light * rim_strength).clamp(0.0, 1.0);
-                if primary_alpha.is_none_or(|cur| (cur - alpha).abs() >= 0.025) {
-                    flush(window, &mut primary_tris, &mut primary_alpha, primary_base);
-                    primary_alpha = Some(alpha);
-                }
-                primary_tris.extend(pair);
+                primary.push_triangles(window, &pair, white.opacity(alpha), 0.025);
             }
             crate::theme::ThemeMode::Light => {
                 // Crisp subtle dark hairline around the edge (stronger on bottom-right)
                 // plus bright top-left specular catchlight so light-mode glass reads cleanly.
                 let shade = 0.08 + 0.14 * (-toward).max(0.0).powf(1.5);
                 let alpha = (shade * rim_strength).clamp(0.0, 0.32);
-                if primary_alpha.is_none_or(|cur| (cur - alpha).abs() >= 0.02) {
-                    flush(window, &mut primary_tris, &mut primary_alpha, primary_base);
-                    primary_alpha = Some(alpha);
-                }
-                primary_tris.extend(pair);
+                primary.push_triangles(window, &pair, black.opacity(alpha), 0.02);
 
                 let glint = toward.max(0.0).powf(1.5);
                 if glint > 0.05 {
                     let ga = (0.78 * glint * rim_strength).clamp(0.0, 0.92);
-                    if glint_alpha.is_none_or(|cur| (cur - ga).abs() >= 0.03) {
-                        flush(window, &mut glint_tris, &mut glint_alpha, white);
-                        glint_alpha = Some(ga);
-                    }
-                    glint_tris.extend(pair);
+                    glint_batch.push_triangles(window, &pair, white.opacity(ga), 0.03);
                 }
             }
         }
     }
-    flush(window, &mut primary_tris, &mut primary_alpha, primary_base);
-    flush(window, &mut glint_tris, &mut glint_alpha, white);
+    primary.flush(window);
+    glint_batch.flush(window);
 }
 
 /// The tray's glass over what is drawn so far (`ops`), as the buttons'

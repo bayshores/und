@@ -61,6 +61,20 @@ pub struct StoryKeyFile {
     pub icon_path: Option<&'static str>,
 }
 
+/// Role of a Story beat so UI consumers (such as contextual Ask seeding)
+/// can classify beats without pattern-matching English titles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoryBeatKind {
+    /// Opening big-picture overview beat (`what this project is`).
+    Overview,
+    /// Deterministic structural beat (parts, entry files, links, hubs, or untitled fallback).
+    Structural,
+    /// Verified AI-explained feature chapter from `ProjectStory`.
+    FeatureChapter,
+    /// Closing 30-second pitch beat (`explain it in 30 seconds`).
+    Summary,
+}
+
 /// One beat of the guided Story tour (dynamic AI chapters when explained,
 /// or clean structural beats offline).
 #[derive(Debug, Clone, PartialEq)]
@@ -75,6 +89,8 @@ pub struct StoryStop {
     pub feature_keys: Vec<String>,
     /// `true` when this beat comes from an AI-explained `ProjectStory`.
     pub is_explained: bool,
+    /// Typed classification of this Story beat.
+    pub beat_kind: StoryBeatKind,
 }
 
 /// Final beat ("Explain it in 30 seconds") plain-English summary content.
@@ -129,12 +145,52 @@ impl StoryState {
         elapsed_ms: u128,
     ) -> Self {
         let clean_project_name = sanitize_plain_text(project_name);
+
+        // Gather real inter-part edges from the root view and select/order
+        // up to 4 primary parts with clean distinct titles.
+        let root_links = collect_root_links(index);
+        let selected_overview_parts = select_overview_parts(&overview.parts, &root_links);
+        let ordered_parts = arrange_part_slots(selected_overview_parts, &root_links);
+        let part_titles = clean_distinct_part_titles(&ordered_parts);
+
+        // Short-circuit before expensive offline tour/degree/preview-file graph
+        // scans when building from an explained `ProjectStory`.
+        if let (Some(ps), Some(ex)) = (story, explained) {
+            let part_cards: Vec<OverviewPartCard> = ordered_parts
+                .iter()
+                .zip(part_titles)
+                .map(|(part, clean_name)| OverviewPartCard {
+                    id: part.id.clone(),
+                    name: clean_name,
+                    preview_files: Vec::new(),
+                })
+                .collect();
+            let (stops, summary, what_it_is) = build_explained_story(
+                &clean_project_name,
+                index,
+                overview,
+                ps,
+                ex,
+                own_words,
+                &part_cards,
+            );
+            return Self {
+                project_name: clean_project_name,
+                elapsed_ms,
+                stops,
+                summary,
+                current_step: 0,
+                copied_feedback: false,
+                is_explained: true,
+                what_it_is,
+            };
+        }
+
         let tour = index.tour_in(None, Voice::Spoken);
 
-        // Map every code file to its owning part id (`layer:<slug>`) and incoming user count.
+        // Map every code file to its owning part id (`layer:<slug>`) and edge degrees.
         let entry_set: BTreeSet<usize> = index.program_entry_files().into_iter().collect();
-        let incoming_counts = file_incoming_counts(index);
-        let outgoing_counts = file_outgoing_counts(index);
+        let (incoming_counts, outgoing_counts) = file_edge_degrees(index);
 
         let mut part_files: BTreeMap<String, Vec<usize>> = BTreeMap::new();
         for (idx, node) in index.nodes().iter().enumerate() {
@@ -145,16 +201,6 @@ impl StoryState {
                 part_files.entry(part_id).or_default().push(idx);
             }
         }
-
-        // Gather real inter-part edges from the root view.
-        let root_links = collect_root_links(index);
-
-        // Pick up to 4 primary parts for the Story, ensuring the strongest
-        // connected pair is included. Their order is the order the Story
-        // names them in.
-        let selected_overview_parts = select_overview_parts(&overview.parts, &root_links);
-        let ordered_parts = arrange_part_slots(selected_overview_parts, &root_links);
-        let part_titles = clean_distinct_part_titles(&ordered_parts);
 
         let mut part_cards: Vec<OverviewPartCard> = Vec::with_capacity(ordered_parts.len());
 
@@ -183,28 +229,6 @@ impl StoryState {
                     && displayed_ids.contains(link.dst_part_id.as_str())
             })
             .collect();
-
-        if let (Some(ps), Some(ex)) = (story, explained) {
-            let (stops, summary, what_it_is) = build_explained_story(
-                &clean_project_name,
-                index,
-                overview,
-                ps,
-                ex,
-                own_words,
-                &part_cards,
-            );
-            return Self {
-                project_name: clean_project_name,
-                elapsed_ms,
-                stops,
-                summary,
-                current_step: 0,
-                copied_feedback: false,
-                is_explained: true,
-                what_it_is,
-            };
-        }
 
         let summary = build_30s_summary(&clean_project_name, overview, &tour.explain, &part_cards);
         let stops = build_six_stops(
@@ -320,8 +344,10 @@ fn part_id_for_node(index: &GraphIndex, node_id: &str) -> Option<String> {
     None
 }
 
-fn file_incoming_counts(index: &GraphIndex) -> Vec<usize> {
-    let mut incoming: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); index.nodes().len()];
+fn file_edge_degrees(index: &GraphIndex) -> (Vec<usize>, Vec<usize>) {
+    let n = index.nodes().len();
+    let mut incoming: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n];
+    let mut outgoing: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n];
     for (edge, &(src, dst)) in index.edges().iter().zip(index.edge_ends()) {
         if edge.kind == EdgeKind::TestedBy {
             continue;
@@ -331,25 +357,13 @@ fn file_incoming_counts(index: &GraphIndex) -> Vec<usize> {
         };
         if from != to {
             incoming[to].insert(from);
-        }
-    }
-    incoming.into_iter().map(|s| s.len()).collect()
-}
-
-fn file_outgoing_counts(index: &GraphIndex) -> Vec<usize> {
-    let mut outgoing: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); index.nodes().len()];
-    for (edge, &(src, dst)) in index.edges().iter().zip(index.edge_ends()) {
-        if edge.kind == EdgeKind::TestedBy {
-            continue;
-        }
-        let (Some(from), Some(to)) = (index.file_of(src), index.file_of(dst)) else {
-            continue;
-        };
-        if from != to {
             outgoing[from].insert(to);
         }
     }
-    outgoing.into_iter().map(|s| s.len()).collect()
+    (
+        incoming.into_iter().map(|s| s.len()).collect(),
+        outgoing.into_iter().map(|s| s.len()).collect(),
+    )
 }
 
 /// How two parts are linked, as the small line under "How Web app talks
@@ -684,6 +698,7 @@ fn build_six_stops(
         key_files: step1_files,
         feature_keys: Vec::new(),
         is_explained: false,
+        beat_kind: StoryBeatKind::Overview,
     };
 
     // Stop 2: Its N parts.
@@ -713,6 +728,7 @@ fn build_six_stops(
         key_files: collect_part_lead_files(parts, 3),
         feature_keys: Vec::new(),
         is_explained: false,
+        beat_kind: StoryBeatKind::Structural,
     };
 
     // Stop 3: Where each part starts.
@@ -740,6 +756,7 @@ fn build_six_stops(
         key_files: start_files,
         feature_keys: Vec::new(),
         is_explained: false,
+        beat_kind: StoryBeatKind::Structural,
     };
 
     // Stop 4: How the main parts talk to each other.
@@ -821,6 +838,7 @@ fn build_six_stops(
         key_files: step4_keys,
         feature_keys: Vec::new(),
         is_explained: false,
+        beat_kind: StoryBeatKind::Structural,
     };
 
     // Stop 5: What most code relies on.
@@ -853,6 +871,7 @@ fn build_six_stops(
         key_files: hub_files,
         feature_keys: Vec::new(),
         is_explained: false,
+        beat_kind: StoryBeatKind::Structural,
     };
 
     // Stop 6: Explain it in 30 seconds.
@@ -867,6 +886,7 @@ fn build_six_stops(
         key_files: Vec::new(),
         feature_keys: Vec::new(),
         is_explained: false,
+        beat_kind: StoryBeatKind::Summary,
     };
 
     let mut stops = vec![stop1, stop2, stop3, stop4, stop5, stop6];
@@ -1206,22 +1226,27 @@ fn strip_robotic_folder_filler(
 
     // 3. Inline `"and code in modules/"` / `"code in modules/"` inside mixed sentences
     //    like `"It has a notebook made with Jupyter and code in modules/"`.
-    while let Some(pos) = result.to_ascii_lowercase().find("code in ") {
+    let mut search_from = 0usize;
+    while search_from < result.len() {
+        let Some(rel_pos) = result[search_from..].to_ascii_lowercase().find("code in ") else {
+            break;
+        };
+        let pos = search_from + rel_pos;
         let after_start = pos + "code in ".len();
         let after = &result[after_start..];
         let token_len = after
             .find(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '.'))
             .unwrap_or(after.len());
         let token = &after[..token_len];
-        if !token.ends_with('/') {
-            break;
-        }
         let folder = token.trim_end_matches('/');
-        if folder.is_empty() {
-            break;
+        if token.ends_with('/') && !folder.is_empty() {
+            let replacement = format!("supporting code in {folder}");
+            let next_pos = pos + replacement.len();
+            result.replace_range(pos..after_start + token_len, &replacement);
+            search_from = next_pos;
+        } else {
+            search_from = after_start + token_len;
         }
-        let replacement = format!("supporting code in {folder}");
-        result.replace_range(pos..after_start + token_len, &replacement);
     }
 
     lowercase_sentence_start(&result)
@@ -1275,6 +1300,7 @@ fn build_explained_story(
             .map(|f| f.key.clone())
             .collect(),
         is_explained: true,
+        beat_kind: StoryBeatKind::Overview,
     });
 
     // Beats 2..N: Verified Story chapters.
@@ -1312,6 +1338,11 @@ fn build_explained_story(
         let key_files = key_files_from_paths(index, &highlighted_files, parts, 3);
         let title = sanitize_plain_text(&chapter.title).to_lowercase();
         let explanation = lowercase_sentence_start(&sanitize_plain_text(&chapter.summary));
+        let beat_kind = if !title.is_empty() && !chapter.features.is_empty() {
+            StoryBeatKind::FeatureChapter
+        } else {
+            StoryBeatKind::Structural
+        };
         stops.push(StoryStop {
             index: idx,
             title: if title.is_empty() {
@@ -1329,6 +1360,7 @@ fn build_explained_story(
             key_files,
             feature_keys: chapter.features,
             is_explained: true,
+            beat_kind,
         });
     }
 
@@ -1398,6 +1430,7 @@ fn build_explained_story(
         key_files: Vec::new(),
         feature_keys: Vec::new(),
         is_explained: true,
+        beat_kind: StoryBeatKind::Summary,
     });
 
     for stop in &mut stops {
@@ -1743,5 +1776,27 @@ mod tests {
             &parts,
         );
         assert_eq!(b3, "the modules code starts in superstar_moves.py");
+
+        // Regression: multiple inline `"code in X/"` phrases and earlier
+        // non-folder `"code in ..."` text must all be rewritten cleanly.
+        let b4 = clean_story_bullet(
+            "It explains code in plain English, code in modules/, and code in scripts/.",
+            "Group036_FA26",
+            &parts,
+        );
+        assert_eq!(
+            b4,
+            "it explains code in plain English, supporting code in modules, and supporting code in scripts"
+        );
+    }
+
+    #[test]
+    fn offline_story_beats_have_expected_typed_beat_kinds() {
+        let state = sample_story_state();
+        assert_eq!(state.stops.first().unwrap().beat_kind, StoryBeatKind::Overview);
+        assert_eq!(state.stops.last().unwrap().beat_kind, StoryBeatKind::Summary);
+        for middle in &state.stops[1..state.stops.len() - 1] {
+            assert_eq!(middle.beat_kind, StoryBeatKind::Structural);
+        }
     }
 }

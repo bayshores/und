@@ -324,6 +324,10 @@ impl GraphIndex {
             .into_iter()
             .partition(|node| node.kind == NodeKind::Data);
         let data_ids: HashSet<&str> = data.iter().map(|node| node.id.as_str()).collect();
+        // Only edges targeting in-memory `NodeKind::Data` nodes partition into
+        // `data_edges`. `EdgeKind::Reads`/`EdgeKind::Writes` targeting structured
+        // dataset files (`NodeKind::File` with `subkind = "dataset"`) stay in
+        // `edges` so callers like `layout_notebook` and `layout_general` see them.
         let (data_edges, edges): (Vec<Edge>, Vec<Edge>) = edges
             .into_iter()
             .partition(|edge| data_ids.contains(edge.dst.as_str()));

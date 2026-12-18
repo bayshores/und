@@ -507,11 +507,12 @@ const JS_BUILTIN_TYPES: &[&str] = &[
     "symbol",
 ];
 
-/// TypeScript and JavaScript files call each other, so they count as one
-/// language when we look for a name across the project.
+/// Languages that share call/type/method namespaces when looking for a name
+/// across the project: JS/TS call each other, and notebooks run Python.
 fn family(lang: Lang) -> Lang {
     match lang {
         Lang::JavaScript => Lang::TypeScript,
+        Lang::Notebook => Lang::Python,
         other => other,
     }
 }
@@ -527,7 +528,10 @@ enum TypeOf {
 
 /// Can a definition of this kind have methods?
 fn holds_methods(kind: DefKind) -> bool {
-    !matches!(kind, DefKind::Function | DefKind::Method)
+    matches!(
+        kind,
+        DefKind::Class | DefKind::Interface | DefKind::Enum | DefKind::Type
+    )
 }
 
 /// Where a path such as `crate::store` or `shop` (a Go package) ends.
@@ -600,21 +604,16 @@ impl Resolvers {
     }
 
     /// Where the import `source`, written in `importer`, leads to.
-    fn resolve(
-        &self,
-        lang: Lang,
-        source: &str,
-        importer: &str,
-        python_sys_paths: &[String],
-    ) -> ImportTarget {
-        match lang {
-            Lang::TypeScript | Lang::JavaScript => self.tsjs.resolve(source, importer),
-            Lang::Python | Lang::Notebook => {
+    fn resolve(&self, lang: Lang, source: &str, importer: &str, facts: &FileFacts) -> ImportTarget {
+        match family(lang) {
+            Lang::TypeScript => self.tsjs.resolve(source, importer),
+            Lang::Python => {
                 self.python
-                    .resolve_with_roots(source, importer, python_sys_paths)
+                    .resolve_with_roots(source, importer, &facts.python_sys_paths)
             }
             Lang::Rust => self.rust.resolve(source, importer),
             Lang::Go => self.go.resolve(source, importer),
+            Lang::JavaScript | Lang::Notebook => unreachable!("mapped by family()"),
         }
     }
 
@@ -626,16 +625,16 @@ impl Resolvers {
         source: &str,
         name: &str,
         importer: &str,
-        python_sys_paths: &[String],
+        facts: &FileFacts,
     ) -> Option<String> {
         if name == "*" {
             return None;
         }
-        match lang {
-            Lang::Python | Lang::Notebook => match self.python.resolve_with_roots(
+        match family(lang) {
+            Lang::Python => match self.python.resolve_with_roots(
                 &python::submodule_source(source, name),
                 importer,
-                python_sys_paths,
+                &facts.python_sys_paths,
             ) {
                 ImportTarget::File(path) => Some(path),
                 _ => None,
@@ -715,12 +714,7 @@ impl<'a> Linker<'a> {
                     }
                 }
                 for (import_index, import) in facts.imports.iter().enumerate() {
-                    let target = resolvers.resolve(
-                        lang,
-                        &import.source,
-                        &file.path,
-                        &facts.python_sys_paths,
-                    );
+                    let target = resolvers.resolve(lang, &import.source, &file.path, facts);
                     // Rust's `pub use` also makes the name usable in this file.
                     let binds = matches!(import.kind, ImportKind::Import | ImportKind::Require)
                         || (lang == Lang::Rust && import.kind == ImportKind::ReExport);
@@ -750,13 +744,7 @@ impl<'a> Linker<'a> {
                             };
                             binding.entry(local).or_insert((import_index, name_index));
                             let module = resolvers
-                                .submodule(
-                                    lang,
-                                    &import.source,
-                                    &name.name,
-                                    &file.path,
-                                    &facts.python_sys_paths,
-                                )
+                                .submodule(lang, &import.source, &name.name, &file.path, facts)
                                 .and_then(|path| index_of.get(path.as_str()).copied());
                             if let Some(module) = module {
                                 submodule.insert((import_index, name_index), module);
@@ -909,7 +897,7 @@ impl<'a> Linker<'a> {
         //    that file in turn. Packages use this all the time:
         //    `shop/__init__.py` holds `from .cart import Cart`, and other
         //    files then write `from shop import Cart`.
-        if matches!(self.lang(file), Some(Lang::Python | Lang::Notebook)) {
+        if self.lang(file).map(family) == Some(Lang::Python) {
             if let Some(&(import, name_index)) = self.bindings[file].get(name) {
                 let imported_name = &facts.imports[import].names[name_index].name;
                 if imported_name != "*" {
@@ -1205,12 +1193,12 @@ impl<'a> Linker<'a> {
 
     /// Is `name` a type that the language itself provides?
     fn is_builtin_type(&self, file: usize, name: &str) -> bool {
-        match self.lang(file) {
-            Some(Lang::Python | Lang::Notebook) => PYTHON_BUILTINS.contains(&name),
+        match self.lang(file).map(family) {
+            Some(Lang::Python) => PYTHON_BUILTINS.contains(&name),
             Some(Lang::Go) => GO_BUILTINS.contains(&name),
             Some(Lang::Rust) => RUST_BUILTIN_TYPES.contains(&name),
-            Some(Lang::TypeScript | Lang::JavaScript) => JS_BUILTIN_TYPES.contains(&name),
-            None => false,
+            Some(Lang::TypeScript) => JS_BUILTIN_TYPES.contains(&name),
+            _ => false,
         }
     }
 
@@ -1290,8 +1278,8 @@ impl<'a> Linker<'a> {
 
     /// Is `name` a function that the language itself provides?
     fn is_language_builtin(&self, file: usize, name: &str) -> bool {
-        match self.lang(file) {
-            Some(Lang::Python | Lang::Notebook) => PYTHON_BUILTINS.contains(&name),
+        match self.lang(file).map(family) {
+            Some(Lang::Python) => PYTHON_BUILTINS.contains(&name),
             Some(Lang::Go) => GO_BUILTINS.contains(&name),
             _ => false,
         }
@@ -1644,10 +1632,7 @@ impl<'a> Linker<'a> {
                     DefKind::Class => (NodeKind::Class, None),
                     DefKind::NotebookSection => (
                         NodeKind::Function,
-                        Some(match def.stage.as_deref() {
-                            Some(stage) => format!("notebook_section:{stage}"),
-                            None => "notebook_section".to_string(),
-                        }),
+                        Some(Node::notebook_section_subkind(def.stage)),
                     ),
                     other => (NodeKind::Class, Some(other.as_str().to_string())),
                 };
@@ -2049,7 +2034,7 @@ impl Linker<'_> {
                 return Some((file, data));
             }
         }
-        let python = matches!(self.lang(file), Some(Lang::Python | Lang::Notebook));
+        let python = self.lang(file).map(family) == Some(Lang::Python);
         for (import_index, import) in facts.imports.iter().enumerate() {
             let passes_on = import.kind == ImportKind::ReExport
                 || (python && import.kind == ImportKind::Import);
@@ -2074,10 +2059,15 @@ impl Linker<'_> {
     /// to matching dataset/file nodes in the project as `EdgeKind::Reads` or
     /// `EdgeKind::Writes` edges.
     fn link_data_files(&self, edges: &mut EdgeSet) {
+        if !self
+            .files
+            .iter()
+            .any(|f| f.facts.as_ref().is_some_and(|fa| !fa.data_files.is_empty()))
+        {
+            return;
+        }
         let mut by_basename: HashMap<&str, Vec<&str>> = HashMap::new();
-        let mut all_paths: HashSet<&str> = HashSet::new();
         for file in self.files {
-            all_paths.insert(file.path.as_str());
             let base = last_part(&file.path);
             by_basename
                 .entry(base)
@@ -2092,32 +2082,36 @@ impl Linker<'_> {
             }
             let importer_dir = dir_of(&file.path);
             for dref in &facts.data_files {
-                let resolved: Option<(&str, Confidence)> = if all_paths.contains(dref.path.as_str())
-                {
-                    Some((dref.path.as_str(), Confidence::Exact))
-                } else {
-                    let rel = if importer_dir.is_empty() {
-                        dref.path.clone()
-                    } else {
-                        format!("{importer_dir}/{}", dref.path)
-                    };
-                    if let Some(&exact) = all_paths.get(rel.as_str()) {
-                        Some((exact, Confidence::Exact))
-                    } else {
+                let resolved: Option<(&str, Confidence)> = self
+                    .index_of
+                    .get_key_value(dref.path.as_str())
+                    .map(|(&path, _)| (path, Confidence::Exact))
+                    .or_else(|| {
+                        let rel = tsjs::join_normalized(importer_dir, &dref.path)?;
+                        self.index_of
+                            .get_key_value(rel.as_str())
+                            .map(|(&path, _)| (path, Confidence::Exact))
+                    })
+                    .or_else(|| {
+                        let norm = tsjs::join_normalized("", &dref.path)?;
+                        self.index_of
+                            .get_key_value(norm.as_str())
+                            .map(|(&path, _)| (path, Confidence::Exact))
+                    })
+                    .or_else(|| {
                         let base = last_part(&dref.path);
                         match by_basename.get(base).map(Vec::as_slice) {
                             Some([only]) => Some((*only, Confidence::Inferred)),
                             _ => None,
                         }
-                    }
-                };
+                    });
                 let Some((dst, confidence)) = resolved else {
                     continue;
                 };
-                let src = match dref.in_def {
-                    Some(def_idx) => &self.def_ids[file_index][def_idx],
-                    None => &file.path,
-                };
+                let src = dref
+                    .in_def
+                    .and_then(|def_idx| self.def_ids[file_index].get(def_idx))
+                    .unwrap_or(&file.path);
                 let edge_kind = match dref.access {
                     DataAccess::Write => EdgeKind::Writes,
                     DataAccess::Read | DataAccess::Change => EdgeKind::Reads,

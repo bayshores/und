@@ -1076,7 +1076,7 @@ fn way_three_typing_requires_enter_or_click_and_escape_steps_back(cx: &mut TestA
         })
     };
     let search_open = |window: &Entity<ShellWindow>, cx: &mut VisualTestContext| {
-        window.read_with(cx, |window, _| window.project.as_ref().unwrap().search_open)
+        window.read_with(cx, |window, _| window.overlays.search.is_visible())
     };
 
     // 1. Selecting way 3 via arrow keys does not focus typing: letters do
@@ -1093,7 +1093,7 @@ fn way_three_typing_requires_enter_or_click_and_escape_steps_back(cx: &mut TestA
     );
     cx.simulate_keystrokes("escape");
     wait_for(&window, cx, "Esc closes search", |window| {
-        !window.project.as_ref().unwrap().search_open
+        !window.overlays.search.is_visible()
     });
     assert!(
         asks(&window, cx),
@@ -1144,7 +1144,7 @@ fn way_three_typing_requires_enter_or_click_and_escape_steps_back(cx: &mut TestA
     assert!(search_open(&window, cx), "/ works again after first Esc");
     cx.simulate_keystrokes("escape");
     wait_for(&window, cx, "Esc closes search again", |window| {
-        !window.project.as_ref().unwrap().search_open
+        !window.overlays.search.is_visible()
     });
     cx.simulate_keystrokes("escape");
     wait_for(&window, cx, "second Esc leaves for the map", |window| {
@@ -3616,7 +3616,7 @@ fn keys_typed_over_the_settings_panel_go_nowhere(cx: &mut TestAppContext) {
     let (window, cx) = open_window(&project, true, cx);
     step(cx);
     let themes_open = |window: &Entity<ShellWindow>, cx: &mut VisualTestContext| {
-        window.read_with(cx, |window, _| window.themes_open)
+        window.read_with(cx, |window, _| window.overlays.themes.is_visible())
     };
 
     // Way 3's line.
@@ -3634,7 +3634,7 @@ fn keys_typed_over_the_settings_panel_go_nowhere(cx: &mut TestAppContext) {
     assert_eq!(typed(&window, cx).as_deref(), Some("ma"), "way 3's line");
     cx.simulate_keystrokes("escape");
     wait_for(&window, cx, "Esc closes the panel", |window| {
-        !window.themes_open
+        !window.overlays.themes.is_visible()
     });
     assert!(asks(&window, cx), "Esc closed only the panel");
     cx.simulate_keystrokes("k e");
@@ -3984,7 +3984,7 @@ fn reach(
 }
 
 fn settings_open(window: &Entity<ShellWindow>, cx: &mut VisualTestContext) -> bool {
-    window.read_with(cx, |window, _| window.themes_open && !window.themes_closing)
+    window.read_with(cx, |window, _| window.overlays.themes.is_active())
 }
 
 /// The settings panel can be opened with a key, every choice in it can be
@@ -4014,7 +4014,7 @@ fn the_settings_can_be_used_with_the_keyboard_alone(cx: &mut TestAppContext) {
         step(cx);
     }
     assert!(
-        !window.read_with(cx, |window, _| window.themes_open),
+        !window.read_with(cx, |window, _| window.overlays.themes.is_visible()),
         "Esc closes it"
     );
     cx.simulate_keystrokes("secondary-,");
@@ -8241,7 +8241,7 @@ fn find_while_ways_in_is_open_dismisses_overlay_and_shows_file(cx: &mut TestAppC
     cx.simulate_keystrokes("/");
     step(cx);
     assert!(
-        window.read_with(cx, |window, _| window.project.as_ref().unwrap().search_open),
+        window.read_with(cx, |window, _| window.overlays.search.is_visible()),
         "Find opens over the ways-in screen"
     );
     assert!(
@@ -8260,7 +8260,7 @@ fn find_while_ways_in_is_open_dismisses_overlay_and_shows_file(cx: &mut TestAppC
         |window| {
             let proj = window.project.as_ref().unwrap();
             window.ways_in.is_none()
-                && !proj.search_open
+                && !window.overlays.search.is_visible()
                 && proj.active_tab == ActiveTab::Map
                 && proj.selected_file_id.is_some()
                 && window.cached_proof.is_some()
@@ -9320,12 +9320,12 @@ fn find_keys_stay_in_modal_and_esc_closes_jumped_code_sheet(cx: &mut TestAppCont
     wait_for(&window, cx, "ways_in closes", |w| w.ways_in.is_none());
     cx.simulate_keystrokes("/");
     step(cx);
-    assert!(window.read_with(cx, |w, _| w.project.as_ref().unwrap().search_open));
+    assert!(window.read_with(cx, |w, _| w.overlays.search.is_visible()));
     cx.simulate_keystrokes("enter");
     step(cx);
     window.read_with(cx, |w, _| {
         let proj = w.project.as_ref().unwrap();
-        assert!(!proj.search_open, "Find closed");
+        assert!(!w.overlays.search.is_visible(), "Find closed");
         assert!(
             proj.selected_file_id.is_some(),
             "the matched file is selected"
@@ -9462,7 +9462,7 @@ fn keys_typed_over_the_projects_popover_go_nowhere(cx: &mut TestAppContext) {
 
     window.update(cx, |w, cx| w.toggle_projects(cx));
     step(cx);
-    assert!(window.read_with(cx, |w, _| w.projects_open));
+    assert!(window.read_with(cx, |w, _| w.overlays.projects.is_visible()));
     let turn_before = window.read_with(cx, |w, _| w.parts.camera.turn);
 
     for key in ["r", "b", "q", "right", "enter", "/"] {
@@ -9470,17 +9470,17 @@ fn keys_typed_over_the_projects_popover_go_nowhere(cx: &mut TestAppContext) {
         step(cx);
     }
     window.read_with(cx, |w, _| {
-        assert!(w.projects_open, "popover stays open");
+        assert!(w.overlays.projects.is_visible(), "popover stays open");
         assert_eq!(w.parts.camera.turn, turn_before, "map did not rotate");
         assert!(w.shows_parts(), "map did not switch to building");
         assert_eq!(w.project.as_ref().unwrap().active_tab, ActiveTab::Map);
-        assert!(!w.project.as_ref().unwrap().search_open);
+        assert!(!w.overlays.search.is_visible());
         assert!(w.parts.follow.is_none());
     });
 
     cx.simulate_keystrokes("escape");
     wait_for(&window, cx, "Esc closes projects popover", |w| {
-        !w.projects_open
+        !w.overlays.projects.is_visible()
     });
 }
 
@@ -10422,7 +10422,7 @@ fn agent_logo_pill_opens_agents_section_and_glints_on_hover(cx: &mut TestAppCont
     // Clicking the pill again closes Settings.
     cx.simulate_click(pill_bounds.center(), Modifiers::none());
     wait_for(&window, cx, "clicking pill again closes settings", |w| {
-        !w.themes_open
+        !w.overlays.themes.is_visible()
     });
 
     // Hovering a colored (Ready) logo triggers a one-shot metallic glint when motion is enabled.
@@ -10964,20 +10964,18 @@ fn track1_toolbar_overlay_switches_and_quiz_invariants(cx: &mut TestAppContext) 
     cx.simulate_click(search_btn, Modifiers::none());
     step(cx);
     assert!(window.read_with(cx, |w, _| {
-        w.project.as_ref().is_some_and(|p| p.search_open) && !w.search_closing
+        w.project.is_some() && w.overlays.search.is_active()
     }));
 
     cx.simulate_click(projects_btn, Modifiers::none());
     step(cx);
-    assert!(window.read_with(cx, |w, _| w.projects_open && !w.projects_closing));
-    assert!(window.read_with(cx, |w, _| {
-        !w.project.as_ref().is_some_and(|p| p.search_open) || w.search_closing
-    }));
+    assert!(window.read_with(cx, |w, _| w.overlays.projects.is_active()));
+    assert!(window.read_with(cx, |w, _| !w.overlays.search.is_active()));
 
     cx.simulate_click(settings_btn, Modifiers::none());
     step(cx);
-    assert!(window.read_with(cx, |w, _| w.themes_open && !w.themes_closing));
-    assert!(window.read_with(cx, |w, _| !w.projects_open || w.projects_closing));
+    assert!(window.read_with(cx, |w, _| w.overlays.themes.is_active()));
+    assert!(window.read_with(cx, |w, _| !w.overlays.projects.is_active()));
 
     // 3. Settings unified Liquid Glass gliding indicators render cleanly.
     for sel in [
@@ -10997,7 +10995,7 @@ fn track1_toolbar_overlay_switches_and_quiz_invariants(cx: &mut TestAppContext) 
     // Clicking active Settings trigger toggles it closed.
     cx.simulate_click(settings_btn, Modifiers::none());
     step(cx);
-    assert!(window.read_with(cx, |w, _| !w.themes_open || w.themes_closing));
+    assert!(window.read_with(cx, |w, _| !w.overlays.themes.is_active()));
 
     // 4. Quiz tab renders every choice badge cleanly and keeps 3D markers synced 1-to-1.
     cx.simulate_keystrokes("secondary-3");

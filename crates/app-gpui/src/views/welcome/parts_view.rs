@@ -345,7 +345,7 @@ impl ShellWindow {
                     cx.notify();
                 }
                 Some(Target::WalkWarningPill) => {
-                    self.parts.walk_warning_expanded = !self.parts.walk_warning_expanded;
+                    self.parts.toggle_walk_warning_expanded();
                     sound::play(Moment::Select);
                     cx.notify();
                 }
@@ -433,7 +433,7 @@ impl ShellWindow {
                 cx.notify();
             }
             Some(Target::WalkWarningPill) => {
-                self.parts.walk_warning_expanded = !self.parts.walk_warning_expanded;
+                self.parts.toggle_walk_warning_expanded();
                 sound::play(Moment::Select);
                 cx.notify();
             }

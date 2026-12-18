@@ -528,155 +528,52 @@ pub fn build_parts(index: &GraphIndex, requests: &Requests) -> Result<PartsScene
             .find(|&rank| route_of(rank).place.part == part);
         (first.unwrap_or(usize::MAX), part)
     });
-    let answer_rows: Vec<Vec<Vec<SlabDraft>>> = answer_order
+    let part_to_answer_pos: BTreeMap<usize, usize> = answer_order
         .iter()
-        .map(|part| pack_rows(rows_of(index, &answer_drafts[part], &first_rank), 0.0))
+        .enumerate()
+        .map(|(pos, &part)| (part, pos))
         .collect();
-    let gap_edge = answer_rows
+    let answer_inputs: Vec<GroundInput<'_>> = answer_order
         .iter()
-        .map(|rows| ground_depth(rows.len()))
-        .fold(0.0, f32::max);
-    let mut grounds: Vec<PartsGround> = Vec::new();
-    let mut x = 0.0;
-    for (part, rows) in answer_order.iter().zip(answer_rows) {
-        let width = content_width(&rows) + 2.0 * GROUND_MARGIN;
-        let depth = ground_depth(rows.len());
-        let ground = place_ground(
-            index,
-            (*part, GroundSide::Answers),
-            &answer_drafts[part],
-            rows,
-            (x, width),
-            (gap_edge - depth, depth),
-            |row| gap_edge - GROUND_MARGIN - SLAB_DEPTH - row as f32 * (SLAB_DEPTH + ROW_GAP),
-        );
-        grounds.push(ground);
-        x += width + GROUND_GAP_X;
-    }
-
-    // The lanes: the bridges to one block lie side by side on its face.
-    // Ground numbers count the sending ground, which comes first.
-    let mut to_blocks: BTreeMap<BlockRef, Vec<usize>> = BTreeMap::new();
-    for &rank in &chosen {
-        let place = &route_of(rank).place;
-        let node = block_of(place);
-        let found = grounds.iter().enumerate().find_map(|(g, ground)| {
-            if ground.part != place.part {
-                return None;
+        .map(|&part| GroundInput {
+            part,
+            general: None,
+            draft: &answer_drafts[&part],
+        })
+        .collect();
+    let bridge_specs: Vec<BridgeSpec> = chosen
+        .iter()
+        .map(|&rank| {
+            let request = wanted[rank];
+            let route = route_of(rank);
+            BridgeSpec {
+                answer_pos: part_to_answer_pos[&route.place.part],
+                from_file: request.from.file,
+                from_node: block_of(&request.from),
+                to_file: route.place.file,
+                to_node: block_of(&route.place),
+                method: route.method.clone().or_else(|| request.method.clone()),
+                path: route.path.clone(),
+                from: request.from.clone(),
+                to: route.place.clone(),
             }
-            ground.slabs.iter().enumerate().find_map(|(s, slab)| {
-                let b = slab.blocks.iter().position(|block| block.node == node)?;
-                Some(BlockRef {
-                    ground: g + 1,
-                    slab: s,
-                    block: b,
-                })
-            })
-        });
-        to_blocks
-            .entry(found.expect("a chosen bridge ends on a block that fit"))
-            .or_default()
-            .push(rank);
-    }
-    let mut lanes: Vec<(usize, BlockRef, f32)> = Vec::new();
-    for (block, ranks) in to_blocks {
-        let area = grounds[block.ground - 1].slabs[block.slab].blocks[block.block].area;
-        let count = ranks.len() as f32;
-        let filled = count * BRIDGE_WIDTH + (count - 1.0) * LANE_GAP;
-        let mut lane_x = area.x + (area.width - filled) / 2.0;
-        for rank in ranks {
-            lanes.push((rank, block, lane_x));
-            lane_x += BRIDGE_WIDTH + LANE_GAP;
-        }
-    }
-    lanes.sort_by(|a, b| a.2.total_cmp(&b.2));
+        })
+        .collect();
 
-    // The sending ground across the gap: centered on the bridges, and wide
-    // enough for every bridge to reach it.
-    let lane_low = lanes
-        .iter()
-        .map(|lane| lane.2)
-        .fold(f32::INFINITY, f32::min);
-    let lane_high = lanes
-        .iter()
-        .map(|lane| lane.2 + BRIDGE_WIDTH)
-        .fold(f32::NEG_INFINITY, f32::max);
-    let send_rows = pack_rows(
-        rows_of(index, &send_draft, &first_rank),
-        lane_high - lane_low,
-    );
-    let width = content_width(&send_rows).max(lane_high - lane_low) + 2.0 * GROUND_MARGIN;
-    let middle = (lane_low + lane_high) / 2.0;
-    let near = gap_edge + GAP;
-    let send_depth = ground_depth(send_rows.len());
-    let send_ground = place_ground(
+    Ok(assemble_parts_scene(
         index,
-        (sender, GroundSide::Sends),
-        &send_draft,
-        send_rows,
-        (middle - width / 2.0, width),
-        (near, send_depth),
-        |row| near + GROUND_MARGIN + row as f32 * (SLAB_DEPTH + ROW_GAP),
-    );
-    grounds.insert(0, send_ground);
-
-    let mut bridges = Vec::with_capacity(lanes.len());
-    for (rank, to_block, lane_x) in lanes {
-        let request = wanted[rank];
-        let route = route_of(rank);
-        let from_slab = grounds[0]
-            .slabs
-            .iter()
-            .position(|slab| slab.file == request.from.file)
-            .expect("a sending file of a bridge keeps its slab");
-        let from_block = grounds[0].slabs[from_slab]
-            .blocks
-            .iter()
-            .position(|block| block.node == block_of(&request.from))
-            .map(|block| BlockRef {
-                ground: 0,
-                slab: from_slab,
-                block,
-            });
-        let end = grounds[to_block.ground].slabs[to_block.slab].blocks[to_block.block].area;
-        let start_z = end.z + end.depth;
-        bridges.push(PartsBridge {
-            method: route.method.clone().or_else(|| request.method.clone()),
-            path: route.path.clone(),
-            from: request.from.clone(),
-            to: route.place.clone(),
-            from_slab: SlabRef {
-                ground: 0,
-                slab: from_slab,
-            },
-            from_block,
-            to_block,
-            area: Box3 {
-                x: lane_x,
-                y: SLAB_HEIGHT,
-                z: start_z,
-                width: BRIDGE_WIDTH,
-                height: BRIDGE_HEIGHT,
-                depth: near + GROUND_MARGIN - start_z,
-            },
-        });
-    }
-
-    let mut scene = PartsScene {
-        grounds,
-        bridges,
+        GroundInput {
+            part: sender,
+            general: None,
+            draft: &send_draft,
+        },
+        &answer_inputs,
+        &bridge_specs,
+        &first_rank,
+        false,
         left_out_bridges,
         other_requests,
-        left_out_features: 0,
-    };
-    // Like the Stack, the picture starts at `x = 0`.
-    let left = scene
-        .grounds
-        .iter()
-        .map(|ground| ground.area.x)
-        .fold(f32::INFINITY, f32::min);
-    scene.shift_x(-left);
-    Ok(scene)
+    ))
 }
 
 /// Maximum number of grounds in the general bespoke 3D layout so any repo
@@ -698,6 +595,57 @@ struct GeneralGroup {
     files: Vec<usize>,
 }
 
+/// True when `index` is primarily a Jupyter notebook / data-science project
+/// rather than a general app/server/library repo that merely contains an
+/// incidental example notebook.
+fn is_notebook_primary(index: &GraphIndex) -> bool {
+    if index.parts().iter().any(|p| {
+        matches!(
+            p.kind,
+            PartKind::WebApp
+                | PartKind::Server
+                | PartKind::DesktopApp
+                | PartKind::PhoneApp
+                | PartKind::CommandLine
+        )
+    }) {
+        return false;
+    }
+    let nodes = index.nodes();
+    let mut notebooks: BTreeSet<usize> = BTreeSet::new();
+    let mut code_helpers: BTreeSet<usize> = BTreeSet::new();
+    for (idx, node) in nodes.iter().enumerate() {
+        if node.kind != NodeKind::File || index.file_of(idx) != Some(idx) || index.is_test(idx) {
+            continue;
+        }
+        if node.is_notebook() {
+            notebooks.insert(idx);
+        } else if !node.is_dataset() {
+            code_helpers.insert(idx);
+        }
+    }
+    if notebooks.is_empty() {
+        return false;
+    }
+    if code_helpers.is_empty() || notebooks.len() >= code_helpers.len() {
+        return true;
+    }
+    let mut linked_helpers: BTreeSet<usize> = BTreeSet::new();
+    for (edge, &(src, dst)) in index.edges().iter().zip(index.edge_ends()) {
+        if matches!(edge.kind, EdgeKind::Contains | EdgeKind::TestedBy) {
+            continue;
+        }
+        let (Some(from_file), Some(to_file)) = (index.file_of(src), index.file_of(dst)) else {
+            continue;
+        };
+        if notebooks.contains(&from_file) && code_helpers.contains(&to_file) {
+            linked_helpers.insert(to_file);
+        }
+    }
+    code_helpers.len() <= GENERAL_MAX_SLABS_PER_GROUND
+        && linked_helpers.len() * 2 >= code_helpers.len()
+}
+
 /// Builds a pipeline-oriented 3D `PartsScene` for Jupyter Notebook / data
 /// science projects:
 /// - Ground 0 (`GroundSide::Sends`, `PartKind::Notebook`): `.ipynb` notebooks,
@@ -715,10 +663,7 @@ pub fn layout_notebook(index: &GraphIndex) -> Option<PartsScene> {
         .iter()
         .enumerate()
         .filter(|&(idx, node)| {
-            node.kind == NodeKind::File
-                && index.file_of(idx) == Some(idx)
-                && node.subkind.as_deref() == Some("notebook")
-                && !index.is_test(idx)
+            node.is_notebook() && index.file_of(idx) == Some(idx) && !index.is_test(idx)
         })
         .map(|(idx, _)| idx)
         .collect();
@@ -739,7 +684,7 @@ pub fn layout_notebook(index: &GraphIndex) -> Option<PartsScene> {
         .filter(|&(idx, node)| {
             node.kind == NodeKind::File
                 && index.file_of(idx) == Some(idx)
-                && node.subkind.as_deref() != Some("notebook")
+                && !node.is_notebook()
                 && !node.is_dataset()
                 && !index.is_test(idx)
         })
@@ -960,15 +905,7 @@ pub fn layout_notebook(index: &GraphIndex) -> Option<PartsScene> {
     }
 
     // Collect bridges from notebooks (group 0) to datasets and helper modules.
-    struct NbBridge {
-        from_file: usize,
-        from_node: usize,
-        to_file: usize,
-        to_group: usize,
-        to_node: usize,
-        weight: usize,
-    }
-    let mut bridge_cands: Vec<NbBridge> = Vec::new();
+    let mut bridge_cands: Vec<GeneralBridge> = Vec::new();
     for (&(from_file, to_file), &(weight, raw_src, raw_dst)) in &nb_to_target {
         let Some(&to_group) = file_group.get(&to_file) else {
             continue;
@@ -982,17 +919,21 @@ pub fn layout_notebook(index: &GraphIndex) -> Option<PartsScene> {
         let Some(ans_blocks) = drafts[to_group].kept.get(&to_file) else {
             continue;
         };
+        let (Some(&first_send), Some(&first_ans)) = (send_blocks.first(), ans_blocks.first())
+        else {
+            continue;
+        };
         let from_node = if send_blocks.contains(&raw_src) {
             raw_src
         } else {
-            *send_blocks.first()?
+            first_send
         };
         let to_node = if ans_blocks.contains(&raw_dst) {
             raw_dst
         } else {
-            *ans_blocks.first()?
+            first_ans
         };
-        bridge_cands.push(NbBridge {
+        bridge_cands.push(GeneralBridge {
             from_file,
             from_node,
             to_file,
@@ -1001,234 +942,32 @@ pub fn layout_notebook(index: &GraphIndex) -> Option<PartsScene> {
             weight,
         });
     }
-    bridge_cands.sort_by_key(|c| {
-        (
-            Reverse(c.weight),
-            nodes[c.from_file].id.as_str(),
-            nodes[c.to_file].id.as_str(),
-        )
-    });
-
-    let mut chosen_bridges: Vec<NbBridge> = Vec::new();
-    let mut per_target: BTreeMap<usize, usize> = BTreeMap::new();
-    for cand in bridge_cands {
-        if chosen_bridges.len() >= GENERAL_MAX_BRIDGES {
-            break;
-        }
-        let count = per_target.entry(cand.to_node).or_default();
-        if *count < MAX_BRIDGES_PER_BLOCK {
-            *count += 1;
-            chosen_bridges.push(cand);
-        }
-    }
-
-    let mut first_rank: BTreeMap<usize, usize> = BTreeMap::new();
-    for (rank, cand) in chosen_bridges.iter().enumerate().rev() {
-        first_rank.insert(cand.to_node, rank);
-        first_rank.insert(cand.to_file, rank);
-        first_rank.insert(cand.from_node, rank);
-        first_rank.insert(cand.from_file, rank);
-    }
-
-    if groups.len() == 1 {
-        let rows = pack_rows(rows_of(index, &drafts[0], &first_rank), 0.0);
-        let width = content_width(&rows) + 2.0 * GROUND_MARGIN;
-        let depth = ground_depth(rows.len());
-        let ground = place_general_ground(
-            index,
-            &groups[0],
-            GroundSide::Sends,
-            &drafts[0],
-            rows,
-            (0.0, width),
-            (0.0, depth),
-            |row| GROUND_MARGIN + row as f32 * (SLAB_DEPTH + ROW_GAP),
-        );
-        return Some(PartsScene {
-            grounds: vec![ground],
-            bridges: Vec::new(),
-            left_out_bridges: 0,
-            other_requests: 0,
-            left_out_features: 0,
-        });
-    }
+    let (chosen_bridges, left_out_bridges) = cap_general_bridges(nodes, bridge_cands);
+    let first_rank = general_first_rank(&chosen_bridges);
 
     let answer_order: Vec<usize> = (1..groups.len()).collect();
-    let answer_rows: Vec<Vec<Vec<SlabDraft>>> = answer_order
+    let group_to_answer_pos: BTreeMap<usize, usize> = answer_order
         .iter()
-        .map(|&g| pack_rows(rows_of(index, &drafts[g], &first_rank), 0.0))
+        .enumerate()
+        .map(|(pos, &g)| (g, pos))
         .collect();
-    let gap_edge = answer_rows
+    let answer_inputs: Vec<GroundInput<'_>> = answer_order
         .iter()
-        .map(|rows| ground_depth(rows.len()))
-        .fold(0.0, f32::max);
+        .map(|&g| GroundInput::for_group(&groups[g], &drafts[g]))
+        .collect();
+    let bridge_specs =
+        build_general_bridge_specs(nodes, &groups, 0, &group_to_answer_pos, &chosen_bridges);
 
-    let mut grounds: Vec<PartsGround> = Vec::with_capacity(groups.len());
-    let mut x = 0.0_f32;
-    for (&g, rows) in answer_order.iter().zip(answer_rows) {
-        let width = content_width(&rows) + 2.0 * GROUND_MARGIN;
-        let depth = ground_depth(rows.len());
-        let ground = place_general_ground(
-            index,
-            &groups[g],
-            GroundSide::Answers,
-            &drafts[g],
-            rows,
-            (x, width),
-            (gap_edge - depth, depth),
-            |row| gap_edge - GROUND_MARGIN - (row + 1) as f32 * SLAB_DEPTH - row as f32 * ROW_GAP,
-        );
-        x += width + GROUND_GAP_X;
-        grounds.push(ground);
-    }
-    let answer_span_right = (x - GROUND_GAP_X).max(0.0);
-
-    let mut to_blocks: BTreeMap<BlockRef, Vec<usize>> = BTreeMap::new();
-    for (idx, cand) in chosen_bridges.iter().enumerate() {
-        let final_g = cand.to_group;
-        let ans_ground = &grounds[final_g - 1];
-        let found = ans_ground.slabs.iter().enumerate().find_map(|(s, slab)| {
-            if slab.file != cand.to_file {
-                return None;
-            }
-            let b = slab
-                .blocks
-                .iter()
-                .position(|block| block.node == cand.to_node)
-                .unwrap_or(0);
-            (!slab.blocks.is_empty()).then_some(BlockRef {
-                ground: final_g,
-                slab: s,
-                block: b,
-            })
-        });
-        if let Some(block_ref) = found {
-            to_blocks.entry(block_ref).or_default().push(idx);
-        }
-    }
-
-    let mut lanes: Vec<(usize, BlockRef, f32)> = Vec::new();
-    for (block, indices) in to_blocks {
-        let area = grounds[block.ground - 1].slabs[block.slab].blocks[block.block].area;
-        let count = indices.len() as f32;
-        let filled = count * BRIDGE_WIDTH + (count - 1.0) * LANE_GAP;
-        let mut lane_x = area.x + (area.width - filled) / 2.0;
-        for idx in indices {
-            lanes.push((idx, block, lane_x));
-            lane_x += BRIDGE_WIDTH + LANE_GAP;
-        }
-    }
-    lanes.sort_by(|a, b| a.2.total_cmp(&b.2));
-
-    let (lane_low, lane_high) = if lanes.is_empty() {
-        (0.0_f32, answer_span_right)
-    } else {
-        (
-            lanes.iter().map(|l| l.2).fold(f32::INFINITY, f32::min),
-            lanes
-                .iter()
-                .map(|l| l.2 + BRIDGE_WIDTH)
-                .fold(f32::NEG_INFINITY, f32::max),
-        )
-    };
-    let min_bridge_width = if lanes.is_empty() {
-        0.0
-    } else {
-        lane_high - lane_low
-    };
-    let send_rows = pack_rows(rows_of(index, &drafts[0], &first_rank), min_bridge_width);
-    let send_width = content_width(&send_rows).max(min_bridge_width) + 2.0 * GROUND_MARGIN;
-    let middle = (lane_low + lane_high) / 2.0;
-    let near = gap_edge + GAP;
-    let send_depth = ground_depth(send_rows.len());
-    let send_ground = place_general_ground(
+    Some(assemble_parts_scene(
         index,
-        &groups[0],
-        GroundSide::Sends,
-        &drafts[0],
-        send_rows,
-        (middle - send_width / 2.0, send_width),
-        (near, send_depth),
-        |row| near + GROUND_MARGIN + row as f32 * (SLAB_DEPTH + ROW_GAP),
-    );
-    grounds.insert(0, send_ground);
-
-    let mut bridges = Vec::with_capacity(lanes.len());
-    for (idx, to_block, lane_x) in lanes {
-        let cand = &chosen_bridges[idx];
-        let Some(from_slab) = grounds[0]
-            .slabs
-            .iter()
-            .position(|slab| slab.file == cand.from_file)
-        else {
-            continue;
-        };
-        let from_block = grounds[0].slabs[from_slab]
-            .blocks
-            .iter()
-            .position(|block| block.node == cand.from_node)
-            .map(|block| BlockRef {
-                ground: 0,
-                slab: from_slab,
-                block,
-            });
-        let end = grounds[to_block.ground].slabs[to_block.slab].blocks[to_block.block].area;
-        let start_z = end.z + end.depth;
-        let target_name = if cand.to_node != cand.to_file {
-            nodes[cand.to_node].name.clone()
-        } else {
-            let p = nodes[cand.to_file]
-                .path
-                .as_deref()
-                .unwrap_or(&nodes[cand.to_file].id);
-            p.rsplit('/').next().unwrap_or(p).to_string()
-        };
-        bridges.push(PartsBridge {
-            method: None,
-            path: target_name,
-            from: CodePlace {
-                part: groups[0].part,
-                file: cand.from_file,
-                function: (cand.from_node != cand.from_file).then_some(cand.from_node),
-                line: nodes[cand.from_node].start_line.unwrap_or(1),
-            },
-            to: CodePlace {
-                part: groups[cand.to_group].part,
-                file: cand.to_file,
-                function: (cand.to_node != cand.to_file).then_some(cand.to_node),
-                line: nodes[cand.to_node].start_line.unwrap_or(1),
-            },
-            from_slab: SlabRef {
-                ground: 0,
-                slab: from_slab,
-            },
-            from_block,
-            to_block,
-            area: Box3 {
-                x: lane_x,
-                y: SLAB_HEIGHT,
-                z: start_z,
-                width: BRIDGE_WIDTH,
-                height: BRIDGE_HEIGHT,
-                depth: near + GROUND_MARGIN - start_z,
-            },
-        });
-    }
-
-    let mut scene = PartsScene {
-        grounds,
-        bridges,
-        left_out_bridges: 0,
-        other_requests: 0,
-        left_out_features: 0,
-    };
-    let left = scene
-        .grounds
-        .iter()
-        .map(|ground| ground.area.x)
-        .fold(f32::INFINITY, f32::min);
-    scene.shift_x(-left);
-    Some(scene)
+        GroundInput::for_group(&groups[0], &drafts[0]),
+        &answer_inputs,
+        &bridge_specs,
+        &first_rank,
+        true,
+        left_out_bridges,
+        0,
+    ))
 }
 
 /// Builds a bespoke 3D `PartsScene` for any scanned codebase with at least
@@ -1241,8 +980,10 @@ pub fn layout_notebook(index: &GraphIndex) -> Option<PartsScene> {
 /// Deterministic for a given `GraphIndex`. Returns `None` only when `index`
 /// contains no files.
 pub fn layout_general(index: &GraphIndex) -> Option<PartsScene> {
-    if let Some(notebook_scene) = layout_notebook(index) {
-        return Some(notebook_scene);
+    if is_notebook_primary(index) {
+        if let Some(notebook_scene) = layout_notebook(index) {
+            return Some(notebook_scene);
+        }
     }
     let nodes = index.nodes();
     let mut files: Vec<usize> = nodes
@@ -1440,15 +1181,7 @@ pub fn layout_general(index: &GraphIndex) -> Option<PartsScene> {
     // Collect candidate inter-ground bridges from `sender_idx` to other grounds
     // (or in either direction if `sender_idx` only receives, normalizing direction
     // from ground 0 across the gap to the answering grounds).
-    struct BridgeCandidate {
-        from_file: usize,
-        to_file: usize,
-        to_group: usize,
-        to_node: usize,
-        from_node: usize,
-        weight: usize,
-    }
-    let mut bridge_cands: Vec<BridgeCandidate> = Vec::new();
+    let mut bridge_cands: Vec<GeneralBridge> = Vec::new();
     for (&(f1, f2), &weight) in &pair_edges {
         let g1 = file_group[&f1];
         let g2 = file_group[&f2];
@@ -1475,7 +1208,7 @@ pub fn layout_general(index: &GraphIndex) -> Option<PartsScene> {
         {
             continue;
         }
-        bridge_cands.push(BridgeCandidate {
+        bridge_cands.push(GeneralBridge {
             from_file: send_f,
             to_file: ans_f,
             to_group: ans_g,
@@ -1484,35 +1217,8 @@ pub fn layout_general(index: &GraphIndex) -> Option<PartsScene> {
             weight,
         });
     }
-    bridge_cands.sort_by_key(|c| {
-        (
-            Reverse(c.weight),
-            nodes[c.from_file].id.as_str(),
-            nodes[c.to_file].id.as_str(),
-        )
-    });
-
-    let mut chosen_bridges: Vec<BridgeCandidate> = Vec::new();
-    let mut per_target_block: BTreeMap<usize, usize> = BTreeMap::new();
-    for cand in bridge_cands {
-        if chosen_bridges.len() >= GENERAL_MAX_BRIDGES {
-            break;
-        }
-        let count = per_target_block.entry(cand.to_node).or_default();
-        if *count < MAX_BRIDGES_PER_BLOCK {
-            *count += 1;
-            chosen_bridges.push(cand);
-        }
-    }
-    let left_out_bridges = 0;
-
-    let mut first_rank: BTreeMap<usize, usize> = BTreeMap::new();
-    for (rank, cand) in chosen_bridges.iter().enumerate().rev() {
-        first_rank.insert(cand.to_node, rank);
-        first_rank.insert(cand.to_file, rank);
-        first_rank.insert(cand.from_node, rank);
-        first_rank.insert(cand.from_file, rank);
-    }
+    let (chosen_bridges, left_out_bridges) = cap_general_bridges(nodes, bridge_cands);
+    let first_rank = general_first_rank(&chosen_bridges);
 
     // Order the other (answering) grounds: those with bridges first, then by size.
     let mut answer_order: Vec<usize> = (0..groups.len()).filter(|&g| g != sender_idx).collect();
@@ -1524,220 +1230,33 @@ pub fn layout_general(index: &GraphIndex) -> Option<PartsScene> {
             g,
         )
     });
-
-    // Single-ground codebase: place cleanly at origin.
-    if answer_order.is_empty() {
-        let rows = pack_rows(rows_of(index, &drafts[sender_idx], &first_rank), 0.0);
-        let width = content_width(&rows) + 2.0 * GROUND_MARGIN;
-        let depth = ground_depth(rows.len());
-        let ground = place_general_ground(
-            index,
-            &groups[sender_idx],
-            GroundSide::Sends,
-            &drafts[sender_idx],
-            rows,
-            (0.0, width),
-            (0.0, depth),
-            |row| GROUND_MARGIN + row as f32 * (SLAB_DEPTH + ROW_GAP),
-        );
-        return Some(PartsScene {
-            grounds: vec![ground],
-            bridges: Vec::new(),
-            left_out_bridges: 0,
-            other_requests: 0,
-            left_out_features: 0,
-        });
-    }
-
-    // Multi-ground codebase: answering grounds side-by-side along `x`,
-    // sending ground across `GAP` centered on the bridges (or answering span).
-    let answer_rows: Vec<Vec<Vec<SlabDraft>>> = answer_order
+    let group_to_answer_pos: BTreeMap<usize, usize> = answer_order
         .iter()
-        .map(|&g| pack_rows(rows_of(index, &drafts[g], &first_rank), 0.0))
+        .enumerate()
+        .map(|(pos, &g)| (g, pos))
         .collect();
-    let gap_edge = answer_rows
+    let answer_inputs: Vec<GroundInput<'_>> = answer_order
         .iter()
-        .map(|rows| ground_depth(rows.len()))
-        .fold(0.0, f32::max);
-
-    let mut grounds: Vec<PartsGround> = Vec::with_capacity(groups.len());
-    let mut x = 0.0_f32;
-    for (&g, rows) in answer_order.iter().zip(answer_rows) {
-        let width = content_width(&rows) + 2.0 * GROUND_MARGIN;
-        let depth = ground_depth(rows.len());
-        let ground = place_general_ground(
-            index,
-            &groups[g],
-            GroundSide::Answers,
-            &drafts[g],
-            rows,
-            (x, width),
-            (gap_edge - depth, depth),
-            |row| gap_edge - GROUND_MARGIN - SLAB_DEPTH - row as f32 * (SLAB_DEPTH + ROW_GAP),
-        );
-        grounds.push(ground);
-        x += width + GROUND_GAP_X;
-    }
-    let answer_span_right = (x - GROUND_GAP_X).max(0.0);
-
-    // Map group index -> ground index in final `grounds` (where 0 will be sender).
-    let mut group_to_final: BTreeMap<usize, usize> = BTreeMap::new();
-    group_to_final.insert(sender_idx, 0);
-    for (pos, &g) in answer_order.iter().enumerate() {
-        group_to_final.insert(g, pos + 1);
-    }
-
-    // Compute bridge lanes across the gap.
-    let mut to_blocks: BTreeMap<BlockRef, Vec<usize>> = BTreeMap::new();
-    for (idx, cand) in chosen_bridges.iter().enumerate() {
-        let final_g = group_to_final[&cand.to_group];
-        let ans_ground = &grounds[final_g - 1];
-        let found = ans_ground.slabs.iter().enumerate().find_map(|(s, slab)| {
-            if slab.file != cand.to_file {
-                return None;
-            }
-            let b = slab
-                .blocks
-                .iter()
-                .position(|block| block.node == cand.to_node)
-                .unwrap_or(0);
-            (!slab.blocks.is_empty()).then_some(BlockRef {
-                ground: final_g,
-                slab: s,
-                block: b,
-            })
-        });
-        if let Some(block_ref) = found {
-            to_blocks.entry(block_ref).or_default().push(idx);
-        }
-    }
-    let mut lanes: Vec<(usize, BlockRef, f32)> = Vec::new();
-    for (block, indices) in to_blocks {
-        let area = grounds[block.ground - 1].slabs[block.slab].blocks[block.block].area;
-        let count = indices.len() as f32;
-        let filled = count * BRIDGE_WIDTH + (count - 1.0) * LANE_GAP;
-        let mut lane_x = area.x + (area.width - filled) / 2.0;
-        for idx in indices {
-            lanes.push((idx, block, lane_x));
-            lane_x += BRIDGE_WIDTH + LANE_GAP;
-        }
-    }
-    lanes.sort_by(|a, b| a.2.total_cmp(&b.2));
-
-    let (lane_low, lane_high) = if lanes.is_empty() {
-        (0.0_f32, answer_span_right)
-    } else {
-        (
-            lanes.iter().map(|l| l.2).fold(f32::INFINITY, f32::min),
-            lanes
-                .iter()
-                .map(|l| l.2 + BRIDGE_WIDTH)
-                .fold(f32::NEG_INFINITY, f32::max),
-        )
-    };
-    let min_bridge_width = if lanes.is_empty() {
-        0.0
-    } else {
-        lane_high - lane_low
-    };
-    let send_rows = pack_rows(
-        rows_of(index, &drafts[sender_idx], &first_rank),
-        min_bridge_width,
+        .map(|&g| GroundInput::for_group(&groups[g], &drafts[g]))
+        .collect();
+    let bridge_specs = build_general_bridge_specs(
+        nodes,
+        &groups,
+        sender_idx,
+        &group_to_answer_pos,
+        &chosen_bridges,
     );
-    let send_width = content_width(&send_rows).max(min_bridge_width) + 2.0 * GROUND_MARGIN;
-    let middle = (lane_low + lane_high) / 2.0;
-    let near = gap_edge + GAP;
-    let send_depth = ground_depth(send_rows.len());
-    let send_ground = place_general_ground(
+
+    Some(assemble_parts_scene(
         index,
-        &groups[sender_idx],
-        GroundSide::Sends,
-        &drafts[sender_idx],
-        send_rows,
-        (middle - send_width / 2.0, send_width),
-        (near, send_depth),
-        |row| near + GROUND_MARGIN + row as f32 * (SLAB_DEPTH + ROW_GAP),
-    );
-    grounds.insert(0, send_ground);
-
-    let mut bridges = Vec::with_capacity(lanes.len());
-    for (idx, to_block, lane_x) in lanes {
-        let cand = &chosen_bridges[idx];
-        let Some(from_slab) = grounds[0]
-            .slabs
-            .iter()
-            .position(|slab| slab.file == cand.from_file)
-        else {
-            continue;
-        };
-        let from_block = grounds[0].slabs[from_slab]
-            .blocks
-            .iter()
-            .position(|block| block.node == cand.from_node)
-            .map(|block| BlockRef {
-                ground: 0,
-                slab: from_slab,
-                block,
-            });
-        let end = grounds[to_block.ground].slabs[to_block.slab].blocks[to_block.block].area;
-        let start_z = end.z + end.depth;
-        let target_name = if cand.to_node != cand.to_file {
-            nodes[cand.to_node].name.clone()
-        } else {
-            let p = nodes[cand.to_file]
-                .path
-                .as_deref()
-                .unwrap_or(&nodes[cand.to_file].id);
-            p.rsplit('/').next().unwrap_or(p).to_string()
-        };
-        let from_place = CodePlace {
-            part: groups[sender_idx].part,
-            file: cand.from_file,
-            function: (cand.from_node != cand.from_file).then_some(cand.from_node),
-            line: nodes[cand.from_node].start_line.unwrap_or(1),
-        };
-        let to_place = CodePlace {
-            part: groups[cand.to_group].part,
-            file: cand.to_file,
-            function: (cand.to_node != cand.to_file).then_some(cand.to_node),
-            line: nodes[cand.to_node].start_line.unwrap_or(1),
-        };
-        bridges.push(PartsBridge {
-            method: None,
-            path: target_name,
-            from: from_place,
-            to: to_place,
-            from_slab: SlabRef {
-                ground: 0,
-                slab: from_slab,
-            },
-            from_block,
-            to_block,
-            area: Box3 {
-                x: lane_x,
-                y: SLAB_HEIGHT,
-                z: start_z,
-                width: BRIDGE_WIDTH,
-                height: BRIDGE_HEIGHT,
-                depth: near + GROUND_MARGIN - start_z,
-            },
-        });
-    }
-
-    let mut scene = PartsScene {
-        grounds,
-        bridges,
+        GroundInput::for_group(&groups[sender_idx], &drafts[sender_idx]),
+        &answer_inputs,
+        &bridge_specs,
+        &first_rank,
+        false,
         left_out_bridges,
-        other_requests: 0,
-        left_out_features: 0,
-    };
-    let left = scene
-        .grounds
-        .iter()
-        .map(|ground| ground.area.x)
-        .fold(f32::INFINITY, f32::min);
-    scene.shift_x(-left);
-    Some(scene)
+        0,
+    ))
 }
 
 /// Groups a codebase's files into 1–5 balanced grounds for `layout_general`.
@@ -1902,24 +1421,357 @@ fn collapse_groups(groups: &mut Vec<GeneralGroup>, max_grounds: usize) {
     }
 }
 
-/// Places a `PartsGround` for `layout_general`, preserving the group's own
-/// name and counting `quiet_files` against that group's file list.
+struct GroundInput<'a> {
+    part: usize,
+    general: Option<(&'a str, PartKind, &'a [usize])>,
+    draft: &'a Draft,
+}
+
+impl<'a> GroundInput<'a> {
+    fn for_group(group: &'a GeneralGroup, draft: &'a Draft) -> Self {
+        Self {
+            part: group.part,
+            general: Some((group.name.as_str(), group.kind, group.files.as_slice())),
+            draft,
+        }
+    }
+}
+
+struct BridgeSpec {
+    answer_pos: usize,
+    from_file: usize,
+    from_node: usize,
+    to_file: usize,
+    to_node: usize,
+    method: Option<String>,
+    path: String,
+    from: CodePlace,
+    to: CodePlace,
+}
+
+struct GeneralBridge {
+    from_file: usize,
+    from_node: usize,
+    to_file: usize,
+    to_group: usize,
+    to_node: usize,
+    weight: usize,
+}
+
+fn cap_general_bridges(
+    nodes: &[crate::model::Node],
+    mut cands: Vec<GeneralBridge>,
+) -> (Vec<GeneralBridge>, usize) {
+    cands.sort_by_key(|c| {
+        (
+            Reverse(c.weight),
+            nodes[c.from_file].id.as_str(),
+            nodes[c.to_file].id.as_str(),
+        )
+    });
+    let total = cands.len();
+    let mut chosen = Vec::new();
+    let mut per_target: BTreeMap<usize, usize> = BTreeMap::new();
+    for cand in cands {
+        if chosen.len() >= GENERAL_MAX_BRIDGES {
+            break;
+        }
+        let count = per_target.entry(cand.to_node).or_default();
+        if *count < MAX_BRIDGES_PER_BLOCK {
+            *count += 1;
+            chosen.push(cand);
+        }
+    }
+    let left_out = total.saturating_sub(chosen.len());
+    (chosen, left_out)
+}
+
+fn general_first_rank(chosen: &[GeneralBridge]) -> BTreeMap<usize, usize> {
+    let mut first_rank: BTreeMap<usize, usize> = BTreeMap::new();
+    for (rank, cand) in chosen.iter().enumerate().rev() {
+        first_rank.insert(cand.to_node, rank);
+        first_rank.insert(cand.to_file, rank);
+        first_rank.insert(cand.from_node, rank);
+        first_rank.insert(cand.from_file, rank);
+    }
+    first_rank
+}
+
+fn bridge_target_name(nodes: &[crate::model::Node], to_file: usize, to_node: usize) -> String {
+    if to_node != to_file {
+        nodes[to_node].name.clone()
+    } else {
+        let p = nodes[to_file]
+            .path
+            .as_deref()
+            .unwrap_or(&nodes[to_file].id);
+        p.rsplit('/').next().unwrap_or(p).to_string()
+    }
+}
+
+fn build_general_bridge_specs(
+    nodes: &[crate::model::Node],
+    groups: &[GeneralGroup],
+    sender_idx: usize,
+    group_to_answer_pos: &BTreeMap<usize, usize>,
+    chosen: &[GeneralBridge],
+) -> Vec<BridgeSpec> {
+    chosen
+        .iter()
+        .filter_map(|cand| {
+            let &answer_pos = group_to_answer_pos.get(&cand.to_group)?;
+            Some(BridgeSpec {
+                answer_pos,
+                from_file: cand.from_file,
+                from_node: cand.from_node,
+                to_file: cand.to_file,
+                to_node: cand.to_node,
+                method: None,
+                path: bridge_target_name(nodes, cand.to_file, cand.to_node),
+                from: CodePlace {
+                    part: groups[sender_idx].part,
+                    file: cand.from_file,
+                    function: (cand.from_node != cand.from_file).then_some(cand.from_node),
+                    line: nodes[cand.from_node].start_line.unwrap_or(1),
+                },
+                to: CodePlace {
+                    part: groups[cand.to_group].part,
+                    file: cand.to_file,
+                    function: (cand.to_node != cand.to_file).then_some(cand.to_node),
+                    line: nodes[cand.to_node].start_line.unwrap_or(1),
+                },
+            })
+        })
+        .collect()
+}
+
+/// Shared 3D geometry assembly for `build_parts`, `layout_general`, and
+/// `layout_notebook`: packs rows, lays out answering grounds side-by-side
+/// along `x`, routes bridge lanes across `GAP`, centers the sending ground,
+/// emits `PartsBridge` boxes, and shifts the scene to start at `x = 0`.
 #[allow(clippy::too_many_arguments)]
-fn place_general_ground(
+fn assemble_parts_scene(
     index: &GraphIndex,
-    group: &GeneralGroup,
+    sender: GroundInput<'_>,
+    answers: &[GroundInput<'_>],
+    bridge_specs: &[BridgeSpec],
+    first_rank: &BTreeMap<usize, usize>,
+    preserve_sender_block_order: bool,
+    left_out_bridges: usize,
+    other_requests: usize,
+) -> PartsScene {
+    if answers.is_empty() {
+        let rows = pack_rows(
+            rows_of_ordered(index, sender.draft, first_rank, preserve_sender_block_order),
+            0.0,
+        );
+        let width = content_width(&rows) + 2.0 * GROUND_MARGIN;
+        let depth = ground_depth(rows.len());
+        let ground = place_input_ground(
+            index,
+            &sender,
+            GroundSide::Sends,
+            rows,
+            (0.0, width),
+            (0.0, depth),
+            |row| GROUND_MARGIN + row as f32 * (SLAB_DEPTH + ROW_GAP),
+        );
+        return PartsScene {
+            grounds: vec![ground],
+            bridges: Vec::new(),
+            left_out_bridges,
+            other_requests,
+            left_out_features: 0,
+        };
+    }
+
+    let answer_rows: Vec<Vec<Vec<SlabDraft>>> = answers
+        .iter()
+        .map(|ans| pack_rows(rows_of_ordered(index, ans.draft, first_rank, false), 0.0))
+        .collect();
+    let gap_edge = answer_rows
+        .iter()
+        .map(|rows| ground_depth(rows.len()))
+        .fold(0.0, f32::max);
+
+    let mut grounds: Vec<PartsGround> = Vec::with_capacity(answers.len() + 1);
+    let mut x = 0.0_f32;
+    for (ans, rows) in answers.iter().zip(answer_rows) {
+        let width = content_width(&rows) + 2.0 * GROUND_MARGIN;
+        let depth = ground_depth(rows.len());
+        let ground = place_input_ground(
+            index,
+            ans,
+            GroundSide::Answers,
+            rows,
+            (x, width),
+            (gap_edge - depth, depth),
+            |row| gap_edge - GROUND_MARGIN - SLAB_DEPTH - row as f32 * (SLAB_DEPTH + ROW_GAP),
+        );
+        grounds.push(ground);
+        x += width + GROUND_GAP_X;
+    }
+    let answer_span_right = (x - GROUND_GAP_X).max(0.0);
+
+    // Map each bridge spec to its landing block on an answering ground.
+    // Final ground indices are offset by +1 because the sending ground is inserted at 0.
+    let mut to_blocks: BTreeMap<BlockRef, Vec<usize>> = BTreeMap::new();
+    for (idx, spec) in bridge_specs.iter().enumerate() {
+        let Some(ans_ground) = grounds.get(spec.answer_pos) else {
+            continue;
+        };
+        let found = ans_ground.slabs.iter().enumerate().find_map(|(s, slab)| {
+            if slab.file != spec.to_file {
+                return None;
+            }
+            let b = slab
+                .blocks
+                .iter()
+                .position(|block| block.node == spec.to_node)
+                .unwrap_or(0);
+            (!slab.blocks.is_empty()).then_some(BlockRef {
+                ground: spec.answer_pos + 1,
+                slab: s,
+                block: b,
+            })
+        });
+        if let Some(block_ref) = found {
+            to_blocks.entry(block_ref).or_default().push(idx);
+        }
+    }
+
+    let mut lanes: Vec<(usize, BlockRef, f32)> = Vec::new();
+    for (block, indices) in to_blocks {
+        let area = grounds[block.ground - 1].slabs[block.slab].blocks[block.block].area;
+        let count = indices.len() as f32;
+        let filled = count * BRIDGE_WIDTH + (count - 1.0) * LANE_GAP;
+        let mut lane_x = area.x + (area.width - filled) / 2.0;
+        for idx in indices {
+            lanes.push((idx, block, lane_x));
+            lane_x += BRIDGE_WIDTH + LANE_GAP;
+        }
+    }
+    lanes.sort_by(|a, b| a.2.total_cmp(&b.2));
+
+    let (lane_low, lane_high) = if lanes.is_empty() {
+        (0.0_f32, answer_span_right)
+    } else {
+        (
+            lanes.iter().map(|l| l.2).fold(f32::INFINITY, f32::min),
+            lanes
+                .iter()
+                .map(|l| l.2 + BRIDGE_WIDTH)
+                .fold(f32::NEG_INFINITY, f32::max),
+        )
+    };
+    let min_bridge_width = if lanes.is_empty() {
+        0.0
+    } else {
+        lane_high - lane_low
+    };
+    let send_rows = pack_rows(
+        rows_of_ordered(index, sender.draft, first_rank, preserve_sender_block_order),
+        min_bridge_width,
+    );
+    let send_width = content_width(&send_rows).max(min_bridge_width) + 2.0 * GROUND_MARGIN;
+    let middle = (lane_low + lane_high) / 2.0;
+    let near = gap_edge + GAP;
+    let send_depth = ground_depth(send_rows.len());
+    let send_ground = place_input_ground(
+        index,
+        &sender,
+        GroundSide::Sends,
+        send_rows,
+        (middle - send_width / 2.0, send_width),
+        (near, send_depth),
+        |row| near + GROUND_MARGIN + row as f32 * (SLAB_DEPTH + ROW_GAP),
+    );
+    grounds.insert(0, send_ground);
+
+    let mut bridges = Vec::with_capacity(lanes.len());
+    for (idx, to_block, lane_x) in lanes {
+        let spec = &bridge_specs[idx];
+        let Some(from_slab) = grounds[0]
+            .slabs
+            .iter()
+            .position(|slab| slab.file == spec.from_file)
+        else {
+            continue;
+        };
+        let from_block = grounds[0].slabs[from_slab]
+            .blocks
+            .iter()
+            .position(|block| block.node == spec.from_node)
+            .map(|block| BlockRef {
+                ground: 0,
+                slab: from_slab,
+                block,
+            });
+        let end = grounds[to_block.ground].slabs[to_block.slab].blocks[to_block.block].area;
+        let start_z = end.z + end.depth;
+        bridges.push(PartsBridge {
+            method: spec.method.clone(),
+            path: spec.path.clone(),
+            from: spec.from.clone(),
+            to: spec.to.clone(),
+            from_slab: SlabRef {
+                ground: 0,
+                slab: from_slab,
+            },
+            from_block,
+            to_block,
+            area: Box3 {
+                x: lane_x,
+                y: SLAB_HEIGHT,
+                z: start_z,
+                width: BRIDGE_WIDTH,
+                height: BRIDGE_HEIGHT,
+                depth: near + GROUND_MARGIN - start_z,
+            },
+        });
+    }
+
+    let mut scene = PartsScene {
+        grounds,
+        bridges,
+        left_out_bridges,
+        other_requests,
+        left_out_features: 0,
+    };
+    // Like the Stack, the picture starts at `x = 0`.
+    let left = scene
+        .grounds
+        .iter()
+        .map(|ground| ground.area.x)
+        .fold(f32::INFINITY, f32::min);
+    scene.shift_x(-left);
+    scene
+}
+
+fn place_input_ground(
+    index: &GraphIndex,
+    input: &GroundInput<'_>,
     side: GroundSide,
-    draft: &Draft,
     rows: Vec<Vec<SlabDraft>>,
     across: (f32, f32),
     along: (f32, f32),
     row_z: impl Fn(usize) -> f32,
 ) -> PartsGround {
-    let mut ground = place_ground(index, (group.part, side), draft, rows, across, along, row_z);
-    ground.name = group.name.clone();
-    ground.kind = group.kind;
-    let shown: BTreeSet<usize> = ground.slabs.iter().map(|s| s.file).collect();
-    ground.quiet_files = group.files.iter().filter(|f| !shown.contains(f)).count();
+    let mut ground = place_ground(
+        index,
+        (input.part, side),
+        input.draft,
+        rows,
+        across,
+        along,
+        row_z,
+    );
+    if let Some((name, kind, files)) = input.general {
+        ground.name = name.to_string();
+        ground.kind = kind;
+        let shown: BTreeSet<usize> = ground.slabs.iter().map(|s| s.file).collect();
+        ground.quiet_files = files.iter().filter(|f| !shown.contains(f)).count();
+    }
     ground
 }
 
@@ -1946,13 +1798,15 @@ fn ground_depth(rows: usize) -> f32 {
 
 /// The slabs of a ground that fit, row by row from the gap. In a row, the
 /// files with bridges come in the order of their first bridge, then the
-/// others in the order of their paths. On a slab, the blocks with bridges
-/// come in the order of their first bridge, so that the bridges do not
-/// cross, then the others in source order.
-fn rows_of(
+/// others in the order of their paths. On a slab, blocks normally follow
+/// their first bridge so bridges do not cross, then source order; when
+/// `preserve_block_order` is true (e.g. Jupyter notebook pipelines), blocks
+/// keep exact source/pipeline order on their slab.
+fn rows_of_ordered(
     index: &GraphIndex,
     draft: &Draft,
     first_rank: &BTreeMap<usize, usize>,
+    preserve_block_order: bool,
 ) -> Vec<Vec<SlabDraft>> {
     let path = |file: usize| index.nodes()[file].id.as_str();
     let rank = |node: usize| first_rank.get(&node).copied().unwrap_or(usize::MAX);
@@ -1971,7 +1825,11 @@ fn rows_of(
                 .into_iter()
                 .map(|file| {
                     let mut blocks = draft.kept[&file].clone();
-                    blocks.sort_by_key(|&node| (rank(node), draft.candidates[&node].order));
+                    if preserve_block_order {
+                        blocks.sort_by_key(|&node| draft.candidates[&node].order);
+                    } else {
+                        blocks.sort_by_key(|&node| (rank(node), draft.candidates[&node].order));
+                    }
                     SlabDraft { file, blocks }
                 })
                 .collect()

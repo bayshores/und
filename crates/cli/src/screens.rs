@@ -85,7 +85,6 @@ fn who(screen: &Screen) -> String {
         (Source::Agent, None) => "an agent".to_string(),
         (Source::Project, _) => "a file of the project".to_string(),
         (Source::NotebookOutput, _) => "a notebook output".to_string(),
-        (Source::ProjectAuto, _) => "the project".to_string(),
     }
 }
 

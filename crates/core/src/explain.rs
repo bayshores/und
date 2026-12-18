@@ -559,16 +559,37 @@ impl Explained {
     }
 }
 
-/// Reads the stored `ProjectStory` from `Store::meta`, returning `Ok(None)`
-/// for unowned maps, missing keys, or unreadable JSON.
-pub fn stored_project_story(store: &Store) -> Result<Option<ProjectStory>> {
+/// Reads a JSON value from `Store::meta`, returning `Ok(None)` on unowned
+/// maps, missing keys, or unreadable JSON.
+pub(super) fn read_meta_json<T: serde::de::DeserializeOwned>(
+    store: &Store,
+    key: &str,
+) -> Result<Option<T>> {
     if !store.is_mine() {
         return Ok(None);
     }
-    let Some(raw) = store.meta(STORY_META_KEY)? else {
+    let Some(raw) = store.meta(key)? else {
         return Ok(None);
     };
-    let Ok(story) = serde_json::from_str::<ProjectStory>(&raw) else {
+    Ok(serde_json::from_str(&raw).ok())
+}
+
+/// Persists a JSON value in `Store::meta` (refuses on unowned maps).
+pub(super) fn write_meta_json<T: Serialize + ?Sized>(
+    store: &Store,
+    key: &str,
+    value: &T,
+) -> Result<()> {
+    if !store.is_mine() {
+        return Err(store.refusal());
+    }
+    store.set_meta(key, &serde_json::to_string(value)?)
+}
+
+/// Reads the stored `ProjectStory` from `Store::meta`, returning `Ok(None)`
+/// for unowned maps, missing keys, or unreadable JSON.
+pub fn stored_project_story(store: &Store) -> Result<Option<ProjectStory>> {
+    let Some(story) = read_meta_json::<ProjectStory>(store, STORY_META_KEY)? else {
         return Ok(None);
     };
     if story.what_it_is.trim().is_empty() && story.chapters.is_empty() {
@@ -591,10 +612,7 @@ pub fn project_story_of(store: &Store) -> Result<Option<ProjectStory>> {
 
 /// Persists a `ProjectStory` in `Store::meta` (refuses on unowned maps).
 pub fn save_project_story(store: &Store, story: &ProjectStory) -> Result<()> {
-    if !store.is_mine() {
-        return Err(store.refusal());
-    }
-    store.set_meta(STORY_META_KEY, &serde_json::to_string(story)?)
+    write_meta_json(store, STORY_META_KEY, story)
 }
 
 /// Synthesizes 1 to 5 conceptual stages from a feature's line-level `way` stops
@@ -653,7 +671,7 @@ pub(crate) fn synthesize_stages_from_way(way: &[Stop]) -> Vec<FeatureStage> {
                 if plain.is_empty() {
                     format!("step {}", from + 1)
                 } else {
-                    cut(&plain, STAGE_TITLE_LIMIT)
+                    crate::plain::truncate_ellipsis(&plain, STAGE_TITLE_LIMIT)
                 }
             };
             let summary = if slice.len() == 1 {
@@ -669,7 +687,7 @@ pub(crate) fn synthesize_stages_from_way(way: &[Stop]) -> Vec<FeatureStage> {
                 if combined.chars().count() <= STAGE_SUMMARY_LIMIT {
                     combined
                 } else {
-                    cut(first, STAGE_SUMMARY_LIMIT)
+                    crate::plain::truncate_ellipsis(first, STAGE_SUMMARY_LIMIT)
                 }
             };
             FeatureStage {
@@ -725,20 +743,42 @@ pub(crate) struct NewFeature {
 // Applying an answer
 // ---------------------------------------------------------------------------
 
-/// Check the answer to "find the features" and store what is good, as a
-/// run of its own (`explain_runs`, with no token counts). `agent` is the
-/// agent's name for the mark. A refused answer stores nothing; the error
-/// holds `Refused` with the reason, and the run is noted as refused.
-pub fn apply_features(store: &mut Store, text: &str, agent: &str) -> Result<ExplainReport> {
-    let run = store.start_explain_run(agent, None, 0)?;
-    let result = apply_features_in_run(store, text, agent, run);
+/// Starts an `explain_runs` row, executes `body`, records the `RunOutcome`
+/// (`Stored`, `Refused`, or `Failed`), and finishes the run.
+pub(super) fn with_explain_run<F, U>(
+    store: &mut Store,
+    agent: &str,
+    estimated_tokens: u64,
+    used_tokens: U,
+    body: F,
+) -> Result<ExplainReport>
+where
+    F: FnOnce(&mut Store, i64) -> Result<ExplainReport>,
+    U: FnOnce(&Result<ExplainReport>) -> Option<u64>,
+{
+    let run = store.start_explain_run(agent, None, estimated_tokens)?;
+    let result = body(store, run);
     let outcome = match &result {
         Ok(_) => RunOutcome::Stored,
         Err(error) if error.is::<Refused>() => RunOutcome::Refused,
         Err(_) => RunOutcome::Failed,
     };
-    store.finish_explain_run(run, outcome, None, false)?;
+    store.finish_explain_run(run, outcome, used_tokens(&result), false)?;
     result
+}
+
+/// Check the answer to "find the features" and store what is good, as a
+/// run of its own (`explain_runs`, with no token counts). `agent` is the
+/// agent's name for the mark. A refused answer stores nothing; the error
+/// holds `Refused` with the reason, and the run is noted as refused.
+pub fn apply_features(store: &mut Store, text: &str, agent: &str) -> Result<ExplainReport> {
+    with_explain_run(
+        store,
+        agent,
+        0,
+        |_| None,
+        |store, run| apply_features_in_run(store, text, agent, run),
+    )
 }
 
 /// `apply_features` for a run the caller started with
@@ -774,7 +814,7 @@ pub fn apply_features_in_run(
     if let Some(story) = &checked.story {
         store.set_meta(STORY_META_KEY, &serde_json::to_string(story)?)?;
     } else {
-        let _ = store.remove_meta(STORY_META_KEY);
+        store.remove_meta(STORY_META_KEY)?;
     }
     let mut report = checked.report;
     report.run = run;
@@ -816,23 +856,17 @@ pub fn hand_in(
         name if name.is_empty() => "agent".to_string(),
         name => name,
     };
-    let run = store.start_explain_run(
+    let used = (task.input_tokens + task::tokens(answer)) as u64;
+    with_explain_run(
+        store,
         &agent,
-        None,
         (task.input_tokens + task.answer_tokens) as u64,
-    )?;
-    let result = match feature {
-        None => apply_features_in_run(store, answer, &agent, run),
-        Some(key) => apply_way_in_run(store, key, answer, run),
-    };
-    let outcome = match &result {
-        Ok(_) => RunOutcome::Stored,
-        Err(error) if error.is::<Refused>() => RunOutcome::Refused,
-        Err(_) => RunOutcome::Failed,
-    };
-    let used = task.input_tokens + task::tokens(answer);
-    store.finish_explain_run(run, outcome, Some(used as u64), false)?;
-    result
+        |_| Some(used),
+        |store, run| match feature {
+            None => apply_features_in_run(store, answer, &agent, run),
+            Some(key) => apply_way_in_run(store, key, answer, run),
+        },
+    )
 }
 
 /// Who handed in an answer, for the words of the next step in
@@ -963,24 +997,22 @@ impl std::fmt::Display for Refused {
 impl std::error::Error for Refused {}
 
 /// The parts of the map an answer is checked against.
-struct Facts<'a> {
-    index: &'a GraphIndex,
+pub(super) struct Facts<'a> {
+    pub(super) index: &'a GraphIndex,
     /// Function or class name -> its ids.
     by_name: HashMap<&'a str, Vec<&'a str>>,
     /// Every name in the map, to tell a code name from a word.
-    names: HashSet<&'a str>,
+    pub(super) names: HashSet<&'a str>,
     /// `METHOD /path` (method `*` when the code does not say) -> the
     /// files that send or answer it.
     requests: HashMap<String, BTreeSet<String>>,
-    hashes: &'a HashMap<String, String>,
+    hashes: Option<&'a HashMap<String, String>>,
 }
 
 impl<'a> Facts<'a> {
-    fn new(
-        index: &'a GraphIndex,
-        requests: &Requests,
-        hashes: &'a HashMap<String, String>,
-    ) -> Facts<'a> {
+    /// Lightweight lookup tables over `index` alone (no requests or file hashes),
+    /// used when validating code-grounded answers such as freeform Q&A.
+    pub(super) fn for_index(index: &'a GraphIndex) -> Facts<'a> {
         let mut by_name: HashMap<&str, Vec<&str>> = HashMap::new();
         let mut names = HashSet::new();
         for node in index.nodes() {
@@ -998,6 +1030,21 @@ impl<'a> Facts<'a> {
                 }
             }
         }
+        Facts {
+            index,
+            by_name,
+            names,
+            requests: HashMap::new(),
+            hashes: None,
+        }
+    }
+
+    pub(super) fn new(
+        index: &'a GraphIndex,
+        requests: &Requests,
+        hashes: &'a HashMap<String, String>,
+    ) -> Facts<'a> {
+        let mut facts = Self::for_index(index);
         let path_of = |node: usize| index.nodes()[node].id.clone();
         let mut found: HashMap<String, BTreeSet<String>> = HashMap::new();
         for request in &requests.requests {
@@ -1022,19 +1069,15 @@ impl<'a> Facts<'a> {
                 add(&method, &route.path);
             }
         }
-        Facts {
-            index,
-            by_name,
-            names,
-            requests: found,
-            hashes,
-        }
+        facts.requests = found;
+        facts.hashes = Some(hashes);
+        facts
     }
 
     /// The id a function reference stands for, or why it stands for
     /// nothing. A reference is a function or class id, a bare name that
     /// exactly one function or class has, or the path of a source file.
-    fn function(&self, raw: &str) -> Result<String, String> {
+    pub(super) fn function(&self, raw: &str) -> Result<String, String> {
         let text = raw.trim().trim_start_matches("./");
         if text.is_empty() {
             return Err("the id is empty".to_string());
@@ -1043,7 +1086,9 @@ impl<'a> Facts<'a> {
             let node = &self.index.nodes()[at];
             return match node.kind {
                 NodeKind::Function | NodeKind::Class => Ok(node.id.clone()),
-                NodeKind::File if self.hashes.contains_key(&node.id) => Ok(node.id.clone()),
+                NodeKind::File if self.hashes.is_some_and(|h| h.contains_key(&node.id)) => {
+                    Ok(node.id.clone())
+                }
                 _ => Err(format!(
                     "this is a {} of the project, not a function, class or source file",
                     node.kind.as_str()
@@ -1066,9 +1111,51 @@ impl<'a> Facts<'a> {
         Err("no function, class or source file of the project has this id".to_string())
     }
 
+    /// Resolves any file, function, or class reference to its `GraphIndex`
+    /// node index (by exact id, unique function/class name, or unique file name).
+    pub(super) fn resolve_node(&self, raw: &str) -> Option<usize> {
+        let trimmed = raw.trim().trim_start_matches("./");
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Some(at) = self.index.node_index(trimmed) {
+            return Some(at);
+        }
+        if !trimmed.contains(['/', '#']) {
+            if let Some([only]) = self.by_name.get(trimmed).map(Vec::as_slice) {
+                return self.index.node_index(only);
+            }
+            let mut matched_file: Option<usize> = None;
+            for (idx, node) in self.index.nodes().iter().enumerate() {
+                if node.kind == NodeKind::File && node.name == trimmed {
+                    if matched_file.is_some() {
+                        return None;
+                    }
+                    matched_file = Some(idx);
+                }
+            }
+            return matched_file;
+        }
+        None
+    }
+
+    /// Validates a 1-based line number against `node_idx`'s exact span or line
+    /// count, rejecting 0, out-of-range lines, and `u64` values that overflow `u32`.
+    pub(super) fn check_line(&self, node_idx: usize, line_no: u64) -> Option<u32> {
+        let line = u32::try_from(line_no).ok()?;
+        if line == 0 {
+            return None;
+        }
+        let n = &self.index.nodes()[node_idx];
+        match (n.start_line, n.end_line) {
+            (Some(start), Some(end)) => (start..=end).contains(&line).then_some(line),
+            _ => n.loc.and_then(|loc| (line <= loc).then_some(line)),
+        }
+    }
+
     /// The request a reference stands for, as `METHOD /path`, or why it
     /// stands for nothing.
-    fn request(&self, raw: &str) -> Result<(String, &BTreeSet<String>), String> {
+    pub(super) fn request(&self, raw: &str) -> Result<(String, &BTreeSet<String>), String> {
         let mut words = raw.split_whitespace();
         let (Some(method), Some(path), None) = (words.next(), words.next(), words.next()) else {
             return Err("a request is written as a method and a path: POST /scans".to_string());
@@ -1087,11 +1174,234 @@ impl<'a> Facts<'a> {
     }
 
     /// The path of the file an id is in.
-    fn file_of(&self, id: &str) -> Option<String> {
+    pub(super) fn file_of(&self, id: &str) -> Option<String> {
         let at = self.index.node_index(id)?;
         let file = self.index.file_of(at)?;
         Some(self.index.nodes()[file].id.clone())
     }
+}
+
+/// Checks that an answer JSON object declares `"key": "<expected>"`.
+pub(super) fn require_key(
+    answer: &Map<String, Value>,
+    key: &str,
+) -> std::result::Result<(), Refused> {
+    match answer.get("key").and_then(Value::as_str).map(str::trim) {
+        Some(given) if given == key => Ok(()),
+        Some(given) => Err(Refused(format!(
+            "it is about the feature \"{}\", not \"{key}\"",
+            cut(given, QUOTE_LIMIT)
+        ))),
+        None => Err(Refused(format!("it does not say \"key\": \"{key}\""))),
+    }
+}
+
+fn format_drop_reason(prefix: Option<&str>, reason: String) -> String {
+    match prefix {
+        Some(label) => format!("in {label}: {reason}"),
+        None => reason,
+    }
+}
+
+/// Validates a list of function/class/file references against `facts`,
+/// recording counts and drops into `report` and collecting backing files.
+pub(super) fn check_functions<F>(
+    facts: &Facts,
+    list: &[Value],
+    prefix: Option<&str>,
+    allow: F,
+    files: &mut BTreeSet<String>,
+    report: &mut ExplainReport,
+) -> Vec<String>
+where
+    F: Fn(&str) -> std::result::Result<(), &'static str>,
+{
+    let mut functions = Vec::new();
+    for item in list {
+        report.references += 1;
+        let Some(raw) = item.as_str() else {
+            report.unknown_references += 1;
+            report.dropped.push(Dropped {
+                what: cut(&item.to_string(), QUOTE_LIMIT),
+                reason: format_drop_reason(prefix, "a function id is text".to_string()),
+            });
+            continue;
+        };
+        match facts.function(raw) {
+            Ok(id) if functions.contains(&id) => {}
+            Ok(id) => {
+                if let Err(reason) = allow(&id) {
+                    report.dropped.push(Dropped {
+                        what: cut(raw, QUOTE_LIMIT),
+                        reason: format_drop_reason(prefix, reason.to_string()),
+                    });
+                } else if functions.len() >= FUNCTIONS_KEPT {
+                    report.dropped.push(Dropped {
+                        what: cut(raw, QUOTE_LIMIT),
+                        reason: format_drop_reason(
+                            prefix,
+                            format!("at most {FUNCTIONS_KEPT} functions are kept"),
+                        ),
+                    });
+                } else {
+                    files.extend(facts.file_of(&id));
+                    functions.push(id);
+                }
+            }
+            Err(reason) => {
+                report.unknown_references += 1;
+                report.dropped.push(Dropped {
+                    what: cut(raw, QUOTE_LIMIT),
+                    reason: format_drop_reason(prefix, reason),
+                });
+            }
+        }
+    }
+    functions
+}
+
+/// Validates a list of HTTP request references against `facts`, recording
+/// counts and drops into `report` and collecting backing files.
+pub(super) fn check_requests(
+    facts: &Facts,
+    list: &[Value],
+    prefix: Option<&str>,
+    files: &mut BTreeSet<String>,
+    report: &mut ExplainReport,
+) -> Vec<String> {
+    let mut kept_requests = Vec::new();
+    for item in list {
+        report.references += 1;
+        let Some(raw) = item.as_str() else {
+            report.unknown_references += 1;
+            report.dropped.push(Dropped {
+                what: cut(&item.to_string(), QUOTE_LIMIT),
+                reason: format_drop_reason(prefix, "a request is text".to_string()),
+            });
+            continue;
+        };
+        match facts.request(raw) {
+            Ok((request, _)) if kept_requests.contains(&request) => {}
+            Ok(_) if kept_requests.len() >= REQUESTS_KEPT => report.dropped.push(Dropped {
+                what: cut(raw, QUOTE_LIMIT),
+                reason: format_drop_reason(
+                    prefix,
+                    format!("at most {REQUESTS_KEPT} requests are kept"),
+                ),
+            }),
+            Ok((request, request_files)) => {
+                files.extend(request_files.iter().cloned());
+                kept_requests.push(request);
+            }
+            Err(reason) => {
+                report.unknown_references += 1;
+                report.dropped.push(Dropped {
+                    what: cut(raw, QUOTE_LIMIT),
+                    reason: format_drop_reason(prefix, reason),
+                });
+            }
+        }
+    }
+    kept_requests
+}
+
+/// Validated fields of one conceptual stage parsed from a JSON entry.
+pub(super) struct CheckedStageEntry {
+    pub title: String,
+    pub summary: String,
+    pub functions: Vec<String>,
+    /// True when the raw entry listed at least one function id.
+    pub had_raw_functions: bool,
+}
+
+/// Shared validator for a conceptual stage JSON object used by both Task B
+/// (`way::check_stages`) and freeform Q&A (`ask::parse_and_check_ask`).
+pub(super) fn check_stage_entry(
+    facts: &Facts,
+    entry: &Value,
+    allow_any_node: bool,
+    label: &str,
+    mut report: Option<&mut ExplainReport>,
+) -> Option<CheckedStageEntry> {
+    let Some(obj) = entry.as_object() else {
+        if let Some(r) = report.as_deref_mut() {
+            r.dropped.push(Dropped {
+                what: label.to_string(),
+                reason: "it is not an object".to_string(),
+            });
+        }
+        return None;
+    };
+    let title = obj
+        .get("title")
+        .and_then(Value::as_str)
+        .map(|raw| clean_text(raw, &facts.names))
+        .unwrap_or_default();
+    let summary = obj
+        .get("summary")
+        .and_then(Value::as_str)
+        .map(|raw| clean_text(raw, &facts.names))
+        .unwrap_or_default();
+    if title.is_empty() || title.chars().count() > STAGE_TITLE_LIMIT {
+        if let Some(r) = report.as_deref_mut() {
+            r.dropped.push(Dropped {
+                what: label.to_string(),
+                reason: format!("its title must have 1 to {STAGE_TITLE_LIMIT} characters"),
+            });
+        }
+        return None;
+    }
+    if summary.is_empty() || summary.chars().count() > STAGE_SUMMARY_LIMIT {
+        if let Some(r) = report.as_deref_mut() {
+            r.dropped.push(Dropped {
+                what: label.to_string(),
+                reason: format!("its summary must have 1 to {STAGE_SUMMARY_LIMIT} characters"),
+            });
+        }
+        return None;
+    }
+
+    let mut functions = Vec::new();
+    let mut had_raw_functions = false;
+    if let Some(list) = obj.get("functions").and_then(Value::as_array) {
+        for item in list {
+            let Some(raw_fn) = item.as_str() else {
+                continue;
+            };
+            had_raw_functions = true;
+            if allow_any_node {
+                if let Some(at) = facts.resolve_node(raw_fn) {
+                    let id = facts.index.nodes()[at].id.clone();
+                    if !functions.contains(&id) {
+                        functions.push(id);
+                    }
+                }
+            } else {
+                match facts.function(raw_fn) {
+                    Ok(id) => {
+                        if !functions.contains(&id) {
+                            functions.push(id);
+                        }
+                    }
+                    Err(reason) => {
+                        if let Some(r) = report.as_deref_mut() {
+                            r.dropped.push(Dropped {
+                                what: cut(raw_fn, QUOTE_LIMIT),
+                                reason: format!("in {label}: {reason}"),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Some(CheckedStageEntry {
+        title,
+        summary,
+        functions,
+        had_raw_functions,
+    })
 }
 
 /// An address with each part that changes written `*`, without the
@@ -1208,38 +1518,14 @@ fn check_answer(text: &str, map: &Facts, existing: &BTreeSet<String>) -> Result<
         let mut broken: Option<String> = None;
         match entry.get("functions") {
             Some(Value::Array(list)) => {
-                for item in list {
-                    report.references += 1;
-                    let Some(raw) = item.as_str() else {
-                        report.unknown_references += 1;
-                        leave_out(
-                            &mut report,
-                            item.to_string(),
-                            format!("in {label}: a function id is text"),
-                        );
-                        continue;
-                    };
-                    match map.function(raw) {
-                        Ok(id) if functions.contains(&id) => {}
-                        Ok(_) if functions.len() >= FUNCTIONS_KEPT => leave_out(
-                            &mut report,
-                            raw.to_string(),
-                            format!("in {label}: at most {FUNCTIONS_KEPT} functions are kept"),
-                        ),
-                        Ok(id) => {
-                            files.extend(map.file_of(&id));
-                            functions.push(id);
-                        }
-                        Err(reason) => {
-                            report.unknown_references += 1;
-                            leave_out(
-                                &mut report,
-                                raw.to_string(),
-                                format!("in {label}: {reason}"),
-                            );
-                        }
-                    }
-                }
+                functions = check_functions(
+                    map,
+                    list,
+                    Some(&label),
+                    |_| Ok(()),
+                    &mut files,
+                    &mut report,
+                );
             }
             None => broken = Some("it lists no functions".to_string()),
             Some(_) => broken = Some("`functions` is not a list".to_string()),
@@ -1247,38 +1533,7 @@ fn check_answer(text: &str, map: &Facts, existing: &BTreeSet<String>) -> Result<
         match entry.get("requests") {
             None | Some(Value::Null) => {}
             Some(Value::Array(list)) => {
-                for item in list {
-                    report.references += 1;
-                    let Some(raw) = item.as_str() else {
-                        report.unknown_references += 1;
-                        leave_out(
-                            &mut report,
-                            item.to_string(),
-                            format!("in {label}: a request is text"),
-                        );
-                        continue;
-                    };
-                    match map.request(raw) {
-                        Ok((request, _)) if requests.contains(&request) => {}
-                        Ok(_) if requests.len() >= REQUESTS_KEPT => leave_out(
-                            &mut report,
-                            raw.to_string(),
-                            format!("in {label}: at most {REQUESTS_KEPT} requests are kept"),
-                        ),
-                        Ok((request, request_files)) => {
-                            files.extend(request_files.iter().cloned());
-                            requests.push(request);
-                        }
-                        Err(reason) => {
-                            report.unknown_references += 1;
-                            leave_out(
-                                &mut report,
-                                raw.to_string(),
-                                format!("in {label}: {reason}"),
-                            );
-                        }
-                    }
-                }
+                requests = check_requests(map, list, Some(&label), &mut files, &mut report);
             }
             Some(_) => broken = Some("`requests` is not a list".to_string()),
         }
@@ -1419,7 +1674,7 @@ fn check_answer(text: &str, map: &Facts, existing: &BTreeSet<String>) -> Result<
         let files = draft
             .files
             .into_iter()
-            .filter_map(|path| Some((path.clone(), map.hashes.get(&path)?.clone())))
+            .filter_map(|path| Some((path.clone(), map.hashes?.get(&path)?.clone())))
             .collect();
         Ok(NewFeature {
             place: place[draft.key.as_str()],
@@ -1478,7 +1733,7 @@ fn check_story(
                     what: "story.what_it_is".to_string(),
                     reason: format!("it has {len} characters, the limit is {STORY_WHAT_LIMIT}"),
                 });
-                cut(&cleaned, STORY_WHAT_LIMIT)
+                crate::plain::truncate_ellipsis(&cleaned, STORY_WHAT_LIMIT)
             } else {
                 cleaned
             }
@@ -1592,7 +1847,7 @@ fn check_story(
                 .and_then(Value::as_str)
                 .map(|s| clean_text(s, &map.names))
                 .filter(|s| !s.is_empty())
-                .map(|s| cut(&s, 160));
+                .map(|s| crate::plain::truncate_ellipsis(&s, 160));
 
             chapters.push(StoryChapter {
                 title,

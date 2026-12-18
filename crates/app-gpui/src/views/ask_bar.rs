@@ -11,19 +11,22 @@ use std::sync::Arc;
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    div, point, px, rgb, rgba, AnimationExt, AnyElement, BoxShadow, ClickEvent, FocusHandle,
-    FontWeight, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, Window,
+    div, px, rgb, rgba, AnimationExt, AnyElement, ClickEvent, FocusHandle, FontWeight,
+    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, Window,
 };
 use und_core::explain::{AskAnchor, AskAnswer, Explained};
 use und_core::view::GraphIndex;
 
 use crate::anim::{ease_out_anim, lerp, POPOVER_CLOSE_MS, POPOVER_TRANSITION_MS};
 use crate::assets::{FONT_MONO_FAMILY, FONT_UI_FAMILY};
-use crate::canvas::overview::StoryStop;
+use crate::canvas::overview::{StoryBeatKind, StoryStop};
 use crate::platform;
 use crate::theme::ThemeTokens;
-use crate::views::glass::{glass_pill, glass_surface_layer, GlassPillStyle, GlassSurfaceTone};
+use crate::views::glass::{
+    glass_chip, glass_floating_sheet, glass_pill, GlassPillStyle, PILL_HEIGHT_ACTION,
+    PILL_HEIGHT_SWITCH, PILL_HEIGHT_TOOLBAR,
+};
 
 pub type AskSimpleAction = Rc<dyn Fn(&mut Window, &mut gpui::App)>;
 pub type AskKeyAction = Rc<dyn Fn(&KeyDownEvent, &mut Window, &mut gpui::App)>;
@@ -42,31 +45,30 @@ pub const ASK_QUICK_SUGGESTIONS: [&str; 2] = [
 /// on structural, overview, or summary beats so Ask never asks nonsense like
 /// `"how does explain it in 30 seconds work?"`.
 pub fn smart_story_ask_seed(stop: &StoryStop, is_last_step: bool) -> Option<String> {
-    if is_last_step || stop.index == 0 || !stop.is_explained || stop.feature_keys.is_empty() {
+    if is_last_step
+        || stop.beat_kind != StoryBeatKind::FeatureChapter
+        || !stop.is_explained
+        || stop.feature_keys.is_empty()
+    {
         return None;
     }
     let clean = stop.title.trim();
     if clean.is_empty() {
         return None;
     }
-    let lower = clean.to_ascii_lowercase();
-    let is_structural = matches!(
-        lower.as_str(),
-        "what this project is"
-            | "what it's made of"
-            | "where each part starts"
-            | "what happens when it runs"
-            | "what most of the code uses"
-            | "explain it in 30 seconds"
-    ) || lower.starts_with("explain it ")
-        || lower.starts_with("what this ")
-        || lower.starts_with("what it's ")
-        || (lower.starts_with("how ") && lower.contains(" talks to "))
-        || (lower.starts_with("part ") && lower[5..].chars().all(|c| c.is_ascii_digit()));
-    if is_structural {
-        return None;
-    }
-    Some(format!("how does {lower} work?"))
+    Some(format!("how does {} work?", clean.to_ascii_lowercase()))
+}
+
+/// Mutually exclusive status of the floating Ask bar.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum AskStatus {
+    #[default]
+    Idle,
+    Loading {
+        agent_name: String,
+    },
+    NoAgent,
+    Error(String),
 }
 
 /// Per-window state for the floating code-verified Ask bar.
@@ -74,15 +76,12 @@ pub fn smart_story_ask_seed(stop: &StoryStop, is_last_step: bool) -> Option<Stri
 pub struct AskBarState {
     pub open: bool,
     pub query: String,
-    pub loading: bool,
-    pub error: Option<String>,
-    pub no_agent_notice: bool,
+    pub status: AskStatus,
     pub active_answer: Option<AskAnswer>,
     pub history: Vec<AskAnswer>,
     pub active_stage: Option<usize>,
     pub generation: u64,
     pub cancel: Arc<AtomicBool>,
-    pub agent_name: Option<String>,
 }
 
 impl Default for AskBarState {
@@ -90,25 +89,75 @@ impl Default for AskBarState {
         Self {
             open: false,
             query: String::new(),
-            loading: false,
-            error: None,
-            no_agent_notice: false,
+            status: AskStatus::Idle,
             active_answer: None,
             history: Vec::new(),
             active_stage: None,
             generation: 0,
             cancel: Arc::new(AtomicBool::new(false)),
-            agent_name: None,
         }
     }
 }
 
 impl AskBarState {
+    /// Marks an agent question as in-flight, clearing any previous error or notice.
+    pub fn set_loading(&mut self, agent_name: impl Into<String>) {
+        self.status = AskStatus::Loading {
+            agent_name: agent_name.into(),
+        };
+    }
+
+    /// Shows the inline "turn on a coding agent in settings" notice.
+    pub fn set_no_agent(&mut self) {
+        self.status = AskStatus::NoAgent;
+    }
+
+    /// Shows an inline error message and clears any loading or notice state.
+    pub fn set_error(&mut self, msg: String) {
+        self.status = AskStatus::Error(msg);
+    }
+
+    /// Clears an active error message without disturbing an in-flight request.
+    pub fn clear_error(&mut self) {
+        if matches!(self.status, AskStatus::Error(_)) {
+            self.status = AskStatus::Idle;
+        }
+    }
+
+    /// Returns true while a question is actively running through an agent.
+    pub fn is_loading(&self) -> bool {
+        matches!(self.status, AskStatus::Loading { .. })
+    }
+
+    /// Returns true when the inline no-agent notice should be shown.
+    pub fn is_no_agent(&self) -> bool {
+        matches!(self.status, AskStatus::NoAgent)
+    }
+
+    /// Returns the active error message, if any.
+    pub fn error(&self) -> Option<&str> {
+        match &self.status {
+            AskStatus::Error(msg) => Some(msg.as_str()),
+            _ => None,
+        }
+    }
+
+    fn loading_agent_name(&self) -> Option<&str> {
+        match &self.status {
+            AskStatus::Loading { agent_name } if !agent_name.is_empty() => {
+                Some(agent_name.as_str())
+            }
+            _ => None,
+        }
+    }
+
     /// Cancels any in-flight agent question and bumps the generation counter.
     pub fn cancel_running(&mut self) {
         self.cancel.store(true, Ordering::Relaxed);
         self.cancel = Arc::new(AtomicBool::new(false));
-        self.loading = false;
+        if matches!(self.status, AskStatus::Loading { .. }) {
+            self.status = AskStatus::Idle;
+        }
         self.generation = self.generation.wrapping_add(1);
     }
 
@@ -117,8 +166,7 @@ impl AskBarState {
         self.cancel_running();
         self.open = false;
         self.query.clear();
-        self.error = None;
-        self.no_agent_notice = false;
+        self.status = AskStatus::Idle;
         self.active_answer = None;
         self.active_stage = None;
         self.history = history;
@@ -129,8 +177,9 @@ impl AskBarState {
     /// overview beats open cleanly with contextual placeholder + quick chips.
     pub fn open_with_seed(&mut self, seed: Option<&str>) {
         self.open = true;
-        self.error = None;
-        self.no_agent_notice = false;
+        if !self.is_loading() {
+            self.status = AskStatus::Idle;
+        }
         match seed.map(str::trim).filter(|s| !s.is_empty()) {
             Some(prompt) => self.query = prompt.to_string(),
             None => self.query.clear(),
@@ -139,9 +188,7 @@ impl AskBarState {
 
     /// Records a newly validated answer as active and prepends it to history.
     pub fn set_answer(&mut self, answer: AskAnswer) {
-        self.loading = false;
-        self.error = None;
-        self.no_agent_notice = false;
+        self.status = AskStatus::Idle;
         self.active_stage = (!answer.stages.is_empty()).then_some(0);
         let q_lower = answer.question.to_ascii_lowercase();
         self.history
@@ -155,8 +202,9 @@ impl AskBarState {
     pub fn select_history(&mut self, idx: usize) {
         if let Some(answer) = self.history.get(idx).cloned() {
             self.query = answer.question.clone();
-            self.error = None;
-            self.no_agent_notice = false;
+            if !self.is_loading() {
+                self.status = AskStatus::Idle;
+            }
             self.active_stage = (!answer.stages.is_empty()).then_some(0);
             self.active_answer = Some(answer);
         }
@@ -166,14 +214,15 @@ impl AskBarState {
     pub fn push_char(&mut self, ch: char) {
         if self.query.chars().count() < 260 {
             self.query.push(ch);
-            self.error = None;
-            self.no_agent_notice = false;
+            if !self.is_loading() {
+                self.status = AskStatus::Idle;
+            }
         }
     }
 
     /// Deletes the last character from the Ask input.
     pub fn pop_char(&mut self) -> bool {
-        self.error = None;
+        self.clear_error();
         self.query.pop().is_some()
     }
 }
@@ -208,7 +257,7 @@ pub fn render_ask_trigger(theme: &ThemeTokens, on_open: AskSimpleAction) -> AnyE
         "ask-bar-trigger-btn",
         "Ask",
         GlassPillStyle::Quiet,
-        32.0,
+        PILL_HEIGHT_TOOLBAR,
         theme.canvas_bg,
         theme,
     )
@@ -307,7 +356,7 @@ pub fn render_ask_bar(props: AskBarProps<'_>, actions: AskBarActions) -> AnyElem
         .relative()
         .flex_1()
         .min_w_0()
-        .h(px(34.0))
+        .h(px(PILL_HEIGHT_ACTION))
         .px(px(11.0))
         .rounded(px(10.0))
         .bg(rgb(theme.surface_primary))
@@ -334,12 +383,12 @@ pub fn render_ask_bar(props: AskBarProps<'_>, actions: AskBarActions) -> AnyElem
                 .child(state.query.clone())
         });
 
-    let primary_btn = if state.loading {
+    let primary_btn = if state.is_loading() {
         glass_pill(
             "ask-bar-stop-btn",
             "Stop",
             GlassPillStyle::Quiet,
-            34.0,
+            PILL_HEIGHT_ACTION,
             theme.surface_sheet,
             theme,
         )
@@ -354,7 +403,7 @@ pub fn render_ask_bar(props: AskBarProps<'_>, actions: AskBarActions) -> AnyElem
             "ask-bar-submit-btn",
             "Ask",
             GlassPillStyle::Main,
-            34.0,
+            PILL_HEIGHT_ACTION,
             theme.surface_sheet,
             theme,
         )
@@ -370,7 +419,7 @@ pub fn render_ask_bar(props: AskBarProps<'_>, actions: AskBarActions) -> AnyElem
         "ask-bar-close-btn",
         "Close",
         GlassPillStyle::Quiet,
-        34.0,
+        PILL_HEIGHT_ACTION,
         theme.surface_sheet,
         theme,
     )
@@ -389,10 +438,10 @@ pub fn render_ask_bar(props: AskBarProps<'_>, actions: AskBarActions) -> AnyElem
         .child(primary_btn)
         .child(close_btn);
 
-    let thinking_row = state.loading.then(|| {
-        let label = match state.agent_name.as_deref() {
-            Some(name) if !name.is_empty() => format!("checking the code with {name}…"),
-            _ => "checking the code…".to_string(),
+    let thinking_row = state.is_loading().then(|| {
+        let label = match state.loading_agent_name() {
+            Some(name) => format!("checking the code with {name}…"),
+            None => "checking the code…".to_string(),
         };
         div()
             .debug_selector(|| "ask-bar-thinking".to_string())
@@ -404,7 +453,7 @@ pub fn render_ask_bar(props: AskBarProps<'_>, actions: AskBarActions) -> AnyElem
             .child(label)
     });
 
-    let no_agent_row = state.no_agent_notice.then(|| {
+    let no_agent_row = state.is_no_agent().then(|| {
         let on_settings = actions.on_open_agent_settings.clone();
         div()
             .debug_selector(|| "ask-bar-no-agent".to_string())
@@ -443,7 +492,7 @@ pub fn render_ask_bar(props: AskBarProps<'_>, actions: AskBarActions) -> AnyElem
             )
     });
 
-    let error_row = state.error.as_ref().map(|err| {
+    let error_row = state.error().map(|err| {
         div()
             .debug_selector(|| "ask-bar-error".to_string())
             .w_full()
@@ -452,7 +501,7 @@ pub fn render_ask_bar(props: AskBarProps<'_>, actions: AskBarActions) -> AnyElem
             .text_size(px(12.0))
             .line_height(px(17.0))
             .text_color(rgb(theme.accent_claim))
-            .child(err.clone())
+            .child(err.to_string())
     });
 
     let answer_section = state.active_answer.as_ref().map(|answer| {
@@ -465,37 +514,28 @@ pub fn render_ask_bar(props: AskBarProps<'_>, actions: AskBarActions) -> AnyElem
                 let label = format_anchor_label(anchor, props.index, props.explained);
                 let anchor_clone = anchor.clone();
                 let on_click = actions.on_click_anchor.clone();
-                div()
-                    .id(SharedString::from(format!("ask-anchor-chip-{idx}")))
-                    .debug_selector(|| format!("ask-anchor-chip-{idx}"))
-                    .relative()
-                    .overflow_hidden()
-                    .h(px(24.0))
-                    .px(px(8.0))
-                    .rounded_full()
-                    .bg(rgb(theme.surface_primary))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(rgb(theme.surface_elevated)))
-                    .active(|s| s.opacity(0.84))
-                    .flex()
-                    .items_center()
-                    .child(glass_surface_layer(
-                        999.0,
-                        theme.mode,
-                        GlassSurfaceTone::ToolbarCapsule,
-                    ))
-                    .child(
-                        div()
-                            .relative()
-                            .font_family(FONT_MONO_FAMILY)
-                            .text_size(px(11.0))
-                            .text_color(rgb(theme.accent_outgoing))
-                            .child(label),
-                    )
-                    .on_click(move |_: &ClickEvent, window, cx| {
-                        on_click(anchor_clone.clone(), window, cx);
-                    })
-                    .into_any_element()
+                glass_chip(
+                    SharedString::from(format!("ask-anchor-chip-{idx}")),
+                    24.0,
+                    8.0,
+                    rgb(theme.surface_primary).into(),
+                    rgb(theme.surface_elevated).into(),
+                    None,
+                    theme,
+                )
+                .debug_selector(move || format!("ask-anchor-chip-{idx}"))
+                .child(
+                    div()
+                        .relative()
+                        .font_family(FONT_MONO_FAMILY)
+                        .text_size(px(11.0))
+                        .text_color(rgb(theme.accent_outgoing))
+                        .child(label),
+                )
+                .on_click(move |_: &ClickEvent, window, cx| {
+                    on_click(anchor_clone.clone(), window, cx);
+                })
+                .into_any_element()
             })
             .collect();
 
@@ -672,44 +712,32 @@ pub fn render_ask_bar(props: AskBarProps<'_>, actions: AskBarActions) -> AnyElem
 
     let quick_chips_row = (state.query.is_empty()
         && state.active_answer.is_none()
-        && !state.loading
-        && !state.no_agent_notice)
+        && !state.is_loading()
+        && !state.is_no_agent())
         .then(|| {
             let chips: Vec<AnyElement> = ASK_QUICK_SUGGESTIONS
                 .iter()
                 .enumerate()
                 .map(|(idx, &prompt)| {
                     let on_pick = actions.on_pick_suggestion.clone();
-                    div()
-                        .id(SharedString::from(format!("ask-quick-chip-{idx}")))
-                        .debug_selector(move || format!("ask-quick-chip-{idx}"))
-                        .relative()
-                        .overflow_hidden()
-                        .h(px(26.0))
-                        .px(px(10.0))
-                        .rounded_full()
-                        .bg(rgba(theme.control_bg))
-                        .hover(|s| {
-                            s.bg(rgba(theme.control_hover_bg))
-                                .text_color(rgb(theme.text_primary))
-                        })
-                        .active(|s| s.opacity(0.86))
-                        .cursor_pointer()
-                        .flex()
-                        .items_center()
-                        .font_family(FONT_UI_FAMILY)
-                        .text_size(px(11.5))
-                        .text_color(rgb(theme.text_secondary))
-                        .child(glass_surface_layer(
-                            999.0,
-                            theme.mode,
-                            GlassSurfaceTone::ToolbarCapsule,
-                        ))
-                        .child(div().relative().whitespace_nowrap().child(prompt))
-                        .on_click(move |_: &ClickEvent, window, cx| {
-                            on_pick(prompt.to_string(), window, cx);
-                        })
-                        .into_any_element()
+                    glass_chip(
+                        SharedString::from(format!("ask-quick-chip-{idx}")),
+                        PILL_HEIGHT_SWITCH,
+                        10.0,
+                        rgba(theme.control_bg).into(),
+                        rgba(theme.control_hover_bg).into(),
+                        Some(theme.text_primary),
+                        theme,
+                    )
+                    .debug_selector(move || format!("ask-quick-chip-{idx}"))
+                    .font_family(FONT_UI_FAMILY)
+                    .text_size(px(11.5))
+                    .text_color(rgb(theme.text_secondary))
+                    .child(div().relative().whitespace_nowrap().child(prompt))
+                    .on_click(move |_: &ClickEvent, window, cx| {
+                        on_pick(prompt.to_string(), window, cx);
+                    })
+                    .into_any_element()
                 })
                 .collect();
             div()
@@ -722,30 +750,10 @@ pub fn render_ask_bar(props: AskBarProps<'_>, actions: AskBarActions) -> AnyElem
                 .children(chips)
         });
 
-    let card = div()
-        .id("ask-bar-card")
-        .debug_selector(|| "ask-bar-card".to_string())
-        .relative()
-        .w(px(460.0))
-        .max_w_full()
-        .rounded(px(14.0))
-        .overflow_hidden()
-        .bg(rgb(theme.surface_sheet))
-        .shadow(vec![BoxShadow {
-            color: rgba(0x0000_0044).into(),
-            offset: point(px(0.0), px(10.0)),
-            blur_radius: px(24.0),
-            spread_radius: px(-4.0),
-        }])
-        .occlude()
+    let card = glass_floating_sheet("ask-bar-card", "ask-bar-card", 460.0, 14.0, theme)
         .on_mouse_down(MouseButton::Left, |_, _, cx| {
             cx.stop_propagation();
         })
-        .child(glass_surface_layer(
-            14.0,
-            theme.mode,
-            GlassSurfaceTone::Card,
-        ))
         .child(
             div()
                 .relative()
@@ -834,8 +842,45 @@ mod tests {
     }
 
     #[test]
+    fn ask_status_transitions_stay_mutually_exclusive() {
+        let mut state = AskBarState::default();
+        assert_eq!(state.status, AskStatus::Idle);
+        assert!(!state.is_loading());
+        assert!(!state.is_no_agent());
+        assert_eq!(state.error(), None);
+
+        state.set_no_agent();
+        assert!(state.is_no_agent());
+        assert!(!state.is_loading());
+        assert_eq!(state.error(), None);
+
+        state.set_error("bad query".to_string());
+        assert_eq!(state.error(), Some("bad query"));
+        assert!(!state.is_no_agent());
+
+        state.clear_error();
+        assert_eq!(state.status, AskStatus::Idle);
+
+        state.set_loading("Claude Code");
+        assert!(state.is_loading());
+        assert_eq!(state.loading_agent_name(), Some("Claude Code"));
+
+        // clear_error must not clobber an in-flight request.
+        state.clear_error();
+        assert!(state.is_loading());
+
+        state.cancel_running();
+        assert_eq!(state.status, AskStatus::Idle);
+        assert_eq!(state.generation, 1);
+    }
+
+    #[test]
     fn smart_story_ask_seed_skips_structural_beats_and_seeds_real_feature_chapters() {
-        let make_stop = |index: usize, title: &str, explained: bool, feats: &[&str]| StoryStop {
+        let make_stop = |index: usize,
+                         beat_kind: StoryBeatKind,
+                         title: &str,
+                         explained: bool,
+                         feats: &[&str]| StoryStop {
             index,
             title: title.to_string(),
             short_subtitle: String::new(),
@@ -844,38 +889,69 @@ mod tests {
             key_files: Vec::new(),
             feature_keys: feats.iter().map(|s| (*s).to_string()).collect(),
             is_explained: explained,
+            beat_kind,
         };
 
         // Beat 0 overview beat must open empty even when explained has a lead feature key.
         assert_eq!(
             smart_story_ask_seed(
-                &make_stop(0, "what this project is", true, &["upload"]),
-                false
+                &make_stop(
+                    0,
+                    StoryBeatKind::Overview,
+                    "what this project is",
+                    true,
+                    &["upload"],
+                ),
+                false,
             ),
             None
         );
         // Final summary beat must NEVER pre-fill "how does explain it in 30 seconds work?".
         assert_eq!(
             smart_story_ask_seed(
-                &make_stop(5, "explain it in 30 seconds", true, &["upload"]),
-                true
+                &make_stop(
+                    5,
+                    StoryBeatKind::Summary,
+                    "explain it in 30 seconds",
+                    true,
+                    &["upload"],
+                ),
+                true,
             ),
             None
         );
         assert_eq!(
-            smart_story_ask_seed(&make_stop(5, "explain it in 30 seconds", false, &[]), true),
+            smart_story_ask_seed(
+                &make_stop(
+                    5,
+                    StoryBeatKind::Summary,
+                    "explain it in 30 seconds",
+                    false,
+                    &[],
+                ),
+                true,
+            ),
             None
         );
         // Unexplained structural beats open empty.
         assert_eq!(
-            smart_story_ask_seed(&make_stop(1, "what it's made of", false, &[]), false),
+            smart_story_ask_seed(
+                &make_stop(1, StoryBeatKind::Structural, "what it's made of", false, &[]),
+                false,
+            ),
             None
         );
         // Real explained feature chapter gets a crisp contextual seed.
         assert_eq!(
             smart_story_ask_seed(
-                &make_stop(2, "uploading a video", true, &["upload-video"]),
-                false
+                &make_stop(
+                    2,
+                    StoryBeatKind::FeatureChapter,
+                    "uploading a video",
+                    true,
+                    &["upload-video"],
+                ),
+                false,
             ),
             Some("how does uploading a video work?".to_string())
         );

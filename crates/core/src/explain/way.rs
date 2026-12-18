@@ -7,12 +7,12 @@ use anyhow::{bail, Result};
 use serde_json::Value;
 
 use super::{
-    clean_text, cut, find_answer, Dropped, ExplainReport, Facts, FeatureStage, Note, NoteKind,
-    Refused, Stop, QUOTE_LIMIT, STAGES_KEPT, STAGE_SUMMARY_LIMIT, STAGE_TITLE_LIMIT,
+    check_stage_entry, clean_text, cut, find_answer, require_key, with_explain_run, Dropped,
+    ExplainReport, Facts, FeatureStage, Note, NoteKind, Refused, Stop, QUOTE_LIMIT, STAGES_KEPT,
 };
 use crate::model::NodeKind;
 use crate::requests::requests_in_store;
-use crate::store::{RunOutcome, Store};
+use crate::store::Store;
 use crate::view::GraphIndex;
 
 /// The most stops and notes kept for one feature, and the fewest stops a
@@ -35,15 +35,13 @@ pub fn apply_way(store: &mut Store, key: &str, text: &str) -> Result<ExplainRepo
         .find(|f| f.key == key)
         .map(|f| f.agent)
         .unwrap_or_default();
-    let run = store.start_explain_run(&agent, None, 0)?;
-    let result = apply_way_in_run(store, key, text, run);
-    let outcome = match &result {
-        Ok(_) => RunOutcome::Stored,
-        Err(error) if error.is::<Refused>() => RunOutcome::Refused,
-        Err(_) => RunOutcome::Failed,
-    };
-    store.finish_explain_run(run, outcome, None, false)?;
-    result
+    with_explain_run(
+        store,
+        &agent,
+        0,
+        |_| None,
+        |store, run| apply_way_in_run(store, key, text, run),
+    )
 }
 
 /// `apply_way` for a run the caller started and finishes itself.
@@ -62,17 +60,7 @@ pub fn apply_way_in_run(
     let facts = Facts::new(&index, &requests, &hashes);
 
     let answer = find_answer(text, "way").map_err(Refused)?;
-    match answer.get("key").and_then(Value::as_str).map(str::trim) {
-        Some(given) if given == key => {}
-        Some(given) => {
-            return Err(Refused(format!(
-                "it is about the feature \"{}\", not \"{key}\"",
-                cut(given, QUOTE_LIMIT)
-            ))
-            .into())
-        }
-        None => return Err(Refused(format!("it does not say \"key\": \"{key}\"")).into()),
-    }
+    require_key(&answer, key)?;
     let Some(Value::Array(stops)) = answer.get("way") else {
         return Err(Refused("`way` is not a list".to_string()).into());
     };
@@ -249,13 +237,6 @@ fn check_stages(
     let mut stages = Vec::new();
     for (idx, entry) in raw_stages.iter().enumerate() {
         let label = format!("stage {}", idx + 1);
-        let Some(obj) = entry.as_object() else {
-            report.dropped.push(Dropped {
-                what: label,
-                reason: "it is not an object".to_string(),
-            });
-            continue;
-        };
         if stages.len() >= STAGES_KEPT {
             report.dropped.push(Dropped {
                 what: label,
@@ -263,57 +244,20 @@ fn check_stages(
             });
             continue;
         }
-        let title = obj
-            .get("title")
-            .and_then(Value::as_str)
-            .map(|raw| clean_text(raw, &facts.names))
-            .unwrap_or_default();
-        let summary = obj
-            .get("summary")
-            .and_then(Value::as_str)
-            .map(|raw| clean_text(raw, &facts.names))
-            .unwrap_or_default();
-        if title.is_empty() || title.chars().count() > STAGE_TITLE_LIMIT {
-            report.dropped.push(Dropped {
-                what: label,
-                reason: format!("its title must have 1 to {STAGE_TITLE_LIMIT} characters"),
-            });
+        let Some(parsed) = check_stage_entry(facts, entry, false, &label, Some(&mut *report))
+        else {
             continue;
-        }
-        if summary.is_empty() || summary.chars().count() > STAGE_SUMMARY_LIMIT {
-            report.dropped.push(Dropped {
-                what: label,
-                reason: format!("its summary must have 1 to {STAGE_SUMMARY_LIMIT} characters"),
-            });
-            continue;
-        }
-
-        let mut functions = Vec::new();
-        if let Some(list) = obj.get("functions").and_then(Value::as_array) {
-            for item in list {
-                if let Some(raw_fn) = item.as_str() {
-                    match facts.function(raw_fn) {
-                        Ok(id) => {
-                            if !functions.contains(&id) {
-                                if let Some(file) = facts.file_of(&id) {
-                                    files.insert(file);
-                                }
-                                functions.push(id);
-                            }
-                        }
-                        Err(reason) => {
-                            report.dropped.push(Dropped {
-                                what: cut(raw_fn, QUOTE_LIMIT),
-                                reason: format!("in {label}: {reason}"),
-                            });
-                        }
-                    }
-                }
+        };
+        let mut functions = parsed.functions;
+        for id in &functions {
+            if let Some(file) = facts.file_of(id) {
+                files.insert(file);
             }
         }
 
-        let parsed_range = obj
-            .get("stop_range")
+        let parsed_range = entry
+            .as_object()
+            .and_then(|obj| obj.get("stop_range"))
             .and_then(Value::as_array)
             .and_then(|arr| {
                 if arr.len() == 2 {
@@ -354,8 +298,8 @@ fn check_stages(
         }
 
         stages.push(FeatureStage {
-            title,
-            summary,
+            title: parsed.title,
+            summary: parsed.summary,
             functions,
             stop_range,
         });

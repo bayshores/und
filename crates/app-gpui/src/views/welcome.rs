@@ -27,8 +27,7 @@ use und_core::{scan, ScanOptions, ScanProgress, ScanStopped};
 
 use crate::agent::{self, AgentDid, AgentMark, AgentTrail};
 use crate::anim::{
-    ease_out_anim, lerp, CameraTween, CAMERA_GLIDE_MS, PAGE_TRANSITION_MS, POPOVER_CLOSE_MS,
-    POPOVER_TRANSITION_MS, SHEET_TRANSITION_MS,
+    ease_out_anim, lerp, CameraTween, CAMERA_GLIDE_MS, PAGE_TRANSITION_MS, SHEET_TRANSITION_MS,
 };
 use crate::assets::{FONT_MONO_FAMILY, FONT_UI_FAMILY, UND_WORDMARK};
 use crate::canvas::overview::{StoryState, StoryStop};
@@ -73,16 +72,14 @@ use crate::views::diff_sheet::{
 };
 use crate::views::frame::workspace;
 use crate::views::glass::{
-    animated_glass_switch, glass_card, glass_panel, glass_pill, glass_surface_layer,
-    AnimatedSwitchOption, GlassPillStyle, GlassSurfaceTone, SwitchGlideState, PILL_HEIGHT_ACTION,
-    PILL_HEIGHT_SWITCH, POPOVER_RADIUS,
+    animated_glass_switch, glass_pill, glass_surface_layer, AnimatedSwitchOption, GlassPillStyle,
+    GlassSurfaceTone, SwitchGlideState,
 };
 use crate::views::glass_button::glass_button;
 use crate::views::outline_sheet::{
     render_outline_sheet, OutlineCache, OutlineOffer, OutlineSheetProps,
 };
 use crate::views::quiz_sheet::{render_quiz_sheet, QuizSheetActions, QuizSheetProps};
-use crate::views::search_modal::{render_search_modal, SearchModalActions, SearchModalProps};
 use crate::views::story_sheet::{StoryExtraActions, StorySheet};
 use crate::views::themes_popover::{PanelKey, SettingsSection, ThemesPopover};
 use crate::views::toolbar::{render_toolbar, ToolbarActions, ToolbarProps};
@@ -167,15 +164,7 @@ enum MapReload {
 /// Themes popover.
 pub struct ShellWindow {
     themes_popover: Entity<ThemesPopover>,
-    themes_open: bool,
-    themes_closing: bool,
-    themes_close_gen: u64,
-    projects_open: bool,
-    projects_closing: bool,
-    projects_open_gen: u64,
-    projects_close_gen: u64,
-    search_closing: bool,
-    search_close_gen: u64,
+    overlays: overlays::ShellOverlayController,
     hovered_card_id: Option<String>,
     scanning: Option<ScanState>,
     /// How many readings were started, to tell them apart.
@@ -208,8 +197,6 @@ pub struct ShellWindow {
     drag_moved: bool,
     prev_tab: ActiveTab,
     tab_change_gen: u64,
-    themes_open_gen: u64,
-    search_open_gen: u64,
     search_caret_visible: bool,
     search_caret_gen: u64,
     search_caret_pending: bool,
@@ -226,9 +213,6 @@ pub struct ShellWindow {
     ask_focus: FocusHandle,
     /// Floating code-verified Ask bar state (Map & Story).
     ask_bar: AskBarState,
-    ask_closing: bool,
-    ask_open_gen: u64,
-    ask_close_gen: u64,
     story_enter_gen: u64,
     /// Clicked 3D block/feature popover inside full-canvas Story mode.
     story_picked_block: Option<StoryBlockPopover>,
@@ -396,15 +380,7 @@ impl ShellWindow {
 
         let mut this = Self {
             themes_popover,
-            themes_open: open_themes_on_start,
-            themes_closing: false,
-            themes_close_gen: 0,
-            projects_open: false,
-            projects_closing: false,
-            projects_open_gen: 0,
-            projects_close_gen: 0,
-            search_closing: false,
-            search_close_gen: 0,
+            overlays: overlays::ShellOverlayController::new(open_themes_on_start),
             hovered_card_id: None,
             scanning: None,
             scan_count: 0,
@@ -427,8 +403,6 @@ impl ShellWindow {
             drag_moved: false,
             prev_tab: ActiveTab::Map,
             tab_change_gen: 0,
-            themes_open_gen: 0,
-            search_open_gen: 0,
             search_caret_visible: true,
             search_caret_gen: 0,
             search_caret_pending: false,
@@ -441,9 +415,6 @@ impl ShellWindow {
             search_focus,
             ask_focus,
             ask_bar: AskBarState::default(),
-            ask_closing: false,
-            ask_open_gen: 0,
-            ask_close_gen: 0,
             story_enter_gen: 0,
             story_picked_block: None,
             show_walk_code: false,
@@ -742,273 +713,6 @@ impl ShellWindow {
         }
     }
 
-    pub fn open_settings(&mut self, section: SettingsSection, cx: &mut Context<Self>) {
-        let already_in_section = self.themes_open
-            && !self.themes_closing
-            && self.themes_popover.read(cx).active_section() == section;
-        if already_in_section {
-            self.close_themes(cx);
-            return;
-        }
-        sound::play(Moment::Press);
-        let snapshot = self.agent_snapshot(cx);
-        self.themes_popover.update(cx, |panel, cx| {
-            panel.forget_cursor();
-            panel.sync_agent_snapshot(snapshot);
-            panel.set_section(section, cx);
-        });
-        crate::cli_tool::refresh(cx);
-        let project_root = self.project.as_ref().map(|proj| proj.root.clone());
-        agent_view::refresh_agents_for_project(project_root, cx);
-        self.themes_open = true;
-        self.themes_closing = false;
-        self.themes_close_gen = self.themes_close_gen.wrapping_add(1);
-        self.themes_open_gen = self.themes_open_gen.wrapping_add(1);
-        self.projects_open = false;
-        self.projects_closing = false;
-        self.projects_close_gen = self.projects_close_gen.wrapping_add(1);
-        if let Some(proj) = self.project.as_mut() {
-            proj.search_open = false;
-            self.search_closing = false;
-            self.search_close_gen = self.search_close_gen.wrapping_add(1);
-        }
-        cx.notify();
-    }
-
-    pub fn toggle_themes(&mut self, cx: &mut Context<Self>) {
-        if self.themes_open && !self.themes_closing {
-            self.close_themes(cx);
-            return;
-        }
-        self.open_settings(SettingsSection::Themes, cx);
-    }
-
-    pub fn close_themes(&mut self, cx: &mut Context<Self>) {
-        if !self.themes_open || self.themes_closing {
-            return;
-        }
-        if platform::reduce_motion_enabled() {
-            self.themes_open = false;
-            self.themes_closing = false;
-            cx.notify();
-            return;
-        }
-        self.themes_closing = true;
-        self.themes_close_gen = self.themes_close_gen.wrapping_add(1);
-        let gen = self.themes_close_gen;
-        cx.notify();
-        cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(POPOVER_CLOSE_MS))
-                .await;
-            let _ = this.update(cx, |view, cx| {
-                if view.themes_closing && view.themes_close_gen == gen {
-                    view.themes_open = false;
-                    view.themes_closing = false;
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
-    }
-
-    pub fn toggle_projects(&mut self, cx: &mut Context<Self>) {
-        if self.project.is_none() {
-            return;
-        }
-        if self.projects_open && !self.projects_closing {
-            self.close_projects(cx);
-            return;
-        }
-        sound::play(Moment::Press);
-        self.projects_open = true;
-        self.projects_closing = false;
-        self.projects_close_gen = self.projects_close_gen.wrapping_add(1);
-        self.projects_open_gen = self.projects_open_gen.wrapping_add(1);
-        self.themes_open = false;
-        self.themes_closing = false;
-        self.themes_close_gen = self.themes_close_gen.wrapping_add(1);
-        if let Some(proj) = self.project.as_mut() {
-            proj.search_open = false;
-            self.search_closing = false;
-            self.search_close_gen = self.search_close_gen.wrapping_add(1);
-        }
-        cx.notify();
-    }
-
-    pub fn close_projects(&mut self, cx: &mut Context<Self>) {
-        if !self.projects_open || self.projects_closing {
-            return;
-        }
-        if platform::reduce_motion_enabled() {
-            self.projects_open = false;
-            self.projects_closing = false;
-            cx.notify();
-            return;
-        }
-        self.projects_closing = true;
-        self.projects_close_gen = self.projects_close_gen.wrapping_add(1);
-        let gen = self.projects_close_gen;
-        cx.notify();
-        cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(POPOVER_CLOSE_MS))
-                .await;
-            let _ = this.update(cx, |view, cx| {
-                if view.projects_closing && view.projects_close_gen == gen {
-                    view.projects_open = false;
-                    view.projects_closing = false;
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
-    }
-
-    fn reset_search_caret(&mut self) {
-        self.search_caret_visible = true;
-        self.search_caret_gen = self.search_caret_gen.wrapping_add(1);
-        self.search_caret_pending = false;
-    }
-
-    pub fn toggle_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.project.as_ref().is_some_and(|p| p.search_open) && !self.search_closing {
-            self.close_search(window, cx);
-            return;
-        }
-        self.open_search(window, cx);
-    }
-
-    pub fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(proj) = self.project.as_mut() else {
-            return;
-        };
-        self.themes_open = false;
-        self.themes_closing = false;
-        self.themes_close_gen = self.themes_close_gen.wrapping_add(1);
-        self.projects_open = false;
-        self.projects_closing = false;
-        self.projects_close_gen = self.projects_close_gen.wrapping_add(1);
-        self.search_closing = false;
-        self.search_close_gen = self.search_close_gen.wrapping_add(1);
-        self.search_open_gen = self.search_open_gen.wrapping_add(1);
-        sound::play(Moment::View);
-        proj.search_open = true;
-        proj.search_query.clear();
-        proj.search_selected_idx = 0;
-        self.reset_search_caret();
-        window.focus(&self.search_focus);
-        cx.notify();
-    }
-
-    pub fn close_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let is_open = self.project.as_ref().is_some_and(|p| p.search_open);
-        if !is_open || self.search_closing {
-            return;
-        }
-        self.reset_search_caret();
-        if platform::reduce_motion_enabled() {
-            if let Some(proj) = self.project.as_mut() {
-                proj.search_open = false;
-            }
-            self.search_closing = false;
-            window.focus(&self.root_focus);
-            cx.notify();
-            return;
-        }
-        self.search_closing = true;
-        self.search_close_gen = self.search_close_gen.wrapping_add(1);
-        let gen = self.search_close_gen;
-        window.focus(&self.root_focus);
-        cx.notify();
-        cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(POPOVER_CLOSE_MS))
-                .await;
-            let _ = this.update(cx, |view, cx| {
-                if view.search_closing && view.search_close_gen == gen {
-                    if let Some(proj) = view.project.as_mut() {
-                        proj.search_open = false;
-                    }
-                    view.search_closing = false;
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
-    }
-
-    fn handle_search_key_down(
-        &mut self,
-        event: &KeyDownEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let key = event.keystroke.key.as_str();
-        match key {
-            "escape" => {
-                self.close_search(window, cx);
-                return;
-            }
-            "up" => {
-                if let Some(proj) = self.project.as_mut() {
-                    proj.search_selected_idx = proj.search_selected_idx.saturating_sub(1);
-                    cx.notify();
-                }
-                return;
-            }
-            "down" => {
-                if let Some(proj) = self.project.as_mut() {
-                    let count = proj
-                        .search_results
-                        .get(&proj.index, &proj.search_query)
-                        .len();
-                    if count > 0 {
-                        proj.search_selected_idx = (proj.search_selected_idx + 1).min(count - 1);
-                        cx.notify();
-                    }
-                }
-                return;
-            }
-            "enter" => {
-                let target = self.project.as_mut().and_then(|proj| {
-                    let hits = proj.search_results.get(&proj.index, &proj.search_query);
-                    hits.get(proj.search_selected_idx)
-                        .or_else(|| hits.first())
-                        .map(|h| h.file_id.clone())
-                });
-                if let Some(file_id) = target {
-                    self.jump_to_file(file_id, window, cx);
-                }
-                return;
-            }
-            "backspace" => {
-                if let Some(proj) = self.project.as_mut() {
-                    proj.search_query.pop();
-                    proj.search_selected_idx = 0;
-                    self.reset_search_caret();
-                    cx.notify();
-                }
-                return;
-            }
-            _ => {}
-        }
-
-        if event.keystroke.modifiers.platform || event.keystroke.modifiers.control {
-            return;
-        }
-        if let Some(ref ch) = event.keystroke.key_char {
-            if !ch.is_empty() && ch.chars().all(|c| !c.is_control()) {
-                if let Some(proj) = self.project.as_mut() {
-                    proj.search_query.push_str(ch);
-                    proj.search_selected_idx = 0;
-                    self.reset_search_caret();
-                    cx.notify();
-                }
-            }
-        }
-    }
-
     /// The notice of a newer version: one sentence, what is new, and two
     /// buttons. It stays out of the way (bottom right), and "Not now" ends it
     /// for that version.
@@ -1158,7 +862,7 @@ impl ShellWindow {
 
     /// Starts the async git-diff scan once the project finishes scanning, and
     /// returns `true` once `proj.changes.loaded` has settled.
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", feature = "qa-capture"))]
     pub(crate) fn ensure_project_changes_loaded(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(proj) = self.project.as_ref() else {
             return false;
@@ -2075,23 +1779,26 @@ impl ShellWindow {
         }
     }
 
+    /// Returns a cheap `Rc` handle to the active project's `PartsPicture`.
+    pub(super) fn current_picture(&self) -> Option<Rc<PartsPicture>> {
+        let root = &self.project.as_ref()?.root;
+        self.parts.picture(root)
+    }
+
     /// Loads stored `ProjectStory`, `Explained`, and user own-words sentences
-    /// for `project` to build a rich full-canvas Story state.
-    fn build_story_state_for(&self, project: &ProjectState) -> StoryState {
-        let explained = self
-            .parts
-            .picture(&project.root)
-            .and_then(|pic| pic.features.as_ref().map(|f| f.said.explained.clone()));
-        let stored_story = und_core::store::Store::open_for_project(&project.root)
-            .ok()
-            .and_then(|store| und_core::explain::project_story_of(&store).ok().flatten())
-            .or_else(|| {
-                explained
-                    .as_ref()
-                    .map(und_core::explain::Explained::synthesize_story)
-            });
+    /// for `project` to build a rich full-canvas Story state, reusing an
+    /// already-opened `store` handle when available.
+    fn build_story_state_with_store(
+        &self,
+        project: &ProjectState,
+        store: Option<&Store>,
+    ) -> StoryState {
+        let pic = self.parts.picture(&project.root);
+        let explained = pic.as_deref().and_then(explained_of);
+        let stored_story = store
+            .and_then(|store| und_core::explain::project_story_of(store).ok().flatten())
+            .or_else(|| explained.map(und_core::explain::Explained::synthesize_story));
         let own_words: Vec<(String, String)> = explained
-            .as_ref()
             .map(|ex| {
                 ex.features
                     .iter()
@@ -2112,7 +1819,7 @@ impl ShellWindow {
             &project.index,
             &project.overview,
             stored_story.as_ref(),
-            explained.as_ref(),
+            explained,
             &own_words,
             project.elapsed_ms,
         )
@@ -2124,7 +1831,8 @@ impl ShellWindow {
         let Some(proj) = self.project.as_ref() else {
             return;
         };
-        let mut next_state = self.build_story_state_for(proj);
+        let store = Store::open_for_project(&proj.root).ok();
+        let mut next_state = self.build_story_state_with_store(proj, store.as_ref());
         if let Some(story_entity) = self.story_state.as_ref() {
             let prev_step = story_entity.read(cx).current_step;
             next_state.go_to_step(prev_step);
@@ -2145,7 +1853,8 @@ impl ShellWindow {
     }
 
     fn attach_story_views(&mut self, project: &ProjectState, cx: &mut Context<Self>) {
-        let mut initial_state = self.build_story_state_for(project);
+        let store = Store::open_for_project(&project.root).ok();
+        let mut initial_state = self.build_story_state_with_store(project, store.as_ref());
         if let Ok(step_str) = std::env::var("UND_STORY_STEP") {
             if let Ok(step_num) = step_str.trim().parse::<usize>() {
                 if step_num >= 1 {
@@ -2153,13 +1862,12 @@ impl ShellWindow {
                 }
             }
         }
-        let ask_history = und_core::store::Store::open_for_project(&project.root)
-            .ok()
-            .and_then(|store| und_core::explain::ask_answers_of(&store).ok())
+        let ask_history = store
+            .as_ref()
+            .and_then(|store| und_core::explain::ask_answers_of(store).ok())
             .unwrap_or_default();
         self.ask_bar.reset_for_project(ask_history);
-        self.ask_closing = false;
-        self.ask_close_gen = self.ask_close_gen.wrapping_add(1);
+        self.close_ask_bar_now();
         self.story_enter_gen = self.story_enter_gen.wrapping_add(1);
         self.story_picked_block = None;
         self.show_walk_code = false;
@@ -2207,7 +1915,7 @@ impl ShellWindow {
         let on_ask_about = Rc::new(move |prompt: String, window: &mut Window, cx: &mut App| {
             let _ = shell_for_ask.update(cx, |this, cx| {
                 let seed = (!prompt.trim().is_empty()).then_some(prompt.as_str());
-                if this.ask_bar.open && !this.ask_closing {
+                if this.overlays.ask.is_active() {
                     if let Some(p) = seed {
                         if this.ask_bar.query.trim() != p.trim() {
                             this.open_ask_bar(Some(p), window, cx);
@@ -2292,12 +2000,15 @@ impl ShellWindow {
 
     /// Opens the floating code-verified Ask bar, optionally pre-seeding a question.
     fn open_ask_bar(&mut self, seed: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
-        let was_open = self.ask_bar.open && !self.ask_closing;
-        self.ask_closing = false;
-        self.ask_close_gen = self.ask_close_gen.wrapping_add(1);
-        if !was_open {
-            self.ask_open_gen = self.ask_open_gen.wrapping_add(1);
+        self.overlays.themes.close_now();
+        self.overlays.projects.close_now();
+        self.overlays.search.close_now();
+        self.reset_search_caret();
+        self.story_picked_block = None;
+        if self.parts.selected_screen_id().is_some() {
+            self.parts.selected = None;
         }
+        self.overlays.ask.open_if_needed();
         self.ask_bar.open_with_seed(seed);
         window.focus(&self.ask_focus);
         sound::play(Moment::Select);
@@ -2307,36 +2018,30 @@ impl ShellWindow {
     /// Closes the floating Ask bar with a smooth exit transition (instant under
     /// Motion: Less) and restores window focus.
     fn close_ask_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.ask_bar.open || self.ask_closing {
-            return;
+        match self.overlays.ask.begin_close() {
+            overlays::CloseTransition::AlreadyClosed => {}
+            overlays::CloseTransition::ClosedImmediately => {
+                self.ask_bar.open = false;
+                self.ask_bar.clear_error();
+                window.focus(&self.root_focus);
+                sound::play(Moment::View);
+                cx.notify();
+            }
+            overlays::CloseTransition::Animate(gen) => {
+                window.focus(&self.root_focus);
+                sound::play(Moment::View);
+                cx.notify();
+                self.spawn_slot_close(gen, cx, |view, g| {
+                    if view.overlays.ask.finish_close(g) {
+                        view.ask_bar.open = false;
+                        view.ask_bar.clear_error();
+                        true
+                    } else {
+                        false
+                    }
+                });
+            }
         }
-        window.focus(&self.root_focus);
-        sound::play(Moment::View);
-        if platform::reduce_motion_enabled() {
-            self.ask_bar.open = false;
-            self.ask_closing = false;
-            self.ask_bar.error = None;
-            cx.notify();
-            return;
-        }
-        self.ask_closing = true;
-        self.ask_close_gen = self.ask_close_gen.wrapping_add(1);
-        let gen = self.ask_close_gen;
-        cx.notify();
-        cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(POPOVER_CLOSE_MS))
-                .await;
-            let _ = this.update(cx, |view, cx| {
-                if view.ask_closing && view.ask_close_gen == gen {
-                    view.ask_bar.open = false;
-                    view.ask_closing = false;
-                    view.ask_bar.error = None;
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
     }
 
     /// Handles typing, Backspace, Enter (submit), and Escape (close) inside the Ask input.
@@ -2346,7 +2051,7 @@ impl ShellWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.ask_bar.open {
+        if !self.overlays.ask.is_visible() {
             return;
         }
         if event.keystroke.modifiers.platform || event.keystroke.modifiers.control {
@@ -2574,11 +2279,7 @@ impl ShellWindow {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let proj = self.project.as_ref()?;
-        let explained = self
-            .parts
-            .picture(&proj.root)
-            .and_then(|pic| pic.features.as_ref().map(|f| f.said.explained.clone()));
-        if !self.ask_bar.open {
+        if !self.overlays.ask.is_visible() {
             let weak_open = cx.weak_entity();
             return Some(render_ask_trigger(
                 theme,
@@ -2589,6 +2290,8 @@ impl ShellWindow {
                 }),
             ));
         }
+        let pic = self.current_picture();
+        let explained = pic.as_deref().and_then(explained_of);
 
         let (
             weak_close,
@@ -2619,10 +2322,10 @@ impl ShellWindow {
                 state: &self.ask_bar,
                 focus_handle: &self.ask_focus,
                 index: &proj.index,
-                explained: explained.as_ref(),
+                explained,
                 project_name: &proj.name,
-                open_gen: self.ask_open_gen,
-                closing: self.ask_closing,
+                open_gen: self.overlays.ask.open_gen(),
+                closing: self.overlays.ask.is_closing(),
                 theme,
             },
             AskBarActions {
@@ -2967,7 +2670,10 @@ impl ShellWindow {
         }
 
         // 2. Map feature hover/selection: show verified `feature.about` in a crisp floating pill.
-        if self.parts.follow.is_none() && self.parts.shows_by_feature() && !self.ask_bar.open {
+        if self.parts.follow.is_none()
+            && self.parts.shows_by_feature()
+            && !self.overlays.ask.is_visible()
+        {
             let ground_idx = self.parts.hover_feature.or_else(|| {
                 self.parts.edit.selected.as_ref().and_then(|key| {
                     picture
@@ -3054,16 +2760,14 @@ impl ShellWindow {
         self.story_state = None;
         self.story_sheet = None;
         self._story_sub = None;
-        self.story_picked_block = None;
         self.ask_bar.reset_for_project(Vec::new());
-        self.ask_closing = false;
-        self.ask_close_gen = self.ask_close_gen.wrapping_add(1);
+        self.close_all_overlays_now();
+        self.parts.selected = None;
         self.show_walk_code = false;
         self.last_walk_stage = None;
         self.cached_proof = None;
         self.cached_diff_proof = None;
         self.changes_list_cache.invalidate();
-        self.reset_search_caret();
         self.snap_territory_camera = false;
         self.expanded_neighbors = None;
         self.show_full_file = false;
@@ -3165,7 +2869,6 @@ impl ShellWindow {
         let mut missing_in_map = false;
         let mut selected_after: Option<String> = None;
         if let Some(proj) = self.project.as_mut() {
-            proj.search_open = false;
             if proj.index.node_index(&file_id).is_some() {
                 proj.jump_to_file(&file_id);
                 proj.notice_message = None;
@@ -3197,7 +2900,9 @@ impl ShellWindow {
             }
         }
 
-        self.search_closing = false;
+        self.overlays.search.close_now();
+        self.reset_search_caret();
+        self.close_ask_bar_now();
         self.ways_in = None;
         let showing_parts = self.shows_parts();
         self.parts_code_sheet = !missing_in_map && showing_parts;
@@ -3274,17 +2979,14 @@ impl ShellWindow {
     }
 
     fn ensure_quiz_ready(&mut self) {
-        let explained = self
-            .project
-            .as_ref()
-            .and_then(|p| self.parts.picture(&p.root))
-            .and_then(|pic| pic.features.as_ref().map(|f| f.said.explained.clone()));
+        let pic = self.current_picture();
+        let explained = pic.as_deref().and_then(explained_of);
         let Some(proj) = self.project.as_mut() else {
             return;
         };
         let was_initialized = proj.quiz.initialized;
         proj.quiz
-            .ensure_started_with_explained(&proj.index, &proj.root, explained.as_ref());
+            .ensure_started_with_explained(&proj.index, &proj.root, explained);
         if !was_initialized && !proj.quiz.questions.is_empty() {
             let target_step = std::env::var("UND_QUIZ_STEP")
                 .ok()
@@ -3511,6 +3213,12 @@ impl ShellWindow {
             self.make_yours = None;
             self.parts_code_sheet = false;
         }
+        if !matches!(tab, ActiveTab::Map | ActiveTab::Story) {
+            self.close_ask_bar_now();
+        }
+        if tab != ActiveTab::Story {
+            self.story_picked_block = None;
+        }
         if let Some(proj) = self.project.as_mut() {
             proj.set_tab(tab);
         }
@@ -3613,28 +3321,35 @@ impl ShellWindow {
         // The settings panel covers what is behind it: no key goes there,
         // not even into a typed line; the panel's own keys do
         // (`press_key`). Esc closes the panel (`CloseOverlay`).
-        if self.themes_open {
+        if self.overlays.themes.is_visible() {
             self.press_key(event.keystroke.key.as_str(), modifiers.shift, window, cx);
             return;
         }
-        // The Projects popover covers what is behind it too: Esc closes it
-        // (`CloseOverlay`), while other keys do not act on the map behind it.
-        if self.projects_open {
+        // The Projects popover and floating Ask bar cover what is behind them:
+        // Esc closes them (`CloseOverlay` / Ask input), while other keys do not
+        // act on the map or typed inputs behind them.
+        if self.overlays.projects.is_visible() || self.overlays.ask.is_visible() {
             return;
         }
         if self.agent_typing(event, cx) {
             return;
         }
-        let search_open = self.project.as_ref().is_some_and(|proj| proj.search_open);
-        if self.agent_screen.is_none() && !search_open && self.make_yours_typing(event, cx) {
+        let search_open = self.overlays.search.is_visible();
+        let lightbox_open = self.parts.selected_screen_id().is_some();
+        if self.agent_screen.is_none()
+            && !search_open
+            && !lightbox_open
+            && self.make_yours_typing(event, cx)
+        {
             return;
         }
-        // The agent, "make it yours", and Find screens cover the window too:
-        // way 3's line and a feature's typed name behind them get no key; the
-        // screens' own keys do (`press_key`).
+        // The agent, "make it yours", Find, and Visual Lightbox overlays cover
+        // the window too: way 3's line and a feature's typed name behind them
+        // get no key; the screens' own keys do (`press_key`).
         if self.agent_screen.is_none()
             && self.make_yours.is_none()
             && !search_open
+            && !lightbox_open
             && (self.ways_in_typing(event, cx) || self.parts_typing(event, cx))
         {
             return;
@@ -3644,9 +3359,9 @@ impl ShellWindow {
 
     /// A key without Cmd, Ctrl or Alt. `back` is `true` with Shift.
     fn press_key(&mut self, key: &str, back: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.themes_open {
+        if self.overlays.themes.is_visible() {
             // The keys move among the choices of the panel and pick one.
-            if !self.themes_closing {
+            if self.overlays.themes.is_active() {
                 if let Some(panel_key) = PanelKey::from_key(key, back) {
                     self.themes_popover
                         .update(cx, |panel, cx| panel.key(panel_key, window, cx));
@@ -3664,7 +3379,7 @@ impl ShellWindow {
             self.handle_welcome_key(key, cx);
             return;
         };
-        if proj.search_open || self.ask_bar.open {
+        if self.overlays.search.is_visible() || self.overlays.ask.is_visible() {
             return;
         }
         let tab = proj.active_tab;
@@ -3673,6 +3388,11 @@ impl ShellWindow {
             return;
         }
         if tab == ActiveTab::Map && self.parts_key(key, back, cx) {
+            return;
+        }
+        // While the Visual Inspector Lightbox is open, do not let global or
+        // map shortcuts (`/`, `?`, `r`, etc.) leak to the canvas behind it.
+        if self.parts.selected_screen_id().is_some() {
             return;
         }
         if tab == ActiveTab::Map && self.building_explain_key(key, cx) {
@@ -4049,13 +3769,16 @@ impl ShellWindow {
     /// After a wrong first answer, Enter is "Try again".
     /// On the result at the end, Enter plays again.
     fn handle_quiz_key(&mut self, key: &str, cx: &mut Context<Self>) {
+        let pic = self.current_picture();
+        let explained = pic.as_deref().and_then(explained_of);
         let Some(proj) = self.project.as_mut() else {
             return;
         };
         if proj.quiz.finished {
             if key == "enter" {
                 sound::play(Moment::Press);
-                proj.quiz.restart_fresh(&proj.index, &proj.root);
+                proj.quiz
+                    .restart_fresh_with_explained(&proj.index, &proj.root, explained);
                 self.sync_stack_for_quiz();
                 cx.notify();
             }
@@ -5346,7 +5069,7 @@ impl ShellWindow {
                     .text_color(rgb(theme.text_primary))
                     .child(msg)
             });
-        let ask_overlay = (!has_code_sheet || self.ask_bar.open)
+        let ask_overlay = (!has_code_sheet || self.overlays.ask.is_visible())
             .then(|| self.render_ask_overlay(theme, cx))
             .flatten();
         let walk_hud = (!has_code_sheet)
@@ -5846,9 +5569,8 @@ impl ShellWindow {
         let over_picture = painted_at
             .get()
             .is_some_and(|picture| picture.contains(&window.mouse_position()));
-        let covered = self.themes_open
-            || self.projects_open
-            || self.project.as_ref().is_some_and(|proj| proj.search_open);
+        let covered =
+            self.overlays.any_top_bar_visible() || self.parts.selected_screen_id().is_some();
         let Some(step) = pinch_step(magnification, over_picture, covered) else {
             return;
         };
@@ -5977,8 +5699,7 @@ impl ShellWindow {
         else {
             return div().flex_1().into_any_element();
         };
-        let story_snapshot = story.read(cx).clone();
-        let stop = story_snapshot.current_stop().clone();
+        let stop = story.read(cx).current_stop().clone();
         let sheet = sheet.clone();
         let focus = self.build_story_focus(&stop, proj, cx);
         let focus_key = 10_000 + stop.index as u64;
@@ -6301,19 +6022,14 @@ impl ShellWindow {
                 }),
                 on_restart: Rc::new(move |_window, cx| {
                     let _ = weak_restart.update(cx, |this, cx| {
-                        let explained = this
-                            .project
-                            .as_ref()
-                            .and_then(|p| this.parts.picture(&p.root))
-                            .and_then(|pic| {
-                                pic.features.as_ref().map(|f| f.said.explained.clone())
-                            });
+                        let pic = this.current_picture();
+                        let explained = pic.as_deref().and_then(explained_of);
                         if let Some(proj) = this.project.as_mut() {
                             sound::play(Moment::Press);
                             proj.quiz.restart_fresh_with_explained(
                                 &proj.index,
                                 &proj.root,
-                                explained.as_ref(),
+                                explained,
                             );
                         }
                         this.sync_stack_for_quiz();
@@ -6631,7 +6347,7 @@ impl Render for ShellWindow {
         let store = cx.global::<ThemeStore>();
         let theme = store.active.clone();
         let use_glass = store.use_glass;
-        let recent_projects = if self.project.is_none() || self.projects_open {
+        let recent_projects = if self.project.is_none() || self.overlays.projects.is_visible() {
             store.settings.recent_projects.clone()
         } else {
             Vec::new()
@@ -6657,7 +6373,6 @@ impl Render for ShellWindow {
             .project
             .as_ref()
             .is_some_and(ProjectState::can_go_forward);
-        let search_open = self.project.as_ref().is_some_and(|p| p.search_open);
 
         let cli_working_now = cx
             .try_global::<crate::cli_tool::CliToolCenter>()
@@ -6670,14 +6385,13 @@ impl Render for ShellWindow {
 
         let agent_snapshot = self.agent_snapshot(cx);
         self.sync_agent_shine(agent_snapshot.active_state, window.is_window_active(), cx);
-        if self.themes_open {
+        if self.overlays.themes.is_visible() {
             let snapshot_for_settings = agent_snapshot.clone();
             self.themes_popover.update(cx, |panel, _| {
                 panel.sync_agent_snapshot(snapshot_for_settings);
             });
         }
-        let agent_settings_open = self.themes_open
-            && !self.themes_closing
+        let agent_settings_open = self.overlays.themes.is_active()
             && self.themes_popover.read(cx).active_section() == SettingsSection::Agents;
 
         let weak_back = cx.weak_entity();
@@ -6699,10 +6413,10 @@ impl Render for ShellWindow {
                 tab_change_gen: self.tab_change_gen,
                 can_go_back: can_back,
                 can_go_forward: can_fwd,
-                themes_open: self.themes_open && !self.themes_closing,
-                projects_open: self.projects_open && !self.projects_closing,
+                themes_open: self.overlays.themes.is_active(),
+                projects_open: self.overlays.projects.is_active(),
                 agent_settings_open,
-                search_open: search_open && !self.search_closing,
+                search_open: self.project.is_some() && self.overlays.search.is_active(),
                 compact_width,
                 window_width,
                 agent_snapshot: &agent_snapshot,
@@ -6871,23 +6585,7 @@ impl Render for ShellWindow {
                 this.open_agent_screen(cx);
             }))
             .on_action(cx.listener(|this, _: &CloseOverlay, window, cx| {
-                if this.themes_open && !this.themes_closing {
-                    this.close_themes(cx);
-                } else if this.projects_open && !this.projects_closing {
-                    this.close_projects(cx);
-                } else if this.project.as_ref().is_some_and(|p| p.search_open)
-                    && !this.search_closing
-                {
-                    this.close_search(window, cx);
-                } else if this.parts.selected_screen_id().is_some() {
-                    this.parts.selected = None;
-                    sound::play(Moment::Select);
-                    cx.notify();
-                } else if this.ask_bar.open && !this.ask_closing {
-                    this.close_ask_bar(window, cx);
-                } else {
-                    this.go_back_one_level(cx);
-                }
+                this.handle_close_overlay_action(window, cx);
             }))
             .on_action(cx.listener(|this, _: &TabMap, _, cx| {
                 if this.project.is_some() {
@@ -6926,350 +6624,22 @@ impl Render for ShellWindow {
             .child(toolbar_el)
             .child(body);
 
-        // Live Find search modal overlay.
-        if self.project.as_ref().is_some_and(|p| p.search_open) {
-            let reduce_motion = platform::reduce_motion_enabled();
-            let caret_visible =
-                if reduce_motion || !window.is_window_active() || self.search_closing {
-                    true
-                } else {
-                    if !self.search_caret_pending {
-                        self.search_caret_pending = true;
-                        let gen = self.search_caret_gen;
-                        cx.spawn(async move |this, cx| {
-                            cx.background_executor()
-                                .timer(Duration::from_millis(550))
-                                .await;
-                            let _ = this.update(cx, |view, cx| {
-                                if view.search_caret_gen != gen {
-                                    return;
-                                }
-                                view.search_caret_pending = false;
-                                if view.project.as_ref().is_some_and(|p| p.search_open)
-                                    && !view.search_closing
-                                    && !platform::reduce_motion_enabled()
-                                {
-                                    view.search_caret_visible = !view.search_caret_visible;
-                                    cx.notify();
-                                }
-                            });
-                        })
-                        .detach();
-                    }
-                    self.search_caret_visible
-                };
-            if let Some(proj) = self.project.as_mut() {
-                let ProjectState {
-                    index,
-                    search_query,
-                    search_results,
-                    search_selected_idx,
-                    ..
-                } = proj;
-                // Searched once per typed word, not at each drawing.
-                let matches = search_results.get(index, search_query);
-                let clamped_idx = (*search_selected_idx).min(matches.len().saturating_sub(1));
-                let weak_close = cx.weak_entity();
-                let weak_select = cx.weak_entity();
-                let weak_key = cx.weak_entity();
-
-                root = root.child(render_search_modal(
-                    SearchModalProps {
-                        query: search_query,
-                        matches,
-                        selected_idx: clamped_idx,
-                        caret_visible,
-                        open_gen: self.search_open_gen,
-                        closing: self.search_closing,
-                        close_gen: self.search_close_gen,
-                        focus_handle: &self.search_focus,
-                        theme: &theme,
-                    },
-                    SearchModalActions {
-                        on_close: Rc::new(move |window, cx| {
-                            let _ = weak_close.update(cx, |this, cx| {
-                                this.close_search(window, cx);
-                            });
-                        }),
-                        on_select_file: Rc::new(move |file_id, window, cx| {
-                            let _ = weak_select.update(cx, |this, cx| {
-                                this.jump_to_file(file_id.clone(), window, cx);
-                            });
-                        }),
-                        on_key_down: Rc::new(move |event, window, cx| {
-                            let _ = weak_key.update(cx, |this, cx| {
-                                this.handle_search_key_down(event, window, cx);
-                            });
-                        }),
-                    },
-                ));
-            }
+        if let Some(search_modal) = self.render_search_overlay(&theme, window, cx) {
+            root = root.child(search_modal);
         }
 
-        // Sleek frosted Projects switcher popover so clicking Projects never discards
-        // your open workspace by accident.
-        if self.projects_open {
-            let closing = self.projects_closing;
-            let anim_id = if closing {
-                SharedString::from(format!(
-                    "projects-popover-close-{}",
-                    self.projects_close_gen
-                ))
-            } else {
-                SharedString::from(format!("projects-popover-open-{}", self.projects_open_gen))
-            };
-            let current_root = self.project.as_ref().map(|p| p.root.clone());
-            let recent_rows: Vec<AnyElement> = recent_projects
-                .iter()
-                .take(6)
-                .enumerate()
-                .map(|(idx, item)| {
-                    let is_current = current_root.as_ref() == Some(&item.path);
-                    let path_for_click = item.path.clone();
-                    let short_path = abbreviate_path(&item.path);
-                    let bg_hex = if is_current {
-                        theme.surface_elevated
-                    } else {
-                        theme.surface_primary
-                    };
-                    let mut row = glass_card(&theme, bg_hex, 10.0)
-                        .id(SharedString::from(format!("projects-popover-item-{idx}")))
-                        .w_full()
-                        .px(px(11.0))
-                        .py(px(9.0))
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.0));
-                    if is_current {
-                        row = row.cursor_pointer().on_click(cx.listener(
-                            |this, _: &ClickEvent, _, cx| {
-                                this.close_projects(cx);
-                            },
-                        ));
-                    } else {
-                        row = row
-                            .cursor_pointer()
-                            .hover(|s| s.bg(rgb(theme.surface_elevated)))
-                            .active(|s| s.opacity(0.8))
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                this.projects_open = false;
-                                this.projects_closing = false;
-                                this.start_scan(path_for_click.clone(), cx);
-                            }));
-                    }
-                    row.child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .flex_1()
-                                    .truncate()
-                                    .font_family(FONT_UI_FAMILY)
-                                    .text_size(px(13.0))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(theme.text_primary))
-                                    .child(item.name.clone()),
-                            )
-                            .children(if is_current {
-                                Some(
-                                    div()
-                                        .flex_shrink_0()
-                                        .font_family(FONT_UI_FAMILY)
-                                        .text_size(px(11.5))
-                                        .font_weight(FontWeight::NORMAL)
-                                        .text_color(rgb(theme.accent_outgoing))
-                                        .child("you're here")
-                                        .into_any_element(),
-                                )
-                            } else {
-                                recent_explain_cue(item.explain_progress).map(|cue| {
-                                    let color = match item.explain_progress {
-                                        ExplainProgress::Paused => theme.accent_warning,
-                                        ExplainProgress::Saved | ExplainProgress::None => {
-                                            theme.text_secondary
-                                        }
-                                    };
-                                    div()
-                                        .flex_shrink_0()
-                                        .font_family(FONT_UI_FAMILY)
-                                        .text_size(px(11.5))
-                                        .font_weight(FontWeight::NORMAL)
-                                        .text_color(rgb(color))
-                                        .child(cue)
-                                        .into_any_element()
-                                })
-                            }),
-                    )
-                    .child(
-                        div()
-                            .truncate()
-                            .font_family(FONT_MONO_FAMILY)
-                            .text_size(px(11.0))
-                            .text_color(rgb(theme.text_muted))
-                            .child(short_path),
-                    )
-                    .into_any_element()
-                })
-                .collect();
-
-            root = root.child(
-                div()
-                    .id("projects-popover-backdrop")
-                    .absolute()
-                    .top(px(52.0))
-                    .left_0()
-                    .right_0()
-                    .bottom_0()
-                    .when(!closing, |el| {
-                        el.on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                this.close_projects(cx);
-                            }),
-                        )
-                        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
-                    })
-                    .child(
-                        glass_panel(
-                            &theme,
-                            theme.popover_bg,
-                            POPOVER_RADIUS,
-                            GlassSurfaceTone::Popover,
-                        )
-                        .id("projects-popover-card")
-                        .debug_selector(|| "projects-popover-card".to_string())
-                        .absolute()
-                        .top(px(0.0))
-                        .right(px(96.0))
-                        .w(px(330.0))
-                        .p(px(14.0))
-                        .flex()
-                        .flex_col()
-                        .gap(px(10.0))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .child(
-                                    div()
-                                        .font_family(FONT_UI_FAMILY)
-                                        .text_size(px(14.0))
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(rgb(theme.text_primary))
-                                        .child("projects"),
-                                )
-                                .child(
-                                    glass_pill(
-                                        "projects-welcome-btn",
-                                        "Start screen",
-                                        GlassPillStyle::Quiet,
-                                        PILL_HEIGHT_SWITCH,
-                                        theme.popover_bg,
-                                        &theme,
-                                    )
-                                    .on_click(cx.listener(
-                                        |this, _: &ClickEvent, _, cx| {
-                                            this.projects_open = false;
-                                            this.projects_closing = false;
-                                            this.return_to_welcome(cx);
-                                        },
-                                    )),
-                                ),
-                        )
-                        .child(
-                            glass_pill(
-                                "projects-open-folder-btn",
-                                "Open another folder",
-                                GlassPillStyle::Main,
-                                PILL_HEIGHT_ACTION,
-                                theme.popover_bg,
-                                &theme,
-                            )
-                            .w_full()
-                            .on_click(cx.listener(
-                                |this, _: &ClickEvent, _, cx| {
-                                    this.projects_open = false;
-                                    this.projects_closing = false;
-                                    this.prompt_open_folder(cx);
-                                },
-                            )),
-                        )
-                        .child(div().flex().flex_col().gap(px(6.0)).children(recent_rows))
-                        .with_animation(
-                            anim_id,
-                            ease_out_anim(if closing {
-                                POPOVER_CLOSE_MS
-                            } else {
-                                POPOVER_TRANSITION_MS
-                            }),
-                            move |el, t| {
-                                let p = if closing { 1.0 - t } else { t };
-                                el.opacity(p).top(px(-8.0 + 8.0 * p))
-                            },
-                        ),
-                    ),
-            );
+        if let Some(projects_popover) =
+            self.render_projects_popover(&theme, &recent_projects, cx)
+        {
+            root = root.child(projects_popover);
         }
 
         if let Some(notice) = self.render_update_notice(&theme, cx) {
             root = root.child(notice);
         }
 
-        // Multi-section Settings overlay with smooth open + close transitions.
-        // Anchored below the 52px toolbar so clicking toolbar pills (Settings /
-        // Agent Logo / Projects / Find) cleanly toggles or switches sections
-        // without fighting the backdrop's mouse_down dismiss handler.
-        if self.themes_open {
-            let closing = self.themes_closing;
-            let anim_id = if closing {
-                SharedString::from(format!("themes-popover-close-{}", self.themes_close_gen))
-            } else {
-                SharedString::from(format!("themes-popover-open-{}", self.themes_open_gen))
-            };
-            root = root.child(
-                div()
-                    .id("themes-popover-backdrop")
-                    .absolute()
-                    .top(px(52.0))
-                    .left_0()
-                    .right_0()
-                    .bottom_0()
-                    .when(!closing, |el| {
-                        el.on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                this.close_themes(cx);
-                            }),
-                        )
-                        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
-                    })
-                    .child(
-                        div()
-                            .absolute()
-                            .top(px(0.0))
-                            .right(px(16.0))
-                            .child(self.themes_popover.clone())
-                            .with_animation(
-                                anim_id,
-                                ease_out_anim(if closing {
-                                    POPOVER_CLOSE_MS
-                                } else {
-                                    POPOVER_TRANSITION_MS
-                                }),
-                                move |el, t| {
-                                    let p = if closing { 1.0 - t } else { t };
-                                    el.opacity(p).top(px(-8.0 + 8.0 * p))
-                                },
-                            ),
-                    ),
-            );
+        if let Some(themes_overlay) = self.render_themes_overlay(cx) {
+            root = root.child(themes_overlay);
         }
 
         if let Some(lightbox) = self.render_visual_lightbox(&theme, cx) {
@@ -7278,6 +6648,11 @@ impl Render for ShellWindow {
 
         root
     }
+}
+
+/// Borrows the stored `Explained` model from a `PartsPicture` without cloning.
+pub(super) fn explained_of(pic: &PartsPicture) -> Option<&und_core::explain::Explained> {
+    pic.features.as_ref().map(|f| &f.said.explained)
 }
 
 /// The words on the button that leads back to the projects when the open
@@ -8105,7 +7480,7 @@ fn abbreviate_path(path: &Path) -> String {
 const BROKEN_MAP_TEXT: &str = "und's map of this project is broken, so it can't be read. a copy that stopped halfway, a full disk or another program can do that. a new map is made from the code, but the features, names and notes in the old one are lost";
 
 /// Helper used by `main.rs` to open a new ShellWindow with consistent cross-platform options.
-#[cfg(any(test, target_os = "macos"))]
+#[cfg(any(test, all(target_os = "macos", feature = "qa-capture")))]
 impl ShellWindow {
     /// QA harness helper: opens the Visual Inspector Lightbox on the first active
     /// 3D visual matching `want_table` (table card vs image/plot card).
@@ -8120,10 +7495,7 @@ impl ShellWindow {
         let Some(picture) = self.parts.picture(&proj.root) else {
             return false;
         };
-        let scene = match picture.features.as_ref() {
-            Some(features) if self.parts.shows_by_feature() => &features.scene,
-            _ => &picture.scene,
-        };
+        let (scene, _) = self.parts.active_scene_and_words(&picture);
         let active = crate::canvas::screens::active_screens(scene, &picture.screens);
         let picked = active
             .iter()
@@ -8146,6 +7518,7 @@ impl ShellWindow {
     }
 
     /// QA harness helper: opens the floating Ask bar with an optional seeded query.
+    #[cfg(all(target_os = "macos", feature = "qa-capture"))]
     pub(crate) fn qa_open_ask_bar(
         &mut self,
         seed: Option<&str>,
@@ -8156,6 +7529,7 @@ impl ShellWindow {
     }
 
     /// QA harness helper: closes the floating Ask bar.
+    #[cfg(all(target_os = "macos", feature = "qa-capture"))]
     pub(crate) fn qa_close_ask_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_ask_bar(window, cx);
     }
@@ -8177,6 +7551,7 @@ impl ShellWindow {
 
     /// QA harness helper: toggles the layered `Show code` / `Hide code` state
     /// during a feature walkthrough.
+    #[cfg(all(target_os = "macos", feature = "qa-capture"))]
     pub(crate) fn qa_set_walk_code(&mut self, show: bool, cx: &mut Context<Self>) {
         self.show_walk_code = show;
         cx.notify();
@@ -8192,6 +7567,7 @@ impl ShellWindow {
 
     /// QA harness helper: returns `true` once `expected_root` has finished
     /// scanning and is the active loaded project (never fooled by a prior open project).
+    #[cfg(all(target_os = "macos", feature = "qa-capture"))]
     pub(crate) fn qa_project_ready(&self, expected_root: &Path) -> bool {
         if self.scanning.is_some() {
             return false;
@@ -8214,17 +7590,16 @@ impl ShellWindow {
     /// Returns `(search_open, search_closing, projects_open, projects_closing,
     /// themes_open, themes_closing, agent_settings_open)` for overlay switching QA.
     pub(crate) fn qa_overlay_flags(&self, cx: &App) -> (bool, bool, bool, bool, bool, bool, bool) {
-        let search_open = self.project.as_ref().is_some_and(|p| p.search_open);
-        let agent_settings_open = self.themes_open
-            && !self.themes_closing
+        let search_open = self.project.is_some() && self.overlays.search.is_visible();
+        let agent_settings_open = self.overlays.themes.is_active()
             && self.themes_popover.read(cx).active_section() == SettingsSection::Agents;
         (
             search_open,
-            self.search_closing,
-            self.projects_open,
-            self.projects_closing,
-            self.themes_open,
-            self.themes_closing,
+            self.overlays.search.is_closing(),
+            self.overlays.projects.is_visible(),
+            self.overlays.projects.is_closing(),
+            self.overlays.themes.is_visible(),
+            self.overlays.themes.is_closing(),
             agent_settings_open,
         )
     }
@@ -8307,10 +7682,7 @@ impl ShellWindow {
         let Some(picture) = self.parts.picture(&proj.root) else {
             return Vec::new();
         };
-        let scene = match picture.features.as_ref() {
-            Some(features) if self.parts.shows_by_feature() => &features.scene,
-            _ => &picture.scene,
-        };
+        let (scene, _) = self.parts.active_scene_and_words(&picture);
         crate::canvas::screens::active_screens(scene, &picture.screens)
             .into_iter()
             .map(|(s, _)| (s.id, s.table.is_some()))
@@ -8339,7 +7711,7 @@ impl ShellWindow {
 
     /// Returns `true` when the floating Ask bar is currently open.
     pub(crate) fn qa_ask_bar_open(&self) -> bool {
-        self.ask_bar.open && !self.ask_closing
+        self.overlays.ask.is_active()
     }
 
     /// Returns the current text inside the floating Ask input.
@@ -8469,6 +7841,7 @@ fn pinch_step(magnification: f32, over_picture: bool, covered: bool) -> Option<f
 pub(crate) mod agent_view;
 mod explain_view;
 mod make_yours_view;
+mod overlays;
 mod parts_view;
 mod screens_view;
 mod ways_view;

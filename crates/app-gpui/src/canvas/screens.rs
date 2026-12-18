@@ -529,7 +529,7 @@ pub struct LoadedScreen {
     pub place: String,
     /// Kind of visual artifact (`UiScreen`, `Plot`, `Table`, `Diagram`).
     pub kind: ArtifactKind,
-    /// Provenance (`Person`, `Agent`, `Project`, `NotebookOutput`, `ProjectAuto`).
+    /// Provenance (`Person`, `Agent`, `Project`, `NotebookOutput`).
     pub source: Source,
     /// Optional short human-readable caption.
     pub caption: Option<String>,
@@ -584,7 +584,7 @@ impl LoadedScreen {
                 Some(agent) if !agent.trim().is_empty() => format!("from {agent}"),
                 _ => "from your agent".to_string(),
             },
-            Source::Project | Source::ProjectAuto => "from your project".to_string(),
+            Source::Project => "from your project".to_string(),
             Source::Person => match self.kind {
                 ArtifactKind::UiScreen => "screenshot".to_string(),
                 ArtifactKind::Plot => "chart".to_string(),
@@ -1225,36 +1225,12 @@ pub(crate) fn emit_screens(
         size: size(local_w, local_h),
     };
 
-    // 2. Collect obstacles: block & bridge hulls, hard UI exclusion zones
-    //    (headline, action row, centered Story bar, Quiz badges, code tray),
-    //    and all drawn text names/notes.
-    let owned_block_hulls;
-    let block_hulls: &[BoundedHull] = match pre_block_hulls {
-        Some(h) => h,
-        None => {
-            owned_block_hulls = scene
-                .grounds
-                .iter()
-                .flat_map(|g| g.slabs.iter())
-                .flat_map(|s| s.blocks.iter())
-                .map(|b| BoundedHull::of(box_outline(view, &b.area)))
-                .collect::<Vec<_>>();
-            &owned_block_hulls
-        }
-    };
-    let owned_bridge_hulls;
-    let bridge_hulls: &[BoundedHull] = match pre_bridge_hulls {
-        Some(h) => h,
-        None => {
-            owned_bridge_hulls = scene
-                .bridges
-                .iter()
-                .map(|b| BoundedHull::of(box_outline(view, &b.area)))
-                .collect::<Vec<_>>();
-            &owned_bridge_hulls
-        }
-    };
-
+    // 2. Collect obstacles: hard UI exclusion zones (always needed, even during
+    //    orbit drag), plus block & bridge hulls, drawn text names/notes, and
+    //    the spatial obstacle index ONLY when settled (`!orbiting`). During
+    //    60fps 3D orbit drag, cards and pins only check `hard_exclusions` and
+    //    `taken_stands`, so skipping hull/op_bounds/prefix-sum construction
+    //    avoids ~1.3 MB of per-frame allocation and scanning.
     let mut hard_exclusions: Vec<Bounds<f32>> = Vec::new();
     if line_bounds.size.width > 0.0 && line_bounds.size.height > 0.0 {
         hard_exclusions.push(inflated(&line_bounds, 10.0));
@@ -1273,34 +1249,74 @@ pub(crate) fn emit_screens(
         }
     }
 
-    let mut forbidden_rects: Vec<Bounds<f32>> = hard_exclusions.clone();
-    if !suppress_local_note {
-        forbidden_rects.push(inflated(&local_bounds, 10.0));
-    }
-    for op in ops.iter() {
-        let keep = matches!(
-            op.what(),
-            Thing::BlockName(_)
-                | Thing::FileName(_)
-                | Thing::GroundName(_)
-                | Thing::FeatureName(_)
-                | Thing::Tag(_)
-                | Thing::Sign(_)
-                | Thing::Note(_)
-                | Thing::Mark
-                | Thing::LeftOut
-                | Thing::Gone
-                | Thing::Stub(_)
-                | Thing::Flag(_)
-                | Thing::WalkWarningPill
-                | Thing::WalkExplain
-        );
-        if keep {
-            if let Some(b) = op_bounds(op, measure) {
-                forbidden_rects.push(inflated(&b, NAME_PAD));
+    let owned_block_hulls;
+    let block_hulls: &[BoundedHull] = if orbiting {
+        &[]
+    } else {
+        match pre_block_hulls {
+            Some(h) => h,
+            None => {
+                owned_block_hulls = scene
+                    .grounds
+                    .iter()
+                    .flat_map(|g| g.slabs.iter())
+                    .flat_map(|s| s.blocks.iter())
+                    .map(|b| BoundedHull::of(box_outline(view, &b.area)))
+                    .collect::<Vec<_>>();
+                &owned_block_hulls
             }
         }
-    }
+    };
+    let owned_bridge_hulls;
+    let bridge_hulls: &[BoundedHull] = if orbiting {
+        &[]
+    } else {
+        match pre_bridge_hulls {
+            Some(h) => h,
+            None => {
+                owned_bridge_hulls = scene
+                    .bridges
+                    .iter()
+                    .map(|b| BoundedHull::of(box_outline(view, &b.area)))
+                    .collect::<Vec<_>>();
+                &owned_bridge_hulls
+            }
+        }
+    };
+
+    let forbidden_rects: Vec<Bounds<f32>> = if orbiting {
+        Vec::new()
+    } else {
+        let mut rects: Vec<Bounds<f32>> = hard_exclusions.clone();
+        if !suppress_local_note {
+            rects.push(inflated(&local_bounds, 10.0));
+        }
+        for op in ops.iter() {
+            let keep = matches!(
+                op.what(),
+                Thing::BlockName(_)
+                    | Thing::FileName(_)
+                    | Thing::GroundName(_)
+                    | Thing::FeatureName(_)
+                    | Thing::Tag(_)
+                    | Thing::Sign(_)
+                    | Thing::Note(_)
+                    | Thing::Mark
+                    | Thing::LeftOut
+                    | Thing::Gone
+                    | Thing::Stub(_)
+                    | Thing::Flag(_)
+                    | Thing::WalkWarningPill
+                    | Thing::WalkExplain
+            );
+            if keep {
+                if let Some(b) = op_bounds(op, measure) {
+                    rects.push(inflated(&b, NAME_PAD));
+                }
+            }
+        }
+        rects
+    };
 
     let top_limit = if line_bounds.size.height > 0.0 {
         (line_bounds.origin.y + line_bounds.size.height + 12.0).max(SCREEN_EDGE)
@@ -1317,8 +1333,8 @@ pub(crate) fn emit_screens(
     let max_x = (room.0 - SCREEN_EDGE).max(min_x + 40.0);
     let building = looks::is_building(scene);
 
-    let mut obstacle_index =
-        ScreenObstacleIndex::new(room, block_hulls, bridge_hulls, &forbidden_rects);
+    let mut obstacle_index: Option<ScreenObstacleIndex> = (!orbiting)
+        .then(|| ScreenObstacleIndex::new(room, block_hulls, bridge_hulls, &forbidden_rects));
 
     // 3. Group multiple visuals anchored to the same BlockRef into crisp stacks.
     struct StackGroup<'a> {
@@ -1658,6 +1674,9 @@ pub(crate) fn emit_screens(
             // Settled placement: prefer clean block-free sky directly above the
             // block in a local neighborhood first so cards stay anchored near
             // their 3D blocks and never create cross-screen spiderweb lines.
+            let obs = obstacle_index
+                .as_ref()
+                .expect("obstacle index is built when !orbiting");
             let is_clear = |frame: Bounds<f32>, strict_above: bool| -> bool {
                 let stand = stand_for(frame);
                 if !hard_clear(&stand, &taken_stands) {
@@ -1666,11 +1685,11 @@ pub(crate) fn emit_screens(
                 if strict_above && frame.origin.y + frame.size.height > block_top - 4.0 {
                     return false;
                 }
-                if obstacle_index.definitely_blocked(&stand) {
+                if obs.definitely_blocked(&stand) {
                     return false;
                 }
                 let padded_stand = inflated(&stand, BLOCK_PAD);
-                obstacle_index.is_clear(
+                obs.is_clear(
                     &stand,
                     &padded_stand,
                     block_hulls,
@@ -1694,7 +1713,7 @@ pub(crate) fn emit_screens(
             };
             let score = |frame: Bounds<f32>, lb: f32| -> f32 {
                 let from = frame_edge_toward(frame, group.anchor);
-                let crossed = obstacle_index.crossed_blocks_length(from, group.anchor, block_hulls);
+                let crossed = obs.crossed_blocks_length(from, group.anchor, block_hulls);
                 lb + crossed * 1.5
             };
 
@@ -1836,7 +1855,9 @@ pub(crate) fn emit_screens(
         };
 
         let taken = stand_for(frame);
-        obstacle_index.add_blocked_rect(&inflated(&taken, SCREEN_GAP));
+        if let Some(obs) = obstacle_index.as_mut() {
+            obs.add_blocked_rect(&inflated(&taken, SCREEN_GAP));
+        }
         taken_stands.push(taken);
         expanded_group_set.push(group_idx);
         placed_expanded.push(PlacedScreen {
@@ -2003,11 +2024,14 @@ pub(crate) fn emit_screens(
         let mut laid = lay_out(&pieces, CALLOUT_MAX_W, NOTE_HEIGHT, measure);
         let (cw, ch) = laid.size();
 
+        let obs = obstacle_index
+            .as_ref()
+            .expect("obstacle index is built when !orbiting");
         let callout_clear = |r: Bounds<f32>| -> bool {
             if !rect_inside(&r, min_x, top_limit, max_x, bottom_limit) {
                 return false;
             }
-            if obstacle_index.definitely_blocked(&r) {
+            if obs.definitely_blocked(&r) {
                 return false;
             }
             if taken_stands.iter().any(|s| overlaps(&r, s, SCREEN_GAP)) {
@@ -2020,7 +2044,7 @@ pub(crate) fn emit_screens(
                 return false;
             }
             let padded = inflated(&r, BLOCK_PAD);
-            obstacle_index.is_clear(&r, &padded, block_hulls, bridge_hulls, &forbidden_rects)
+            obs.is_clear(&r, &padded, block_hulls, bridge_hulls, &forbidden_rects)
         };
 
         let found = find_callout_place(
@@ -2028,7 +2052,7 @@ pub(crate) fn emit_screens(
             (cw, ch),
             (min_x, top_limit, max_x, bottom_limit),
             &callout_clear,
-            block_hulls,
+            &|from, to| obs.crossed_blocks_length(from, to, block_hulls),
             &taken_stands,
         );
         if let Some((bounds, on_left)) = found {
@@ -2776,7 +2800,7 @@ pub(crate) fn emit_pending_screen(
         (cw, ch),
         (min_x, top_limit, max_x, bottom_limit),
         &is_clear,
-        &block_hulls,
+        &|from, to| block_hulls.iter().map(|h| h.length_inside(from, to)).sum(),
         &[],
     )
     .unwrap_or_else(|| {
@@ -3399,7 +3423,7 @@ fn find_callout_place(
     callout_size: (f32, f32),
     limits: (f32, f32, f32, f32),
     is_clear: &impl Fn(Bounds<f32>) -> bool,
-    block_hulls: &[BoundedHull],
+    crossed_blocks_len: &impl Fn(Pt, Pt) -> f32,
     taken_stands: &[Bounds<f32>],
 ) -> Option<(Bounds<f32>, bool)> {
     let (cw, ch) = callout_size;
@@ -3429,7 +3453,7 @@ fn find_callout_place(
         if !is_clear(bounds) {
             return;
         }
-        let crossed_blocks: f32 = block_hulls.iter().map(|h| h.length_inside(from, to)).sum();
+        let crossed_blocks = crossed_blocks_len(from, to);
         let crossed_screens: f32 = taken_stands
             .iter()
             .filter(|s| {

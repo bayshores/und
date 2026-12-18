@@ -13,6 +13,7 @@ pub mod outline_sheet;
 pub mod quiz_sheet;
 pub mod search_modal;
 pub mod settings;
+pub mod small_cache;
 pub mod story_sheet;
 pub mod themes_popover;
 pub mod toolbar;

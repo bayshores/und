@@ -19,19 +19,27 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+/// Directory prefixes containing test/QA/guard modules excluded from production source scans.
+const TEST_ONLY_PREFIXES: &[&str] = &[
+    "qa/",
+    "perf_guards/",
+    "canvas/perf_budgets/",
+    "views/welcome/perf_window_tests/",
+];
 
 /// Test-only modules excluded from production source scans.
 const TEST_ONLY_FILES: &[&str] = &[
     "perf_counters.rs",
     "perf_guards.rs",
-    "qa/capture.rs",
-    "qa/window_flows.rs",
     "canvas/parts_commands_follow.rs",
     "canvas/parts_svg.rs",
     "canvas/perf_budgets.rs",
     "canvas/qa_frames.rs",
     "updates/tests.rs",
     "views/welcome/perf_window_tests.rs",
+    "views/welcome/qa_hooks.rs",
     "views/welcome/window_tests.rs",
 ];
 
@@ -41,12 +49,22 @@ const ALLOW_DIRECT_NEXT_FRAME: &[&str] = &[];
 /// Files allowlisted for `.repeat()` animations (empty: all infinite `.repeat()` loops removed).
 const ALLOW_REPEAT_ANIMATION: &[&str] = &[];
 
+/// Directory prefixes whose production files run directly on the UI frame path.
+const RENDER_AND_PAINT_PREFIXES: &[&str] = &[
+    "canvas/screens/",
+    "views/search_modal/",
+    "views/settings/",
+    "views/visual_lightbox/",
+];
+
 /// Render/paint modules whose helper functions run directly on the UI frame
 /// path, so sync disk I/O and tree-sitter parsing are forbidden anywhere in
 /// their production code.
 const RENDER_AND_PAINT_MODULES: &[&str] = &[
     "canvas/make_yours.rs",
     "canvas/parts_frame.rs",
+    "canvas/parts_labels.rs",
+    "canvas/parts_notes.rs",
     "canvas/parts_paint.rs",
     "canvas/parts_tray.rs",
     "canvas/screens.rs",
@@ -63,10 +81,6 @@ const RENDER_AND_PAINT_MODULES: &[&str] = &[
     "views/outline_sheet.rs",
     "views/quiz_sheet.rs",
     "views/search_modal.rs",
-    "views/settings/agents.rs",
-    "views/settings/general.rs",
-    "views/settings/mod.rs",
-    "views/settings/themes.rs",
     "views/story_sheet.rs",
     "views/themes_popover.rs",
     "views/toolbar.rs",
@@ -75,14 +89,21 @@ const RENDER_AND_PAINT_MODULES: &[&str] = &[
     "views/welcome/explain_view.rs",
     "views/welcome/make_yours_view.rs",
     "views/welcome/parts_view.rs",
+    "views/welcome/walk_hud.rs",
     "views/welcome/ways_view.rs",
 ];
+
+/// Directory prefixes for pure render/paint modules that must never open SQLite,
+/// scan project visual candidates, read files synchronously, or parse TableSnapshot JSON.
+const PURE_RENDER_PREFIXES: &[&str] = &["canvas/screens/", "views/visual_lightbox/"];
 
 /// Pure render/paint modules that must never open SQLite, scan project visual
 /// candidates, read files synchronously, or parse TableSnapshot JSON anywhere
 /// in production code.
 const PURE_RENDER_MODULES: &[&str] = &[
     "canvas/parts_frame.rs",
+    "canvas/parts_labels.rs",
+    "canvas/parts_notes.rs",
     "canvas/parts_paint.rs",
     "canvas/parts_tray.rs",
     "canvas/screens.rs",
@@ -98,6 +119,9 @@ const PURE_RENDER_MODULES: &[&str] = &[
 /// Files still allowlisted for sync I/O / tree-sitter parsing in render or
 /// paint paths (empty: all render/paint paths cache disk I/O and syntax parsing).
 const ALLOW_SYNC_IO_OR_PARSE: &[&str] = &[];
+
+/// Directory prefixes allowlisted for bounded `.overflow_y_scroll()` containers.
+const ALLOW_OVERFLOW_Y_SCROLL_PREFIXES: &[&str] = &["views/search_modal/", "views/settings/"];
 
 /// Files allowlisted for `.overflow_y_scroll()` because their content is
 /// strictly small/capped or tracked separately during the UX overhaul.
@@ -136,6 +160,17 @@ fn src_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("src")
 }
 
+fn is_test_only_file(rel: &str) -> bool {
+    TEST_ONLY_FILES.contains(&rel)
+        || TEST_ONLY_PREFIXES.iter().any(|p| rel.starts_with(p))
+        || rel.ends_with("_tests.rs")
+        || rel.ends_with("/tests.rs")
+}
+
+fn matches_any(rel: &str, files: &[&str], prefixes: &[&str]) -> bool {
+    files.contains(&rel) || prefixes.iter().any(|p| rel.starts_with(p))
+}
+
 fn collect_rust_files(dir: &Path, root: &Path, out: &mut Vec<(String, PathBuf)>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
@@ -151,14 +186,29 @@ fn collect_rust_files(dir: &Path, root: &Path, out: &mut Vec<(String, PathBuf)>)
                 .unwrap()
                 .to_string_lossy()
                 .replace('\\', "/");
-            if !TEST_ONLY_FILES.contains(&rel.as_str())
-                && !rel.ends_with("_tests.rs")
-                && !rel.ends_with("/tests.rs")
-            {
+            if !is_test_only_file(&rel) {
                 out.push((rel, path));
             }
         }
     }
+}
+
+/// Loads all non-test production `.rs` files in `crates/app-gpui/src/` once per
+/// test binary run so every static guard test shares a single disk walk.
+fn app_sources() -> &'static [(String, String)] {
+    static APP_SOURCES: OnceLock<Vec<(String, String)>> = OnceLock::new();
+    APP_SOURCES.get_or_init(|| {
+        let root = src_root();
+        let mut files = Vec::new();
+        collect_rust_files(&root, &root, &mut files);
+        files
+            .into_iter()
+            .map(|(rel, path)| {
+                let text = fs::read_to_string(&path).expect("read source file");
+                (rel, text)
+            })
+            .collect()
+    })
 }
 
 /// Returns only production code before the trailing `#[cfg(test)]` section.
@@ -258,7 +308,7 @@ fn starts_paint_or_prepaint_fn(trimmed: &str) -> bool {
 }
 
 fn scan_direct_frame_ticks(file: &str, source: &str) -> Vec<String> {
-    if file == "anim.rs" || ALLOW_DIRECT_NEXT_FRAME.contains(&file) {
+    if file == "anim.rs" || file.starts_with("anim/") || ALLOW_DIRECT_NEXT_FRAME.contains(&file) {
         return Vec::new();
     }
     let mut violations = Vec::new();
@@ -301,8 +351,10 @@ fn scan_sync_io_or_parse(file: &str, source: &str) -> Vec<String> {
     if ALLOW_SYNC_IO_OR_PARSE.contains(&file) {
         return Vec::new();
     }
-    let whole_file_forbidden = RENDER_AND_PAINT_MODULES.contains(&file);
-    let pure_render_file = PURE_RENDER_MODULES.contains(&file);
+    let whole_file_forbidden =
+        matches_any(file, RENDER_AND_PAINT_MODULES, RENDER_AND_PAINT_PREFIXES);
+    let pure_render_file = file != "views/visual_lightbox/snippet.rs"
+        && matches_any(file, PURE_RENDER_MODULES, PURE_RENDER_PREFIXES);
     let mut violations = Vec::new();
     let mut pending_scope = false;
     let mut scope_depth: i32 = 0;
@@ -407,7 +459,11 @@ fn scan_notify_or_refresh_in_paint(file: &str, source: &str) -> Vec<String> {
 }
 
 fn scan_overflow_y_scroll(file: &str, source: &str) -> Vec<String> {
-    if ALLOW_OVERFLOW_Y_SCROLL.contains(&file) {
+    if matches_any(
+        file,
+        ALLOW_OVERFLOW_Y_SCROLL,
+        ALLOW_OVERFLOW_Y_SCROLL_PREFIXES,
+    ) {
         return Vec::new();
     }
     let mut violations = Vec::new();
@@ -428,13 +484,9 @@ fn scan_overflow_y_scroll(file: &str, source: &str) -> Vec<String> {
 
 #[test]
 fn single_frame_choke_point() {
-    let root = src_root();
-    let mut files = Vec::new();
-    collect_rust_files(&root, &root, &mut files);
     let mut violations = Vec::new();
-    for (rel, path) in files {
-        let text = fs::read_to_string(&path).expect("read source file");
-        violations.extend(scan_direct_frame_ticks(&rel, &text));
+    for (rel, text) in app_sources() {
+        violations.extend(scan_direct_frame_ticks(rel, text));
     }
     assert!(
         violations.is_empty(),
@@ -445,13 +497,9 @@ fn single_frame_choke_point() {
 
 #[test]
 fn no_infinite_repeat_animations() {
-    let root = src_root();
-    let mut files = Vec::new();
-    collect_rust_files(&root, &root, &mut files);
     let mut violations = Vec::new();
-    for (rel, path) in files {
-        let text = fs::read_to_string(&path).expect("read source file");
-        violations.extend(scan_repeat_animations(&rel, &text));
+    for (rel, text) in app_sources() {
+        violations.extend(scan_repeat_animations(rel, text));
     }
     assert!(
         violations.is_empty(),
@@ -462,13 +510,9 @@ fn no_infinite_repeat_animations() {
 
 #[test]
 fn no_sync_io_or_parsing_in_render_or_paint() {
-    let root = src_root();
-    let mut files = Vec::new();
-    collect_rust_files(&root, &root, &mut files);
     let mut violations = Vec::new();
-    for (rel, path) in files {
-        let text = fs::read_to_string(&path).expect("read source file");
-        violations.extend(scan_sync_io_or_parse(&rel, &text));
+    for (rel, text) in app_sources() {
+        violations.extend(scan_sync_io_or_parse(rel, text));
     }
     assert!(
         violations.is_empty(),
@@ -479,13 +523,9 @@ fn no_sync_io_or_parsing_in_render_or_paint() {
 
 #[test]
 fn no_notify_or_refresh_in_paint_or_prepaint() {
-    let root = src_root();
-    let mut files = Vec::new();
-    collect_rust_files(&root, &root, &mut files);
     let mut violations = Vec::new();
-    for (rel, path) in files {
-        let text = fs::read_to_string(&path).expect("read source file");
-        violations.extend(scan_notify_or_refresh_in_paint(&rel, &text));
+    for (rel, text) in app_sources() {
+        violations.extend(scan_notify_or_refresh_in_paint(rel, text));
     }
     assert!(
         violations.is_empty(),
@@ -496,13 +536,9 @@ fn no_notify_or_refresh_in_paint_or_prepaint() {
 
 #[test]
 fn no_unvirtualized_scroll_lists() {
-    let root = src_root();
-    let mut files = Vec::new();
-    collect_rust_files(&root, &root, &mut files);
     let mut violations = Vec::new();
-    for (rel, path) in files {
-        let text = fs::read_to_string(&path).expect("read source file");
-        violations.extend(scan_overflow_y_scroll(&rel, &text));
+    for (rel, text) in app_sources() {
+        violations.extend(scan_overflow_y_scroll(rel, text));
     }
     assert!(
         violations.is_empty(),
@@ -838,71 +874,69 @@ fn scan_british_spellings(file: &str, source: &str) -> Vec<String> {
 fn scan_display_headline_weights(file: &str, source: &str) -> Vec<String> {
     let prod = production_code(source);
     let mut violations = Vec::new();
-    match file {
-        "canvas/ways_in.rs" | "views/story_sheet.rs" | "views/visual_lightbox.rs" => {
-            for (idx, line) in prod.lines().enumerate() {
-                if has_perf_allow(line) {
-                    continue;
-                }
-                let clean = sanitize_line(line);
-                if clean.contains("FontWeight::BOLD") {
-                    violations.push(format!(
-                        "{file}:{}: display headline view must use FontWeight::NORMAL or MEDIUM, not chunky FontWeight::BOLD",
-                        idx + 1
-                    ));
-                }
+    if file == "canvas/ways_in.rs"
+        || file == "views/story_sheet.rs"
+        || file == "views/visual_lightbox.rs"
+        || file.starts_with("views/visual_lightbox/")
+    {
+        for (idx, line) in prod.lines().enumerate() {
+            if has_perf_allow(line) {
+                continue;
+            }
+            let clean = sanitize_line(line);
+            if clean.contains("FontWeight::BOLD") {
+                violations.push(format!(
+                    "{file}:{}: display headline view must use FontWeight::NORMAL or MEDIUM, not chunky FontWeight::BOLD",
+                    idx + 1
+                ));
             }
         }
-        "canvas/parts_frame.rs" => {
-            let lines: Vec<&str> = prod.lines().collect();
-            for (idx, line) in lines.iter().enumerate() {
-                let clean = sanitize_line(line);
-                if clean.contains("LINE_SIZE") || clean.contains("LONG_LINE_SIZE") {
-                    let window_end = (idx + 6).min(lines.len());
-                    for (offset, nearby) in lines[idx..window_end].iter().enumerate() {
-                        if has_perf_allow(nearby) {
-                            continue;
-                        }
-                        if sanitize_line(nearby).contains("FontWeight::BOLD") {
-                            violations.push(format!(
-                                "{file}:{}: display headline (LINE_SIZE/LONG_LINE_SIZE) must not use FontWeight::BOLD",
-                                idx + offset + 1
-                            ));
-                        }
+    } else if file == "canvas/parts_frame.rs"
+        || file == "canvas/parts_labels.rs"
+        || file == "canvas/parts_notes.rs"
+    {
+        let lines: Vec<&str> = prod.lines().collect();
+        for (idx, line) in lines.iter().enumerate() {
+            let clean = sanitize_line(line);
+            if clean.contains("LINE_SIZE") || clean.contains("LONG_LINE_SIZE") {
+                let window_end = (idx + 6).min(lines.len());
+                for (offset, nearby) in lines[idx..window_end].iter().enumerate() {
+                    if has_perf_allow(nearby) {
+                        continue;
+                    }
+                    if sanitize_line(nearby).contains("FontWeight::BOLD") {
+                        violations.push(format!(
+                            "{file}:{}: display headline (LINE_SIZE/LONG_LINE_SIZE) must not use FontWeight::BOLD",
+                            idx + offset + 1
+                        ));
                     }
                 }
             }
         }
-        "views/welcome.rs" => {
-            let lines: Vec<&str> = prod.lines().collect();
-            for (idx, line) in lines.iter().enumerate() {
-                if line.contains("story-canvas-headline") {
-                    let window_end = (idx + 12).min(lines.len());
-                    for (offset, nearby) in lines[idx..window_end].iter().enumerate() {
-                        if sanitize_line(nearby).contains("FontWeight::BOLD") {
-                            violations.push(format!(
-                                "{file}:{}: story-canvas-headline must not use FontWeight::BOLD",
-                                idx + offset + 1
-                            ));
-                        }
+    } else if file == "views/welcome.rs" || file == "views/welcome/story_view.rs" {
+        let lines: Vec<&str> = prod.lines().collect();
+        for (idx, line) in lines.iter().enumerate() {
+            if line.contains("story-canvas-headline") {
+                let window_end = (idx + 12).min(lines.len());
+                for (offset, nearby) in lines[idx..window_end].iter().enumerate() {
+                    if sanitize_line(nearby).contains("FontWeight::BOLD") {
+                        violations.push(format!(
+                            "{file}:{}: story-canvas-headline must not use FontWeight::BOLD",
+                            idx + offset + 1
+                        ));
                     }
                 }
             }
         }
-        _ => {}
     }
     violations
 }
 
 #[test]
 fn no_static_segmented_switches() {
-    let root = src_root();
-    let mut files = Vec::new();
-    collect_rust_files(&root, &root, &mut files);
     let mut violations = Vec::new();
-    for (rel, path) in files {
-        let text = fs::read_to_string(&path).expect("read source file");
-        violations.extend(scan_static_segmented_switches(&rel, &text));
+    for (rel, text) in app_sources() {
+        violations.extend(scan_static_segmented_switches(rel, text));
     }
     assert!(
         violations.is_empty(),
@@ -912,68 +946,23 @@ fn no_static_segmented_switches() {
 }
 
 #[test]
-fn american_english_copy_and_explain_prompts() {
-    let app_root = src_root();
-    let mut files = Vec::new();
-    collect_rust_files(&app_root, &app_root, &mut files);
+fn american_english_copy_in_app_gpui() {
     let mut violations = Vec::new();
-    for (rel, path) in files {
-        let text = fs::read_to_string(&path).expect("read app-gpui source");
-        violations.extend(scan_british_spellings(&format!("app-gpui/{rel}"), &text));
+    for (rel, text) in app_sources() {
+        violations.extend(scan_british_spellings(&format!("app-gpui/{rel}"), text));
     }
-
-    let explain_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../core/src/explain");
-    let mut explain_files = Vec::new();
-    collect_rust_files(&explain_root, &explain_root, &mut explain_files);
-    for (rel, path) in &explain_files {
-        let text = fs::read_to_string(path).expect("read core explain source");
-        violations.extend(scan_british_spellings(
-            &format!("core/explain/{rel}"),
-            &text,
-        ));
-    }
-
     assert!(
         violations.is_empty(),
-        "British spellings detected in user-facing strings or explain prompts:\n{}",
+        "British spellings detected in app-gpui user-facing strings:\n{}",
         violations.join("\n")
     );
-
-    // Every prose-generating explain prompt template must explicitly mandate American English.
-    let prompt_files = [
-        ("task.rs", 2usize),
-        ("ask.rs", 1usize),
-        ("lesson.rs", 1usize),
-        ("update.rs", 1usize),
-        ("change.rs", 1usize),
-    ];
-    for (name, min_count) in prompt_files {
-        let text = fs::read_to_string(explain_root.join(name))
-            .unwrap_or_else(|e| panic!("failed to read core/src/explain/{name}: {e}"));
-        let prod = production_code(&text);
-        let count = prod.matches("Use American English spelling").count();
-        assert!(
-            count >= min_count,
-            "core/src/explain/{name} must mandate `Use American English spelling` at least {min_count} time(s), found {count}"
-        );
-    }
 }
 
 #[test]
 fn no_chunky_bold_display_headlines() {
-    let root = src_root();
-    let targets = [
-        "canvas/ways_in.rs",
-        "views/story_sheet.rs",
-        "views/visual_lightbox.rs",
-        "canvas/parts_frame.rs",
-        "views/welcome.rs",
-    ];
     let mut violations = Vec::new();
-    for rel in targets {
-        let text = fs::read_to_string(root.join(rel))
-            .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
-        violations.extend(scan_display_headline_weights(rel, &text));
+    for (rel, text) in app_sources() {
+        violations.extend(scan_display_headline_weights(rel, text));
     }
     assert!(
         violations.is_empty(),

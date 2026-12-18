@@ -17,6 +17,7 @@ pub mod parts_features;
 pub mod parts_follow;
 pub mod parts_found;
 pub mod parts_frame;
+pub(crate) mod parts_geom;
 pub mod parts_looks;
 pub mod parts_paint;
 #[cfg(test)]

@@ -76,15 +76,12 @@ impl ShellWindow {
         let on_map = self
             .project
             .as_ref()
-            .is_some_and(|proj| proj.active_tab == ActiveTab::Map && !proj.search_open);
+            .is_some_and(|proj| proj.active_tab == ActiveTab::Map);
         on_map
             && self.shows_parts()
             && self.scanning.is_none()
-            && self.ways_in.is_none()
-            && self.agent_screen.is_none()
-            && self.make_yours.is_none()
-            && !self.themes_open
-            && !self.projects_open
+            && !self.has_blocking_overlay()
+            && self.parts.selected_screen_id().is_none()
             && self.parts.follow.is_none()
             && self.parts.found.is_none()
             && self.parts.explain.is_none()
@@ -446,12 +443,7 @@ impl ShellWindow {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let proj = self.project.as_ref()?;
-        if proj.search_open
-            || self.themes_open
-            || self.projects_open
-            || self.agent_screen.is_some()
-            || self.make_yours.is_some()
-            || self.ways_in.is_some()
+        if self.has_blocking_overlay()
             || self.parts.pending_screen.is_some()
             || self.parts.candidate_picker.is_some()
         {
@@ -459,10 +451,7 @@ impl ShellWindow {
         }
         let selected_id = self.parts.selected_screen_id()?;
         let picture = self.parts.picture(&proj.root)?;
-        let scene = match picture.features.as_ref() {
-            Some(features) if self.parts.shows_by_feature() => &features.scene,
-            _ => &picture.scene,
-        };
+        let (scene, _) = self.parts.active_scene_and_words(&picture);
         let active = active_screens(scene, &picture.screens);
         let &(screen, anchor_block) = active.iter().find(|(s, _)| s.id == selected_id)?;
 

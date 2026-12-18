@@ -128,7 +128,8 @@ pub(crate) fn system_time_ns(time: std::time::SystemTime) -> Option<i64> {
 pub struct WalkResult {
     pub files: Vec<FoundFile>,
     /// Files belonging to the project's languages/configs that exceeded
-    /// `MAX_FILE_BYTES` and were left out.
+    /// their per-class size limit (`MAX_FILE_BYTES`, or `MAX_NOTEBOOK_BYTES`
+    /// for `.ipynb`) and were left out.
     pub skipped_large: Vec<String>,
 }
 
@@ -167,7 +168,8 @@ pub(crate) fn project_walker(root: &Path) -> ignore::Walk {
 }
 
 /// Walk `root`, returning both kept files and any classified files left out
-/// because they exceed `MAX_FILE_BYTES`.
+/// because they exceed their per-class size limit (`MAX_FILE_BYTES`, or
+/// `MAX_NOTEBOOK_BYTES` for `.ipynb`).
 pub fn walk_with_skipped(root: &Path) -> Result<WalkResult> {
     let mut found = Vec::new();
     let mut skipped_large = Vec::new();

@@ -901,7 +901,8 @@ impl ShellWindow {
     pub(super) fn submit_ask_question(&mut self, cx: &mut Context<Self>) {
         let question = self.ask_bar.query.trim().to_string();
         if question.is_empty() {
-            self.ask_bar.error = Some("type a question about this codebase first".to_string());
+            self.ask_bar
+                .set_error("type a question about this codebase first".to_string());
             sound::play(Moment::Cannot);
             cx.notify();
             return;
@@ -912,8 +913,7 @@ impl ShellWindow {
         let found = agent_view::found_agents(cx).unwrap_or(&[]).to_vec();
         let chosen = crate::theme::chosen_agent(&cx.global::<ThemeStore>().settings, &found);
         let Some(agent) = chosen else {
-            self.ask_bar.no_agent_notice = true;
-            self.ask_bar.error = None;
+            self.ask_bar.set_no_agent();
             sound::play(Moment::Cannot);
             cx.notify();
             return;
@@ -921,18 +921,12 @@ impl ShellWindow {
 
         let root = proj.root.clone();
         let index = Arc::clone(&proj.index);
-        let explained = self
-            .parts
-            .picture(&root)
-            .and_then(|pic| pic.features.as_ref().map(|f| f.said.explained.clone()));
+        let explained = self.current_picture().as_deref().and_then(explained_of).cloned();
 
         self.ask_bar.cancel_running();
         let gen = self.ask_bar.generation;
         let cancel = Arc::clone(&self.ask_bar.cancel);
-        self.ask_bar.loading = true;
-        self.ask_bar.error = None;
-        self.ask_bar.no_agent_notice = false;
-        self.ask_bar.agent_name = Some(agent.name());
+        self.ask_bar.set_loading(agent.name());
         sound::play(Moment::Press);
         cx.notify();
 
@@ -965,8 +959,8 @@ impl ShellWindow {
                         &output.text,
                     )
                     .map_err(|e| e.to_string())?;
-                    if let Ok(rw_store) = und_core::store::Store::open_for_project(&root) {
-                        let _ = und_core::explain::save_ask_answer(&rw_store, answer.clone());
+                    if let Some(rw_store) = store.as_ref() {
+                        let _ = und_core::explain::save_ask_answer(rw_store, answer.clone());
                     }
                     Ok::<und_core::explain::AskAnswer, String>(answer)
                 })
@@ -983,8 +977,7 @@ impl ShellWindow {
                         sound::play(Moment::AgentDone);
                     }
                     Err(err) => {
-                        this.ask_bar.loading = false;
-                        this.ask_bar.error = Some(err.to_lowercase());
+                        this.ask_bar.set_error(err.to_lowercase());
                         sound::play(Moment::Error);
                     }
                 }

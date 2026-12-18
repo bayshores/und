@@ -2,7 +2,7 @@
 //! project using the user's coding agent, with every referenced feature,
 //! file, function, and line checked against the exact map.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -15,8 +15,8 @@ use super::task::{
     TASK_CHAR_LIMIT, TASK_HEADER_LEN,
 };
 use super::{
-    clean_text, cut, find_answer, Explained, FeatureStage, Refused, STAGES_KEPT,
-    STAGE_SUMMARY_LIMIT, STAGE_TITLE_LIMIT,
+    check_stage_entry, clean_text, find_answer, read_meta_json, write_meta_json, Explained, Facts,
+    FeatureStage, Refused, STAGES_KEPT,
 };
 use crate::find_words::{find, typed_words};
 use crate::lang::is_test_path;
@@ -252,18 +252,19 @@ pub fn ask_task_with_root(
         }
     }
 
-    // Expand 1-hop exact graph neighbors (calls / imports / renders / requests).
-    let mut relevant_nodes: Vec<usize> = Vec::new();
-    let mut relevant_set: HashSet<usize> = HashSet::new();
-    let add_relevant = |nodes_out: &mut Vec<usize>, seen: &mut HashSet<usize>, node: usize| {
-        if node >= index.nodes().len() || !seen.insert(node) {
-            return;
-        }
+    // Expand 1-hop exact graph neighbors (calls / imports / renders / requests)
+    // using `GraphIndex` adjacency lists and excluding test files on both ends.
+    let is_test_node = |node: usize| -> bool {
         let path = index
             .file_of(node)
             .map(|f| index.nodes()[f].id.as_str())
             .unwrap_or(&index.nodes()[node].id);
-        if is_test_path(path) {
+        is_test_path(path)
+    };
+    let mut relevant_nodes: Vec<usize> = Vec::new();
+    let mut relevant_set: HashSet<usize> = HashSet::new();
+    let add_relevant = |nodes_out: &mut Vec<usize>, seen: &mut HashSet<usize>, node: usize| {
+        if node >= index.nodes().len() || !seen.insert(node) || is_test_node(node) {
             return;
         }
         nodes_out.push(node);
@@ -276,13 +277,22 @@ pub fn ask_task_with_root(
         }
     }
 
-    let seed_snapshot: HashSet<usize> = relevant_set.clone();
+    let seed_list: Vec<usize> = relevant_nodes.clone();
+    let mut seen_edges: HashSet<usize> = HashSet::new();
     let mut edges_summary: Vec<String> = Vec::new();
-    for (edge, &(src, dst)) in index.edges().iter().zip(index.edge_ends()) {
-        if matches!(edge.kind, EdgeKind::Contains | EdgeKind::TestedBy) {
-            continue;
-        }
-        if seed_snapshot.contains(&src) || seed_snapshot.contains(&dst) {
+    for seed in seed_list {
+        for &edge_idx in index.out_edges[seed].iter().chain(&index.in_edges[seed]) {
+            if !seen_edges.insert(edge_idx) {
+                continue;
+            }
+            let edge = &index.edges()[edge_idx];
+            if matches!(edge.kind, EdgeKind::Contains | EdgeKind::TestedBy) {
+                continue;
+            }
+            let (src, dst) = index.edge_ends()[edge_idx];
+            if is_test_node(src) || is_test_node(dst) {
+                continue;
+            }
             if relevant_nodes.len() < 48 {
                 add_relevant(&mut relevant_nodes, &mut relevant_set, src);
                 add_relevant(&mut relevant_nodes, &mut relevant_set, dst);
@@ -307,17 +317,17 @@ pub fn ask_task_with_root(
     if !relevant_nodes.is_empty() && text.len() < total_budget {
         text.push_str("\n# Relevant code\n");
         let mut by_file: Vec<(usize, Vec<usize>)> = Vec::new();
+        let mut by_file_idx: HashMap<usize, usize> = HashMap::new();
         for &node in &relevant_nodes {
             let Some(file) = index.file_of(node) else {
                 continue;
             };
-            let entry = match by_file.iter_mut().find(|(f, _)| *f == file) {
-                Some(pair) => pair,
-                None => {
-                    by_file.push((file, Vec::new()));
-                    by_file.last_mut().expect("just pushed")
-                }
-            };
+            let pos = *by_file_idx.entry(file).or_insert_with(|| {
+                let idx = by_file.len();
+                by_file.push((file, Vec::new()));
+                idx
+            });
+            let entry = &mut by_file[pos];
             if node != file
                 && matches!(
                     index.nodes()[node].kind,
@@ -402,60 +412,21 @@ pub fn parse_and_check_ask(
     raw_answer: &str,
 ) -> Result<AskAnswer> {
     let object = find_answer(raw_answer, "answer").map_err(Refused)?;
-
-    let mut names: HashSet<&str> = HashSet::new();
-    let mut by_name: HashMap<&str, Vec<&str>> = HashMap::new();
-    for node in index.nodes() {
-        names.insert(node.name.as_str());
-        if matches!(
-            node.kind,
-            NodeKind::Function | NodeKind::Class | NodeKind::File
-        ) {
-            by_name
-                .entry(node.name.as_str())
-                .or_default()
-                .push(node.id.as_str());
-            if let Some((_, local)) = node.id.split_once('#') {
-                if local != node.name {
-                    by_name.entry(local).or_default().push(node.id.as_str());
-                }
-            }
-        }
-    }
+    let facts = Facts::for_index(index);
 
     let raw_text = object
         .get("answer")
         .and_then(Value::as_str)
         .ok_or_else(|| Refused("`answer` must be text".to_string()))?;
-    let cleaned = clean_text(raw_text, &names);
+    let cleaned = clean_text(raw_text, &facts.names);
     if cleaned.is_empty() {
         return Err(Refused("`answer` is empty".to_string()).into());
     }
-    let answer_text = if cleaned.chars().count() > ASK_ANSWER_LIMIT {
-        cut(&cleaned, ASK_ANSWER_LIMIT)
-    } else {
-        cleaned
-    };
+    let answer_text = crate::plain::truncate_ellipsis(&cleaned, ASK_ANSWER_LIMIT);
 
     let valid_features: HashSet<&str> = explained
         .map(|exp| exp.features.iter().map(|f| f.key.as_str()).collect())
         .unwrap_or_default();
-
-    let resolve_node = |raw: &str| -> Option<usize> {
-        let trimmed = raw.trim().trim_start_matches("./");
-        if trimmed.is_empty() {
-            return None;
-        }
-        if let Some(at) = index.node_index(trimmed) {
-            return Some(at);
-        }
-        if !trimmed.contains(['/', '#']) {
-            if let Some([only]) = by_name.get(trimmed).map(Vec::as_slice) {
-                return index.node_index(only);
-            }
-        }
-        None
-    };
 
     let mut anchors: Vec<AskAnchor> = Vec::new();
     if let Some(list) = object.get("anchors").and_then(Value::as_array) {
@@ -476,27 +447,11 @@ pub fn parse_and_check_ask(
             let resolved_idx = obj
                 .get("node")
                 .and_then(Value::as_str)
-                .and_then(resolve_node);
+                .and_then(|raw| facts.resolve_node(raw));
             let node = resolved_idx.map(|at| index.nodes()[at].id.clone());
 
             let line = match (resolved_idx, obj.get("line").and_then(Value::as_u64)) {
-                (Some(at), Some(line_no)) if line_no >= 1 => {
-                    let n = &index.nodes()[at];
-                    match (n.start_line, n.end_line) {
-                        (Some(start), Some(end)) => {
-                            if (u64::from(start)..=u64::from(end)).contains(&line_no) {
-                                Some(line_no as u32)
-                            } else {
-                                None
-                            }
-                        }
-                        _ => match n.loc {
-                            Some(loc) if line_no <= u64::from(loc) => Some(line_no as u32),
-                            None => Some(line_no as u32),
-                            _ => None,
-                        },
-                    }
-                }
+                (Some(at), Some(line_no)) => facts.check_line(at, line_no),
                 _ => None,
             };
 
@@ -520,42 +475,16 @@ pub fn parse_and_check_ask(
             if stages.len() >= STAGES_KEPT {
                 break;
             }
-            let Some(obj) = entry.as_object() else {
+            let Some(parsed) = check_stage_entry(&facts, entry, true, "", None) else {
                 continue;
             };
-            let title = obj
-                .get("title")
-                .and_then(Value::as_str)
-                .map(|raw| clean_text(raw, &names))
-                .unwrap_or_default();
-            let summary = obj
-                .get("summary")
-                .and_then(Value::as_str)
-                .map(|raw| clean_text(raw, &names))
-                .unwrap_or_default();
-            if title.is_empty()
-                || title.chars().count() > STAGE_TITLE_LIMIT
-                || summary.is_empty()
-                || summary.chars().count() > STAGE_SUMMARY_LIMIT
-            {
+            if parsed.had_raw_functions && parsed.functions.is_empty() {
                 continue;
             }
-            let mut functions = Vec::new();
-            let mut seen_fns: BTreeSet<String> = BTreeSet::new();
-            if let Some(fn_list) = obj.get("functions").and_then(Value::as_array) {
-                for item in fn_list {
-                    if let Some(at) = item.as_str().and_then(resolve_node) {
-                        let id = index.nodes()[at].id.clone();
-                        if seen_fns.insert(id.clone()) {
-                            functions.push(id);
-                        }
-                    }
-                }
-            }
             stages.push(FeatureStage {
-                title,
-                summary,
-                functions,
+                title: parsed.title,
+                summary: parsed.summary,
+                functions: parsed.functions,
                 stop_range: (0, 0),
             });
         }
@@ -578,15 +507,7 @@ pub fn parse_and_check_ask(
 /// Reads the persisted recent `AskAnswer` pins from `Store::meta` (newest first).
 /// Returns an empty list on unowned maps, missing keys, or malformed JSON.
 pub fn ask_answers_of(store: &Store) -> Result<Vec<AskAnswer>> {
-    if !store.is_mine() {
-        return Ok(Vec::new());
-    }
-    let Some(raw) = store.meta(ASK_META_KEY)? else {
-        return Ok(Vec::new());
-    };
-    let Ok(mut list) = serde_json::from_str::<Vec<AskAnswer>>(&raw) else {
-        return Ok(Vec::new());
-    };
+    let mut list = read_meta_json::<Vec<AskAnswer>>(store, ASK_META_KEY)?.unwrap_or_default();
     list.truncate(ASK_HISTORY_LIMIT);
     Ok(list)
 }
@@ -602,7 +523,7 @@ pub fn save_ask_answer(store: &Store, answer: AskAnswer) -> Result<Vec<AskAnswer
     list.retain(|existing| !existing.question.eq_ignore_ascii_case(&answer.question));
     list.insert(0, answer);
     list.truncate(ASK_HISTORY_LIMIT);
-    store.set_meta(ASK_META_KEY, &serde_json::to_string(&list)?)?;
+    write_meta_json(store, ASK_META_KEY, &list)?;
     Ok(list)
 }
 
@@ -704,5 +625,34 @@ mod tests {
     fn ask_task_rejects_empty_question() {
         let index = sample_index();
         assert!(ask_task(&index, None, "   ").is_err());
+    }
+
+    #[test]
+    fn parse_and_check_ask_bounds_answer_length_and_rejects_overflow_lines() {
+        let index = sample_index();
+        let long_answer = "a ".repeat(ASK_ANSWER_LIMIT);
+        let raw = format!(
+            r#"{{
+                "answer": "{long_answer}",
+                "anchors": [
+                    {{ "node": "src/form.ts#submit", "line": 4294967297 }}
+                ],
+                "stages": [
+                    {{
+                        "title": "ghost step",
+                        "summary": "mentions only nonexistent code",
+                        "functions": ["src/fake.ts#ghost"]
+                    }}
+                ]
+            }}"#
+        );
+        let checked = parse_and_check_ask(&index, None, "how does submit work?", &raw).unwrap();
+        assert!(checked.answer.chars().count() <= ASK_ANSWER_LIMIT);
+        assert_eq!(checked.anchors.len(), 1);
+        assert_eq!(checked.anchors[0].line, None);
+        assert!(
+            checked.stages.is_empty(),
+            "stage whose every listed function was hallucinated must be dropped"
+        );
     }
 }

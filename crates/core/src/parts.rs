@@ -231,9 +231,6 @@ const TELLING_PACKAGES: &[(PartKind, &[(&str, &str)])] = &[
             ("jupyterlab", "Jupyter"),
             ("ipykernel", "Jupyter"),
             ("nbformat", "Jupyter"),
-            ("pandas", "pandas"),
-            ("matplotlib", "Matplotlib"),
-            ("seaborn", "Seaborn"),
         ],
     ),
 ];
@@ -246,10 +243,7 @@ const TELLING_FOLDERS: &[(PartKind, &[&str])] = &[
         PartKind::MachineLearning,
         &["ml", "training", "model", "models"],
     ),
-    (
-        PartKind::Notebook,
-        &["notebooks", "notebook", "analysis", "eda"],
-    ),
+    (PartKind::Notebook, &["notebooks", "notebook", "eda"]),
     (PartKind::CommandLine, &["cli"]),
 ];
 
@@ -678,6 +672,7 @@ const UND_PART_NAMES: &[&str] = &[
     "Tests",
     "Settings",
     "Docs",
+    "Datasets",
     "Top-level code",
 ];
 
@@ -1058,6 +1053,7 @@ mod tests {
             PartKind::Server,
             PartKind::CommandLine,
             PartKind::MachineLearning,
+            PartKind::Notebook,
             PartKind::Library,
             PartKind::Code,
             PartKind::Extras,
@@ -1071,6 +1067,7 @@ mod tests {
         for (_, name, _) in EXTRA_FOLDERS {
             assert_eq!(spoken_part_name(name), name.to_lowercase());
         }
+        assert_eq!(spoken_part_name("Datasets"), "datasets");
         assert_eq!(spoken_part_name("Web app (admin)"), "web app (admin)");
         assert_eq!(spoken_part_name("Top-level code"), "top-level code");
         // A folder's name and a name an AI gave stay as they are.

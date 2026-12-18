@@ -340,7 +340,7 @@ pub fn dir_of(path: &str) -> &str {
     }
 }
 
-fn join_dirs(a: &str, b: &str) -> String {
+pub(super) fn join_dirs(a: &str, b: &str) -> String {
     match (a.is_empty(), b.is_empty()) {
         (true, _) => b.to_string(),
         (_, true) => a.to_string(),
@@ -350,7 +350,7 @@ fn join_dirs(a: &str, b: &str) -> String {
 
 /// Join `dir` and `relative`, resolving `.` and `..`. Returns `None` when
 /// the result would be outside the project.
-fn join_normalized(dir: &str, relative: &str) -> Option<String> {
+pub(super) fn join_normalized(dir: &str, relative: &str) -> Option<String> {
     let mut parts: Vec<&str> = dir.split('/').filter(|p| !p.is_empty()).collect();
     for part in relative.split('/') {
         match part {

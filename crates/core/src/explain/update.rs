@@ -23,12 +23,12 @@ use super::task::{
 };
 use super::way::check_way;
 use super::{
-    clean_text, cut, find_answer, Dropped, ExplainReport, Facts, Feature, FeatureBody, Refused,
-    Words, ABOUT_LIMIT, FUNCTIONS_KEPT, QUOTE_LIMIT, REQUESTS_KEPT,
+    check_functions, check_requests, clean_text, cut, find_answer, require_key, with_explain_run,
+    Dropped, ExplainReport, Facts, Feature, FeatureBody, Refused, Words, ABOUT_LIMIT, QUOTE_LIMIT,
 };
 use crate::model::NodeKind;
 use crate::requests::requests_in_store;
-use crate::store::{RunOutcome, Store};
+use crate::store::Store;
 use crate::view::GraphIndex;
 
 /// The fixed instructions of the update task.
@@ -272,15 +272,13 @@ pub fn apply_update(store: &mut Store, key: &str, text: &str) -> Result<ExplainR
         .find(|f| f.key == key)
         .map(|f| f.agent)
         .unwrap_or_default();
-    let run = store.start_explain_run(&agent, None, 0)?;
-    let result = apply_update_in_run(store, key, text, run);
-    let outcome = match &result {
-        Ok(_) => RunOutcome::Stored,
-        Err(error) if error.is::<Refused>() => RunOutcome::Refused,
-        Err(_) => RunOutcome::Failed,
-    };
-    store.finish_explain_run(run, outcome, None, false)?;
-    result
+    with_explain_run(
+        store,
+        &agent,
+        0,
+        |_| None,
+        |store, run| apply_update_in_run(store, key, text, run),
+    )
 }
 
 /// `apply_update` for a run the caller started and finishes itself.
@@ -298,17 +296,7 @@ pub fn apply_update_in_run(
     let listed = Listed::of(&index, &feature);
 
     let answer = find_answer(text, "functions").map_err(Refused)?;
-    match answer.get("key").and_then(Value::as_str).map(str::trim) {
-        Some(given) if given == key => {}
-        Some(given) => {
-            return Err(Refused(format!(
-                "it is about the feature \"{}\", not \"{key}\"",
-                cut(given, QUOTE_LIMIT)
-            ))
-            .into())
-        }
-        None => return Err(Refused(format!("it does not say \"key\": \"{key}\"")).into()),
-    }
+    require_key(&answer, key)?;
 
     let mut report = ExplainReport {
         run,
@@ -353,79 +341,32 @@ pub fn apply_update_in_run(
     };
 
     let mut files: BTreeSet<String> = BTreeSet::new();
-    let mut functions: Vec<String> = Vec::new();
     let Some(Value::Array(list)) = answer.get("functions") else {
         return Err(Refused("`functions` is not a list".to_string()).into());
     };
-    for item in list {
-        report.references += 1;
-        let Some(raw) = item.as_str() else {
-            report.unknown_references += 1;
-            leave_out(
-                &mut report,
-                &item.to_string(),
-                "a function id is text".to_string(),
-            );
-            continue;
-        };
-        match facts.function(raw) {
-            Ok(id) if functions.contains(&id) => {}
-            Ok(id) if !listed.allows(&index, &id) => leave_out(
-                &mut report,
-                raw,
-                "it is not one of the feature's functions or of its changed files".to_string(),
-            ),
-            Ok(_) if functions.len() >= FUNCTIONS_KEPT => leave_out(
-                &mut report,
-                raw,
-                format!("at most {FUNCTIONS_KEPT} functions are kept"),
-            ),
-            Ok(id) => {
-                files.extend(facts.file_of(&id));
-                functions.push(id);
+    let functions = check_functions(
+        &facts,
+        list,
+        None,
+        |id| {
+            if listed.allows(&index, id) {
+                Ok(())
+            } else {
+                Err("it is not one of the feature's functions or of its changed files")
             }
-            Err(reason) => {
-                report.unknown_references += 1;
-                leave_out(&mut report, raw, reason);
-            }
-        }
-    }
+        },
+        &mut files,
+        &mut report,
+    );
 
-    let mut kept_requests: Vec<String> = Vec::new();
-    match answer.get("requests") {
-        None | Some(Value::Null) => {}
-        Some(Value::Array(list)) => {
-            for item in list {
-                report.references += 1;
-                let Some(raw) = item.as_str() else {
-                    report.unknown_references += 1;
-                    leave_out(
-                        &mut report,
-                        &item.to_string(),
-                        "a request is text".to_string(),
-                    );
-                    continue;
-                };
-                match facts.request(raw) {
-                    Ok((request, _)) if kept_requests.contains(&request) => {}
-                    Ok(_) if kept_requests.len() >= REQUESTS_KEPT => leave_out(
-                        &mut report,
-                        raw,
-                        format!("at most {REQUESTS_KEPT} requests are kept"),
-                    ),
-                    Ok((request, request_files)) => {
-                        files.extend(request_files.iter().cloned());
-                        kept_requests.push(request);
-                    }
-                    Err(reason) => {
-                        report.unknown_references += 1;
-                        leave_out(&mut report, raw, reason);
-                    }
-                }
-            }
+    let kept_requests: Vec<String> = match answer.get("requests") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(list)) => check_requests(&facts, list, None, &mut files, &mut report),
+        Some(_) => {
+            leave_out(&mut report, "requests", "it is not a list".to_string());
+            Vec::new()
         }
-        Some(_) => leave_out(&mut report, "requests", "it is not a list".to_string()),
-    }
+    };
 
     let stops = match answer.get("way") {
         None | Some(Value::Null) => &[][..],
@@ -542,20 +483,14 @@ pub fn update_estimate(
 /// The arithmetic of `update_estimate`.
 fn add_up_updates(tasks: &[usize], agent_overhead: usize) -> Estimate {
     let calls = tasks.len();
-    let tasks_b: usize = tasks.iter().sum();
-    let answers = STOP_ANSWER_TOKENS * STOPS_ASSUMED * calls;
-    let agent = agent_overhead * calls;
-    let sum = tasks_b + answers + agent;
-    Estimate {
-        task_a: 0,
-        tasks_b,
-        features: calls,
-        assumed: false,
-        answers,
-        agent,
+    Estimate::from_parts(
+        0,
+        tasks.iter().sum(),
         calls,
-        total: (sum + 50) / 100 * 100,
-    }
+        STOP_ANSWER_TOKENS * STOPS_ASSUMED * calls,
+        agent_overhead * calls,
+        calls,
+    )
 }
 
 #[cfg(test)]

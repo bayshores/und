@@ -659,37 +659,32 @@ pub fn render_parts_canvas(props: PartsCanvasProps) -> AnyElement {
                     let room = (f32::from(bounds.size.width), f32::from(bounds.size.height));
                     let local_pointer = pointer
                         .map(|p| point(f32::from(p.x) - origin.x, f32::from(p.y) - origin.y));
+                    let scale = window.scale_factor();
                     let (follow, memo_following) = {
                         let m = memo.borrow();
                         (m.follow(), m.following)
                     };
-                    let can_cache = cache_settled
+                    let can_cache_inputs = cache_settled
                         && fading.is_none()
                         && press.is_none()
-                        && !memo_following
-                        && (reduce_motion || t >= 4.0)
-                        && mode.is_settled_for_cache();
-                    let cache_key = can_cache.then(|| CachedFrameKey {
-                        picture_ptr: Rc::as_ptr(&picture) as usize,
-                        camera_bits: [
-                            camera.turn.to_bits(),
-                            camera.tilt.to_bits(),
-                            camera.pan_x.to_bits(),
-                            camera.pan_y.to_bits(),
-                            camera.zoom.to_bits(),
-                        ],
-                        room_bits: [room.0.to_bits(), room.1.to_bits()],
-                        scale_bits: window.scale_factor().to_bits(),
-                        reduce_motion,
-                        colors,
-                        pointer_bits: local_pointer.map(|p| [p.x.to_bits(), p.y.to_bits()]),
-                        follow_bits: follow.map(|opt| opt.map(|p| [p.x.to_bits(), p.y.to_bits()])),
-                        mode_fp: mode.cache_fingerprint(),
-                    });
-                    if let Some(ref key) = cache_key {
+                        && (reduce_motion || t >= crate::anim::motion::BUILD_END)
+                        && mode.is_settled_for_cache(reduce_motion);
+                    if can_cache_inputs && !memo_following {
                         let hit = {
                             let m = memo.borrow();
-                            m.cached_frame.as_ref().is_some_and(|(k, _)| k == key)
+                            m.cached_frame.as_ref().is_some_and(|(k, _)| {
+                                k.matches(
+                                    &picture,
+                                    camera,
+                                    room,
+                                    scale,
+                                    reduce_motion,
+                                    &colors,
+                                    local_pointer,
+                                    follow,
+                                    &mode,
+                                )
+                            })
                         };
                         if hit {
                             let mut m = memo.borrow_mut();
@@ -764,12 +759,23 @@ pub fn render_parts_canvas(props: PartsCanvasProps) -> AnyElement {
                         reduce_motion,
                         room,
                     );
-                    if let Some(key) = cache_key {
-                        if !memo.following {
-                            memo.cached_frame = Some((key, frame.ops));
-                        } else {
-                            memo.cached_frame = None;
-                        }
+                    if can_cache_inputs && !memo.following {
+                        let post_follow = memo.follow();
+                        let mut cached_mode = mode.clone();
+                        cached_mode.note_sides = memo.note_sides;
+                        cached_mode.screen_anchors = memo.screen_anchors();
+                        let key = CachedFrameKey::new(
+                            Rc::clone(&picture),
+                            camera,
+                            room,
+                            scale,
+                            reduce_motion,
+                            colors,
+                            local_pointer,
+                            post_follow,
+                            cached_mode,
+                        );
+                        memo.cached_frame = Some((key, frame.ops));
                     } else {
                         memo.cached_frame = None;
                     }
