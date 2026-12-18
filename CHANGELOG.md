@@ -2,6 +2,16 @@
 
 All notable changes to und are listed here. The newest is at the top.
 
+## 0.3.1 (2026-12-18)
+
+This patch release fixes 3D notebook visual stacking, Story canvas framing, panning bounds, and label overlaps on multi-notebook projects.
+
+- Grouped dense multi-notebook visuals cleanly by `.ipynb` file (charts before tables) so multi-notebook repositories show one hero chart card and compact pins instead of an overlapping pile of pills.
+- Fixed Story, Quiz, and Changes canvas framing so visuals and ground labels use the full canvas instead of getting squeezed into the top strip, and kept visuals visible on Map alongside the Explain offer bar.
+- Prevented pins, orbiting cards, and exact-map notes from covering ground, file, block, or bridge labels, and tethered pin stems directly to their blocks.
+- Clamped 3D panning proportionally to viewport size and zoom so scrolling cannot push the scene off-screen while leaving detached pills or ground labels behind.
+- Made 3D visual cards and pins clickable inside Story, Quiz, and Changes, and enriched Story Step 1 with the lead notebook topic when a project uses a generic template README.
+
 ## 0.3.0 (2026-12-17)
 
 This release is a major upgrade to und's 3D map, language coverage, AI explanations, offline sharing, and built-in Update Manager.
