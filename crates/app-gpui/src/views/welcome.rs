@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gpui::{
-    div, hsla, point, px, relative, rgb, rgba, svg, AnimationExt, AnyElement, App, AppContext,
+    div, point, px, relative, rgb, rgba, svg, AnimationExt, AnyElement, App, AppContext,
     BorrowAppContext, BoxShadow, ClickEvent, ClipboardItem, Context, Entity, ExternalPaths,
     FocusHandle, FontWeight, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
     ParentElement, PathPromptOptions, Pixels, Point, Render, ScrollDelta, ScrollWheelEvent,
@@ -51,7 +51,9 @@ use crate::state::{
     ActiveTab, CameraState, LabelMode, LaunchOverrides, ProjectState, QuizSessionSlot,
     RepoPreferencesStore,
 };
-use crate::theme::{ExplainProgress, RecentProject, ThemeMode, ThemeStore, ThemeTokens};
+#[cfg(test)]
+use crate::theme::ThemeMode;
+use crate::theme::{ExplainProgress, RecentProject, ThemeStore, ThemeTokens};
 use crate::views::agent_logo::{
     resolve_agent_snapshot, AgentBadgeState, AgentSnapshot, AgentStatusInputs,
     SHINE_CONNECTED_CADENCE_MS, SHINE_HOVER_COOLDOWN_MS,
@@ -69,7 +71,9 @@ use crate::views::diff_sheet::{
     diff_fingerprint, render_diff_sheet, CachedDiffProof, DiffSheetActions, DiffSheetProps,
 };
 use crate::views::frame::workspace;
-use crate::views::glass::{glass_pill, GlassPillStyle, GlassSurfaceTone};
+use crate::views::glass::{
+    glass_panel, glass_pill, GlassPillStyle, GlassSurfaceTone, PILL_HEIGHT_TOOLBAR, POPOVER_RADIUS,
+};
 use crate::views::glass_button::glass_button;
 use crate::views::outline_sheet::{
     render_outline_sheet, OutlineCache, OutlineOffer, OutlineSheetProps,
@@ -263,6 +267,9 @@ pub struct ShellWindow {
     /// Tracks whether `CliToolCenter` was running an action on the previous render
     /// so completion triggers an automatic agent re-check.
     cli_was_working: bool,
+    /// Tracks whether an in-app explain or change-explain run was active on the
+    /// previous render so completion triggers any deferred auto-update.
+    was_in_app_working: bool,
     /// Counts the projects opened, so that the watch of an earlier
     /// project stops.
     agent_watch_gen: u64,
@@ -427,6 +434,7 @@ impl ShellWindow {
             agent_shine_timer_active: false,
             last_window_inactive_at: None,
             cli_was_working: false,
+            was_in_app_working: false,
             agent_watch_gen: 0,
             agent_wake: None,
             changes_gen: 0,
@@ -686,26 +694,27 @@ impl ShellWindow {
         }
     }
 
-    /// The notice of a newer version: one sentence, what is new, and two
-    /// buttons. It stays out of the way (bottom right), and "Not now" ends it
-    /// for that version.
+    /// The notice of a newer version: Liquid Glass toast at bottom right with
+    /// one sentence, concise release highlights, and `Install and restart`,
+    /// `What's new`, and `Not now` pills.
     fn render_update_notice(
         &self,
         theme: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         use crate::updates::center::{Phase, UpdateCenter};
-        let shadow_color = match theme.mode {
-            ThemeMode::Light => hsla(0.6, 0.12, 0.08, 0.12),
-            ThemeMode::Dark => hsla(0.0, 0.0, 0.0, 0.45),
-        };
+        if self.overlays.themes.is_visible()
+            && self.themes_popover.read(cx).active_section() == SettingsSection::Updates
+        {
+            return None;
+        }
         let center = cx.try_global::<UpdateCenter>()?;
         if center.dismissed {
             return None;
         }
         let (sentence, news, buttons) = match &center.phase {
             Phase::Available(release) => {
-                let mut news = crate::updates::release::whats_new(&release.notes, 4);
+                let mut news = crate::updates::release::whats_new(&release.notes, 3);
                 if !center.installs_by_itself() {
                     news.push(
                         "und checks the file against the release's list of checksums before it installs it."
@@ -727,109 +736,119 @@ impl ShellWindow {
             _ => return None,
         };
         let failed = matches!(center.phase, Phase::InstallFailed(_));
-        let pill = |id: &'static str, label: &'static str, main: bool| {
-            div()
-                .id(id)
-                .h(px(30.0))
-                .px(px(14.0))
-                .rounded_full()
-                .flex()
-                .items_center()
-                .cursor_pointer()
-                .font_family(FONT_UI_FAMILY)
-                .text_size(px(13.0))
-                .font_weight(if main {
-                    FontWeight::BOLD
-                } else {
-                    FontWeight::NORMAL
-                })
-                .when(main, |el| {
-                    el.bg(rgb(theme.text_primary))
-                        .text_color(rgb(theme.popover_bg))
-                })
-                .when(!main, |el| {
-                    el.bg(rgba(theme.control_active_bg))
-                        .text_color(rgb(theme.text_primary))
-                })
-                .child(label)
-        };
         Some(
-            div()
-                .id("update-notice")
-                .absolute()
-                .bottom(px(20.0))
-                .right(px(20.0))
-                .w(px(380.0))
-                .rounded(px(16.0))
-                .bg(rgb(theme.popover_bg))
-                .border_1()
-                .border_color(rgba(theme.border_strong))
-                .shadow(vec![BoxShadow {
-                    color: shadow_color,
-                    offset: point(px(0.0), px(14.0)),
-                    blur_radius: px(32.0),
-                    spread_radius: px(0.0),
-                }])
-                .p(px(16.0))
-                .flex()
-                .flex_col()
-                .gap(px(10.0))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(
+            glass_panel(
+                theme,
+                theme.popover_bg,
+                POPOVER_RADIUS,
+                GlassSurfaceTone::Popover,
+            )
+            .id("update-notice")
+            .debug_selector(|| "update-notice".to_string())
+            .absolute()
+            .bottom(px(20.0))
+            .right(px(20.0))
+            .w(px(400.0))
+            .p(px(16.0))
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .id("update-notice-sentence")
+                    .debug_selector(|| "update-notice-sentence".to_string())
+                    .font_family(FONT_UI_FAMILY)
+                    .text_size(px(14.0))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(if failed {
+                        rgb(theme.accent_danger)
+                    } else {
+                        rgb(theme.text_primary)
+                    })
+                    .child(sentence),
+            )
+            .children(news.into_iter().map(|line| {
+                div()
+                    .font_family(FONT_UI_FAMILY)
+                    .text_size(px(12.5))
+                    .line_height(px(17.5))
+                    .text_color(rgb(theme.text_secondary))
+                    .child(line)
+            }))
+            .when(buttons, |el| {
+                el.child(
                     div()
-                        .id("update-notice-sentence")
-                        .font_family(FONT_UI_FAMILY)
-                        .text_size(px(14.0))
-                        .text_color(if failed {
-                            rgb(theme.accent_danger)
-                        } else {
-                            rgb(theme.text_primary)
-                        })
-                        .child(sentence),
-                )
-                .children(news.into_iter().map(|line| {
-                    div()
-                        .font_family(FONT_UI_FAMILY)
-                        .text_size(px(13.0))
-                        .text_color(rgb(theme.text_secondary))
-                        .child(line)
-                }))
-                .when(buttons, |el| {
-                    el.child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(
-                                pill("update-install", "Install and restart", true).on_click(
-                                    cx.listener(|_, _, _, cx| {
-                                        crate::sound::play(crate::sound::Moment::Select);
-                                        crate::updates::center::install_now(cx);
-                                    }),
-                                ),
+                        .pt(px(2.0))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            glass_pill(
+                                "update-install",
+                                "Install and restart",
+                                GlassPillStyle::Main,
+                                PILL_HEIGHT_TOOLBAR,
+                                theme.popover_bg,
+                                theme,
                             )
-                            .child(
-                                pill("update-not-now", "Not now", false).on_click(cx.listener(
-                                    |_, _, _, cx| {
-                                        crate::sound::play(crate::sound::Moment::Select);
-                                        crate::updates::center::not_now(cx);
-                                    },
-                                )),
-                            ),
-                    )
-                })
-                .when(failed, |el| {
-                    el.child(
-                        div()
-                            .flex()
-                            .child(pill("update-close", "Close", false).on_click(cx.listener(
-                                |_, _, _, cx| {
-                                    crate::updates::center::not_now(cx);
-                                },
-                            ))),
-                    )
-                })
-                .into_any_element(),
+                            .debug_selector(|| "update-install".to_string())
+                            .on_click(cx.listener(|_, _, _, cx| {
+                                crate::sound::play(crate::sound::Moment::Select);
+                                crate::updates::center::install_now(cx);
+                            })),
+                        )
+                        .child(
+                            glass_pill(
+                                "update-whats-new",
+                                "What's new",
+                                GlassPillStyle::Quiet,
+                                PILL_HEIGHT_TOOLBAR,
+                                theme.popover_bg,
+                                theme,
+                            )
+                            .debug_selector(|| "update-whats-new".to_string())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                crate::sound::play(crate::sound::Moment::Select);
+                                this.open_settings(SettingsSection::Updates, cx);
+                            })),
+                        )
+                        .child(
+                            glass_pill(
+                                "update-not-now",
+                                "Not now",
+                                GlassPillStyle::Quiet,
+                                PILL_HEIGHT_TOOLBAR,
+                                theme.popover_bg,
+                                theme,
+                            )
+                            .debug_selector(|| "update-not-now".to_string())
+                            .on_click(cx.listener(|_, _, _, cx| {
+                                crate::sound::play(crate::sound::Moment::Select);
+                                crate::updates::center::not_now(cx);
+                            })),
+                        ),
+                )
+            })
+            .when(failed, |el| {
+                el.child(
+                    div().pt(px(2.0)).flex().child(
+                        glass_pill(
+                            "update-close",
+                            "Close",
+                            GlassPillStyle::Quiet,
+                            PILL_HEIGHT_TOOLBAR,
+                            theme.popover_bg,
+                            theme,
+                        )
+                        .debug_selector(|| "update-close".to_string())
+                        .on_click(cx.listener(|_, _, _, cx| {
+                            crate::updates::center::not_now(cx);
+                        })),
+                    ),
+                )
+            })
+            .into_any_element(),
         )
     }
 
@@ -975,6 +994,7 @@ impl ShellWindow {
             let result = scan_task.await;
             drop(poller);
             let _ = this.update(cx, |view, cx| {
+                crate::updates::center::retry_pending_auto_install(cx);
                 // A reading that was stopped, maybe followed by another
                 // one, has no say any more.
                 if view.scanning.as_ref().map(|scan| scan.id) != Some(id) {
@@ -1479,6 +1499,9 @@ impl ShellWindow {
             let (reload, stamp) = task.await;
             let _ = this.update(cx, |view, cx| {
                 view.map_reloading = false;
+                if scan_first {
+                    crate::updates::center::retry_pending_auto_install(cx);
+                }
                 if view.project.as_ref().is_none_or(|proj| proj.root != root) {
                     return;
                 }
@@ -4961,6 +4984,27 @@ impl Render for ShellWindow {
         }
         self.cli_was_working = cli_working_now;
 
+        let in_app_working_now = self
+            .parts
+            .explain
+            .as_ref()
+            .is_some_and(|run| run.step == crate::canvas::parts_explain::Step::Running)
+            || self
+                .change_run
+                .as_ref()
+                .is_some_and(|run| run.step == crate::canvas::parts_explain::Step::Running);
+        if self.was_in_app_working && !in_app_working_now {
+            crate::updates::center::retry_pending_auto_install(cx);
+        }
+        self.was_in_app_working = in_app_working_now;
+
+        let update_available = cx
+            .try_global::<crate::updates::center::UpdateCenter>()
+            .is_some_and(|center| {
+                !center.dismissed
+                    && matches!(center.phase, crate::updates::center::Phase::Available(_))
+            });
+
         let agent_snapshot = self.agent_snapshot(cx);
         self.sync_agent_shine(agent_snapshot.active_state, window.is_window_active(), cx);
         if self.overlays.themes.is_visible() {
@@ -5001,6 +5045,7 @@ impl Render for ShellWindow {
                 agent_hovered: self.agent_pill_hovered,
                 agent_hover_gen: self.agent_pill_hover_gen,
                 agent_shine_gen: self.agent_shine_gen,
+                update_available,
             },
             ToolbarActions {
                 on_back: Box::new(move |_window, cx| {

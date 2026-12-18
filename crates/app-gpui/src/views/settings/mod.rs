@@ -2,8 +2,8 @@
 //!
 //! Compact rounded two-pane layout (`600px` wide, height sized to content up to
 //! `500px` max, `140px` left nav rail with gliding pill highlight) split into
-//! 3 lowercase sections: `themes`, `ai & agents`, and `general`. Every control
-//! applies immediately with no Save/Cancel footer.
+//! 4 lowercase sections: `themes`, `ai & agents`, `general`, and `updates`.
+//! Every control applies immediately with no Save/Cancel footer.
 
 mod actions;
 mod agents;
@@ -11,18 +11,23 @@ mod general;
 #[cfg(test)]
 mod tests;
 mod themes;
+mod updates;
+
+use std::collections::HashSet;
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    div, point, px, rgb, rgba, AnimationExt, BoxShadow, ClickEvent, Context, FontWeight,
-    InteractiveElement, IntoElement, ParentElement, Render, SharedString, Stateful,
+    div, point, px, rgb, rgba, AnimationExt, AnyElement, BoxShadow, ClickEvent, Context,
+    FontWeight, InteractiveElement, IntoElement, ParentElement, Render, SharedString, Stateful,
     StatefulInteractiveElement, Styled, Window,
 };
 
 use crate::anim::{ease_out_anim, lerp, TAB_PILL_MS};
-use crate::assets::FONT_UI_FAMILY;
+use crate::assets::{FONT_MONO_FAMILY, FONT_UI_FAMILY};
 use crate::cli_tool;
 use crate::theme::{ThemeStore, ThemeTokens};
+use crate::updates::center::{Phase, UpdateCenter};
+use crate::updates::release::ChangelogEntry;
 use crate::views::agent_logo::{resolve_agent_snapshot, AgentSnapshot, AgentStatusInputs};
 use crate::views::glass::{
     animated_glass_switch, glass_panel, glass_pill, glass_pill_ink, glass_pill_surface,
@@ -48,16 +53,18 @@ pub enum SettingsSection {
     Themes,
     Agents,
     General,
+    Updates,
 }
 
 impl SettingsSection {
-    pub const ALL: [Self; 3] = [Self::Themes, Self::Agents, Self::General];
+    pub const ALL: [Self; 4] = [Self::Themes, Self::Agents, Self::General, Self::Updates];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Themes => "themes",
             Self::Agents => "ai & agents",
             Self::General => "general",
+            Self::Updates => "updates",
         }
     }
 
@@ -66,6 +73,7 @@ impl SettingsSection {
             Self::Themes => "settings-nav-themes",
             Self::Agents => "settings-nav-agents",
             Self::General => "settings-nav-general",
+            Self::Updates => "settings-nav-updates",
         }
     }
 
@@ -74,6 +82,7 @@ impl SettingsSection {
             Self::Themes => 0,
             Self::Agents => 1,
             Self::General => 2,
+            Self::Updates => 3,
         }
     }
 
@@ -82,7 +91,7 @@ impl SettingsSection {
     }
 }
 
-/// Floating multi-section Settings overlay (`Themes`, `AI & Agents`, `General`).
+/// Floating multi-section Settings overlay (`Themes`, `AI & Agents`, `General`, `Updates`).
 pub struct SettingsPopover {
     pub(super) section: SettingsSection,
     prev_section: SettingsSection,
@@ -98,7 +107,15 @@ pub struct SettingsPopover {
     mouse_at: Option<gpui::Point<gpui::Pixels>>,
     /// Brief "Copied" confirmation on the command line tool's Copy button.
     pub(super) cli_copied: bool,
-    /// Per-switch gliding indicator state across all 7 Settings segmented switches.
+    /// Brief "Copied" confirmation on the Updates `.deb` command's Copy button.
+    pub(super) update_cmd_copied: bool,
+    /// Release versions currently expanded inside the `updates` changelog list.
+    pub(super) expanded_releases: HashSet<String>,
+    /// Release versions explicitly toggled by the user so default seeding never overrides them.
+    user_toggled_releases: HashSet<String>,
+    /// Tracks `(available_version, current_version)` last used to seed default expanded entries.
+    seeded_changelog_key: Option<(Option<String>, String)>,
+    /// Per-switch gliding indicator state across all Settings segmented switches.
     pub(super) switch_glides: SwitchGlideState,
 }
 
@@ -118,6 +135,10 @@ impl SettingsPopover {
             cursor: None,
             mouse_at: None,
             cli_copied: false,
+            update_cmd_copied: false,
+            expanded_releases: HashSet::new(),
+            user_toggled_releases: HashSet::new(),
+            seeded_changelog_key: None,
             switch_glides: SwitchGlideState::default(),
         }
     }
@@ -178,7 +199,57 @@ impl SettingsPopover {
     pub fn forget_cursor(&mut self) {
         self.cursor = None;
         self.cli_copied = false;
+        self.update_cmd_copied = false;
         self.agent_note = None;
+    }
+
+    /// Seeds up to 2 initially expanded changelog entries (available update +
+    /// current installed version, or top release if neither matches) without
+    /// overriding entries the user already toggled.
+    pub(super) fn sync_default_expanded_releases(
+        &mut self,
+        entries: &[ChangelogEntry],
+        current: &semver::Version,
+        available: Option<&semver::Version>,
+    ) {
+        if entries.is_empty() {
+            return;
+        }
+        let key = (available.map(ToString::to_string), current.to_string());
+        if self.seeded_changelog_key.as_ref() == Some(&key) {
+            return;
+        }
+        self.seeded_changelog_key = Some(key);
+
+        let mut defaults: Vec<String> = Vec::new();
+        if let Some(avail) = available {
+            let avail_str = avail.to_string();
+            if entries.iter().any(|e| e.version.to_string() == avail_str) {
+                defaults.push(avail_str);
+            }
+        }
+        let cur_str = current.to_string();
+        if defaults.len() < 2
+            && !defaults.contains(&cur_str)
+            && entries.iter().any(|e| e.version.to_string() == cur_str)
+        {
+            defaults.push(cur_str);
+        }
+        if defaults.is_empty() {
+            defaults.push(entries[0].version.to_string());
+        }
+        for ver in defaults.into_iter().take(2) {
+            if !self.user_toggled_releases.contains(&ver) {
+                self.expanded_releases.insert(ver);
+            }
+        }
+    }
+
+    pub(super) fn toggle_release_expanded(&mut self, version: &str) {
+        if !self.expanded_releases.remove(version) {
+            self.expanded_releases.insert(version.to_string());
+        }
+        self.user_toggled_releases.insert(version.to_string());
     }
 
     /// The focus ring around the choice the keyboard stands on.
@@ -316,8 +387,12 @@ impl SettingsPopover {
             });
 
         let active_nav_ink = glass_pill_ink(theme.popover_bg, GlassPillStyle::Chosen, theme);
+        let update_ready = cx
+            .try_global::<UpdateCenter>()
+            .is_some_and(|center| !center.dismissed && matches!(center.phase, Phase::Available(_)));
         let nav_items = SettingsSection::ALL.into_iter().map(|section| {
             let selected = section == self.section;
+            let show_dot = section == SettingsSection::Updates && update_ready;
             let id_str = section.id();
             div()
                 .id(SharedString::from(id_str))
@@ -329,6 +404,7 @@ impl SettingsPopover {
                 .cursor_pointer()
                 .flex()
                 .items_center()
+                .gap(px(6.0))
                 .font_family(FONT_UI_FAMILY)
                 .text_size(px(12.5))
                 .font_weight(if selected {
@@ -353,6 +429,17 @@ impl SettingsPopover {
                     this.pick(Pick::Section(section), window, cx);
                 }))
                 .child(section.label())
+                .when(show_dot, |el| {
+                    el.child(
+                        div()
+                            .debug_selector(|| "settings-nav-updates-dot".to_string())
+                            .w(px(6.0))
+                            .h(px(6.0))
+                            .rounded_full()
+                            .flex_shrink_0()
+                            .bg(rgb(theme.accent_primary)),
+                    )
+                })
         });
 
         div()
@@ -418,6 +505,50 @@ pub(super) fn inline_note(
         .child(text.into())
 }
 
+/// Shared copyable terminal command hint aligned to `SETTING_ROW_PX` (used by
+/// `general` CLI PATH/upgrade hints and `updates` `.deb` install commands).
+pub(super) fn render_command_hint(
+    instruction: impl Into<SharedString>,
+    cmd_id: &'static str,
+    command: impl Into<SharedString>,
+    trailing: Option<AnyElement>,
+    theme: &ThemeTokens,
+) -> gpui::Div {
+    div()
+        .flex_shrink_0()
+        .px(px(SETTING_ROW_PX))
+        .pb(px(10.0))
+        .flex()
+        .flex_col()
+        .gap(px(5.0))
+        .child(
+            div()
+                .font_family(FONT_UI_FAMILY)
+                .text_size(px(12.0))
+                .text_color(rgb(theme.text_secondary))
+                .child(instruction.into()),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .id(cmd_id)
+                        .debug_selector(move || cmd_id.to_string())
+                        .min_w_0()
+                        .flex_1()
+                        .font_family(FONT_MONO_FAMILY)
+                        .text_size(px(11.5))
+                        .text_color(rgb(theme.text_primary))
+                        .child(command.into()),
+                )
+                .children(trailing),
+        )
+}
+
 impl Default for SettingsPopover {
     fn default() -> Self {
         Self::new()
@@ -434,6 +565,7 @@ impl Render for SettingsPopover {
             SettingsSection::Themes => themes::render_themes_section(self, &theme, window, cx),
             SettingsSection::Agents => agents::render_agents_section(self, &theme, window, cx),
             SettingsSection::General => general::render_general_section(self, &theme, window, cx),
+            SettingsSection::Updates => updates::render_updates_section(self, &theme, window, cx),
         };
 
         glass_panel(

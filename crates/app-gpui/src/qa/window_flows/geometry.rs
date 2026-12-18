@@ -117,6 +117,7 @@ pub(super) fn assert_settings_geometry(
         "settings-nav-themes",
         "settings-nav-agents",
         "settings-nav-general",
+        "settings-nav-updates",
     ]
     .into_iter()
     .map(|sel| (sel, require_bounds(cx, sel, section_label)))
@@ -175,31 +176,18 @@ pub(super) fn assert_settings_geometry(
             );
         }
         SettingsSection::General => {
-            let single_line_rows: Vec<(&str, Bounds<Pixels>)> = [
-                "settings-row-sounds",
-                "settings-row-updates",
-                "settings-row-auto-updates",
-                "settings-row-prereleases",
-            ]
-            .into_iter()
-            .map(|sel| (sel, require_bounds(cx, sel, section_label)))
-            .collect();
-            assert_equal_row_heights_and_left_edge(
-                &single_line_rows,
-                48.0,
-                1.5,
-                0.5,
-                section_label,
+            let sounds_row = require_bounds(cx, "settings-row-sounds", section_label);
+            assert!(
+                f32::from(sounds_row.size.height) >= 48.0 - 0.5,
+                "{section_label}: `settings-row-sounds` height too small: {:?}",
+                sounds_row.size.height
             );
-            for &(name, row_bounds) in &single_line_rows {
-                assert_no_right_overflow(card, row_bounds, 0.0, name);
-            }
+            assert_no_right_overflow(card, sounds_row, 0.0, "settings-row-sounds");
 
             let editor_row = require_bounds(cx, "settings-row-editor", section_label);
             assert!(
-                (f32::from(editor_row.origin.x) - f32::from(single_line_rows[0].1.origin.x)).abs()
-                    <= 0.5,
-                "{section_label}: `settings-row-editor` left edge misaligned from single-line rows"
+                (f32::from(editor_row.origin.x) - f32::from(sounds_row.origin.x)).abs() <= 0.5,
+                "{section_label}: `settings-row-editor` left edge misaligned from sounds row"
             );
             assert_no_right_overflow(card, editor_row, 0.0, "settings-row-editor");
 
@@ -212,8 +200,36 @@ pub(super) fn assert_settings_geometry(
             assert_switch_rows(
                 cx,
                 card,
+                &[("settings-row-sounds", "settings-switch-track-sounds")],
+                section_label,
+            );
+        }
+        SettingsSection::Updates => {
+            let updates_row = require_bounds(cx, "settings-row-updates", section_label);
+            assert!(
+                f32::from(updates_row.size.height) >= 48.0 - 0.5,
+                "{section_label}: `settings-row-updates` height too small: {:?}",
+                updates_row.size.height
+            );
+            assert_no_right_overflow(card, updates_row, 0.0, "settings-row-updates");
+
+            let switch_rows: Vec<(&str, Bounds<Pixels>)> =
+                ["settings-row-auto-updates", "settings-row-prereleases"]
+                    .into_iter()
+                    .map(|sel| (sel, require_bounds(cx, sel, section_label)))
+                    .collect();
+            assert_equal_row_heights_and_left_edge(&switch_rows, 48.0, 1.5, 0.5, section_label);
+            for &(name, row_bounds) in &switch_rows {
+                assert!(
+                    (f32::from(row_bounds.origin.x) - f32::from(updates_row.origin.x)).abs() <= 0.5,
+                    "{section_label}: `{name}` left edge misaligned from updates status row"
+                );
+                assert_no_right_overflow(card, row_bounds, 0.0, name);
+            }
+            assert_switch_rows(
+                cx,
+                card,
                 &[
-                    ("settings-row-sounds", "settings-switch-track-sounds"),
                     (
                         "settings-row-auto-updates",
                         "settings-switch-track-auto-updates",
@@ -225,6 +241,12 @@ pub(super) fn assert_settings_geometry(
                 ],
                 section_label,
             );
+            let changelog = require_bounds(cx, "settings-updates-changelog", section_label);
+            assert!(
+                (f32::from(changelog.origin.x) - f32::from(updates_row.origin.x)).abs() <= 0.5,
+                "{section_label}: changelog left edge misaligned from updates status row"
+            );
+            assert_no_right_overflow(card, changelog, 0.0, "settings-updates-changelog");
         }
     }
 }

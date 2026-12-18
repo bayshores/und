@@ -10,7 +10,7 @@ use semver::Version;
 
 use super::fetch::{Downloader, Transport, UreqTransport};
 use super::install::{self, How, Launch, Platform};
-use super::release::Release;
+use super::release::{self, ChangelogEntry, Release};
 use super::verify::{MacTools, SystemMacTools};
 use super::{Done, UpdateError, World};
 use crate::theme::ThemeStore;
@@ -37,6 +37,7 @@ pub enum Phase {
 }
 
 type Spawner = Arc<dyn Fn(&Launch) -> std::io::Result<()> + Send + Sync>;
+type BusyCheck = Arc<dyn Fn() -> bool + Send + Sync>;
 
 /// The updates of this app, as a global.
 pub struct UpdateCenter {
@@ -44,10 +45,16 @@ pub struct UpdateCenter {
     /// The notice of an available version was dismissed in this run.
     pub dismissed: bool,
     pub current: Version,
+    /// Releases fetched from GitHub in this run, newest-first.
+    pub releases: Vec<Release>,
+    /// An automatic install is waiting for a running scan or agent to finish.
+    pub pending_auto_install: bool,
+    auto_install_watcher_running: bool,
     platform: Platform,
     downloader: Downloader,
     mac: Arc<dyn MacTools>,
     launch: Spawner,
+    busy: BusyCheck,
 }
 
 impl Global for UpdateCenter {}
@@ -73,11 +80,21 @@ impl UpdateCenter {
             phase: Phase::Idle,
             dismissed: false,
             current: super::current_version(),
+            releases: Vec::new(),
+            pending_auto_install: false,
+            auto_install_watcher_running: false,
             platform,
             downloader: Downloader::new(transport),
             mac,
             launch,
+            busy: Arc::new(super::is_busy),
         }
+    }
+
+    #[cfg(test)]
+    fn with_busy(mut self, busy: BusyCheck) -> Self {
+        self.busy = busy;
+        self
     }
 
     /// Whether the person may choose to install without being asked: only
@@ -94,6 +111,21 @@ impl UpdateCenter {
     /// Looking or installing: no second one starts.
     pub fn working(&self) -> bool {
         matches!(self.phase, Phase::Checking | Phase::Installing(_))
+    }
+
+    /// Merged changelog entries (live GitHub releases + bundled `CHANGELOG.md`),
+    /// newest-first.
+    pub fn changelog(&self, include_prereleases: bool) -> Vec<ChangelogEntry> {
+        release::merged_changelog(
+            &self.releases,
+            &release::bundled_changelog(),
+            include_prereleases,
+        )
+    }
+
+    /// Whether an automatic update is waiting for busy work to finish.
+    pub fn pending_auto_install(&self) -> bool {
+        self.pending_auto_install
     }
 }
 
@@ -190,12 +222,13 @@ pub fn check(cx: &mut App, by_hand: bool) {
     };
     cx.update_global::<UpdateCenter, _>(|center, _| {
         center.dismissed = false;
+        center.pending_auto_install = false;
     });
     set_phase(cx, Phase::Checking);
     cx.spawn(async move |cx| {
         let result = cx
             .background_executor()
-            .spawn(async move { super::check(&downloader, &current, &settings, !by_hand) })
+            .spawn(async move { super::check_all(&downloader, &current, &settings, !by_hand) })
             .await;
         let _ = cx.update(|cx| {
             // Whatever the answer, the look counts: once a day.
@@ -203,8 +236,16 @@ pub fn check(cx: &mut App, by_hand: bool) {
                 store.set_last_update_check(now_seconds());
             });
             match result {
-                Ok(Some(release)) => found(cx, release, by_hand),
-                Ok(None) => set_phase(cx, Phase::UpToDate),
+                Ok(mut outcome) => {
+                    outcome.releases.sort_by(|a, b| b.version.cmp(&a.version));
+                    cx.update_global::<UpdateCenter, _>(|center, _| {
+                        center.releases = outcome.releases;
+                    });
+                    match outcome.available {
+                        Some(release) => found(cx, release, by_hand),
+                        None => set_phase(cx, Phase::UpToDate),
+                    }
+                }
                 // An automatic look that fails says nothing at all.
                 Err(_) if !by_hand => set_phase(cx, Phase::Idle),
                 Err(error) => set_phase(cx, Phase::Failed(error.sentence())),
@@ -214,8 +255,86 @@ pub fn check(cx: &mut App, by_hand: bool) {
     .detach();
 }
 
+const AUTO_INSTALL_RETRY_SECS: u64 = 15;
+
+fn spawn_auto_install_watcher(cx: &mut App) {
+    let already_running = cx.update_global::<UpdateCenter, _>(|center, _| {
+        if center.auto_install_watcher_running {
+            true
+        } else {
+            center.auto_install_watcher_running = true;
+            false
+        }
+    });
+    if already_running {
+        return;
+    }
+    cx.spawn(async move |cx| loop {
+        cx.background_executor()
+            .timer(std::time::Duration::from_secs(AUTO_INSTALL_RETRY_SECS))
+            .await;
+        let keep_going = cx
+            .update(|cx| {
+                if !cx.has_global::<UpdateCenter>() {
+                    return false;
+                }
+                if !cx.global::<UpdateCenter>().pending_auto_install {
+                    cx.update_global::<UpdateCenter, _>(|center, _| {
+                        center.auto_install_watcher_running = false;
+                    });
+                    return false;
+                }
+                retry_pending_auto_install(cx);
+                let still_pending = cx.global::<UpdateCenter>().pending_auto_install;
+                if !still_pending {
+                    cx.update_global::<UpdateCenter, _>(|center, _| {
+                        center.auto_install_watcher_running = false;
+                    });
+                }
+                still_pending
+            })
+            .unwrap_or(false);
+        if !keep_going {
+            break;
+        }
+    })
+    .detach();
+}
+
+/// If an automatic update was deferred while a scan or agent was running,
+/// start installing it now that work is idle. Safe to call whenever a scan
+/// or agent finishes.
+pub fn retry_pending_auto_install(cx: &mut App) {
+    if !cx.has_global::<UpdateCenter>() || !cx.has_global::<ThemeStore>() {
+        return;
+    }
+    if !cx.global::<UpdateCenter>().pending_auto_install {
+        return;
+    }
+    let (can_install, busy) = {
+        let settings = &cx.global::<ThemeStore>().settings;
+        let center = cx.global::<UpdateCenter>();
+        let ok = settings.auto_install_updates
+            && settings.auto_check_updates
+            && center.installs_by_itself()
+            && matches!(&center.phase, Phase::Available(release) if matches!(center.how(release), How::Install));
+        (ok, center.busy.clone())
+    };
+    if !can_install {
+        cx.update_global::<UpdateCenter, _>(|center, _| {
+            center.pending_auto_install = false;
+        });
+        cx.refresh_windows();
+        return;
+    }
+    if busy() {
+        return;
+    }
+    install_now(cx);
+}
+
 /// A newer version was found: install it by itself if the person chose
-/// that, and nothing works; otherwise it waits for a yes.
+/// that, and nothing works; if busy, wait until idle; otherwise wait for a yes.
 fn found(cx: &mut App, release: Release, by_hand: bool) {
     let center = cx.global::<UpdateCenter>();
     // Only where the signature is checked: elsewhere it asks first.
@@ -223,23 +342,36 @@ fn found(cx: &mut App, release: Release, by_hand: bool) {
         cx.global::<ThemeStore>().settings.auto_install_updates && center.installs_by_itself();
     let how = center.how(&release);
     let installs_itself = matches!(how, How::Install);
+    let busy = center.busy.clone();
     set_phase(cx, Phase::Available(release));
-    if auto && !by_hand && installs_itself && !super::is_busy() {
-        install_now(cx);
+    if auto && !by_hand && installs_itself {
+        if !busy() {
+            install_now(cx);
+        } else {
+            cx.update_global::<UpdateCenter, _>(|center, _| {
+                center.pending_auto_install = true;
+            });
+            cx.refresh_windows();
+            spawn_auto_install_watcher(cx);
+        }
     }
 }
 
 /// "Install and restart".
 pub fn install_now(cx: &mut App) {
+    cx.update_global::<UpdateCenter, _>(|center, _| {
+        center.pending_auto_install = false;
+    });
     let Phase::Available(release) = cx.global::<UpdateCenter>().phase.clone() else {
         return;
     };
     let center = cx.global::<UpdateCenter>();
-    let (platform, downloader, mac, launch) = (
+    let (platform, downloader, mac, launch, busy) = (
         center.platform.clone(),
         center.downloader.clone(),
         center.mac.clone(),
         center.launch.clone(),
+        center.busy.clone(),
     );
     let system_root = std::path::PathBuf::from(
         std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into()),
@@ -249,7 +381,7 @@ pub fn install_now(cx: &mut App) {
         set_phase(cx, Phase::Command(version, command));
         return;
     }
-    if super::is_busy() {
+    if busy() {
         set_phase(cx, Phase::InstallFailed(UpdateError::Busy.sentence()));
         return;
     }
@@ -268,7 +400,7 @@ pub fn install_now(cx: &mut App) {
                         downloader: &downloader,
                         platform: &platform,
                         mac: mac.as_ref(),
-                        busy: &super::is_busy,
+                        busy: busy.as_ref(),
                         launch: &launch_it,
                         wait_for_start: &wait,
                         system_root: &system_root,
@@ -304,13 +436,25 @@ pub fn not_now(cx: &mut App) {
             store.set_skipped_update(Some(release.version.to_string()));
         });
     }
-    cx.update_global::<UpdateCenter, _>(|center, _| center.dismissed = true);
+    cx.update_global::<UpdateCenter, _>(|center, _| {
+        center.dismissed = true;
+        center.pending_auto_install = false;
+    });
     cx.refresh_windows();
 }
 
 /// A choice in the settings.
 pub fn choose(cx: &mut App, choice: super::Choice) {
     cx.update_global::<ThemeStore, _>(|store, _| store.set_update_choice(choice));
+    if matches!(
+        choice,
+        super::Choice::AutoInstall(false) | super::Choice::AutoCheck(false)
+    ) && cx.has_global::<UpdateCenter>()
+    {
+        cx.update_global::<UpdateCenter, _>(|center, _| {
+            center.pending_auto_install = false;
+        });
+    }
     cx.refresh_windows();
 }
 
@@ -470,10 +614,17 @@ mod tests {
         );
     }
 
+    fn busy_flag(initial: bool) -> (Arc<std::sync::atomic::AtomicBool>, BusyCheck) {
+        let flag = Arc::new(std::sync::atomic::AtomicBool::new(initial));
+        let reader = flag.clone();
+        let check: BusyCheck = Arc::new(move || reader.load(std::sync::atomic::Ordering::SeqCst));
+        (flag, check)
+    }
+
     #[gpui::test]
     fn updates_wait_when_busy(cx: &mut TestAppContext) {
         let _lock = crate::platform::motion_switch_lock();
-        let _working = super::super::busy();
+        let (_working, busy_check) = busy_flag(true);
         let newer = format!("v{}", Version::new(current_major(), 99, 0));
         let (c, fake) = center(
             &[(RELEASES_URL, Reply::Body(list(&newer)))],
@@ -481,6 +632,7 @@ mod tests {
                 bundle: std::path::PathBuf::from("/Applications/und.app"),
             },
         );
+        let c = c.with_busy(busy_check);
         cx.update(|cx| {
             let settings = crate::theme::AppSettings {
                 auto_install_updates: true,
@@ -500,7 +652,15 @@ mod tests {
             "auto-install defers while busy: {:?}",
             phase(cx)
         );
+        assert!(
+            cx.update(|cx| cx.global::<UpdateCenter>().pending_auto_install()),
+            "deferred auto-install records pending state"
+        );
         cx.update(install_now);
+        assert!(
+            !cx.update(|cx| cx.global::<UpdateCenter>().pending_auto_install()),
+            "manual install_now clears pending state"
+        );
         assert_eq!(
             phase(cx),
             Phase::InstallFailed(UpdateError::Busy.sentence())
@@ -510,5 +670,222 @@ mod tests {
             [RELEASES_URL],
             "nothing is downloaded while busy"
         );
+    }
+
+    #[gpui::test]
+    fn check_stores_sorted_releases_and_merges_changelog(cx: &mut TestAppContext) {
+        let _lock = crate::platform::motion_switch_lock();
+        let newer_ver = Version::new(current_major(), 99, 0);
+        let pre_ver = Version::parse(&format!("{}.100.0-rc.1", current_major())).unwrap();
+        let body = serde_json::to_vec(&serde_json::json!([
+            {
+                "tag_name": "v0.2.4",
+                "draft": false,
+                "prerelease": false,
+                "body": "## What's new\n- Short note",
+                "html_url": "https://github.com/bayshores/und/releases/tag/v0.2.4",
+                "assets": []
+            },
+            {
+                "tag_name": format!("v{pre_ver}"),
+                "draft": false,
+                "prerelease": true,
+                "body": "## What's new\n- Preview release",
+                "html_url": format!("https://github.com/bayshores/und/releases/tag/v{pre_ver}"),
+                "assets": []
+            },
+            {
+                "tag_name": format!("v{newer_ver}"),
+                "draft": false,
+                "prerelease": false,
+                "body": "## What's new\n- Live changelog entry",
+                "html_url": format!("https://github.com/bayshores/und/releases/tag/v{newer_ver}"),
+                "assets": []
+            }
+        ]))
+        .unwrap();
+        let (c, _) = center(&[(RELEASES_URL, Reply::Body(body))], Platform::Windows);
+        start_test(cx, c);
+
+        cx.update(|cx| check(cx, true));
+        cx.run_until_parked();
+
+        let stored_tags: Vec<String> = cx.update(|cx| {
+            cx.global::<UpdateCenter>()
+                .releases
+                .iter()
+                .map(|r| r.tag.clone())
+                .collect()
+        });
+        assert_eq!(
+            stored_tags,
+            [
+                format!("v{pre_ver}"),
+                format!("v{newer_ver}"),
+                "v0.2.4".to_string()
+            ]
+        );
+
+        let stable = cx.update(|cx| cx.global::<UpdateCenter>().changelog(false));
+        assert_eq!(stable[0].version, newer_ver);
+        assert_eq!(stable[0].sections[0].items, ["Live changelog entry"]);
+        let v024 = stable
+            .iter()
+            .find(|e| e.version == Version::new(0, 2, 4))
+            .unwrap();
+        assert_eq!(
+            v024.page.as_deref(),
+            Some("https://github.com/bayshores/und/releases/tag/v0.2.4")
+        );
+        assert!(v024.date.is_some());
+
+        let with_pre = cx.update(|cx| cx.global::<UpdateCenter>().changelog(true));
+        assert_eq!(with_pre[0].version, pre_ver);
+    }
+
+    #[gpui::test]
+    fn deferred_auto_install_fires_once_busy_clears_via_retry(cx: &mut TestAppContext) {
+        let _lock = crate::platform::motion_switch_lock();
+        let (working, busy_check) = busy_flag(true);
+        let newer = format!("v{}", Version::new(current_major(), 99, 0));
+        let (c, _) = center(
+            &[(RELEASES_URL, Reply::Body(list(&newer)))],
+            Platform::Mac {
+                bundle: std::path::PathBuf::from("/Applications/und.app"),
+            },
+        );
+        let c = c.with_busy(busy_check);
+        cx.update(|cx| {
+            let settings = crate::theme::AppSettings {
+                auto_install_updates: true,
+                ..crate::theme::AppSettings::default()
+            };
+            cx.set_global(ThemeStore::new(
+                settings,
+                crate::theme::ThemeMode::Dark,
+                false,
+            ));
+            cx.set_global(c);
+        });
+
+        cx.update(|cx| check(cx, false));
+        cx.run_until_parked();
+        assert!(matches!(phase(cx), Phase::Available(_)));
+        assert!(cx.update(|cx| cx.global::<UpdateCenter>().pending_auto_install()));
+
+        // While still busy, retry is a quiet no-op.
+        cx.update(retry_pending_auto_install);
+        cx.run_until_parked();
+        assert!(matches!(phase(cx), Phase::Available(_)));
+        assert!(cx.update(|cx| cx.global::<UpdateCenter>().pending_auto_install()));
+
+        // Once busy clears, retry triggers install_now immediately.
+        working.store(false, std::sync::atomic::Ordering::SeqCst);
+        cx.update(retry_pending_auto_install);
+        cx.run_until_parked();
+        assert!(!cx.update(|cx| cx.global::<UpdateCenter>().pending_auto_install()));
+        match phase(cx) {
+            Phase::InstallFailed(msg) => {
+                assert_ne!(
+                    msg,
+                    UpdateError::Busy.sentence(),
+                    "install should have started instead of failing with Busy"
+                );
+            }
+            other => panic!("expected install attempt after busy cleared, got {other:?}"),
+        }
+    }
+
+    #[gpui::test]
+    fn deferred_auto_install_watcher_retries_after_timer_once_idle(cx: &mut TestAppContext) {
+        let _lock = crate::platform::motion_switch_lock();
+        let (working, busy_check) = busy_flag(true);
+        let newer = format!("v{}", Version::new(current_major(), 99, 0));
+        let (c, _) = center(
+            &[(RELEASES_URL, Reply::Body(list(&newer)))],
+            Platform::Mac {
+                bundle: std::path::PathBuf::from("/Applications/und.app"),
+            },
+        );
+        let c = c.with_busy(busy_check);
+        cx.update(|cx| {
+            let settings = crate::theme::AppSettings {
+                auto_install_updates: true,
+                ..crate::theme::AppSettings::default()
+            };
+            cx.set_global(ThemeStore::new(
+                settings,
+                crate::theme::ThemeMode::Dark,
+                false,
+            ));
+            cx.set_global(c);
+        });
+
+        cx.update(|cx| check(cx, false));
+        cx.run_until_parked();
+        assert!(cx.update(|cx| cx.global::<UpdateCenter>().pending_auto_install()));
+
+        // Still busy after one 15s interval: remains pending.
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(AUTO_INSTALL_RETRY_SECS));
+        cx.run_until_parked();
+        assert!(matches!(phase(cx), Phase::Available(_)));
+        assert!(cx.update(|cx| cx.global::<UpdateCenter>().pending_auto_install()));
+
+        // Busy clears: next 15s watcher tick fires the install automatically.
+        working.store(false, std::sync::atomic::Ordering::SeqCst);
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(AUTO_INSTALL_RETRY_SECS));
+        cx.run_until_parked();
+        assert!(!cx.update(|cx| cx.global::<UpdateCenter>().pending_auto_install()));
+        match phase(cx) {
+            Phase::InstallFailed(msg) => assert_ne!(msg, UpdateError::Busy.sentence()),
+            other => panic!("expected watcher to trigger install, got {other:?}"),
+        }
+    }
+
+    #[gpui::test]
+    fn pending_auto_install_clears_on_not_now_and_disabling_auto_choices(cx: &mut TestAppContext) {
+        let _lock = crate::platform::motion_switch_lock();
+        let newer = format!("v{}", Version::new(current_major(), 99, 0));
+
+        for action in [0u8, 1, 2] {
+            let (_working, busy_check) = busy_flag(true);
+            let (c, _) = center(
+                &[(RELEASES_URL, Reply::Body(list(&newer)))],
+                Platform::Mac {
+                    bundle: std::path::PathBuf::from("/Applications/und.app"),
+                },
+            );
+            let c = c.with_busy(busy_check);
+            cx.update(|cx| {
+                let settings = crate::theme::AppSettings {
+                    auto_install_updates: true,
+                    ..crate::theme::AppSettings::default()
+                };
+                cx.set_global(ThemeStore::new(
+                    settings,
+                    crate::theme::ThemeMode::Dark,
+                    false,
+                ));
+                cx.set_global(c);
+            });
+            cx.update(|cx| check(cx, false));
+            cx.run_until_parked();
+            assert!(
+                cx.update(|cx| cx.global::<UpdateCenter>().pending_auto_install()),
+                "case {action}"
+            );
+
+            match action {
+                0 => cx.update(not_now),
+                1 => cx.update(|cx| choose(cx, super::super::Choice::AutoInstall(false))),
+                _ => cx.update(|cx| choose(cx, super::super::Choice::AutoCheck(false))),
+            }
+            assert!(
+                !cx.update(|cx| cx.global::<UpdateCenter>().pending_auto_install()),
+                "case {action} should clear pending_auto_install"
+            );
+        }
     }
 }
