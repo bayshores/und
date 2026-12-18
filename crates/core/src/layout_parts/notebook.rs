@@ -357,6 +357,7 @@ pub fn layout_notebook(index: &GraphIndex) -> Option<PartsScene> {
         };
         bridge_cands.push(GeneralBridge {
             from_file,
+            from_group: 0,
             from_node,
             to_file,
             to_group,

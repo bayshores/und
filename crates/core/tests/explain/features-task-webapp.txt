@@ -1,4 +1,4 @@
-task 58a3fe379ce2
+task 36cfb00bb451
 
 Find the features of a software project.
 
@@ -14,6 +14,10 @@ For each feature write:
 - key: leave it out for a new feature. When the list of current features below has a feature that is still the same, give its key back so it keeps its place.
 
 Also write summary: one plain sentence about the whole project, at most 200 characters.
+
+Also write part_summaries (when parts are listed below) and file_summaries so every part and key file has a plain-English description in one pass:
+- part_summaries: one entry per listed part with "id" (its name or id from below), "name" (1 to 4 plain words keeping its kind, like "Scan server"), and "about" (1 plain sentence, at most 160 characters).
+- file_summaries: up to 30 entries for the most important source files listed below that do not already have a `// ...` comment, each with "path" (copied exactly from `### path` below) and "summary" (1 plain sentence, at most 200 characters, no jargon, do not start with "This file").
 
 Also write story, a cohesive high-level walkthrough of the whole project for a newcomer:
 - what_it_is: 1 to 2 plain lowercase sentences (at most 360 characters) explaining what the project does and what a user sees or gets out of it.
@@ -74,7 +78,13 @@ The answer's shape:
     "home": {},
     "show": [],
     "ways": "off"
-  }
+  },
+  "part_summaries": [
+    { "id": "web-app", "name": "Task web app", "about": "one plain sentence about this part" }
+  ],
+  "file_summaries": [
+    { "path": "path/to/file.ts", "summary": "one plain sentence about what this file does" }
+  ]
 }
 
 A valid answer for a different, made-up project (a to-do list app). Its ids are not in this project; use the ids listed below:
@@ -117,7 +127,11 @@ A valid answer for a different, made-up project (a to-do list app). Its ids are 
       "requests": ["PUT /todos/*"]
     }
   ],
-  "recipe": { "arrangement": "strips", "lead": "adding-a-to-do" }
+  "recipe": { "arrangement": "strips", "lead": "adding-a-to-do" },
+  "file_summaries": [
+    { "path": "src/form.ts", "summary": "reads new tasks from the form and sends them to the store" },
+    { "path": "src/store.ts", "summary": "keeps the to-do list and updates tasks when they are checked off" }
+  ]
 }
 
 <<<data

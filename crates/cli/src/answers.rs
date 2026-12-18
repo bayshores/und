@@ -2,16 +2,17 @@
 //! commands print them, and `und mcp` sends them to a coding agent, so
 //! both always say the same thing.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use anyhow::{bail, Result};
 use clap::ValueEnum;
 use und_core::impact::{changed_paths, changes_since, ChangeStatus, Impact, Symbol};
-use und_core::model::{Node, NodeKind};
+use und_core::model::{Confidence, Node, NodeKind};
 use und_core::pack::{Pack, PackOptions};
 use und_core::pins::Pins;
 use und_core::store::{EdgeRow, Store};
-use und_core::view::GraphIndex;
+use und_core::view::{GraphIndex, Neighbor};
 use und_core::{scan, ScanOptions, ScanReport};
 
 use crate::terminal::name as shown_name;
@@ -606,7 +607,12 @@ pub fn about_text(store: &Store, nodes: &[Node]) -> Result<String> {
                 say!(out, "  its file: {}", one_line(&text));
             }
         }
-        for (title, links) in [("uses", &detail.uses), ("used by", &detail.used_by)] {
+        let (uses, used_by) = if detail.node.kind == NodeKind::Class {
+            aggregated_class_links(&index, &detail.node.id, &detail.uses, &detail.used_by)
+        } else {
+            (detail.uses, detail.used_by)
+        };
+        for (title, links) in [("uses", &uses), ("used by", &used_by)] {
             say!(out, "  {title} ({}):", links.len());
             for link in links.iter().take(LINKS) {
                 let guess = if link.confidence == "inferred" {
@@ -648,6 +654,151 @@ pub fn about_text(store: &Store, nodes: &[Node]) -> Result<String> {
         }
     }
     Ok(out)
+}
+
+/// For a container symbol (class, struct, trait, interface, enum), edges often
+/// attach to child methods (`GraphIndex.search`) rather than the type symbol
+/// itself. Aggregate outgoing `uses` and incoming `used by` across the type
+/// and its methods, dropping internal method-to-method self-edges.
+fn aggregated_class_links(
+    index: &GraphIndex,
+    class_id: &str,
+    direct_uses: &[Neighbor],
+    direct_used_by: &[Neighbor],
+) -> (Vec<Neighbor>, Vec<Neighbor>) {
+    let Some(class_idx) = index.node_index(class_id) else {
+        return (direct_uses.to_vec(), direct_used_by.to_vec());
+    };
+    let nodes = index.nodes();
+    let class_node = &nodes[class_idx];
+
+    let mut member_indices: BTreeSet<usize> = BTreeSet::from([class_idx]);
+    let mut member_ids: BTreeSet<&str> = BTreeSet::from([class_node.id.as_str()]);
+    loop {
+        let before = member_indices.len();
+        for (idx, node) in nodes.iter().enumerate() {
+            if !member_indices.contains(&idx)
+                && node
+                    .parent
+                    .as_deref()
+                    .is_some_and(|parent| member_ids.contains(parent))
+            {
+                member_indices.insert(idx);
+                member_ids.insert(node.id.as_str());
+            }
+        }
+        if member_indices.len() == before {
+            break;
+        }
+    }
+
+    // Also include cross-file methods owned by this type (for example Rust
+    // `impl GraphIndex` blocks in sibling files, where `parent` is the file
+    // and the qualified id starts with `<Type>.`).
+    let same_name_classes = nodes
+        .iter()
+        .filter(|n| n.kind == NodeKind::Class && n.name == class_node.name)
+        .count();
+    let method_prefix = format!("{}.", class_node.name);
+    for (idx, node) in nodes.iter().enumerate() {
+        if member_indices.contains(&idx)
+            || node.kind != NodeKind::Function
+            || node.subkind.as_deref() != Some("method")
+        {
+            continue;
+        }
+        let parent_is_file = node
+            .parent
+            .as_deref()
+            .is_some_and(|parent| !parent.contains('#'));
+        if !parent_is_file {
+            continue;
+        }
+        let matches_owner = node
+            .id
+            .split_once('#')
+            .is_some_and(|(_, local)| local.starts_with(&method_prefix));
+        if !matches_owner {
+            continue;
+        }
+        let same_file = node.path == class_node.path;
+        if same_file || same_name_classes == 1 {
+            member_indices.insert(idx);
+            member_ids.insert(node.id.as_str());
+        }
+    }
+
+    if member_indices.len() == 1 {
+        return (direct_uses.to_vec(), direct_used_by.to_vec());
+    }
+
+    let rank = |confidence: &str, line: Option<u32>| {
+        let conf_rank = if confidence == Confidence::Exact.as_str() {
+            0u8
+        } else {
+            1u8
+        };
+        (conf_rank, line.unwrap_or(u32::MAX))
+    };
+
+    let make_neighbor = |other: usize, edge: &und_core::model::Edge| Neighbor {
+        id: nodes[other].id.clone(),
+        name: nodes[other].name.clone(),
+        kind: nodes[other].kind.as_str(),
+        path: nodes[other].path.clone(),
+        edge_kind: edge.kind.as_str(),
+        confidence: edge.confidence.as_str(),
+        line: edge.line,
+        home_view: index.home_view(&nodes[other].id).unwrap_or_default(),
+        test: false,
+    };
+
+    let mut out_map: BTreeMap<(String, &'static str), Neighbor> = BTreeMap::new();
+    let mut in_map: BTreeMap<(String, &'static str), Neighbor> = BTreeMap::new();
+
+    let record = |map: &mut BTreeMap<(String, &'static str), Neighbor>, cand: Neighbor| {
+        if member_ids.contains(cand.id.as_str()) {
+            return;
+        }
+        let key = (cand.id.clone(), cand.edge_kind);
+        match map.get(&key) {
+            Some(prev) if rank(prev.confidence, prev.line) <= rank(cand.confidence, cand.line) => {}
+            _ => {
+                map.insert(key, cand);
+            }
+        }
+    };
+
+    for item in direct_uses {
+        record(&mut out_map, item.clone());
+    }
+    for item in direct_used_by {
+        record(&mut in_map, item.clone());
+    }
+
+    let edges = index.edges();
+    let edge_ends = index.edge_ends();
+    for &member in &member_indices {
+        for &edge_idx in &index.out_edges[member] {
+            let dst = edge_ends[edge_idx].1;
+            if member_indices.contains(&dst) {
+                continue;
+            }
+            record(&mut out_map, make_neighbor(dst, &edges[edge_idx]));
+        }
+        for &edge_idx in &index.in_edges[member] {
+            let src = edge_ends[edge_idx].0;
+            if member_indices.contains(&src) {
+                continue;
+            }
+            record(&mut in_map, make_neighbor(src, &edges[edge_idx]));
+        }
+    }
+
+    (
+        out_map.into_values().collect(),
+        in_map.into_values().collect(),
+    )
 }
 
 /// `a, b, c and 4 more`
@@ -885,5 +1036,65 @@ mod tests {
             assert!(text.contains("\n2. "), "{text}");
             assert!(!text.contains("left out to keep this short"), "{text}");
         }
+    }
+
+    #[test]
+    fn about_a_class_aggregates_child_method_uses_and_used_by() {
+        let root =
+            std::env::temp_dir().join(format!("und-answers-class-agg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("src/helper.ts"),
+            "export function computeScore(n: number): number { return n * 2; }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/index.ts"),
+            "import { computeScore } from \"./helper\";\n\
+             export class GraphIndex {\n\
+               private internalStep(n: number): number { return n + 1; }\n\
+               public searchEngine(n: number): number {\n\
+                 return computeScore(this.internalStep(n));\n\
+               }\n\
+             }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/app.ts"),
+            "import { GraphIndex } from \"./index\";\n\
+             export function runApp(): number {\n\
+               const idx = new GraphIndex();\n\
+               return idx.searchEngine(3);\n\
+             }\n",
+        )
+        .unwrap();
+
+        let report = scan(&ScanOptions {
+            root: root.clone(),
+            db_path: None,
+            force: true,
+        })
+        .unwrap();
+        let store = Store::open(&report.db_path).unwrap();
+        let text = query_text(QueryKind::About, &store, "GraphIndex").unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert!(
+            !text.contains("uses (0):"),
+            "expected class `about` to aggregate child-method uses, got:\n{text}"
+        );
+        assert!(
+            text.contains("src/helper.ts#computeScore"),
+            "expected outgoing call from GraphIndex.searchEngine -> computeScore, got:\n{text}"
+        );
+        assert!(
+            text.contains("src/app.ts#runApp"),
+            "expected incoming call from runApp -> GraphIndex / searchEngine, got:\n{text}"
+        );
+        assert!(
+            !text.contains("internalStep"),
+            "internal method-to-method self-calls should not appear as external uses/used_by:\n{text}"
+        );
     }
 }

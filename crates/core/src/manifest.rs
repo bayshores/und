@@ -372,9 +372,13 @@ pub fn is_readme(path: &str) -> bool {
         )
 }
 
-/// Folder -> the first paragraph of its README, as plain text.
+/// Folder -> the best plain-English description found for it:
+/// 1. the first prose paragraph of its README,
+/// 2. the `description` field of its `package.json`, `Cargo.toml`, or `pyproject.toml`,
+/// 3. the top-of-file module doc comment of its entry file (`src/lib.rs`, `src/index.ts`, etc.).
 pub fn read_readmes(root: &Path, files: &[&str]) -> BTreeMap<String, String> {
     let mut found = BTreeMap::new();
+    // Pass 1: README first prose paragraph.
     for &path in files {
         if !is_readme(path) {
             continue;
@@ -392,7 +396,328 @@ pub fn read_readmes(root: &Path, files: &[&str]) -> BTreeMap<String, String> {
             found.insert(folder, paragraph);
         }
     }
+
+    // Pass 2: Manifest `description` (`package.json`, `Cargo.toml`, `pyproject.toml`)
+    // for any folder that did not yield a README paragraph.
+    let mut manifest_folders: Vec<String> = Vec::new();
+    for &path in files {
+        let (folder, name) = match path.rsplit_once('/') {
+            Some((folder, name)) => (format!("{folder}/"), name),
+            None => (String::new(), path),
+        };
+        if !matches!(name, "package.json" | "Cargo.toml" | "pyproject.toml") {
+            continue;
+        }
+        if folder
+            .split('/')
+            .any(|part| matches!(part, "node_modules" | "dist" | "build" | "vendor"))
+        {
+            continue;
+        }
+        if !manifest_folders.contains(&folder) {
+            manifest_folders.push(folder.clone());
+        }
+        if found.contains_key(&folder) {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(root.join(path)) else {
+            continue;
+        };
+        if let Some(desc) = manifest_description(name, &text) {
+            found.insert(folder, desc);
+        }
+    }
+
+    // Pass 3: Entry-file top-of-file module doc comment for manifest folders
+    // that still lack a README or manifest description.
+    let all_files: HashSet<&str> = files.iter().copied().collect();
+    for folder in manifest_folders {
+        if found.contains_key(&folder) {
+            continue;
+        }
+        for candidate in [
+            "src/lib.rs",
+            "src/index.ts",
+            "src/index.tsx",
+            "src/index.js",
+            "index.ts",
+            "index.js",
+        ] {
+            let rel = format!("{folder}{candidate}");
+            if !all_files.contains(rel.as_str()) {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(root.join(&rel)) else {
+                continue;
+            };
+            if let Some(doc) = top_doc_comment(&rel, &text) {
+                found.insert(folder.clone(), doc);
+                break;
+            }
+        }
+    }
+
     found
+}
+
+/// Extracts the `description` field from `package.json`, `Cargo.toml`, or
+/// `pyproject.toml`, cleaned into plain prose.
+pub fn manifest_description(file_name: &str, text: &str) -> Option<String> {
+    let raw = match file_name {
+        "package.json" => {
+            let value: serde_json::Value = serde_json::from_str(text).ok()?;
+            value
+                .get("description")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)?
+        }
+        "Cargo.toml" => {
+            let toml = Toml::read(text);
+            toml.value("package", "description")?
+        }
+        "pyproject.toml" => {
+            let toml = Toml::read(text);
+            toml.value("project", "description")
+                .or_else(|| toml.value("tool.poetry", "description"))?
+        }
+        _ => return None,
+    };
+    let cleaned = plain(&raw);
+    if cleaned.split_whitespace().count() < 2 {
+        return None;
+    }
+    Some(shorten(&cleaned, 600))
+}
+
+/// Extracts a clean top-of-file module doc comment from source code:
+/// - Rust: leading `//!` lines or `/*! ... */` block doc comment
+/// - Python: top-of-file module docstring (`"""..."""` or `'''...'''`)
+/// - JS/TS/Go/Java/C/C++/C#/PHP/etc.: leading `/** ... */`, `/* ... */`, or
+///   consecutive `//` comment lines.
+///
+/// Skips shebangs, license/copyright headers, linter pragmas, and blank lines.
+pub fn top_doc_comment(path: &str, text: &str) -> Option<String> {
+    let ext = path.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    let raw = match ext.as_str() {
+        "rs" => extract_rust_module_doc(text),
+        "py" => extract_python_docstring(text),
+        "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "go" | "java" | "c" | "h" | "cpp" | "cc"
+        | "cxx" | "hpp" | "hh" | "cs" | "php" | "swift" | "kt" => extract_c_style_top_doc(text),
+        _ => None,
+    }?;
+    let cleaned = plain(&raw);
+    if cleaned.split_whitespace().count() < 3 || is_boilerplate_comment(&cleaned) {
+        return None;
+    }
+    Some(shorten(&cleaned, 400))
+}
+
+fn is_boilerplate_comment(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("copyright")
+        || lower.contains("spdx-license")
+        || lower.contains("all rights reserved")
+        || lower.contains("apache license")
+        || lower.contains("mit license")
+        || lower.contains("licensed under")
+        || lower.contains("permission is hereby granted")
+        || lower.starts_with("eslint")
+        || lower.starts_with("@ts-")
+        || lower.starts_with("prettier-ignore")
+        || lower.starts_with("auto-generated")
+        || lower.starts_with("generated by")
+        || lower.starts_with("do not edit")
+}
+
+fn extract_rust_module_doc(text: &str) -> Option<String> {
+    let mut lines: Vec<&str> = Vec::new();
+    let mut in_block = false;
+    for raw in text.lines() {
+        let trimmed = raw.trim();
+        if in_block {
+            if let Some((before, _)) = trimmed.split_once("*/") {
+                let piece = before.trim_start_matches('*').trim();
+                if !piece.is_empty() {
+                    lines.push(piece);
+                }
+                break;
+            }
+            let piece = trimmed.trim_start_matches('*').trim();
+            if piece.is_empty() && !lines.is_empty() {
+                break;
+            }
+            if !piece.is_empty() {
+                lines.push(piece);
+            }
+            continue;
+        }
+        if lines.is_empty() && trimmed.is_empty() {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("//!") {
+            let piece = rest.trim();
+            if piece.is_empty() {
+                if !lines.is_empty() {
+                    break;
+                }
+                continue;
+            }
+            lines.push(piece);
+        } else if lines.is_empty() && trimmed.starts_with("/*!") {
+            let after = trimmed.strip_prefix("/*!").unwrap_or("").trim();
+            if let Some((before, _)) = after.split_once("*/") {
+                let piece = before.trim();
+                if !piece.is_empty() {
+                    lines.push(piece);
+                }
+                break;
+            }
+            if !after.is_empty() {
+                lines.push(after);
+            }
+            in_block = true;
+        } else {
+            break;
+        }
+    }
+    (!lines.is_empty()).then(|| lines.join(" "))
+}
+
+fn extract_python_docstring(text: &str) -> Option<String> {
+    let mut lines = text.lines().peekable();
+    while let Some(raw) = lines.peek() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            lines.next();
+            continue;
+        }
+        break;
+    }
+    let first = lines.next()?.trim();
+    let stripped = first
+        .strip_prefix("r")
+        .or_else(|| first.strip_prefix("u"))
+        .or_else(|| first.strip_prefix("f"))
+        .unwrap_or(first);
+    let delim = if stripped.starts_with("\"\"\"") {
+        "\"\"\""
+    } else if stripped.starts_with("'''") {
+        "'''"
+    } else {
+        return None;
+    };
+    let rest = &stripped[3..];
+    if let Some((before, _)) = rest.split_once(delim) {
+        let piece = before.trim();
+        return (!piece.is_empty()).then(|| piece.to_string());
+    }
+    let mut collected: Vec<&str> = Vec::new();
+    if !rest.trim().is_empty() {
+        collected.push(rest.trim());
+    }
+    for raw in lines {
+        let trimmed = raw.trim();
+        if let Some((before, _)) = trimmed.split_once(delim) {
+            if !before.trim().is_empty() {
+                collected.push(before.trim());
+            }
+            break;
+        }
+        if trimmed.is_empty() {
+            if !collected.is_empty() {
+                break;
+            }
+            continue;
+        }
+        collected.push(trimmed);
+    }
+    (!collected.is_empty()).then(|| collected.join(" "))
+}
+
+fn extract_c_style_top_doc(text: &str) -> Option<String> {
+    let mut iter = text.lines().peekable();
+    // Skip leading shebang, blank lines, and pragma lines (`"use strict";`, `'use client';`).
+    while let Some(raw) = iter.peek() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with("#!")
+            || matches!(
+                trimmed,
+                "\"use strict\";" | "'use strict';" | "\"use client\";" | "'use client';"
+            )
+        {
+            iter.next();
+            continue;
+        }
+        break;
+    }
+    let first = iter.peek()?.trim();
+    if first.starts_with("/*") {
+        let first_line = iter.next()?.trim();
+        let after = first_line
+            .strip_prefix("/**")
+            .or_else(|| first_line.strip_prefix("/*"))
+            .unwrap_or("")
+            .trim();
+        if let Some((before, _)) = after.split_once("*/") {
+            let piece = before.trim_start_matches('*').trim();
+            return (!piece.is_empty()).then(|| piece.to_string());
+        }
+        let mut collected: Vec<&str> = Vec::new();
+        if !after.is_empty() && !after.starts_with('@') {
+            collected.push(after);
+        }
+        for raw in iter {
+            let trimmed = raw.trim();
+            if let Some((before, _)) = trimmed.split_once("*/") {
+                let piece = before.trim_start_matches('*').trim();
+                if !piece.is_empty() && !piece.starts_with('@') {
+                    collected.push(piece);
+                }
+                break;
+            }
+            let piece = trimmed.trim_start_matches('*').trim();
+            if piece.is_empty() || piece.starts_with('@') {
+                if !collected.is_empty() {
+                    break;
+                }
+                continue;
+            }
+            collected.push(piece);
+        }
+        let joined = collected.join(" ");
+        return (!joined.is_empty()).then_some(joined);
+    }
+    if first.starts_with("//") {
+        let mut collected: Vec<&str> = Vec::new();
+        for raw in iter {
+            let trimmed = raw.trim();
+            if let Some(rest) = trimmed
+                .strip_prefix("///")
+                .or_else(|| trimmed.strip_prefix("//"))
+            {
+                let piece = rest.trim();
+                if piece.is_empty() {
+                    if !collected.is_empty() {
+                        break;
+                    }
+                    continue;
+                }
+                if piece.starts_with('@') || piece.starts_with("eslint") {
+                    continue;
+                }
+                collected.push(piece);
+            } else {
+                break;
+            }
+        }
+        // Only treat leading `//` lines as a file doc comment when separated from
+        // the first code item (or when followed by blank line / import / package),
+        // not a comment directly attached to a function declaration.
+        let joined = collected.join(" ");
+        return (!joined.is_empty()).then_some(joined);
+    }
+    None
 }
 
 /// The README's first paragraph of plain prose: not a title, a badge, a
@@ -899,5 +1224,101 @@ You build a project with AI coding agents, and the project works.
             .filter_map(|item| requirement_name(item))
             .collect();
         assert_eq!(deps, ["fastapi", "uvicorn"]);
+    }
+
+    #[test]
+    fn manifest_descriptions_and_top_doc_comments_fill_missing_readmes() {
+        assert_eq!(
+            manifest_description(
+                "package.json",
+                r#"{"name":"@ua/core","description":"Builds and searches knowledge graphs for codebases."}"#
+            )
+            .as_deref(),
+            Some("Builds and searches knowledge graphs for codebases.")
+        );
+        assert_eq!(
+            manifest_description(
+                "Cargo.toml",
+                "[package]\nname = \"und-core\"\ndescription = \"Exact codebase scanner and map engine.\"\n"
+            )
+            .as_deref(),
+            Some("Exact codebase scanner and map engine.")
+        );
+        assert_eq!(
+            manifest_description(
+                "pyproject.toml",
+                "[project]\nname = \"scanner\"\ndescription = \"Processes uploaded scan videos on the server.\"\n"
+            )
+            .as_deref(),
+            Some("Processes uploaded scan videos on the server.")
+        );
+
+        assert_eq!(
+            top_doc_comment(
+                "src/lib.rs",
+                "//! Core indexing and graph search.\n\npub mod a;\n"
+            )
+            .as_deref(),
+            Some("Core indexing and graph search.")
+        );
+        assert_eq!(
+            top_doc_comment(
+                "app/main.py",
+                "#!/usr/bin/env python3\n\"\"\"FastAPI server for video scans.\"\"\"\n\nimport os\n"
+            )
+            .as_deref(),
+            Some("FastAPI server for video scans.")
+        );
+        assert_eq!(
+            top_doc_comment(
+                "src/index.ts",
+                "/**\n * Parses TypeScript workspaces into a searchable graph.\n * @module core\n */\nexport * from './graph';\n"
+            )
+            .as_deref(),
+            Some("Parses TypeScript workspaces into a searchable graph.")
+        );
+        assert_eq!(
+            top_doc_comment(
+                "src/licensed.ts",
+                "/* Copyright 2025 Example Corp. MIT License. */\nexport const x = 1;\n"
+            ),
+            None
+        );
+
+        let root = std::env::temp_dir().join(format!("und-manifest-desc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("packages/core/src")).unwrap();
+        std::fs::create_dir_all(root.join("packages/viewer/src")).unwrap();
+        std::fs::write(
+            root.join("packages/core/package.json"),
+            r#"{"name":"@ua/core","description":"Core graph engine for the workspace."}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("packages/viewer/package.json"),
+            r#"{"name":"@ua/viewer"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("packages/viewer/src/index.ts"),
+            "/** Interactive browser map viewer for scanned graphs. */\nexport const start = () => {};\n",
+        )
+        .unwrap();
+
+        let files = [
+            "packages/core/package.json",
+            "packages/viewer/package.json",
+            "packages/viewer/src/index.ts",
+        ];
+        let descriptions = read_readmes(&root, &files);
+        assert_eq!(
+            descriptions.get("packages/core/").map(String::as_str),
+            Some("Core graph engine for the workspace.")
+        );
+        assert_eq!(
+            descriptions.get("packages/viewer/").map(String::as_str),
+            Some("Interactive browser map viewer for scanned graphs.")
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

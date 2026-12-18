@@ -51,10 +51,10 @@ pub(super) fn render_table_pane(table: &TableSnapshot, theme: &ThemeTokens) -> A
     }
 
     let total_table_w: f32 = col_widths.iter().sum();
-    let pane_w = total_table_w.clamp(420.0, 620.0);
+    let pane_w = total_table_w.clamp(420.0, 580.0);
     let row_content_w = total_table_w.max(pane_w);
-    let visible_rows_h = (table.rows.len().clamp(3, 12) as f32) * TABLE_ROW_H;
-    let body_h = visible_rows_h.clamp(120.0, 380.0);
+    let visible_rows_h = (table.rows.len().clamp(2, 12) as f32) * TABLE_ROW_H;
+    let body_h = visible_rows_h.clamp(60.0, 380.0);
 
     let header_bg = rgba(theme.control_bg);
     let header_cells: Vec<AnyElement> = (0..col_count)

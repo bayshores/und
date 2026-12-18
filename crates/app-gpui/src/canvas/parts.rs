@@ -129,6 +129,279 @@ pub struct CommandPage {
     pub code_spans: Vec<Option<CommandCodeSpan>>,
 }
 
+/// True when the project is primarily a command-line tool (so the CLI commands
+/// layout should be the main 3D picture). Returns `false` for hybrid multi-app
+/// repositories (such as `und` itself, which contains a desktop app, CLI, and
+/// core library) so the CLI view never hides a larger desktop/web/server app.
+pub(crate) fn is_cli_primary(index: &GraphIndex) -> bool {
+    use und_core::parts::PartKind;
+
+    let mut cli_files = 0usize;
+    let mut other_app_files = 0usize;
+    let mut library_parts = 0usize;
+    let mut library_files = 0usize;
+
+    for (part_idx, part) in index.parts().iter().enumerate() {
+        let count = index
+            .files_of_part(part_idx)
+            .iter()
+            .filter(|&&f| {
+                let node = &index.nodes()[f];
+                let path = node.path.as_deref().unwrap_or(&node.id);
+                !und_core::lang::is_test_path(path)
+            })
+            .count();
+        if count == 0 {
+            continue;
+        }
+        match part.kind {
+            PartKind::CommandLine => cli_files += count,
+            PartKind::DesktopApp
+            | PartKind::WebApp
+            | PartKind::PhoneApp
+            | PartKind::Server
+            | PartKind::MachineLearning
+            | PartKind::Notebook => other_app_files += count,
+            PartKind::Library | PartKind::Code => {
+                library_parts += 1;
+                library_files += count;
+            }
+            _ => {}
+        }
+    }
+
+    if other_app_files > 0 {
+        return false;
+    }
+    if library_parts >= 2 && cli_files > 0 && library_files > cli_files.saturating_mul(4) {
+        return false;
+    }
+    true
+}
+
+/// True when a CLI command name or its source attributes mark it as an
+/// internal/hidden hook command that should not clutter the user-facing CLI
+/// pills (e.g. clap `#[command(hide = true)]`, Click/Typer `hidden=True`,
+/// Cobra `Hidden: true`, or internal hook names like `prompt-pack`).
+fn is_hidden_command_name(name: &str) -> bool {
+    name.split_whitespace().any(|tok| {
+        tok.starts_with('_')
+            || matches!(
+                tok,
+                "prompt-pack" | "complete" | "__complete" | "__completeNoDesc"
+            )
+    })
+}
+
+fn hidden_command_names_from_source(
+    root: &Path,
+    facts: &[(String, und_core::model::FileFacts)],
+) -> BTreeSet<String> {
+    let mut hidden = BTreeSet::new();
+    for (path, file_facts) in facts {
+        if file_facts.commands.is_empty() {
+            continue;
+        }
+        let source = std::fs::read_to_string(root.join(path)).ok();
+        let lines: Vec<&str> = source
+            .as_deref()
+            .map(|text| text.lines().collect())
+            .unwrap_or_default();
+        for cmd in &file_facts.commands {
+            if is_hidden_command_name(&cmd.name) {
+                hidden.insert(cmd.name.clone());
+                continue;
+            }
+            if lines.is_empty() || cmd.line == 0 {
+                continue;
+            }
+            let idx = (cmd.line as usize).saturating_sub(1).min(lines.len() - 1);
+            let start = idx.saturating_sub(6);
+            let end = (idx + 2).min(lines.len() - 1);
+            let window = &lines[start..=end];
+            let marked_hidden = window.iter().any(|line| {
+                let compact: String = line.chars().filter(|c| !c.is_whitespace()).collect();
+                compact.contains("hide=true")
+                    || compact.contains(".hide(true)")
+                    || compact.contains("hidden=True")
+                    || compact.contains("Hidden:true")
+            });
+            if marked_hidden {
+                hidden.insert(cmd.name.clone());
+            }
+        }
+    }
+    hidden
+}
+
+fn filter_hidden_commands(
+    root: &Path,
+    facts: &[(String, und_core::model::FileFacts)],
+    commands: &mut und_core::commands::Commands,
+) {
+    let hidden = hidden_command_names_from_source(root, facts);
+    if hidden.is_empty()
+        && !commands
+            .commands
+            .iter()
+            .any(|c| is_hidden_command_name(&c.name))
+    {
+        return;
+    }
+    let old_odd = commands.odd_one;
+    let mut new_odd = None;
+    let mut kept = Vec::with_capacity(commands.commands.len());
+    for (idx, cmd) in commands.commands.drain(..).enumerate() {
+        if hidden.contains(&cmd.name) || is_hidden_command_name(&cmd.name) {
+            continue;
+        }
+        if old_odd == Some(idx) {
+            new_odd = Some(kept.len());
+        }
+        kept.push(cmd);
+    }
+    commands.commands = kept;
+    commands.odd_one = new_odd;
+}
+
+/// Reads about twelve lines of source around 1-based `line` from `root/path`.
+fn general_code_around(root: Option<&Path>, path: &str, line: u32) -> Vec<(u32, String)> {
+    let Some(root) = root else {
+        return Vec::new();
+    };
+    let Ok(text) = std::fs::read_to_string(root.join(path)) else {
+        return Vec::new();
+    };
+    let lines: Vec<&str> = text.lines().collect();
+    let count = lines.len() as u32;
+    if count == 0 {
+        return Vec::new();
+    }
+    const CODE_LINES: u32 = 12;
+    const CODE_BEFORE: u32 = 4;
+    let mut first = line.saturating_sub(CODE_BEFORE).max(1);
+    let last = (first + CODE_LINES - 1).min(count);
+    if last + 1 - first < CODE_LINES {
+        first = (last + 1).saturating_sub(CODE_LINES).max(1);
+    }
+    (first..=last)
+        .map(|number| {
+            let text = lines[number as usize - 1].replace('\t', "    ");
+            (number, text.trim_end().to_string())
+        })
+        .collect()
+}
+
+/// Builds interactive cross-part walkthrough ways for each bridge of a
+/// `layout_general` scene so multi-part repositories always offer a clickable
+/// `"See what happens"` tour across their real code links.
+fn general_ways(
+    index: &GraphIndex,
+    scene: &PartsScene,
+    words: &PartsWords,
+    root: Option<&Path>,
+) -> Vec<Option<Way>> {
+    use und_core::layout_parts::GroundSide;
+    use und_core::request_chain::Leads;
+
+    // Only attach cross-part tour ways for real multi-part or multi-module
+    // repositories (>= 2 distinct real parts, or >= 3 clustered grounds).
+    // Small single-part no-server projects keep Way 1 leading cleanly into
+    // Story / Explain.
+    let distinct_parts: BTreeSet<usize> = scene.grounds.iter().map(|g| g.part).collect();
+    if distinct_parts.len() < 2 && scene.grounds.len() < 3 {
+        return Vec::new();
+    }
+
+    let nodes = index.nodes();
+    scene
+        .bridges
+        .iter()
+        .enumerate()
+        .map(|(b, bridge)| {
+            let from_node = bridge.from.function.unwrap_or(bridge.from.file);
+            let to_node = bridge.to.function.unwrap_or(bridge.to.file);
+            let from_path = nodes[bridge.from.file]
+                .path
+                .clone()
+                .unwrap_or_else(|| nodes[bridge.from.file].id.clone());
+            let to_path = nodes[bridge.to.file]
+                .path
+                .clone()
+                .unwrap_or_else(|| nodes[bridge.to.file].id.clone());
+            let from_name = nodes[from_node].name.clone();
+            let to_name = nodes[to_node].name.clone();
+            let from_part = words
+                .grounds
+                .get(bridge.from_slab.ground)
+                .cloned()
+                .unwrap_or_else(|| "this part".to_string());
+            let to_part = words
+                .grounds
+                .get(bridge.to_block.ground)
+                .cloned()
+                .unwrap_or_else(|| "the other part".to_string());
+
+            let from_on = bridge
+                .from_block
+                .map(StopOn::Block)
+                .unwrap_or(StopOn::Slab(bridge.from_slab));
+            let to_on = StopOn::Block(bridge.to_block);
+            let from_starts = bridge.from_block.is_some_and(|at| scene.block(at).starts);
+
+            let from_said = if from_name == to_name {
+                format!("{from_part} connects to {to_part} through {from_name}")
+            } else {
+                format!("{from_part} calls {to_name} in {to_part} from {from_name}")
+            };
+            let to_said = format!("this is {to_name} in {to_part}");
+
+            let stops = vec![
+                WayStop {
+                    node: from_node,
+                    name: from_name,
+                    path: from_path.clone(),
+                    line: bridge.from.line,
+                    last: bridge.from.line,
+                    leads: Leads::Sends,
+                    side: Some(GroundSide::Sends),
+                    on: from_on,
+                    code: general_code_around(root, &from_path, bridge.from.line),
+                    diff_kinds: Vec::new(),
+                    change: None,
+                    said: Some(from_said),
+                    notes: Vec::new(),
+                },
+                WayStop {
+                    node: to_node,
+                    name: to_name,
+                    path: to_path.clone(),
+                    line: bridge.to.line,
+                    last: bridge.to.line,
+                    leads: Leads::Answers,
+                    side: Some(GroundSide::Answers),
+                    on: to_on,
+                    code: general_code_around(root, &to_path, bridge.to.line),
+                    diff_kinds: Vec::new(),
+                    change: None,
+                    said: Some(to_said),
+                    notes: Vec::new(),
+                },
+            ];
+
+            Some(Way {
+                source: WaySource::Request(b),
+                title: bridge.path.clone(),
+                about: None,
+                from_start: from_starts,
+                stops,
+                stages: Vec::new(),
+                agent: None,
+            })
+        })
+        .collect()
+}
+
 impl CommandsPicture {
     /// The pages of the commands of the project in `index`, when the scan
     /// found at least two commands of a command-line tool. The program's
@@ -141,7 +414,8 @@ impl CommandsPicture {
             .into_iter()
             .filter_map(|(path, file)| Some((path, serde_json::from_str(&file.facts_json).ok()?)))
             .collect();
-        let commands = und_core::commands::commands_from_facts(index, &facts);
+        let mut commands = und_core::commands::commands_from_facts(index, &facts);
+        filter_hidden_commands(root, &facts, &mut commands);
         let first = commands.commands.first()?;
         let part = &index.parts()[first.handler.part];
         let folder = part.folder.rsplit('/').find(|name| !name.is_empty());
@@ -380,14 +654,15 @@ impl PartsPicture {
         index: &GraphIndex,
         requests: &Requests,
         project: &str,
-        _root: Option<&Path>,
+        root: Option<&Path>,
     ) -> Option<Self> {
         let scene = layout_general(index)?;
         let words = PartsWords::of(index, &scene, project);
+        let ways = general_ways(index, &scene, &words, root);
         Some(Self {
             scene,
             words,
-            ways: Vec::new(),
+            ways,
             requests: requests.clone(),
             features: None,
             commands: None,
@@ -413,10 +688,15 @@ impl PartsPicture {
         let screens = shelf
             .map(|shelf| crate::canvas::screens::load_screens(index, store, shelf))
             .unwrap_or_default();
-        // A project with no web app and server may be a command-line tool.
-        if let Some(mut picture) = Self::of(index, &requests, project, Some(root))
-            .or_else(|| Self::of_commands(index, store, &requests, project, root))
-        {
+        // A project with no web app and server may be a command-line tool —
+        // only pick the pure CLI commands layout when CLI commands are the
+        // primary part of the repo (never let a secondary CLI hide a desktop,
+        // web, mobile, or server app).
+        if let Some(mut picture) = Self::of(index, &requests, project, Some(root)).or_else(|| {
+            is_cli_primary(index)
+                .then(|| Self::of_commands(index, store, &requests, project, root))
+                .flatten()
+        }) {
             if let Ok(Some(explained)) = store.explained() {
                 picture.features =
                     FeaturePicture::of(index, &requests, &explained, project, Some(root));
@@ -7808,6 +8088,246 @@ mod feature_screens {
         state.press_at(p(140.0, 120.0));
         assert!(state.pointer_moved(p(155.0, 120.0), true));
         assert!(matches!(state.release(p(155.0, 120.0)), PartsClick::Drag));
+    }
+
+    #[test]
+    fn hybrid_repo_with_desktop_app_and_cli_uses_general_archipelago_not_commands() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
+        let db = std::env::temp_dir().join(format!("und-hybrid-crates-{}.db", std::process::id()));
+        und_core::scan(&und_core::ScanOptions {
+            root: root.clone(),
+            db_path: Some(db.clone()),
+            force: true,
+        })
+        .expect("und crates scan");
+        let store = und_core::store::Store::open(&db).unwrap();
+        let index = GraphIndex::new(store.load_graph().unwrap());
+        let picture = PartsPicture::from_store(&index, &store, "und", &root)
+            .expect("und builds a PartsPicture");
+        drop(store);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", db.display()));
+        }
+
+        assert!(
+            picture.commands.is_none(),
+            "CLI commands view must not hijack hybrid repo `und` with a GPUI desktop app"
+        );
+        assert!(
+            picture.general,
+            "hybrid repo `und` uses the general 2D archipelago"
+        );
+        assert!(
+            picture
+                .scene
+                .grounds
+                .iter()
+                .any(|g| g.kind == und_core::parts::PartKind::DesktopApp),
+            "desktop app part must be front and center on `und`"
+        );
+        assert!(
+            picture.first_way().is_some(),
+            "connected general multi-part repo must expose a clickable tour way (`See what happens`)"
+        );
+    }
+
+    #[test]
+    fn general_archipelago_keeps_ground_labels_clear_of_bottom_buttons_and_offers_tour() {
+        use crate::canvas::parts_buttons::button_faults;
+        use crate::canvas::parts_frame::{build_frame, DrawOp, FrameInput, PartsColors, Thing};
+        use crate::canvas::parts_geom::overlaps;
+        use crate::canvas::parts_svg::{fonts_folder, FontMeasure};
+        use crate::theme::ThemeTokens;
+        use gpui::{size, FontWeight};
+        use und_core::model::{Confidence, Edge, EdgeKind, Graph, Node, NodeKind};
+
+        let packages = [
+            ("packages/web/src", "web"),
+            ("packages/plugin/src", "plugin"),
+            ("packages/core/src", "core"),
+            ("packages/scripts/src", "scripts"),
+            ("packages/settings/src", "settings"),
+        ];
+        let mut nodes = Vec::new();
+        let mut edges = Vec::new();
+        for &(dir, tag) in &packages {
+            for i in 0..8 {
+                let file_id = format!("{dir}/{tag}_{i}.ts");
+                let fn_id = format!("{file_id}#{tag}Run{i}");
+                nodes.push(Node {
+                    id: file_id.clone(),
+                    kind: NodeKind::File,
+                    subkind: Some("typescript".to_string()),
+                    name: format!("{tag}_{i}.ts"),
+                    path: Some(file_id.clone()),
+                    start_line: Some(1),
+                    end_line: Some(40),
+                    parent: None,
+                    exported: false,
+                    signature: None,
+                    doc: None,
+                    summary: None,
+                    loc: Some(40),
+                    body_hash: None,
+                });
+                nodes.push(Node {
+                    id: fn_id.clone(),
+                    kind: NodeKind::Function,
+                    subkind: None,
+                    name: format!("{tag}Run{i}"),
+                    path: Some(file_id.clone()),
+                    start_line: Some(1),
+                    end_line: Some(20),
+                    parent: Some(file_id.clone()),
+                    exported: true,
+                    signature: None,
+                    doc: None,
+                    summary: None,
+                    loc: Some(20),
+                    body_hash: None,
+                });
+                edges.push(Edge {
+                    src: file_id,
+                    dst: fn_id,
+                    kind: EdgeKind::Contains,
+                    confidence: Confidence::Exact,
+                    line: Some(1),
+                });
+            }
+        }
+        for i in 0..4 {
+            for (src_pkg, dst_pkg) in [
+                ("packages/web/src/web", "packages/core/src/core"),
+                ("packages/plugin/src/plugin", "packages/core/src/core"),
+                (
+                    "packages/scripts/src/scripts",
+                    "packages/settings/src/settings",
+                ),
+            ] {
+                edges.push(Edge {
+                    src: format!("{src_pkg}_{i}.ts"),
+                    dst: format!("{dst_pkg}_{i}.ts"),
+                    kind: EdgeKind::Imports,
+                    confidence: Confidence::Exact,
+                    line: Some(1),
+                });
+            }
+        }
+        let index = GraphIndex::new(Graph {
+            nodes,
+            edges,
+            ..Graph::default()
+        });
+        let picture = PartsPicture::of_general(&index, &Requests::default(), "monorepo", None)
+            .expect("general picture builds");
+        assert!(picture.first_way().is_some());
+
+        let colors = PartsColors::of(&ThemeTokens::static_noir());
+        let measure = FontMeasure::new(&fonts_folder());
+        let mode = ModeNow {
+            offer_back: true,
+            ..ModeNow::default()
+        };
+        for room in [(1100.0, 720.0), (1424.0, 838.0)] {
+            let frame = build_frame(
+                &FrameInput {
+                    scene: &picture.scene,
+                    words: &picture.words,
+                    camera: FIRST_CAMERA,
+                    colors: &colors,
+                    size: room,
+                    t: 30.0,
+                    reduce_motion: true,
+                    pointer: None,
+                    press: None,
+                    follow: [None; 3],
+                    mode: mode.with(&picture, room.0, true),
+                },
+                &measure,
+            );
+            let faults = button_faults(&frame.hits, &frame.ops, room, colors.canvas, "monorepo");
+            assert!(faults.is_empty(), "button faults: {faults:?}");
+
+            // Both "See what happens" and "What it does" must be present.
+            let button_words: Vec<&str> = frame
+                .ops
+                .iter()
+                .filter_map(|op| match op {
+                    DrawOp::Text {
+                        text,
+                        what: Thing::KeyWords(_),
+                        ..
+                    } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert!(
+                button_words.contains(&"See what happens"),
+                "expected `See what happens` button, got {button_words:?}"
+            );
+            assert!(
+                button_words.contains(&"What it does"),
+                "expected `What it does` button, got {button_words:?}"
+            );
+
+            // Collect button boxes and ground label boxes; assert zero overlap.
+            let button_boxes: Vec<Bounds<f32>> = frame
+                .ops
+                .iter()
+                .filter_map(|op| match op {
+                    DrawOp::Button {
+                        drawing,
+                        what: Thing::Key(_),
+                    } => Some(drawing.ring.bounds),
+                    _ => None,
+                })
+                .collect();
+            let ground_boxes: Vec<(usize, Bounds<f32>)> = frame
+                .ops
+                .iter()
+                .filter_map(|op| match op {
+                    DrawOp::Text {
+                        text,
+                        at,
+                        size: sz,
+                        line_height,
+                        what: Thing::GroundName(g),
+                        ..
+                    } => {
+                        let w = crate::canvas::parts_frame::Measure::width(
+                            &measure,
+                            text,
+                            *sz,
+                            FontWeight::BOLD,
+                            false,
+                        );
+                        Some((
+                            *g,
+                            Bounds {
+                                origin: *at,
+                                size: size(w, *line_height),
+                            },
+                        ))
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(ground_boxes.len(), picture.scene.grounds.len());
+            for (i, (ga, ba)) in ground_boxes.iter().enumerate() {
+                for (gb, bb) in &ground_boxes[i + 1..] {
+                    assert!(
+                        !overlaps(ba, bb, 0.0),
+                        "ground labels {ga} ({ba:?}) and {gb} ({bb:?}) collide at {room:?}"
+                    );
+                }
+                for btn in &button_boxes {
+                    assert!(
+                        !overlaps(ba, btn, 4.0),
+                        "ground label {ga} ({ba:?}) collides with bottom button ({btn:?}) at {room:?}"
+                    );
+                }
+            }
+        }
     }
 }
 

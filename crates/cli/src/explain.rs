@@ -396,17 +396,28 @@ fn print_features(all: &[Feature]) {
 }
 
 fn print_estimate(estimate: &Estimate, agent: Option<&AgentCommand>) {
+    let call_word = if estimate.calls == 1 { "call" } else { "calls" };
     println!(
-        "Explaining the project takes {} calls of the agent, about {} tokens:",
+        "Explaining the project takes {} {call_word} of the agent, about {} tokens:",
         estimate.calls,
         with_commas(estimate.total)
     );
     println!(
-        "  {:>7}  to read the list of functions and requests",
+        "  {:>7}  to read the list of functions, requests, and key files",
         with_commas(estimate.task_a)
     );
+    let way_calls = estimate.calls.saturating_sub(1);
+    let batch_note = if way_calls > 0 && way_calls < estimate.features {
+        format!(
+            " (batched into {} {})",
+            way_calls,
+            if way_calls == 1 { "call" } else { "calls" }
+        )
+    } else {
+        String::new()
+    };
     println!(
-        "  {:>7}  to read the code of {} features{}",
+        "  {:>7}  to read the code of {} features{}{batch_note}",
         with_commas(estimate.tasks_b),
         estimate.features,
         if estimate.assumed {

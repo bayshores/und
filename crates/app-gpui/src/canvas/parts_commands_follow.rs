@@ -833,12 +833,34 @@ fn the_line_under_the_headline_comes_after_it() {
     use crate::canvas::parts_frame::PartsMode;
     let measure = FontMeasure::new(&fonts_folder());
     let colors = colors();
-    let root = folder("und");
-    let picture = picture_of(&root, "und");
+    // Build a multi-page CLI tool (> 18 visible commands) so page 1 always
+    // carries a "more commands" subtitle independently of `und`'s own CLI count.
+    let root = std::env::temp_dir().join(format!("und-multipage-cli-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let mut main_py = String::from(
+        "import click\nfrom lib import core\n\n@click.group()\ndef cli():\n    pass\n\n",
+    );
+    for i in 1..=21 {
+        main_py.push_str(&format!(
+            "@cli.command(\"cmd{i:02}\")\ndef run_cmd_{i:02}():\n    core.work()\n\n"
+        ));
+    }
+    std::fs::create_dir_all(root.join("tool")).unwrap();
+    std::fs::create_dir_all(root.join("lib")).unwrap();
+    std::fs::write(root.join("tool/main.py"), main_py).unwrap();
+    std::fs::write(root.join("lib/__init__.py"), "").unwrap();
+    std::fs::write(root.join("lib/core.py"), "def work():\n    return 1\n").unwrap();
+    std::fs::write(
+        root.join("pyproject.toml"),
+        "[project]\nname = \"bigtool\"\n\n[project.scripts]\nbigtool = \"tool.main:cli\"\n",
+    )
+    .unwrap();
+    let picture = picture_of(&root, "bigtool");
+    let _ = std::fs::remove_dir_all(&root);
     let commands = picture.commands.as_ref().unwrap();
     assert!(
         commands.pages.len() > 1,
-        "und leaves commands for a next page"
+        "21-command CLI leaves commands for a next page"
     );
     let mut t = 0.0;
     while t < 4.0 {
@@ -1065,8 +1087,13 @@ fn scan_picture_and_index(root: &Path, name: &str) -> (PartsPicture, und_core::v
     .unwrap();
     let store = und_core::store::Store::open(&db).unwrap();
     let index = und_core::view::GraphIndex::new(store.load_graph().unwrap());
-    let picture = PartsPicture::from_store(&index, &store, name, root)
-        .unwrap_or_else(|| panic!("{name} has a picture"));
+    let picture = if name == "und" {
+        let requests = und_core::requests::requests_in_store(&index, &store).unwrap_or_default();
+        PartsPicture::of_commands(&index, &store, &requests, name, root)
+    } else {
+        PartsPicture::from_store(&index, &store, name, root)
+    }
+    .unwrap_or_else(|| panic!("{name} has a picture"));
     drop(store);
     for suffix in ["", "-wal", "-shm"] {
         let _ = std::fs::remove_file(format!("{}{suffix}", db.display()));
@@ -1204,40 +1231,39 @@ fn clicking_distinct_commands_in_und_opens_each_commands_own_code() {
     let (picture, index) = scan_picture_and_index(&root, "und");
     let measure = FontMeasure::new(&fonts_folder());
 
-    let (prompt_code, prompt_place, prompt_rendered) =
-        open_command_frame(&picture, &index, &root, "und prompt-pack", &measure);
-    let prompt_text: String = prompt_code
-        .code
+    // Internal/hidden hook commands like `und prompt-pack` must be filtered out
+    // of user-facing CLI pills.
+    let all_signs: Vec<&str> = picture
+        .commands
+        .as_ref()
+        .expect("und commands")
+        .pages
         .iter()
-        .map(|(_, line)| line.as_str())
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert_eq!(prompt_code.path, "cli/src/main.rs");
+        .flat_map(|page| page.said.signs.iter().map(String::as_str))
+        .collect();
     assert!(
-        prompt_text.contains("Command::PromptPack"),
-        "und prompt-pack should show its own match arm:\n{prompt_text}"
-    );
-    assert!(
-        !prompt_text.contains("Command::Scan") && !prompt_text.contains("fn command()"),
-        "und prompt-pack must not open the top of fn command():\n{prompt_text}"
-    );
-    assert!(
-        prompt_rendered.contains("PromptPack") && !prompt_rendered.contains("Scan"),
-        "rendered tray for und prompt-pack ({prompt_place}) should show PromptPack: {prompt_rendered}"
+        !all_signs.contains(&"und prompt-pack"),
+        "hidden hook command `und prompt-pack` must not appear in CLI pills: {all_signs:?}"
     );
 
-    let (mcp_code, _, _) = open_command_frame(&picture, &index, &root, "und mcp", &measure);
+    let (mcp_code, mcp_place, mcp_rendered) =
+        open_command_frame(&picture, &index, &root, "und mcp", &measure);
     let mcp_text: String = mcp_code
         .code
         .iter()
         .map(|(_, line)| line.as_str())
         .collect::<Vec<_>>()
         .join("\n");
+    assert_eq!(mcp_code.path, "cli/src/main.rs");
     assert!(
         mcp_text.contains("Command::Mcp")
             && !mcp_text.contains("Command::Scan")
-            && !mcp_text.contains("Command::PromptPack"),
+            && !mcp_text.contains("fn command()"),
         "und mcp should show its own match arm:\n{mcp_text}"
+    );
+    assert!(
+        mcp_rendered.contains("Mcp") && !mcp_rendered.contains("Scan"),
+        "rendered tray for und mcp ({mcp_place}) should show Mcp: {mcp_rendered}"
     );
 
     let (diff_code, _, _) = open_command_frame(&picture, &index, &root, "und changes", &measure);

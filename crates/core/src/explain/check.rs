@@ -13,7 +13,12 @@ use super::{
     ProjectStory, Recipe, Refused, ABOUT_LIMIT, QUOTE_LIMIT, STAGE_SUMMARY_LIMIT,
     STAGE_TITLE_LIMIT, SUMMARY_LIMIT,
 };
+use crate::model::GroupName;
 use crate::store::{RunOutcome, Store};
+
+/// The most file summaries and part summaries kept from a unified Task A answer.
+const FILE_SUMMARIES_KEPT: usize = 60;
+const PART_ABOUT_LIMIT: usize = 200;
 
 /// The most features kept from one answer. The task asks for 2 to 8.
 const FEATURES_KEPT: usize = 16;
@@ -277,6 +282,12 @@ pub(super) struct Checked {
     pub story: Option<ProjectStory>,
     pub features: Vec<NewFeature>,
     pub recipe: Recipe,
+    /// Optional verified file summaries (`(path, file_hash, summary)`) returned
+    /// by unified Task A so `und explain` also populates file descriptions.
+    pub file_summaries: Vec<(String, String, String)>,
+    /// Optional verified part descriptions (`("part:<id>", GroupName)`) returned
+    /// by unified Task A so `und explain` also populates part summaries.
+    pub part_summaries: Vec<(String, GroupName)>,
     pub report: ExplainReport,
 }
 
@@ -525,13 +536,184 @@ pub(super) fn check_answer(
     report.stored = features.iter().map(|f| f.key.clone()).collect();
     let kept_keys: HashSet<&str> = features.iter().map(|f| f.key.as_str()).collect();
     let story = check_story(answer.get("story"), &summary, map, &kept_keys, &mut report);
+    let file_summaries = check_file_summaries(
+        answer
+            .get("file_summaries")
+            .or_else(|| answer.get("summaries")),
+        map,
+        &mut report,
+    );
+    let part_summaries = check_part_summaries(
+        answer.get("part_summaries").or_else(|| answer.get("parts")),
+        map,
+        &mut report,
+    );
     Ok(Checked {
         summary,
         story,
         features,
         recipe,
+        file_summaries,
+        part_summaries,
         report,
     })
+}
+
+/// Validates optional `file_summaries` from a unified Task A answer against
+/// exact scanned file hashes. Unknown paths or invalid text are dropped cleanly.
+fn check_file_summaries(
+    value: Option<&Value>,
+    map: &Facts,
+    report: &mut ExplainReport,
+) -> Vec<(String, String, String)> {
+    let Some(hashes) = map.hashes else {
+        return Vec::new();
+    };
+    let entries = match value {
+        None | Some(Value::Null) => return Vec::new(),
+        Some(Value::Array(list)) => list.as_slice(),
+        Some(_) => {
+            report.dropped.push(Dropped {
+                what: "file_summaries".to_string(),
+                reason: "it is not a list".to_string(),
+            });
+            return Vec::new();
+        }
+    };
+    let mut kept = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for (idx, entry) in entries.iter().enumerate() {
+        let label = format!("file summary {}", idx + 1);
+        let Some(obj) = entry.as_object() else {
+            report.dropped.push(Dropped {
+                what: label,
+                reason: "it is not an object".to_string(),
+            });
+            continue;
+        };
+        let Some(raw_path) = obj.get("path").and_then(Value::as_str) else {
+            report.dropped.push(Dropped {
+                what: label,
+                reason: "it names no file path".to_string(),
+            });
+            continue;
+        };
+        let path = raw_path.trim().trim_start_matches("./").to_string();
+        let Some(hash) = hashes.get(&path) else {
+            report.dropped.push(Dropped {
+                what: cut(&path, QUOTE_LIMIT),
+                reason: "no source file of the project has this path".to_string(),
+            });
+            continue;
+        };
+        if !seen.insert(path.clone()) {
+            continue;
+        }
+        let Some(raw_summary) = obj.get("summary").and_then(Value::as_str) else {
+            report.dropped.push(Dropped {
+                what: cut(&path, QUOTE_LIMIT),
+                reason: "its description is missing".to_string(),
+            });
+            continue;
+        };
+        let summary = clean_text(raw_summary, &map.names);
+        let len = summary.chars().count();
+        if len == 0 || len > SUMMARY_LIMIT {
+            report.dropped.push(Dropped {
+                what: cut(&path, QUOTE_LIMIT),
+                reason: format!("its description must have 1 to {SUMMARY_LIMIT} characters"),
+            });
+            continue;
+        }
+        if kept.len() >= FILE_SUMMARIES_KEPT {
+            break;
+        }
+        kept.push((path, hash.clone(), summary));
+    }
+    kept
+}
+
+/// Validates optional `part_summaries` from a unified Task A answer against the
+/// graph's detected parts, keyed as `part:<id>` for `Store::save_group_names`.
+fn check_part_summaries(
+    value: Option<&Value>,
+    map: &Facts,
+    report: &mut ExplainReport,
+) -> Vec<(String, GroupName)> {
+    let entries = match value {
+        None | Some(Value::Null) => return Vec::new(),
+        Some(Value::Array(list)) => list.as_slice(),
+        Some(_) => {
+            report.dropped.push(Dropped {
+                what: "part_summaries".to_string(),
+                reason: "it is not a list".to_string(),
+            });
+            return Vec::new();
+        }
+    };
+    let mut kept = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for (idx, entry) in entries.iter().enumerate() {
+        let label = format!("part summary {}", idx + 1);
+        let Some(obj) = entry.as_object() else {
+            report.dropped.push(Dropped {
+                what: label,
+                reason: "it is not an object".to_string(),
+            });
+            continue;
+        };
+        let raw_id = obj
+            .get("id")
+            .or_else(|| obj.get("key"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if raw_id.is_empty() {
+            report.dropped.push(Dropped {
+                what: label,
+                reason: "it names no part id".to_string(),
+            });
+            continue;
+        }
+        let lookup = raw_id.strip_prefix("part:").unwrap_or(raw_id);
+        let Some(part) = map.index.parts().iter().find(|p| {
+            p.id.eq_ignore_ascii_case(lookup)
+                || p.name.eq_ignore_ascii_case(lookup)
+                || p.folder.trim_end_matches('/').eq_ignore_ascii_case(lookup)
+        }) else {
+            report.dropped.push(Dropped {
+                what: cut(raw_id, QUOTE_LIMIT),
+                reason: "no part of the project has this id or name".to_string(),
+            });
+            continue;
+        };
+        let key = format!("part:{}", part.id);
+        if !seen.insert(key.clone()) {
+            continue;
+        }
+        let name = match obj.get("name").and_then(Value::as_str) {
+            Some(raw) => {
+                let cleaned = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+                if check_name(&cleaned).is_ok() {
+                    cleaned
+                } else {
+                    part.name.clone()
+                }
+            }
+            None => part.name.clone(),
+        };
+        let about = obj
+            .get("about")
+            .or_else(|| obj.get("summary"))
+            .and_then(Value::as_str)
+            .map(|raw| clean_text(raw, &map.names))
+            .filter(|text| !text.is_empty() && text.chars().count() <= PART_ABOUT_LIMIT);
+        if about.is_none() && name == part.name {
+            continue;
+        }
+        kept.push((key, GroupName { name, about }));
+    }
+    kept
 }
 
 /// Why a feature's name cannot be stored, if it cannot.

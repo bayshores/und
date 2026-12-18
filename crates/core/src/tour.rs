@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::manifest::{first_sentence, shorten};
 use crate::model::{EdgeKind, NodeKind};
 use crate::parts::{spoken_description, Part, PartKind, TEST_PART};
+use crate::plain::disambiguate_file_names;
 use crate::route::{Route, RouteStep};
 use crate::view::{GraphIndex, ROOT_VIEW};
 use crate::voice::Voice;
@@ -109,14 +110,26 @@ fn lower_first(text: &str) -> String {
     }
 }
 
-/// A part's name inside a sentence: "the web app", "the server". A name
-/// an AI gave, like "Scan server", keeps its capitals.
+/// A part's name inside a sentence: "web app", "server", or for a qualified
+/// part like "Library (core)" -> "core library". A name an AI gave, like
+/// "Scan server", keeps its capitals.
 pub(crate) fn plain_name(part: &Part) -> String {
     if part.named_by_ai {
-        part.name.clone()
-    } else {
-        lower_first(&part.name)
+        return part.name.clone();
     }
+    if let Some((base, rest)) = part.name.split_once(" (") {
+        if let Some(qualifier) = rest.strip_suffix(')') {
+            let base_lower = lower_first(base);
+            let q = qualifier.trim();
+            if !q.is_empty() {
+                if q.to_ascii_lowercase().ends_with(&base_lower) {
+                    return q.to_string();
+                }
+                return format!("{q} {base_lower}");
+            }
+        }
+    }
+    lower_first(&part.name)
 }
 
 /// A part's name as the desktop app says it in a sentence: "the web
@@ -392,24 +405,22 @@ impl GraphIndex {
         relied.sort_by_key(|&file| (std::cmp::Reverse(listed[file]), file));
         relied.truncate(3);
         if let Some(&first) = relied.first() {
+            let items: Vec<(&str, &str)> = relied
+                .iter()
+                .map(|&file| (self.nodes[file].name.as_str(), self.nodes[file].id.as_str()))
+                .collect();
+            let display_names = disambiguate_file_names(&items);
             let listed: Vec<String> = relied
                 .iter()
-                .map(|&file| match voice {
+                .zip(&display_names)
+                .map(|(&file, name)| match voice {
                     Voice::Written => {
-                        format!("`{}` (used by {})", self.nodes[file].name, listed[file])
+                        format!("`{name}` (used by {})", listed[file])
                     }
                     Voice::Spoken => {
-                        format!(
-                            "`{}` ({})",
-                            self.nodes[file].name,
-                            count(listed[file], "file")
-                        )
+                        format!("`{name}` ({})", count(listed[file], "file"))
                     }
                 })
-                .collect();
-            let names: Vec<&str> = relied
-                .iter()
-                .map(|&file| self.nodes[file].name.as_str())
                 .collect();
             let why = match voice {
                 Voice::Written => format!(
@@ -422,15 +433,17 @@ impl GraphIndex {
                 ),
             };
             let mut step = self.step_for(
-                format!("{RELIED_STOP_TITLE}: {}", self.nodes[first].name),
+                format!("{RELIED_STOP_TITLE}: {}", display_names[0]),
                 why.clone(),
                 Some(first),
             );
             step.why = why;
             steps.push(step);
             explain.push(match voice {
-                Voice::Written => format!("Much of the code relies on {}.", join_words(&names)),
-                Voice::Spoken => format!("much of the code uses {}", join_words(&names)),
+                Voice::Written => {
+                    format!("Much of the code relies on {}.", join_words(&display_names))
+                }
+                Voice::Spoken => format!("much of the code uses {}", join_words(&display_names)),
             });
             visited.extend(relied.iter().copied());
         }
@@ -903,20 +916,25 @@ impl GraphIndex {
             }
         };
 
-        let top_to_plain: Vec<String> = ranked_to
-            .iter()
-            .filter(|&&(file, _)| self.nodes[file].name != "__init__.py")
-            .take(2)
-            .map(|&(file, _)| self.nodes[file].name.clone())
-            .collect();
-        let top_to_plain = if top_to_plain.is_empty() {
-            ranked_to
+        let top_to_files: Vec<usize> = {
+            let filtered: Vec<usize> = ranked_to
                 .iter()
+                .filter(|&&(file, _)| self.nodes[file].name != "__init__.py")
                 .take(2)
-                .map(|&(file, _)| self.nodes[file].name.clone())
-                .collect()
-        } else {
-            top_to_plain
+                .map(|&(file, _)| file)
+                .collect();
+            if filtered.is_empty() {
+                ranked_to.iter().take(2).map(|&(file, _)| file).collect()
+            } else {
+                filtered
+            }
+        };
+        let top_to_plain: Vec<String> = {
+            let items: Vec<(&str, &str)> = top_to_files
+                .iter()
+                .map(|&file| (self.nodes[file].name.as_str(), self.nodes[file].id.as_str()))
+                .collect();
+            disambiguate_file_names(&items)
         };
 
         let (focus_file, text) = if let Some((candidate, route)) = traced {
@@ -925,23 +943,43 @@ impl GraphIndex {
                 .iter()
                 .filter(|step| step.kind == "file")
                 .collect();
-            let start = file_steps
-                .first()
-                .map_or(self.nodes[ranked_from[0].0].name.as_str(), |s| {
-                    s.name.as_str()
-                });
-            let target_name = &self.nodes[candidate].name;
-            let between: Vec<String> = file_steps
+            let start_pair = file_steps.first().map_or(
+                (
+                    self.nodes[ranked_from[0].0].name.as_str(),
+                    self.nodes[ranked_from[0].0].id.as_str(),
+                ),
+                |s| (s.name.as_str(), s.id.as_str()),
+            );
+            let target_pair = (
+                self.nodes[candidate].name.as_str(),
+                self.nodes[candidate].id.as_str(),
+            );
+            let between_pairs: Vec<(&str, &str)> = file_steps
                 .iter()
                 .skip(1)
                 .take_while(|step| step.id != self.nodes[candidate].id)
-                .map(|step| format!("`{}`", step.name))
+                .map(|step| (step.name.as_str(), step.id.as_str()))
                 .collect();
-            let other_to: Vec<String> = ranked_to
+            let other_to_pairs: Vec<(&str, &str)> = ranked_to
                 .iter()
                 .filter(|&&(file, _)| file != candidate && self.nodes[file].name != "__init__.py")
                 .take(2)
-                .map(|&(file, _)| format!("`{}`", self.nodes[file].name))
+                .map(|&(file, _)| (self.nodes[file].name.as_str(), self.nodes[file].id.as_str()))
+                .collect();
+            let mut all_pairs: Vec<(&str, &str)> = vec![start_pair, target_pair];
+            all_pairs.extend_from_slice(&between_pairs);
+            all_pairs.extend_from_slice(&other_to_pairs);
+            let labels = disambiguate_file_names(&all_pairs);
+            let start = &labels[0];
+            let target_name = &labels[1];
+            let between_end = 2 + between_pairs.len();
+            let between: Vec<String> = labels[2..between_end]
+                .iter()
+                .map(|name| format!("`{name}`"))
+                .collect();
+            let other_to: Vec<String> = labels[between_end..]
+                .iter()
+                .map(|name| format!("`{name}`"))
                 .collect();
 
             let text = match voice {
@@ -1006,26 +1044,26 @@ impl GraphIndex {
             };
             (candidate, text)
         } else {
-            let top_from: Vec<String> = ranked_from
+            let from_pairs: Vec<(&str, &str)> = ranked_from
                 .iter()
                 .take(2)
-                .map(|&(file, _)| format!("`{}`", self.nodes[file].name))
+                .map(|&(file, _)| (self.nodes[file].name.as_str(), self.nodes[file].id.as_str()))
                 .collect();
-            let top_to: Vec<String> = ranked_to
+            let to_pairs: Vec<(&str, &str)> = top_to_files
                 .iter()
-                .filter(|&&(file, _)| self.nodes[file].name != "__init__.py")
-                .take(2)
-                .map(|&(file, _)| format!("`{}`", self.nodes[file].name))
+                .map(|&file| (self.nodes[file].name.as_str(), self.nodes[file].id.as_str()))
                 .collect();
-            let top_to = if top_to.is_empty() {
-                ranked_to
-                    .iter()
-                    .take(2)
-                    .map(|&(file, _)| format!("`{}`", self.nodes[file].name))
-                    .collect()
-            } else {
-                top_to
-            };
+            let mut all_pairs = from_pairs.clone();
+            all_pairs.extend_from_slice(&to_pairs);
+            let labels = disambiguate_file_names(&all_pairs);
+            let top_from: Vec<String> = labels[..from_pairs.len()]
+                .iter()
+                .map(|name| format!("`{name}`"))
+                .collect();
+            let top_to: Vec<String> = labels[from_pairs.len()..]
+                .iter()
+                .map(|name| format!("`{name}`"))
+                .collect();
             let text = match voice {
                 Voice::Written => format!(
                     "Files {} such as {} call into {} {}.",
@@ -1171,10 +1209,14 @@ impl GraphIndex {
             if route.reason != "ok" || route.steps.len() < 3 {
                 continue;
             }
-            let names: Vec<String> = route
+            let step_pairs: Vec<(&str, &str)> = route
                 .steps
                 .iter()
-                .map(|step| format!("`{}`", step.name))
+                .map(|step| (step.name.as_str(), step.id.as_str()))
+                .collect();
+            let names: Vec<String> = disambiguate_file_names(&step_pairs)
+                .into_iter()
+                .map(|name| format!("`{name}`"))
                 .collect();
             let first = &names[0];
             let last = &names[names.len() - 1];
@@ -1375,6 +1417,121 @@ mod tests {
             flow.text
         );
         assert!(!flow.text.ends_with('.'));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn monorepo_tour_uses_clean_part_names_and_disambiguates_duplicate_filenames() {
+        let root = std::env::temp_dir().join(format!("und-tour-mono-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("plugin/src")).unwrap();
+        std::fs::create_dir_all(root.join("plugin/packages/core/src")).unwrap();
+        std::fs::create_dir_all(root.join("plugin/packages/dashboard/src")).unwrap();
+        std::fs::write(
+            root.join("plugin/package.json"),
+            r#"{"name":"understand-anything-plugin","description":"Plugin entry points for coding agents."}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("plugin/packages/core/package.json"),
+            r#"{"name":"@understand-anything/core","description":"Graph builder and search engine."}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("plugin/packages/dashboard/package.json"),
+            r#"{"name":"@understand-anything/dashboard","dependencies":{"react":"^19.0.0"}}"#,
+        )
+        .unwrap();
+        // Shared `types.ts` in both `core` and `dashboard`, each used by 3+ files.
+        std::fs::write(
+            root.join("plugin/packages/core/src/types.ts"),
+            "export interface GraphNode { id: string }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("plugin/packages/core/src/a.ts"),
+            "import { GraphNode } from './types';\nexport function makeA(): GraphNode { return { id: 'a' }; }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("plugin/packages/core/src/b.ts"),
+            "import { GraphNode } from './types';\nexport function makeB(): GraphNode { return { id: 'b' }; }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("plugin/packages/core/src/c.ts"),
+            "import { GraphNode } from './types';\nexport function makeC(): GraphNode { return { id: 'c' }; }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("plugin/packages/dashboard/src/types.ts"),
+            "export interface PanelState { open: boolean }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("plugin/packages/dashboard/src/view1.ts"),
+            "import { PanelState } from './types';\nexport function v1(): PanelState { return { open: true }; }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("plugin/packages/dashboard/src/view2.ts"),
+            "import { PanelState } from './types';\nexport function v2(): PanelState { return { open: false }; }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("plugin/src/index.ts"),
+            "import { makeA } from '../packages/core/src/a';\nimport { makeB } from '../packages/core/src/b';\nexport function boot() { return [makeA(), makeB()]; }\n",
+        )
+        .unwrap();
+
+        let report = scan(&ScanOptions {
+            root: root.clone(),
+            db_path: None,
+            force: true,
+        })
+        .unwrap();
+        let store = Store::open(&report.db_path).unwrap();
+        let index = GraphIndex::new(store.load_graph().unwrap());
+        let tour = index.generated_tour();
+
+        let parts_step = tour
+            .steps
+            .iter()
+            .find(|s| s.page.as_deref() == Some("parts"))
+            .unwrap();
+        assert!(
+            parts_step.text.contains("graph builder and search engine"),
+            "expected manifest description in parts step: {}",
+            parts_step.text
+        );
+
+        let flow = tour
+            .steps
+            .iter()
+            .find(|s| s.title.starts_with(REQUEST_STOP_TITLE))
+            .expect("expected cross-part flow stop");
+        assert!(
+            !flow.title.contains("to the library"),
+            "flow title should never end with bare 'to the library': {}",
+            flow.title
+        );
+        assert!(
+            flow.title.contains("core library"),
+            "expected clean package name in flow title: {}",
+            flow.title
+        );
+
+        let relied = tour
+            .steps
+            .iter()
+            .find(|s| s.title.starts_with(RELIED_STOP_TITLE))
+            .expect("expected relied stop");
+        assert!(
+            relied.text.contains("core/types.ts") && relied.text.contains("dashboard/types.ts"),
+            "expected disambiguated types.ts filenames: {}",
+            relied.text
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }

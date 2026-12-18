@@ -228,6 +228,51 @@ mod suite {
     }
 
     #[gpui::test]
+    fn lightbox_code_pane_keeps_function_calls_on_single_line_without_orphan_paren_wrap(
+        cx: &mut TestAppContext,
+    ) {
+        let root = fixture_notebook_root();
+        let mut screen = sample_table_screen();
+        screen.place = "analysis.ipynb#cell-7".to_string();
+        let mut state = VisualLightboxState::build(&root, &screen, 0, 2, false);
+        state.snippet = Some(crate::views::visual_lightbox::CodeSnippet {
+            first_line: 1,
+            document: Rc::new(crate::syntax::highlight_source(
+                "analysis.py",
+                "    summary = ch.summarize_by_region(cleaned)\n    print(\"Regional sales summary\")\n",
+            )),
+        });
+
+        let (_window, cx) = cx.add_window_view(move |_, _| LightboxHost {
+            state: state.clone(),
+            theme: ThemeTokens::static_noir(),
+            next_clicks: Rc::new(Cell::new(0)),
+            jump_clicks: Rc::new(Cell::new(0)),
+            close_clicks: Rc::new(Cell::new(0)),
+        });
+        cx.run_until_parked();
+
+        let companion = cx
+            .debug_bounds("visual-lightbox-companion")
+            .expect("companion pane rendered");
+        assert!(
+            f32::from(companion.size.width) >= 370.0,
+            "companion pane must be wide enough for medium calls, got {:.1}px",
+            f32::from(companion.size.width)
+        );
+        let code_box = cx
+            .debug_bounds("visual-lightbox-code")
+            .expect("code well rendered");
+        // Two single-line rows (2 * 18px = 36px) + padding + header (~34px) stay compact
+        // with zero orphan-paren line wrapping.
+        assert!(
+            f32::from(code_box.size.height) < 110.0,
+            "2-line code snippet must not soft-wrap onto extra lines, got {:.1}px",
+            f32::from(code_box.size.height)
+        );
+    }
+
+    #[gpui::test]
     fn lightbox_entrance_and_step_animations_honor_motion_setting(cx: &mut TestAppContext) {
         let root = fixture_notebook_root();
         let plot_state = VisualLightboxState::build(&root, &sample_plot_screen(), 0, 2, false);

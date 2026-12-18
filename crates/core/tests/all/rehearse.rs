@@ -27,6 +27,51 @@ fn file_calls(graph: &Graph, user: &str, target: &str, exact_only: bool) -> bool
     })
 }
 
+/// Does anything in file `src_file` link to file `dst_file` (via any edge
+/// except `TestedBy`)?
+fn file_links_to(graph: &Graph, src_file: &str, dst_file: &str, exact_only: bool) -> bool {
+    let in_file = |id: &str, file: &str| id == file || id.starts_with(&format!("{file}#"));
+    graph.edges.iter().any(|edge| {
+        edge.kind != EdgeKind::TestedBy
+            && in_file(&edge.src, src_file)
+            && in_file(&edge.dst, dst_file)
+            && (!exact_only || edge.confidence == Confidence::Exact)
+    })
+}
+
+/// Does `user` directly or transitively depend on `hub` in `graph`?
+fn file_depends_on_transitively(graph: &Graph, user: &str, hub: &str) -> bool {
+    fn file_of(id: &str) -> &str {
+        id.split('#').next().unwrap_or(id)
+    }
+    let mut rev: std::collections::HashMap<&str, Vec<&str>> = std::collections::HashMap::new();
+    for edge in &graph.edges {
+        if edge.kind == EdgeKind::TestedBy || edge.kind == EdgeKind::Contains {
+            continue;
+        }
+        let from = file_of(&edge.src);
+        let to = file_of(&edge.dst);
+        if from != to {
+            rev.entry(to).or_default().push(from);
+        }
+    }
+    let mut seen = std::collections::HashSet::from([hub]);
+    let mut queue = std::collections::VecDeque::from([hub]);
+    while let Some(cur) = queue.pop_front() {
+        if let Some(callers) = rev.get(cur) {
+            for &caller in callers {
+                if caller == user {
+                    return true;
+                }
+                if seen.insert(caller) {
+                    queue.push_back(caller);
+                }
+            }
+        }
+    }
+    false
+}
+
 #[test]
 fn every_answer_is_a_proven_link_and_every_other_choice_is_wrong() {
     let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures");
@@ -102,6 +147,24 @@ fn every_answer_is_a_proven_link_and_every_other_choice_is_wrong() {
                         ),
                         "affected" => file_calls(&graph, &choice.id, &question.node, is_right),
                         "defined_in" => question.node.starts_with(&format!("{}#", choice.id)),
+                        "entry_point" => {
+                            let entries: std::collections::HashSet<&str> = index
+                                .entry_files()
+                                .iter()
+                                .map(|&i| index.nodes()[i].id.as_str())
+                                .collect();
+                            entries.contains(choice.id.as_str())
+                        }
+                        "part_bridge" => {
+                            file_links_to(&graph, &question.node, &choice.id, is_right)
+                        }
+                        "hub_dependents" => {
+                            if is_right {
+                                file_links_to(&graph, &choice.id, &question.node, false)
+                            } else {
+                                file_depends_on_transitively(&graph, &choice.id, &question.node)
+                            }
+                        }
                         other => panic!("unknown kind {other}"),
                     };
                     assert_eq!(

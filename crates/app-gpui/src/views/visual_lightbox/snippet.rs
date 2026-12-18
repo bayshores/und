@@ -18,6 +18,7 @@ use crate::canvas::screens::LoadedScreen;
 use crate::syntax::{highlight_source, HighlightedDocument};
 use crate::theme::ThemeTokens;
 use crate::views::glass::glass_code_well;
+use crate::views::quiz_sheet::dedent_highlighted_line;
 use crate::views::small_cache::SmallCache;
 
 const MAX_SNIPPET_LINES: usize = 18;
@@ -147,6 +148,14 @@ pub(super) fn render_code_snippet_well(
         );
 
     if let Some(snippet) = snippet {
+        let min_indent = snippet
+            .document
+            .lines
+            .iter()
+            .filter(|l| !l.text.trim().is_empty())
+            .map(|l| l.text.bytes().take_while(|&b| b == b' ').count())
+            .min()
+            .unwrap_or(0);
         let code_rows: Vec<AnyElement> = snippet
             .document
             .lines
@@ -154,11 +163,14 @@ pub(super) fn render_code_snippet_well(
             .enumerate()
             .map(|(i, line)| {
                 let line_no = snippet.first_line + i as u32;
-                let styled = line.styled_text_truncated(SNIPPET_LINE_MAX_CHARS, theme);
+                let dedented = dedent_highlighted_line(line, min_indent);
+                let styled = dedented.styled_text_truncated(SNIPPET_LINE_MAX_CHARS, theme);
                 div()
+                    .min_w_full()
+                    .flex_shrink_0()
                     .flex()
                     .flex_row()
-                    .items_start()
+                    .items_baseline()
                     .gap(px(10.0))
                     .min_h(px(18.0))
                     .child(
@@ -173,8 +185,8 @@ pub(super) fn render_code_snippet_well(
                     )
                     .child(
                         div()
-                            .min_w_0()
-                            .flex_1()
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
                             .font_family(FONT_MONO_FAMILY)
                             .text_size(px(11.5))
                             .line_height(px(18.0))
@@ -189,8 +201,9 @@ pub(super) fn render_code_snippet_well(
             div()
                 .id("visual-lightbox-code-scroll")
                 .relative()
+                .w_full()
                 .max_h(px(230.0))
-                .overflow_y_scroll() // perf-allow: strictly capped at MAX_SNIPPET_LINES (18)
+                .overflow_scroll() // perf-allow: strictly capped at MAX_SNIPPET_LINES (18)
                 .px(px(12.0))
                 .py(px(8.0))
                 .flex()

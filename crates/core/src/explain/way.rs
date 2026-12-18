@@ -91,6 +91,109 @@ pub fn apply_way_in_run(
     Ok(report)
 }
 
+/// Checks and stores a batched Task B answer covering `keys` in one agent call.
+///
+/// Accepts `{"ways": [{"key": "...", "way": [...], "stages": [...], "notes": [...]}, ...]}`
+/// (or a single-feature `{"key": "...", "way": [...]}` fallback) and validates
+/// every feature through `check_way` with the exact same line/function checks.
+/// Returns one `(key, Ok(report) | Err(reason))` result per requested key.
+pub fn apply_ways_batch_in_run(
+    store: &mut Store,
+    keys: &[String],
+    text: &str,
+    run: i64,
+) -> Result<Vec<(String, std::result::Result<ExplainReport, String>)>> {
+    let entries: Vec<serde_json::Map<String, Value>> = match find_answer(text, "ways") {
+        Ok(object) => match object.get("ways").and_then(Value::as_array) {
+            Some(list) => list.iter().filter_map(|v| v.as_object().cloned()).collect(),
+            None => {
+                return Ok(keys
+                    .iter()
+                    .map(|k| (k.clone(), Err("`ways` is not a list".to_string())))
+                    .collect());
+            }
+        },
+        Err(batch_err) => match find_answer(text, "way") {
+            Ok(single) => vec![single],
+            Err(_) => {
+                return Ok(keys
+                    .iter()
+                    .map(|k| {
+                        (
+                            k.clone(),
+                            Err(format!("the answer was refused: {batch_err}")),
+                        )
+                    })
+                    .collect());
+            }
+        },
+    };
+
+    let stored_features = store.features()?;
+    let index = GraphIndex::new(store.load_graph()?);
+    let requests = requests_in_store(&index, store)?;
+    let hashes = store.file_hashes()?;
+    let facts = Facts::new(&index, &requests, &hashes);
+
+    let mut results = Vec::with_capacity(keys.len());
+    for key in keys {
+        let Some(feature) = stored_features.iter().find(|f| &f.key == key) else {
+            results.push((
+                key.clone(),
+                Err(format!("there is no feature with the key {key}")),
+            ));
+            continue;
+        };
+        let Some(entry) = entries.iter().find(|obj| {
+            obj.get("key")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .is_some_and(|given| given == key)
+        }) else {
+            results.push((
+                key.clone(),
+                Err("the batch answer left this feature out".to_string()),
+            ));
+            continue;
+        };
+        let Some(Value::Array(stops)) = entry.get("way") else {
+            results.push((key.clone(), Err("`way` is not a list".to_string())));
+            continue;
+        };
+        let mut report = ExplainReport {
+            run,
+            ..ExplainReport::default()
+        };
+        let checked = check_way(
+            &facts,
+            stops,
+            entry.get("notes"),
+            entry.get("stages"),
+            &mut report,
+        );
+        if checked.way.is_empty() {
+            results.push((
+                key.clone(),
+                Err("its way had fewer than 2 good stops".to_string()),
+            ));
+            continue;
+        }
+        let files: Vec<(String, String)> = checked
+            .files
+            .into_iter()
+            .filter_map(|path| Some((path.clone(), hashes.get(&path)?.clone())))
+            .collect();
+        let mut body = feature.body.clone();
+        body.way = checked.way;
+        body.notes = checked.notes;
+        body.stages = checked.stages;
+        store.save_way(key, &serde_json::to_string(&body)?, &files)?;
+        report.stored = vec![key.clone()];
+        results.push((key.clone(), Ok(report)));
+    }
+    Ok(results)
+}
+
 /// A way, conceptual stages, and notes that passed the checks, with the files they point at.
 pub(super) struct CheckedWay {
     pub way: Vec<Stop>,

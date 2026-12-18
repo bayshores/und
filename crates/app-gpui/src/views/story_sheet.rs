@@ -598,10 +598,10 @@ impl Render for StorySheet {
                 .relative()
                 .w_full()
                 .px(px(18.0))
-                .py(px(14.0))
+                .py(px(12.0))
                 .flex()
                 .flex_col()
-                .gap(px(10.0))
+                .gap(px(8.0))
                 .child(beat_strip)
                 .child(stop_in_full)
                 .child(self.render_footer(&state, &stop, &theme, cx)),

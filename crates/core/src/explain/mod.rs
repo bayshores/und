@@ -76,8 +76,9 @@ pub use story::{
     STAGE_SUMMARY_LIMIT, STAGE_TITLE_LIMIT, STORY_META_KEY, STORY_WHAT_LIMIT,
 };
 pub use task::{
-    estimate, features_task, features_task_within, way_task, Estimate, Task, ESTIMATE_LEAVES_OUT,
-    FEATURES_TASK, FUNCTIONS_LISTED, FUNCTIONS_SHOWN, LINES_SHOWN, TASK_CHAR_LIMIT, WAY_TASK,
+    estimate, features_task, features_task_within, pack_way_batches, way_task, ways_batch_task,
+    Estimate, Task, ESTIMATE_LEAVES_OUT, FEATURES_TASK, FUNCTIONS_LISTED, FUNCTIONS_SHOWN,
+    LINES_SHOWN, TASK_CHAR_LIMIT, WAYS_BATCH_TASK, WAYS_PER_BATCH, WAY_TASK,
 };
 pub(crate) use types::NewFeature;
 pub use types::{
@@ -89,7 +90,7 @@ pub use update::{
     apply_update, apply_update_in_run, gone_features, map_looks_different, update_estimate,
     update_task, MAP_LOOKS_DIFFERENT, UPDATE_TASK,
 };
-pub use way::{apply_way, apply_way_in_run};
+pub use way::{apply_way, apply_way_in_run, apply_ways_batch_in_run};
 
 /// The longest sentence about a feature, in characters.
 pub const ABOUT_LIMIT: usize = 280;
@@ -181,6 +182,19 @@ pub fn apply_features_in_run(
         store.set_meta(STORY_META_KEY, &serde_json::to_string(story)?)?;
     } else {
         store.remove_meta(STORY_META_KEY)?;
+    }
+    if !checked.file_summaries.is_empty() {
+        store.save_summaries(&checked.file_summaries)?;
+    }
+    if !checked.part_summaries.is_empty() {
+        let mut merged = store.group_names()?;
+        let mut keep_keys: BTreeSet<String> = merged.keys().cloned().collect();
+        for (key, group_name) in &checked.part_summaries {
+            merged.insert(key.clone(), group_name.clone());
+            keep_keys.insert(key.clone());
+        }
+        let entries: Vec<(String, crate::model::GroupName)> = merged.into_iter().collect();
+        store.save_group_names(&entries, &keep_keys)?;
     }
     let mut report = checked.report;
     report.run = run;

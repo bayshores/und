@@ -175,6 +175,7 @@ pub(super) fn find(
         Grammar::Python => Lang::Python,
         Grammar::Go => Lang::Go,
         Grammar::Rust => Lang::Rust,
+        _ => return (Vec::new(), Vec::new()),
     };
 
     let mut top = TopLevel {

@@ -1018,3 +1018,378 @@ func main() { _ = store.Users["a"] }
         .count();
     assert_eq!(data_edges, 11);
 }
+
+#[test]
+fn java_and_kotlin_imports_and_calls_link_across_files() {
+    let (graph, stats) = graph_of(&[
+        (
+            "src/main/java/com/acme/pay/Card.java",
+            "package com.acme.pay;\npublic class Card {\n  public void charge() {}\n}\n",
+        ),
+        (
+            "src/main/java/com/acme/shop/Checkout.java",
+            "package com.acme.shop;\nimport com.acme.pay.Card;\npublic class Checkout {\n  public void run(Card card) {\n    card.charge();\n  }\n}\n",
+        ),
+        (
+            "src/main/kotlin/com/acme/shop/Runner.kt",
+            "package com.acme.shop\nimport com.acme.pay.Card\nclass Runner {\n  fun go() {\n    Card()\n  }\n}\n",
+        ),
+    ]);
+    assert!(edge(
+        &graph,
+        "src/main/java/com/acme/shop/Checkout.java",
+        EdgeKind::Imports,
+        "src/main/java/com/acme/pay/Card.java"
+    )
+    .is_some());
+    assert_eq!(
+        edge(
+            &graph,
+            "src/main/java/com/acme/shop/Checkout.java#Checkout.run",
+            EdgeKind::Calls,
+            "src/main/java/com/acme/pay/Card.java#Card.charge"
+        ),
+        Some(Confidence::Exact)
+    );
+    assert!(edge(
+        &graph,
+        "src/main/kotlin/com/acme/shop/Runner.kt",
+        EdgeKind::Imports,
+        "src/main/java/com/acme/pay/Card.java"
+    )
+    .is_some());
+    assert_eq!(stats["java"].imports_missing, 0);
+    assert_eq!(stats["kotlin"].imports_missing, 0);
+}
+
+#[test]
+fn c_and_cpp_includes_and_calls_link_across_headers_and_sources() {
+    let (graph, stats) = graph_of(&[
+        (
+            "include/math_util.h",
+            "int add_nums(int a, int b);\n",
+        ),
+        (
+            "src/main.c",
+            "#include \"math_util.h\"\n#include <stdio.h>\nint main() { return add_nums(1, 2); }\n",
+        ),
+        (
+            "src/engine.hpp",
+            "class Engine {\npublic:\n  void tick();\n};\n",
+        ),
+        (
+            "src/app.cpp",
+            "#include \"engine.hpp\"\n#include <vector>\nvoid run_app() { Engine *e = new Engine(); }\n",
+        ),
+    ]);
+    assert!(edge(
+        &graph,
+        "src/main.c",
+        EdgeKind::Imports,
+        "include/math_util.h"
+    )
+    .is_some());
+    assert_eq!(
+        edge(
+            &graph,
+            "src/main.c#main",
+            EdgeKind::Calls,
+            "include/math_util.h#add_nums"
+        ),
+        Some(Confidence::Exact)
+    );
+    assert!(edge(&graph, "src/app.cpp", EdgeKind::Imports, "src/engine.hpp").is_some());
+    assert_eq!(
+        edge(
+            &graph,
+            "src/app.cpp#run_app",
+            EdgeKind::Calls,
+            "src/engine.hpp#Engine"
+        ),
+        Some(Confidence::Exact)
+    );
+    assert_eq!(stats["c"].imports_missing, 0);
+    assert_eq!(stats["cpp"].imports_missing, 0);
+}
+
+#[test]
+fn csharp_usings_and_namespaces_link_across_files() {
+    let (graph, stats) = graph_of(&[
+        (
+            "Services/BillingService.cs",
+            "namespace MyApp.Services;\npublic class BillingService {\n  public void Charge() {}\n}\n",
+        ),
+        (
+            "Controllers/OrderController.cs",
+            "using System;\nusing MyApp.Services;\nnamespace MyApp.Controllers;\npublic class OrderController {\n  public void Place(BillingService svc) {\n    svc.Charge();\n  }\n}\n",
+        ),
+    ]);
+    assert!(edge(
+        &graph,
+        "Controllers/OrderController.cs",
+        EdgeKind::Imports,
+        "Services/BillingService.cs"
+    )
+    .is_some());
+    assert_eq!(
+        edge(
+            &graph,
+            "Controllers/OrderController.cs#OrderController.Place",
+            EdgeKind::Calls,
+            "Services/BillingService.cs#BillingService.Charge"
+        ),
+        Some(Confidence::Exact)
+    );
+    assert_eq!(stats["csharp"].imports_missing, 0);
+}
+
+#[test]
+fn ruby_require_relative_and_lib_requires_link_across_files() {
+    let (graph, stats) = graph_of(&[
+        ("lib/pricing.rb", "class Pricing\n  def self.total\n    42\n  end\nend\n"),
+        (
+            "lib/checkout.rb",
+            "require 'json'\nrequire_relative 'pricing'\nclass Checkout\n  def run\n    Pricing.total\n  end\nend\n",
+        ),
+    ]);
+    assert!(edge(
+        &graph,
+        "lib/checkout.rb",
+        EdgeKind::Imports,
+        "lib/pricing.rb"
+    )
+    .is_some());
+    assert_eq!(
+        edge(
+            &graph,
+            "lib/checkout.rb#Checkout.run",
+            EdgeKind::Calls,
+            "lib/pricing.rb#Pricing.total"
+        ),
+        Some(Confidence::Exact)
+    );
+    assert_eq!(stats["ruby"].imports_missing, 0);
+}
+
+#[test]
+fn php_use_and_require_link_across_files() {
+    let (graph, stats) = graph_of(&[
+        (
+            "app/Models/User.php",
+            "<?php\nnamespace App\\Models;\nclass User {\n  public function save() {}\n}\n",
+        ),
+        (
+            "app/helpers.php",
+            "<?php\nfunction format_name($s) { return $s; }\n",
+        ),
+        (
+            "app/Services/Signup.php",
+            "<?php\nnamespace App\\Services;\nuse App\\Models\\User;\nrequire_once '../helpers.php';\nclass Signup {\n  public function create() {\n    $u = new User();\n    format_name('a');\n  }\n}\n",
+        ),
+    ]);
+    assert!(edge(
+        &graph,
+        "app/Services/Signup.php",
+        EdgeKind::Imports,
+        "app/Models/User.php"
+    )
+    .is_some());
+    assert!(edge(
+        &graph,
+        "app/Services/Signup.php",
+        EdgeKind::Imports,
+        "app/helpers.php"
+    )
+    .is_some());
+    assert_eq!(
+        edge(
+            &graph,
+            "app/Services/Signup.php#Signup.create",
+            EdgeKind::Calls,
+            "app/helpers.php#format_name"
+        ),
+        Some(Confidence::Exact)
+    );
+    assert_eq!(stats["php"].imports_missing, 0);
+}
+
+#[test]
+fn swift_target_imports_link_across_files() {
+    let (graph, stats) = graph_of(&[
+        (
+            "Sources/CoreKit/Store.swift",
+            "public class Store {\n  public func save() {}\n}\n",
+        ),
+        (
+            "Sources/App/Main.swift",
+            "import Foundation\nimport CoreKit\nfunc run() {\n  Store()\n}\n",
+        ),
+    ]);
+    assert!(edge(
+        &graph,
+        "Sources/App/Main.swift",
+        EdgeKind::Imports,
+        "Sources/CoreKit/Store.swift"
+    )
+    .is_some());
+    assert_eq!(stats["swift"].imports_missing, 0);
+}
+
+#[test]
+fn vue_svelte_and_astro_resolve_imports_and_components_with_ts() {
+    let (graph, stats) = graph_of(&[
+        (
+            "src/lib/posts.ts",
+            "export function loadPosts() { return []; }\n",
+        ),
+        (
+            "src/layouts/Layout.astro",
+            "---\nexport const site = 'docs';\n---\n<html><slot /></html>\n",
+        ),
+        (
+            "src/pages/index.astro",
+            "---\nimport Layout from '../layouts/Layout.astro';\nimport { loadPosts } from '../lib/posts';\nfunction renderPage() { return loadPosts(); }\n---\n<Layout />\n",
+        ),
+        (
+            "src/components/Badge.vue",
+            "<script setup lang=\"ts\">\nexport function badgeText() { return 'ok'; }\n</script>\n<template><span /></template>\n",
+        ),
+        (
+            "src/components/App.vue",
+            "<script setup lang=\"ts\">\nimport Badge from './Badge.vue';\nimport { loadPosts } from '../lib/posts';\nfunction boot() { return loadPosts(); }\n</script>\n<template><Badge /></template>\n",
+        ),
+        (
+            "src/components/Card.svelte",
+            "<script lang=\"ts\">\nimport { loadPosts } from '../lib/posts';\nexport function initCard() { return loadPosts(); }\n</script>\n<div />\n",
+        ),
+    ]);
+
+    assert!(edge(
+        &graph,
+        "src/pages/index.astro",
+        EdgeKind::Imports,
+        "src/layouts/Layout.astro"
+    )
+    .is_some());
+    assert!(edge(
+        &graph,
+        "src/pages/index.astro",
+        EdgeKind::Imports,
+        "src/lib/posts.ts"
+    )
+    .is_some());
+    assert_eq!(
+        edge(
+            &graph,
+            "src/pages/index.astro#renderPage",
+            EdgeKind::Calls,
+            "src/lib/posts.ts#loadPosts"
+        ),
+        Some(Confidence::Exact)
+    );
+    assert!(edge(
+        &graph,
+        "src/components/App.vue",
+        EdgeKind::Imports,
+        "src/components/Badge.vue"
+    )
+    .is_some());
+    assert_eq!(
+        edge(
+            &graph,
+            "src/components/App.vue#boot",
+            EdgeKind::Calls,
+            "src/lib/posts.ts#loadPosts"
+        ),
+        Some(Confidence::Exact)
+    );
+    assert_eq!(
+        edge(
+            &graph,
+            "src/components/Card.svelte#initCard",
+            EdgeKind::Calls,
+            "src/lib/posts.ts#loadPosts"
+        ),
+        Some(Confidence::Exact)
+    );
+    assert_eq!(stats["astro"].imports_missing, 0);
+    assert_eq!(stats["vue"].imports_missing, 0);
+    assert_eq!(stats["svelte"].imports_missing, 0);
+}
+
+#[test]
+fn sql_schema_references_link_tables_and_views_across_files() {
+    let (graph, stats) = graph_of(&[
+        (
+            "migrations/001_users.sql",
+            "CREATE TABLE users (id INT PRIMARY KEY);\n",
+        ),
+        (
+            "migrations/002_orders.sql",
+            "CREATE TABLE orders (id INT PRIMARY KEY, user_id INT REFERENCES users(id));\nCREATE VIEW order_summary AS SELECT * FROM orders JOIN users ON users.id = orders.user_id;\n",
+        ),
+    ]);
+    assert_eq!(
+        edge(
+            &graph,
+            "migrations/002_orders.sql#orders",
+            EdgeKind::Inherits,
+            "migrations/001_users.sql#users"
+        ),
+        Some(Confidence::Exact)
+    );
+    assert_eq!(
+        edge(
+            &graph,
+            "migrations/002_orders.sql#order_summary",
+            EdgeKind::Calls,
+            "migrations/001_users.sql#users"
+        ),
+        Some(Confidence::Exact)
+    );
+    assert_eq!(stats["sql"].files, 2);
+    assert_eq!(stats["sql"].symbols, 3);
+}
+
+#[test]
+fn modern_extensions_are_classified_and_never_dropped() {
+    use crate::lang::{classify, FileClass, Lang};
+
+    assert!(matches!(
+        classify("homepage/src/pages/index.astro"),
+        Some(FileClass::Code(Lang::Astro, _))
+    ));
+    assert!(matches!(
+        classify("src/App.vue"),
+        Some(FileClass::Code(Lang::Vue, _))
+    ));
+    assert!(matches!(
+        classify("src/App.svelte"),
+        Some(FileClass::Code(Lang::Svelte, _))
+    ));
+    assert!(matches!(
+        classify("db/schema.sql"),
+        Some(FileClass::Code(Lang::Sql, _))
+    ));
+    assert!(matches!(
+        classify("src/Main.kt"),
+        Some(FileClass::Code(Lang::Kotlin, _))
+    ));
+    for (path, expected) in [
+        ("src/main.zig", "zig"),
+        ("src/App.scala", "scala"),
+        ("lib/main.dart", "dart"),
+        ("lib/app.ex", "elixir"),
+        ("test/app_test.exs", "elixir"),
+        ("scripts/deploy.sh", "shell"),
+        ("schema/api.graphql", "graphql"),
+        ("proto/service.proto", "protobuf"),
+        ("infra/main.tf", "terraform"),
+    ] {
+        assert_eq!(
+            classify(path),
+            Some(FileClass::OtherCode(expected)),
+            "{path}"
+        );
+    }
+}

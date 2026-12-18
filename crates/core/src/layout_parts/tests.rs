@@ -1226,3 +1226,139 @@ fn layout_notebook_preserves_pipeline_section_order_when_later_section_has_bridg
     );
     assert_eq!(scene.bridges.len(), 1);
 }
+
+#[test]
+fn layout_general_clusters_large_monorepo_into_balanced_2d_archipelago() {
+    use crate::model::{Confidence, Edge, EdgeKind, Graph, Node, NodeKind};
+
+    // Simulate a 5-package, 100-file monorepo with dense cross-package imports
+    // (the exact pattern that previously collapsed into a 108-brick 20:1 skewer).
+    let packages = [
+        ("packages/web/src", "web"),
+        ("packages/plugin/src", "plugin"),
+        ("packages/core/src", "core"),
+        ("packages/scripts/src", "scripts"),
+        ("packages/settings/src", "settings"),
+    ];
+    let mut nodes = Vec::new();
+    let mut edges = Vec::new();
+    for &(dir, tag) in &packages {
+        for i in 0..20 {
+            let file_id = format!("{dir}/{tag}_{i}.ts");
+            nodes.push(Node {
+                id: file_id.clone(),
+                kind: NodeKind::File,
+                subkind: Some("typescript".to_string()),
+                name: format!("{tag}_{i}.ts"),
+                path: Some(file_id.clone()),
+                start_line: Some(1),
+                end_line: Some(80),
+                parent: None,
+                exported: false,
+                signature: None,
+                doc: None,
+                summary: None,
+                loc: Some(80),
+                body_hash: None,
+            });
+            for j in 0..4 {
+                let fn_id = format!("{file_id}#{tag}Fn{i}_{j}");
+                nodes.push(Node {
+                    id: fn_id.clone(),
+                    kind: NodeKind::Function,
+                    subkind: None,
+                    name: format!("{tag}Fn{i}_{j}"),
+                    path: Some(file_id.clone()),
+                    start_line: Some(1 + j * 15),
+                    end_line: Some(12 + j * 15),
+                    parent: Some(file_id.clone()),
+                    exported: true,
+                    signature: None,
+                    doc: None,
+                    summary: None,
+                    loc: Some(12),
+                    body_hash: None,
+                });
+                edges.push(Edge {
+                    src: file_id.clone(),
+                    dst: fn_id,
+                    kind: EdgeKind::Contains,
+                    confidence: Confidence::Exact,
+                    line: Some(1 + j * 15),
+                });
+            }
+        }
+    }
+    // Dense cross-package calls: web -> core & settings, plugin -> core & scripts,
+    // scripts -> core & settings.
+    for i in 0..10 {
+        for (src_pkg, dst_pkg) in [
+            ("packages/web/src/web", "packages/core/src/core"),
+            ("packages/web/src/web", "packages/settings/src/settings"),
+            ("packages/plugin/src/plugin", "packages/core/src/core"),
+            ("packages/plugin/src/plugin", "packages/scripts/src/scripts"),
+            ("packages/scripts/src/scripts", "packages/core/src/core"),
+        ] {
+            let src_file = format!("{src_pkg}_{i}.ts");
+            let dst_file = format!("{dst_pkg}_{}.ts", i % 5);
+            edges.push(Edge {
+                src: src_file,
+                dst: dst_file,
+                kind: EdgeKind::Imports,
+                confidence: Confidence::Exact,
+                line: Some(1),
+            });
+        }
+    }
+
+    let index = GraphIndex::new(Graph {
+        nodes,
+        edges,
+        ..Graph::default()
+    });
+    let scene = layout_general(&index).expect("5-package monorepo builds a general 3D scene");
+    assert_eq!(scene.grounds.len(), 5, "all 5 packages become grounds");
+    let sends = scene
+        .grounds
+        .iter()
+        .filter(|g| g.side == GroundSide::Sends)
+        .count();
+    let answers = scene
+        .grounds
+        .iter()
+        .filter(|g| g.side == GroundSide::Answers)
+        .count();
+    assert!(
+        sends >= 2 && answers >= 2,
+        "5 grounds should cluster into 2 facing banks (got {sends} sends, {answers} answers)"
+    );
+    let total_blocks: usize = scene
+        .grounds
+        .iter()
+        .flat_map(|g| g.slabs.iter())
+        .map(|s| s.blocks.len())
+        .sum();
+    assert!(
+        total_blocks <= 30,
+        "overview should stay calm and compact (<= 30 blocks), got {total_blocks}"
+    );
+    let bounds = scene.bounds();
+    let aspect = (bounds.width / bounds.depth.max(1.0)).max(bounds.depth / bounds.width.max(1.0));
+    assert!(
+        aspect <= 2.2,
+        "scene should have balanced 2D proportions (aspect <= 2.2), got {aspect:.2} ({}x{})",
+        bounds.width,
+        bounds.depth
+    );
+    assert!(
+        !scene.bridges.is_empty(),
+        "dense cross-package imports should produce bridges across the aisle"
+    );
+    assert_no_box_overlaps(&scene);
+    assert_paints_back_to_front(
+        &scene,
+        &StackProjection::new(45.0, 35.264),
+        "5-package monorepo archipelago",
+    );
+    assert_eq!(scene, layout_general(&index).unwrap());
+}

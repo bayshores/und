@@ -684,7 +684,15 @@ impl ShellWindow {
             Step::Failed(error) => (StyledText::new(error.clone()), theme.accent_danger),
         };
 
-        let show_running_note = matches!(run.step, Step::Running) && run.saves_progress();
+        let subline_text: Option<&'static str> = match &run.step {
+            Step::Offer => {
+                Some("finds features, writes the story, and describes key files in one pass")
+            }
+            Step::Running if run.saves_progress() => {
+                Some(crate::canvas::parts_features::RUNNING_SAVED_NOTE)
+            }
+            Step::Running | Step::Failed(_) => None,
+        };
         let top = div()
             .id("building-explain-headline")
             .debug_selector(|| "building-explain-headline".to_string())
@@ -705,7 +713,7 @@ impl ShellWindow {
                     .text_color(rgb(headline_color))
                     .child(headline),
             )
-            .children(show_running_note.then(|| {
+            .children(subline_text.map(|note| {
                 div()
                     .id("building-explain-subline")
                     .debug_selector(|| "building-explain-subline".to_string())
@@ -714,7 +722,7 @@ impl ShellWindow {
                     .line_height(px(22.0))
                     .font_weight(FontWeight::NORMAL)
                     .text_color(rgb(theme.text_muted))
-                    .child(crate::canvas::parts_features::RUNNING_SAVED_NOTE)
+                    .child(note)
             }))
             .into_any_element();
 
@@ -765,17 +773,20 @@ impl ShellWindow {
 
         match &run.step {
             Step::Offer => {
-                let estimate = with_commas(run.estimate);
-                let prefix = format!("{} reads it, about ", run.agent_name);
-                let num_start = prefix.len();
-                let num_end = num_start + estimate.len();
-                let text = format!("{prefix}{estimate} tokens");
-                let note =
-                    StyledText::new(text).with_highlights(vec![(num_start..num_end, bold_number)]);
+                let note = if run.estimate > 0 {
+                    let estimate = with_commas(run.estimate);
+                    let prefix = format!("{} reads it, about ", run.agent_name);
+                    let num_start = prefix.len();
+                    let num_end = num_start + estimate.len();
+                    let text = format!("{prefix}{estimate} tokens");
+                    StyledText::new(text).with_highlights(vec![(num_start..num_end, bold_number)])
+                } else {
+                    StyledText::new(format!("{} reads it in one pass", run.agent_name))
+                };
                 row = row
                     .child(action_button(
                         "explain-run-btn",
-                        "Explain it",
+                        "Explain this project",
                         "Enter",
                         true,
                         ActionKey::Explain,

@@ -8,10 +8,10 @@ use crate::canvas::draw::shape::Pt;
 use crate::canvas::parts_features as features;
 use crate::canvas::parts_frame::{
     name_fit, roof_middle, DrawOp, FrameView, Measure, PartsWords, Thing, BLOCK_NAME_SIZE, EDGE,
-    GROUND_NAME_HEIGHT, LINE_TOP, MIN_NAME_SHRINK, TAG_BLOCK_CLEAR, TAG_GAP, TAG_HEIGHT,
-    TAG_NAME_GAP, TAG_RISE, TAG_SIZE,
+    GROUND_NAME_HEIGHT, LINE_TOP, MIN_NAME_SHRINK, PICTURE_BOTTOM, TAG_BLOCK_CLEAR, TAG_GAP,
+    TAG_HEIGHT, TAG_NAME_GAP, TAG_RISE, TAG_SIZE,
 };
-use crate::canvas::parts_geom::{overlaps, BoundedHull};
+use crate::canvas::parts_geom::{box_outline, overlaps, BoundedHull};
 use crate::canvas::parts_looks as looks;
 
 /// Where a file name of `width` goes beside its slab, whose bottom corners on
@@ -473,11 +473,12 @@ pub(crate) fn ground_name_at(scene: &PartsScene, view: &FrameView, g: usize) -> 
     Some(point(middle.x - 150.0, middle.y + 25.0 - 13.0))
 }
 
-/// Places ground `g`'s label clear of every projected 3D block polygon and
-/// earlier ground labels, even during 3D orbit rotation. Keeps the default
-/// [`ground_name_at`] anchor whenever it is already collision-free; otherwise
-/// pushes cleanly outward along the ground's perimeter away from block
-/// centroids.
+/// Places ground `g`'s label clear of every projected 3D block polygon,
+/// earlier ground labels, the top headline band, and the bottom-left action
+/// button row, even during 3D orbit rotation. Keeps the default
+/// [`ground_name_at`] anchor whenever it is already collision-free and inside
+/// the safe canvas bounds; otherwise searches cleanly outward along the
+/// ground's perimeter.
 pub(crate) fn place_ground_name(
     scene: &PartsScene,
     view: &FrameView,
@@ -489,34 +490,88 @@ pub(crate) fn place_ground_name(
 ) -> Option<Pt> {
     let preferred = ground_name_at(scene, view, g)?;
     let pad = 5.0_f32;
+    let ground_gap = 10.0_f32;
+    let top_limit = LINE_TOP + 38.0;
+    let bottom_limit = (room.1 - PICTURE_BOTTOM - 8.0).max(top_limit + GROUND_NAME_HEIGHT);
     let rect_at = |at: Pt| Bounds {
         origin: at,
         size: size(width, GROUND_NAME_HEIGHT),
     };
+    let in_vertical_safe_room = |r: &Bounds<f32>| -> bool {
+        r.origin.y >= top_limit && r.origin.y + r.size.height <= bottom_limit
+    };
+    let in_safe_room = |r: &Bounds<f32>| -> bool {
+        r.origin.x >= EDGE && r.origin.x + r.size.width <= room.0 - EDGE && in_vertical_safe_room(r)
+    };
+    let ground_hulls: Vec<(usize, BoundedHull)> = if features::by_feature(scene) {
+        Vec::new()
+    } else {
+        scene
+            .grounds
+            .iter()
+            .enumerate()
+            .map(|(idx, ground)| (idx, BoundedHull::of(box_outline(view, &ground.area))))
+            .collect()
+    };
+    let bridge_hulls: Vec<BoundedHull> = if features::by_feature(scene) {
+        Vec::new()
+    } else {
+        scene
+            .bridges
+            .iter()
+            .map(|bridge| BoundedHull::of(box_outline(view, &bridge.area)))
+            .collect()
+    };
+    // Approximate callout corridors of the "it starts here" note (up-left of
+    // the starting block) and the "each bridge ..." note (up-right of the last
+    // bridge) so relocated ground labels never collide with either note at any
+    // viewport size.
+    let mut note_boxes: Vec<Bounds<f32>> = Vec::new();
+    if !features::by_feature(scene) {
+        if let Some(block) = scene
+            .grounds
+            .iter()
+            .filter(|ground| ground.side == und_core::layout_parts::GroundSide::Sends)
+            .flat_map(|ground| ground.slabs.iter())
+            .flat_map(|slab| slab.blocks.iter())
+            .find(|block| block.starts)
+        {
+            let a = block.area;
+            let anchor = view.at(a.x + a.width / 2.0, a.y + a.height, a.z + a.depth / 2.0);
+            note_boxes.push(Bounds {
+                origin: point(anchor.x - 460.0, anchor.y - 125.0),
+                size: size(410.0, 115.0),
+            });
+        }
+        if let Some(last_bridge) = scene.bridges.last() {
+            let (bx, by, bz) = bridge_point(last_bridge.area, 0.5);
+            let anchor = view.at(bx, by, bz);
+            note_boxes.push(Bounds {
+                origin: point(anchor.x + 80.0, anchor.y - 135.0),
+                size: size(320.0, 90.0),
+            });
+        }
+    }
     let hits_blocks_or_grounds = |r: &Bounds<f32>| -> bool {
         let padded = Bounds {
             origin: point(r.origin.x - pad, r.origin.y - pad),
             size: size(r.size.width + 2.0 * pad, r.size.height + 2.0 * pad),
         };
+        let ground_padded = Bounds {
+            origin: point(r.origin.x - 8.0, r.origin.y - 8.0),
+            size: size(r.size.width + 16.0, r.size.height + 16.0),
+        };
+        let bridge_padded = Bounds {
+            origin: point(r.origin.x - 14.0, r.origin.y - 16.0),
+            size: size(r.size.width + 28.0, r.size.height + 32.0),
+        };
         block_hulls.iter().any(|h| h.meets_rect(&padded))
-            || other_grounds.iter().any(|o| overlaps(r, o, 6.0))
-    };
-
-    let pref_rect = rect_at(preferred);
-    if !hits_blocks_or_grounds(&pref_rect) {
-        return Some(preferred);
-    }
-
-    let is_clear = |at: Pt| -> bool {
-        let r = rect_at(at);
-        if r.origin.x < EDGE
-            || r.origin.y < EDGE
-            || r.origin.x + r.size.width > room.0 - EDGE
-            || r.origin.y + r.size.height > room.1 - EDGE
-        {
-            return false;
-        }
-        !hits_blocks_or_grounds(&r)
+            || ground_hulls
+                .iter()
+                .any(|(_, h)| h.meets_rect(&ground_padded))
+            || bridge_hulls.iter().any(|h| h.meets_rect(&bridge_padded))
+            || other_grounds.iter().any(|o| overlaps(r, o, ground_gap))
+            || note_boxes.iter().any(|nb| overlaps(r, nb, 10.0))
     };
 
     let area = if features::by_feature(scene) {
@@ -534,30 +589,76 @@ pub(crate) fn place_ground_name(
         corners.iter().map(|p| p.x).sum::<f32>() * 0.25,
         corners.iter().map(|p| p.y).sum::<f32>() * 0.25,
     );
+    let label_belongs_to_own_ground = |at: Pt| -> bool {
+        let label_mid = point(at.x + width * 0.5, at.y + GROUND_NAME_HEIGHT * 0.5);
+        !ground_hulls
+            .iter()
+            .filter(|(idx, _)| *idx != g)
+            .any(|(_, h)| h.length_inside(label_mid, center) > 2.0)
+    };
+
+    // Keep the default anchor when it clears blocks, plates, bridges, other
+    // ground labels, callout notes, the headline, and the bottom button row,
+    // and visually belongs to ground `g` without crossing another ground
+    // (while still allowing user-zoomed labels to pan off left/right edges).
+    let pref_rect = rect_at(preferred);
+    if in_vertical_safe_room(&pref_rect)
+        && !hits_blocks_or_grounds(&pref_rect)
+        && label_belongs_to_own_ground(preferred)
+    {
+        return Some(preferred);
+    }
+
+    let is_clear = |at: Pt| -> bool {
+        let r = rect_at(at);
+        in_safe_room(&r) && !hits_blocks_or_grounds(&r) && label_belongs_to_own_ground(at)
+    };
 
     let mut best: Option<(f32, Pt)> = None;
     let mut consider = |at: Pt, bias: f32| {
         if !is_clear(at) {
             return;
         }
-        let dist = (at.x - preferred.x).hypot(at.y - preferred.y) + bias;
+        let label_mid = point(at.x + width * 0.5, at.y + GROUND_NAME_HEIGHT * 0.5);
+        let own_dist = (label_mid.x - center.x).hypot(label_mid.y - center.y);
+        let pref_dist = (at.x - preferred.x).hypot(at.y - preferred.y);
+        let nearer_other = ground_hulls
+            .iter()
+            .filter(|(idx, _)| *idx != g)
+            .any(|(_, h)| {
+                (label_mid.x - h.center.x).hypot(label_mid.y - h.center.y) + 8.0 < own_dist
+            });
+        let neighbor_penalty = if nearer_other { 260.0 } else { 0.0 };
+        let dist = 0.65 * own_dist + 0.35 * pref_dist + bias + neighbor_penalty;
         if best.is_none_or(|(b, _)| dist < b) {
             best = Some((dist, at));
         }
     };
 
     // 1. Push outward from preferred away from ground centroid and along
-    //    screen directions.
+    //    screen directions (clamped in-bounds when preferred started off-edge
+    //    or below the bottom action buttons).
+    let clamped_pref = point(
+        preferred.x.clamp(EDGE, (room.0 - EDGE - width).max(EDGE)),
+        preferred.y.clamp(
+            top_limit,
+            (bottom_limit - GROUND_NAME_HEIGHT).max(top_limit),
+        ),
+    );
+    consider(clamped_pref, 4.0);
+
     let dir_x = preferred.x + width * 0.5 - center.x;
     let dir_y = preferred.y + GROUND_NAME_HEIGHT * 0.5 - center.y;
     let dir_len = dir_x.hypot(dir_y).max(1.0);
     let (ux, uy) = (dir_x / dir_len, dir_y / dir_len);
     for step in [16.0_f32, 32.0, 48.0, 68.0, 92.0, 120.0, 152.0, 188.0] {
         consider(point(preferred.x + ux * step, preferred.y + uy * step), 0.0);
-        consider(point(preferred.x, preferred.y + step), 8.0);
-        consider(point(preferred.x - step, preferred.y), 10.0);
-        consider(point(preferred.x + step, preferred.y), 14.0);
-        consider(point(preferred.x, preferred.y - step), 18.0);
+        consider(point(clamped_pref.x, clamped_pref.y - step), 6.0);
+        consider(point(clamped_pref.x, clamped_pref.y + step), 8.0);
+        consider(point(clamped_pref.x - step, clamped_pref.y), 10.0);
+        consider(point(clamped_pref.x + step, clamped_pref.y), 12.0);
+        consider(point(preferred.x, preferred.y - step), 10.0);
+        consider(point(preferred.x, preferred.y + step), 12.0);
     }
 
     // 2. Push outward from every perimeter edge and corner of ground `g`.
@@ -574,7 +675,7 @@ pub(crate) fn place_ground_name(
             nx = -nx;
             ny = -ny;
         }
-        let edge_bias = if mid.y >= center.y { 0.0 } else { 32.0 };
+        let edge_bias = if mid.y >= center.y { 0.0 } else { 20.0 };
         for frac in [0.25_f32, 0.5, 0.75] {
             let base = point(p0.x + ex * frac, p0.y + ey * frac);
             for dist in [18.0_f32, 34.0, 54.0, 78.0, 106.0, 140.0, 180.0] {
@@ -588,6 +689,14 @@ pub(crate) fn place_ground_name(
                     px - width * 0.5
                 };
                 consider(point(ax, py - GROUND_NAME_HEIGHT * 0.5), edge_bias);
+                // Also try centered/clamped alignment for wide names near edges.
+                let clamped_x = ax.clamp(EDGE, (room.0 - EDGE - width).max(EDGE));
+                if (clamped_x - ax).abs() > 1.0 {
+                    consider(
+                        point(clamped_x, py - GROUND_NAME_HEIGHT * 0.5),
+                        edge_bias + 10.0,
+                    );
+                }
             }
         }
         let cx = p0.x - center.x;
@@ -605,10 +714,37 @@ pub(crate) fn place_ground_name(
                 px - width * 0.5
             };
             consider(point(ax, py - GROUND_NAME_HEIGHT * 0.5), 12.0);
+            let clamped_x = ax.clamp(EDGE, (room.0 - EDGE - width).max(EDGE));
+            if (clamped_x - ax).abs() > 1.0 {
+                consider(point(clamped_x, py - GROUND_NAME_HEIGHT * 0.5), 18.0);
+            }
         }
     }
 
-    best.map(|(_, at)| at).or(Some(preferred))
+    if let Some((_, at)) = best {
+        return Some(at);
+    }
+
+    // Last-resort fallback: stay strictly inside the safe canvas bounds (never
+    // colliding with the bottom-left buttons or top headline) and step clear
+    // of earlier ground labels.
+    let mut fallback = clamped_pref;
+    for _ in 0..8 {
+        let r = rect_at(fallback);
+        let Some(hit) = other_grounds.iter().find(|o| overlaps(&r, o, ground_gap)) else {
+            break;
+        };
+        let up = hit.origin.y - ground_gap - GROUND_NAME_HEIGHT;
+        let down = hit.origin.y + hit.size.height + ground_gap;
+        if up >= top_limit {
+            fallback.y = up;
+        } else if down + GROUND_NAME_HEIGHT <= bottom_limit {
+            fallback.y = down;
+        } else {
+            break;
+        }
+    }
+    Some(fallback)
 }
 
 /// Separates projected feature labels vertically in screen space so orbited

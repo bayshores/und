@@ -243,8 +243,12 @@ enum Command {
         #[arg(default_value = ".")]
         path: PathBuf,
         /// The kind of file to make.
-        #[arg(long, value_enum)]
-        format: ExportFormat,
+        #[arg(long, value_enum, required_unless_present = "html")]
+        format: Option<ExportFormat>,
+        /// Shorthand for `--format html`: write a self-contained interactive
+        /// HTML map (`und-map.html`).
+        #[arg(long, conflicts_with = "format")]
+        html: bool,
         /// The file to write. Without it, the file goes into the project
         /// folder and is named after the format, as listed under --format.
         #[arg(long)]
@@ -271,8 +275,11 @@ enum Command {
     /// project's AGENTS.md or CLAUDE.md. Writes it only with --write.
     AgentsNote {
         /// The project folder. Defaults to the current folder.
-        #[arg(long, default_value = ".")]
-        path: PathBuf,
+        #[arg(value_name = "PATH", conflicts_with = "path_flag")]
+        path: Option<PathBuf>,
+        /// The project folder (same as the positional path).
+        #[arg(long = "path", value_name = "PATH")]
+        path_flag: Option<PathBuf>,
         /// Add the note to the file. Without this, nothing is changed.
         #[arg(long)]
         write: bool,
@@ -468,10 +475,12 @@ enum TrailCommand {
     },
 }
 
-#[derive(Clone, Copy, ValueEnum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 enum ExportFormat {
     /// A picture of the map for a README. Written to und-map.svg.
     Svg,
+    /// A self-contained, offline interactive map page. Written to und-map.html.
+    Html,
     /// The same picture as a Mermaid diagram, which GitHub draws by
     /// itself in a README. Printed, ready to paste.
     Mermaid,
@@ -541,7 +550,11 @@ fn command() -> ExitCode {
                 .unwrap_or_else(|| PathBuf::from("."));
             mcp::project_root(&path).and_then(|root| mcp::Server::new(root, db).run())
         }
-        Command::AgentsNote { path, write } => run_agents_note(&path, write),
+        Command::AgentsNote {
+            path,
+            path_flag,
+            write,
+        } => run_agents_note(path, path_flag, write),
         Command::Changes {
             path,
             since,
@@ -599,9 +612,10 @@ fn command() -> ExitCode {
         Command::Export {
             path,
             format,
+            html,
             out,
             db,
-        } => run_export(path, format, out, db),
+        } => run_export(path, format, html, out, db),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -768,7 +782,9 @@ fn format_report(report: &ScanReport) -> String {
         let _ = writeln!(out, "\n{line}");
     }
 
-    if let Some(line) = format_skipped_binary(&report.skipped_binary) {
+    if let Some(line) =
+        format_skipped_binary(&report.skipped_binary, &report.skipped_binary_reasons)
+    {
         let _ = writeln!(out, "\n{line}");
     }
 
@@ -780,7 +796,7 @@ fn format_report(report: &ScanReport) -> String {
         let _ = writeln!(out, "\nund found no code it reads in this folder.");
         let _ = writeln!(
             out,
-            "Supported languages: TypeScript, JavaScript, Python, Rust, and Go."
+            "Supported languages: TypeScript, JavaScript, Python, Rust, and Go, plus Java, C, C++, C#, Ruby, PHP, Swift, Kotlin, Vue, Svelte, Astro, and SQL."
         );
     }
 
@@ -807,14 +823,23 @@ fn format_skipped_large(paths: &[String]) -> Option<String> {
     ))
 }
 
-fn format_skipped_binary(paths: &[String]) -> Option<String> {
+fn format_skipped_binary(
+    paths: &[String],
+    reasons: &[(String, und_core::scan::BinarySkipReason)],
+) -> Option<String> {
     if paths.is_empty() {
         return None;
     }
     let list = format_path_preview(paths);
     let noun = if paths.len() == 1 { "file" } else { "files" };
+    let first_reason = reasons.first().map(|(_, r)| *r);
+    let reason_text = match first_reason {
+        Some(first) if reasons.iter().all(|(_, r)| *r == first) => first.as_str(),
+        Some(_) => "contains NUL byte or invalid UTF-8",
+        None => "not valid UTF-8 text",
+    };
     Some(format!(
-        "und skipped {} binary {noun}: {list} (not valid UTF-8 text)",
+        "und skipped {} binary {noun}: {list} ({reason_text})",
         with_commas(paths.len()),
     ))
 }
@@ -1020,8 +1045,9 @@ fn run_trail(command: TrailCommand) -> Result<()> {
     }
 }
 
-fn run_agents_note(path: &std::path::Path, write: bool) -> Result<()> {
-    let file = agents_note::target(path);
+fn run_agents_note(path: Option<PathBuf>, path_flag: Option<PathBuf>, write: bool) -> Result<()> {
+    let path = path.or(path_flag).unwrap_or_else(|| PathBuf::from("."));
+    let file = agents_note::target(&path);
     let shown = file.display();
     if agents_note::has_note(&file)? {
         println!("{shown} already has the note about und's map.");
@@ -1481,10 +1507,16 @@ fn run_rehearse(
 
 fn run_export(
     path: PathBuf,
-    format: ExportFormat,
+    format: Option<ExportFormat>,
+    html: bool,
     out: Option<PathBuf>,
     db: Option<PathBuf>,
 ) -> Result<()> {
+    let format = if html {
+        ExportFormat::Html
+    } else {
+        format.expect("clap requires --format or --html")
+    };
     let root = path
         .canonicalize()
         .with_context(|| format!("the folder {} does not exist", path.display()))?;
@@ -1534,6 +1566,16 @@ fn run_export(
                     println!("\nTo show it in your README, move it into your project folder first.")
                 }
             }
+        }
+        ExportFormat::Html => {
+            let tour = index.tour(store.meta("tour")?.as_deref());
+            let story = und_core::explain::project_story_of(&store).ok().flatten();
+            let file = out.unwrap_or_else(|| root.join("und-map.html"));
+            write(&file, &index.html(&name, &tour, story.as_ref()))?;
+            println!(
+                "Wrote {} (self-contained interactive map, opens offline in any browser).",
+                file.display()
+            );
         }
         ExportFormat::Mermaid => {
             let block = format!("```mermaid\n{}```\n", index.mermaid());
@@ -1779,7 +1821,7 @@ mod tests {
             "got:\n{mixed_text}"
         );
         assert!(
-            mixed_text.contains("und skipped 1 binary file: blob.py (not valid UTF-8 text)"),
+            mixed_text.contains("und skipped 1 binary file: blob.py (contains NUL byte / binary)"),
             "got:\n{mixed_text}"
         );
 
@@ -1869,5 +1911,66 @@ mod tests {
         }
         assert!(Cli::try_parse_from(["und", "explain", "--task", "--feature", "x"]).is_ok());
         assert!(Cli::try_parse_from(["und", "explain", "--answer", "--feature", "x"]).is_ok());
+    }
+
+    #[test]
+    fn agents_note_accepts_positional_and_flag_path() {
+        let default_cmd = Cli::try_parse_from(["und", "agents-note"]).unwrap();
+        assert!(matches!(
+            default_cmd.command,
+            Some(Command::AgentsNote {
+                path: None,
+                path_flag: None,
+                write: false,
+            })
+        ));
+
+        let pos = Cli::try_parse_from(["und", "agents-note", "my-repo", "--write"]).unwrap();
+        assert!(matches!(
+            pos.command,
+            Some(Command::AgentsNote {
+                path: Some(p),
+                path_flag: None,
+                write: true,
+            }) if p.as_os_str() == "my-repo"
+        ));
+
+        let flag = Cli::try_parse_from(["und", "agents-note", "--path", "my-repo"]).unwrap();
+        assert!(matches!(
+            flag.command,
+            Some(Command::AgentsNote {
+                path: None,
+                path_flag: Some(p),
+                write: false,
+            }) if p.as_os_str() == "my-repo"
+        ));
+
+        assert!(Cli::try_parse_from(["und", "agents-note", "a", "--path", "b"]).is_err());
+    }
+
+    #[test]
+    fn export_html_format_and_flag_parse_cleanly() {
+        let by_format = Cli::try_parse_from(["und", "export", "--format", "html"]).unwrap();
+        assert!(matches!(
+            by_format.command,
+            Some(Command::Export {
+                format: Some(ExportFormat::Html),
+                html: false,
+                ..
+            })
+        ));
+
+        let by_flag = Cli::try_parse_from(["und", "export", ".", "--html"]).unwrap();
+        assert!(matches!(
+            by_flag.command,
+            Some(Command::Export {
+                format: None,
+                html: true,
+                ..
+            })
+        ));
+
+        assert!(Cli::try_parse_from(["und", "export"]).is_err());
+        assert!(Cli::try_parse_from(["und", "export", "--format", "svg", "--html"]).is_err());
     }
 }

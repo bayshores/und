@@ -1579,3 +1579,449 @@ func shell(cmd *cobra.Command, args []string) {{}}
     );
     assert_eq!(left_out, 2);
 }
+
+#[test]
+fn extracts_java_classes_interfaces_enums_methods_imports_and_calls() {
+    let source = r#"
+package com.acme.shop;
+
+import com.acme.pay.Card;
+import java.util.List;
+
+public interface Payable {
+    void charge(int amount);
+}
+
+public enum Status { OPEN, PAID }
+
+public class OrderService implements Payable {
+    private Card card;
+
+    public OrderService(Card card) {
+        this.card = card;
+    }
+
+    public void charge(int amount) {
+        Card local = new Card();
+        this.card.authorize(amount);
+        local.authorize(amount);
+    }
+}
+"#;
+    let facts = extract(Grammar::Java, source).unwrap();
+    assert_eq!(facts.package.as_deref(), Some("com.acme.shop"));
+    let def_names: Vec<&str> = facts.defs.iter().map(|d| d.name.as_str()).collect();
+    assert!(def_names.contains(&"Payable"), "{def_names:?}");
+    assert!(def_names.contains(&"Status"), "{def_names:?}");
+    assert!(def_names.contains(&"OrderService"), "{def_names:?}");
+    assert!(def_names.contains(&"charge"), "{def_names:?}");
+    let import_sources: Vec<&str> = facts.imports.iter().map(|i| i.source.as_str()).collect();
+    assert_eq!(import_sources, ["com.acme.pay.Card", "java.util.List"]);
+    assert!(facts
+        .refs
+        .iter()
+        .any(|r| r.kind == RefKind::Implements && r.name == "Payable"));
+    assert!(facts
+        .refs
+        .iter()
+        .any(|r| r.kind == RefKind::New && r.name == "Card"));
+    assert!(facts
+        .refs
+        .iter()
+        .any(|r| r.kind == RefKind::Call && r.name == "authorize"));
+}
+
+#[test]
+fn extracts_c_and_cpp_functions_structs_classes_namespaces_includes_and_calls() {
+    let c_src = r#"
+#include "util.h"
+#include <stdio.h>
+
+struct Packet {
+    int size;
+};
+
+int *alloc_packet(int size) {
+    return make_buf(size);
+}
+"#;
+    let c_facts = extract(Grammar::C, c_src).unwrap();
+    let c_defs: Vec<&str> = c_facts.defs.iter().map(|d| d.name.as_str()).collect();
+    assert!(c_defs.contains(&"Packet"), "{c_defs:?}");
+    assert!(c_defs.contains(&"alloc_packet"), "{c_defs:?}");
+    let c_imports: Vec<&str> = c_facts.imports.iter().map(|i| i.source.as_str()).collect();
+    assert_eq!(c_imports, ["util.h", "<stdio.h>"]);
+    assert!(c_facts
+        .refs
+        .iter()
+        .any(|r| r.kind == RefKind::Call && r.name == "make_buf"));
+
+    let cpp_src = r#"
+#include "cart.hpp"
+#include <vector>
+
+namespace shop {
+class Cart {
+public:
+    void add(int id);
+};
+
+void Cart::add(int id) {
+    save_item(id);
+}
+}
+"#;
+    let cpp_facts = extract(Grammar::Cpp, cpp_src).unwrap();
+    let cpp_defs: Vec<&str> = cpp_facts.defs.iter().map(|d| d.name.as_str()).collect();
+    assert!(cpp_defs.contains(&"shop"), "{cpp_defs:?}");
+    assert!(cpp_defs.contains(&"Cart"), "{cpp_defs:?}");
+    assert!(cpp_defs.contains(&"add"), "{cpp_defs:?}");
+    assert!(cpp_facts
+        .defs
+        .iter()
+        .any(|d| d.name == "add" && d.owner.as_deref() == Some("Cart")));
+    assert_eq!(
+        cpp_facts
+            .imports
+            .iter()
+            .map(|i| i.source.as_str())
+            .collect::<Vec<_>>(),
+        ["cart.hpp", "<vector>"]
+    );
+    assert!(cpp_facts
+        .refs
+        .iter()
+        .any(|r| r.kind == RefKind::Call && r.name == "save_item"));
+}
+
+#[test]
+fn extracts_csharp_classes_interfaces_records_methods_and_usings() {
+    let source = r#"
+using System;
+using MyApp.Billing;
+
+namespace MyApp.Orders;
+
+public interface IOrderRepo {
+    void Save();
+}
+
+public record OrderId(int Value);
+
+public class OrderService : IOrderRepo {
+    public void Save() {
+        var inv = new Invoice();
+        inv.Send();
+    }
+}
+"#;
+    let facts = extract(Grammar::CSharp, source).unwrap();
+    assert_eq!(facts.package.as_deref(), Some("MyApp.Orders"));
+    let defs: Vec<&str> = facts.defs.iter().map(|d| d.name.as_str()).collect();
+    assert!(defs.contains(&"IOrderRepo"), "{defs:?}");
+    assert!(defs.contains(&"OrderId"), "{defs:?}");
+    assert!(defs.contains(&"OrderService"), "{defs:?}");
+    assert!(defs.contains(&"Save"), "{defs:?}");
+    let imports: Vec<&str> = facts.imports.iter().map(|i| i.source.as_str()).collect();
+    assert_eq!(imports, ["System", "MyApp.Billing"]);
+    assert!(facts
+        .refs
+        .iter()
+        .any(|r| r.kind == RefKind::New && r.name == "Invoice"));
+    assert!(facts
+        .refs
+        .iter()
+        .any(|r| r.kind == RefKind::Call && r.name == "Send"));
+}
+
+#[test]
+fn extracts_ruby_classes_modules_methods_requires_and_calls() {
+    let source = r#"
+require "json"
+require_relative "pricing"
+
+module Billing
+  class Invoice < BaseDoc
+    def total
+      Pricing.compute(10)
+    end
+  end
+end
+"#;
+    let facts = extract(Grammar::Ruby, source).unwrap();
+    let defs: Vec<&str> = facts.defs.iter().map(|d| d.name.as_str()).collect();
+    assert!(defs.contains(&"Billing"), "{defs:?}");
+    assert!(defs.contains(&"Invoice"), "{defs:?}");
+    assert!(defs.contains(&"total"), "{defs:?}");
+    let imports: Vec<&str> = facts.imports.iter().map(|i| i.source.as_str()).collect();
+    assert_eq!(imports, ["json", "./pricing"]);
+    assert!(facts
+        .refs
+        .iter()
+        .any(|r| r.kind == RefKind::Extends && r.name == "BaseDoc"));
+    assert!(facts
+        .refs
+        .iter()
+        .any(|r| r.kind == RefKind::Call && r.name == "compute"));
+}
+
+#[test]
+fn extracts_php_classes_interfaces_traits_methods_namespaces_and_uses() {
+    let source = r#"<?php
+namespace App\Services;
+
+use App\Models\User;
+require_once './helpers.php';
+
+interface Mailer {
+    public function send(User $u);
+}
+
+trait Auditable {
+    public function logAudit() {}
+}
+
+class WelcomeService implements Mailer {
+    public function send(User $u) {
+        $other = new User();
+        format_email($other);
+    }
+}
+"#;
+    let facts = extract(Grammar::Php, source).unwrap();
+    assert_eq!(facts.package.as_deref(), Some("App\\Services"));
+    let defs: Vec<&str> = facts.defs.iter().map(|d| d.name.as_str()).collect();
+    assert!(defs.contains(&"Mailer"), "{defs:?}");
+    assert!(defs.contains(&"Auditable"), "{defs:?}");
+    assert!(defs.contains(&"WelcomeService"), "{defs:?}");
+    assert!(defs.contains(&"send"), "{defs:?}");
+    let imports: Vec<&str> = facts.imports.iter().map(|i| i.source.as_str()).collect();
+    assert_eq!(imports, ["App\\Models\\User", "./helpers.php"]);
+    assert!(facts
+        .refs
+        .iter()
+        .any(|r| r.kind == RefKind::New && r.name == "User"));
+    assert!(facts
+        .refs
+        .iter()
+        .any(|r| r.kind == RefKind::Call && r.name == "format_email"));
+}
+
+#[test]
+fn extracts_swift_and_kotlin_types_methods_imports_and_calls() {
+    let swift_src = r#"
+import Foundation
+import CoreKit
+
+protocol Greeter {
+    func greet() -> String
+}
+
+class AppGreeter: Greeter {
+    func greet() -> String {
+        return makeGreeting()
+    }
+}
+"#;
+    let swift = extract(Grammar::Swift, swift_src).unwrap();
+    let swift_defs: Vec<&str> = swift.defs.iter().map(|d| d.name.as_str()).collect();
+    assert!(swift_defs.contains(&"Greeter"), "{swift_defs:?}");
+    assert!(swift_defs.contains(&"AppGreeter"), "{swift_defs:?}");
+    assert!(swift_defs.contains(&"greet"), "{swift_defs:?}");
+    assert_eq!(
+        swift
+            .imports
+            .iter()
+            .map(|i| i.source.as_str())
+            .collect::<Vec<_>>(),
+        ["Foundation", "CoreKit"]
+    );
+    assert!(swift
+        .refs
+        .iter()
+        .any(|r| r.kind == RefKind::Call && r.name == "makeGreeting"));
+
+    let kotlin_src = r#"
+package com.acme.app
+
+import com.acme.core.Store
+
+class Runner {
+    fun run(store: Store) {
+        store.flush()
+    }
+}
+"#;
+    let kotlin = extract(Grammar::Kotlin, kotlin_src).unwrap();
+    assert_eq!(kotlin.package.as_deref(), Some("com.acme.app"));
+    let kt_defs: Vec<&str> = kotlin.defs.iter().map(|d| d.name.as_str()).collect();
+    assert!(kt_defs.contains(&"Runner"), "{kt_defs:?}");
+    assert!(kt_defs.contains(&"run"), "{kt_defs:?}");
+    assert_eq!(
+        kotlin
+            .imports
+            .iter()
+            .map(|i| i.source.as_str())
+            .collect::<Vec<_>>(),
+        ["com.acme.core.Store"]
+    );
+    assert!(kotlin
+        .refs
+        .iter()
+        .any(|r| r.kind == RefKind::Call && r.name == "flush"));
+}
+
+#[test]
+fn extracts_vue_and_svelte_scripts_with_exact_line_offsets_and_template_components() {
+    let vue_src = "<template>\n  <div>\n    <PriceTag />\n  </div>\n</template>\n\n<script setup lang=\"ts\">\nimport PriceTag from './PriceTag.vue';\nimport { formatPrice } from './money';\n\nfunction computeTotal(n: number): string {\n  return formatPrice(n);\n}\n</script>\n";
+    let vue = extract(Grammar::Vue, vue_src).unwrap();
+    assert_eq!(vue.imports.len(), 2);
+    assert_eq!(vue.imports[0].source, "./PriceTag.vue");
+    assert_eq!(vue.imports[0].line, 8);
+    assert_eq!(vue.imports[1].source, "./money");
+    assert_eq!(vue.imports[1].line, 9);
+    let func = vue
+        .defs
+        .iter()
+        .find(|d| d.name == "computeTotal")
+        .expect("computeTotal");
+    assert_eq!(func.start_line, 11);
+    assert_eq!(func.end_line, 13);
+    assert!(vue
+        .refs
+        .iter()
+        .any(|r| r.kind == RefKind::Jsx && r.name == "PriceTag" && r.line == 3));
+
+    let svelte_src = "<script lang=\"ts\">\n  import Card from './Card.svelte';\n  export function refresh() {}\n</script>\n\n<main>\n  <Card />\n</main>\n";
+    let svelte = extract(Grammar::Svelte, svelte_src).unwrap();
+    assert_eq!(svelte.imports[0].source, "./Card.svelte");
+    assert_eq!(svelte.imports[0].line, 2);
+    let refresh = svelte
+        .defs
+        .iter()
+        .find(|d| d.name == "refresh")
+        .expect("refresh");
+    assert_eq!(refresh.start_line, 3);
+    assert!(svelte
+        .refs
+        .iter()
+        .any(|r| r.kind == RefKind::Jsx && r.name == "Card" && r.line == 7));
+}
+
+#[test]
+fn extracts_astro_frontmatter_and_client_script_with_exact_line_offsets() {
+    let astro_src = "---\nimport Layout from '../layouts/Layout.astro';\nimport { loadPosts } from '../lib/posts';\n\nfunction formatTitle(s: string) {\n  return s.trim();\n}\nconst posts = loadPosts();\n---\n\n<Layout>\n  <h1>{formatTitle('Home')}</h1>\n  <HeroBanner />\n</Layout>\n\n<script>\nimport { trackView } from '../lib/analytics';\nfunction initPage() {\n  trackView();\n}\n</script>\n";
+    let astro = extract(Grammar::Astro, astro_src).unwrap();
+    let import_sources: Vec<(&str, u32)> = astro
+        .imports
+        .iter()
+        .map(|i| (i.source.as_str(), i.line))
+        .collect();
+    assert_eq!(
+        import_sources,
+        [
+            ("../layouts/Layout.astro", 2),
+            ("../lib/posts", 3),
+            ("../lib/analytics", 17),
+        ]
+    );
+    let fmt = astro
+        .defs
+        .iter()
+        .find(|d| d.name == "formatTitle")
+        .expect("formatTitle");
+    assert_eq!(fmt.start_line, 5);
+    assert_eq!(fmt.end_line, 7);
+    let init = astro
+        .defs
+        .iter()
+        .find(|d| d.name == "initPage")
+        .expect("initPage");
+    assert_eq!(init.start_line, 18);
+    assert_eq!(init.end_line, 20);
+    assert!(astro
+        .refs
+        .iter()
+        .any(|r| r.kind == RefKind::Jsx && r.name == "Layout" && r.line == 11));
+    assert!(astro
+        .refs
+        .iter()
+        .any(|r| r.kind == RefKind::Jsx && r.name == "HeroBanner" && r.line == 13));
+}
+
+#[test]
+fn sfc_extractors_handle_multibyte_utf8_characters_without_panicking() {
+    let astro_src = "---\nimport Footer from '../components/Footer.astro';\nconst label = \"© 2026 · Built with — “love” ↗\";\n---\n<!-- © comment — “note” ↗ -->\n<Footer>\n  <p>© 2026 · Understand Anything — “docs” ↗</p>\n</Footer>\n<script>\nconst arrow = \"↗\";\nexport function copyNotice() { return arrow; }\n</script>\n<style>.note::after { content: \"—\"; }</style>\n";
+    let astro = extract(Grammar::Astro, astro_src).unwrap();
+    assert_eq!(astro.imports.len(), 1);
+    assert_eq!(astro.imports[0].source, "../components/Footer.astro");
+    assert!(astro.defs.iter().any(|d| d.name == "copyNotice"));
+    assert!(astro
+        .refs
+        .iter()
+        .any(|r| r.kind == RefKind::Jsx && r.name == "Footer"));
+
+    let vue_src = "<template><p>© · — “Vue” ↗</p><HeroCard /></template>\n<script setup lang=\"ts\">\nimport HeroCard from './HeroCard.vue';\n</script>\n";
+    let vue = extract(Grammar::Vue, vue_src).unwrap();
+    assert_eq!(vue.imports[0].source, "./HeroCard.vue");
+    assert!(vue
+        .refs
+        .iter()
+        .any(|r| r.kind == RefKind::Jsx && r.name == "HeroCard"));
+}
+
+#[test]
+fn extracts_sql_tables_views_functions_indexes_and_references() {
+    let sql_src = r#"-- Core commerce schema.
+
+-- Registered accounts.
+CREATE TABLE public.users (
+    id BIGSERIAL PRIMARY KEY,
+    email TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS orders (
+    id BIGSERIAL PRIMARY KEY,
+    user_id BIGINT REFERENCES public.users(id)
+);
+
+CREATE OR REPLACE VIEW active_orders AS
+SELECT o.id, u.email
+FROM orders o
+JOIN users u ON u.id = o.user_id;
+
+CREATE INDEX idx_orders_user ON orders(user_id);
+
+CREATE OR REPLACE FUNCTION count_orders() RETURNS BIGINT AS $$
+    SELECT count(*) FROM orders;
+$$ LANGUAGE sql;
+
+ALTER TABLE orders ADD COLUMN total INT;
+"#;
+    let facts = extract(Grammar::Sql, sql_src).unwrap();
+    assert_eq!(facts.doc.as_deref(), Some("Core commerce schema."));
+    let defs: Vec<(&str, DefKind)> = facts
+        .defs
+        .iter()
+        .map(|d| (d.name.as_str(), d.kind))
+        .collect();
+    assert_eq!(
+        defs,
+        [
+            ("users", DefKind::Class),
+            ("orders", DefKind::Class),
+            ("active_orders", DefKind::Interface),
+            ("idx_orders_user", DefKind::Type),
+            ("count_orders", DefKind::Function),
+        ]
+    );
+    assert_eq!(facts.defs[0].doc.as_deref(), Some("Registered accounts."));
+    assert!(facts
+        .refs
+        .iter()
+        .any(|r| r.name == "users" && r.kind == RefKind::Extends));
+    assert!(facts
+        .refs
+        .iter()
+        .any(|r| r.name == "orders" && r.kind == RefKind::Call));
+}

@@ -509,7 +509,11 @@ impl ShellWindow {
         else {
             return div().flex_1().into_any_element();
         };
-        let stop = story.read(cx).current_stop().clone();
+        let (stop, is_last_step) = {
+            let state = story.read(cx);
+            let is_last = state.total_steps() == 0 || state.current_step + 1 >= state.total_steps();
+            (state.current_stop().clone(), is_last)
+        };
         let sheet = sheet.clone();
         let focus = self.build_story_focus(&stop, proj, cx);
         let focus_key = 10_000 + stop.index as u64;
@@ -686,17 +690,26 @@ impl ShellWindow {
                 )
         });
 
-        let ask_overlay = self.render_ask_overlay(theme, cx);
-        let top_right = div()
-            .absolute()
-            .top(px(14.0))
-            .right(px(16.0))
-            .flex()
-            .flex_col()
-            .items_end()
-            .gap(px(8.0))
-            .children(ask_overlay)
-            .children(picked_card);
+        // Non-final Story beats already expose the contextual `Ask` button inside
+        // the bottom Story bar (`story-ask-btn`), so only show the top-right
+        // floating Ask overlay when Ask is open or on the final summary beat
+        // (where the bottom bar shows `Copy summary` + `Explore map` instead).
+        let show_top_ask = self.overlays.ask.is_visible() || is_last_step;
+        let ask_overlay = show_top_ask
+            .then(|| self.render_ask_overlay(theme, cx))
+            .flatten();
+        let top_right = (ask_overlay.is_some() || picked_card.is_some()).then(|| {
+            div()
+                .absolute()
+                .top(px(14.0))
+                .right(px(16.0))
+                .flex()
+                .flex_col()
+                .items_end()
+                .gap(px(8.0))
+                .children(ask_overlay)
+                .children(picked_card)
+        });
 
         let sheet_box = div().relative().w_full().max_w(px(760.0)).child(sheet);
         let sheet_el = if platform::reduce_motion_enabled() {
@@ -711,16 +724,18 @@ impl ShellWindow {
         };
 
         let bottom_bar = div()
-            .absolute()
-            .bottom(px(16.0))
-            .left_0()
-            .right_0()
+            .flex_shrink_0()
+            .w_full()
             .px(px(20.0))
+            .pt(px(4.0))
+            .pb(px(14.0))
             .flex()
             .justify_center()
             .child(sheet_el);
 
-        // Full-canvas bespoke 3D scene — no 440px side panel!
+        // Full-canvas bespoke 3D scene framed cleanly above the Liquid Glass
+        // Story bar (no 440px side panel, and the bar never overlaps bottom
+        // ground labels like `server`).
         workspace(
             theme,
             div()
@@ -729,12 +744,91 @@ impl ShellWindow {
                 .size_full()
                 .overflow_hidden()
                 .bg(rgb(theme.canvas_bg))
-                .child(picture)
-                .child(top_headline)
-                .child(top_right)
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .relative()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .overflow_hidden()
+                        .child(picture)
+                        .child(top_headline)
+                        .children(top_right),
+                )
                 .child(bottom_bar)
                 .into_any_element(),
             None,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::TestAppContext;
+
+    use crate::config::TestConfigFolder;
+    use crate::qa::harness::{open_project_window, tick, wait_for_selector, QaFixtureProject};
+    use crate::TabStory;
+
+    #[gpui::test]
+    fn story_renders_single_ask_button_and_keeps_3d_canvas_above_bottom_bar(
+        cx: &mut TestAppContext,
+    ) {
+        let _config = TestConfigFolder::new();
+        let project = QaFixtureProject::explained_webapp("story-single-ask-no-overlap", false);
+        let (window, cx) = open_project_window(project.path(), true, cx);
+
+        // Capture the top-right `Ask` trigger position on Map before switching to Story.
+        let top_right_ask_pt = wait_for_selector(cx, "ask-bar-trigger-btn").center();
+
+        cx.update(|w, cx| w.dispatch_action(Box::new(TabStory), cx));
+        tick(cx);
+        tick(cx);
+
+        // Beat 0 (non-final): only the bottom-bar `story-ask-btn` is mounted
+        // (clicking the old top-right Map `Ask` location must NOT open Ask).
+        let bottom_ask_bounds = wait_for_selector(cx, "story-ask-btn");
+        cx.simulate_click(top_right_ask_pt, gpui::Modifiers::none());
+        tick(cx);
+        assert!(
+            !window.read_with(cx, |w, _| w.qa_ask_bar_open()),
+            "non-final Story beat must NOT render a duplicate top-right ask-bar-trigger-btn"
+        );
+
+        // The 3D canvas ends above the floating Story bar so ground labels (`server`) are never covered.
+        let canvas = wait_for_selector(cx, "canvas-mode-parts");
+        let bar = wait_for_selector(cx, "story-floating-bar");
+        let canvas_bottom = f32::from(canvas.origin.y + canvas.size.height);
+        let bar_top = f32::from(bar.origin.y);
+        assert!(
+            canvas_bottom <= bar_top + 1.0,
+            "3D canvas bottom ({canvas_bottom:.1}px) must sit above Story bar top ({bar_top:.1}px)"
+        );
+
+        // Final beat: bottom bar switches to Copy summary + Explore map, so top-right Ask takes over.
+        let total = window.read_with(cx, |w, cx| w.qa_story_step_count(cx));
+        window.update(cx, |w, cx| {
+            w.qa_story_go_to_step(total.saturating_sub(1), cx)
+        });
+        tick(cx);
+        tick(cx);
+
+        let explore_btn = wait_for_selector(cx, "story-explore-map-btn");
+        if !explore_btn.contains(&bottom_ask_bounds.center()) {
+            cx.simulate_click(bottom_ask_bounds.center(), gpui::Modifiers::none());
+            tick(cx);
+            assert!(
+                !window.read_with(cx, |w, _| w.qa_ask_bar_open()),
+                "final Story beat must not expose story-ask-btn"
+            );
+        }
+        cx.simulate_click(top_right_ask_pt, gpui::Modifiers::none());
+        tick(cx);
+        assert!(
+            window.read_with(cx, |w, _| w.qa_ask_bar_open()),
+            "final Story beat must expose the single top-right ask-bar-trigger-btn"
+        );
     }
 }

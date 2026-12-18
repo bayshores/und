@@ -10,6 +10,7 @@ use std::collections::HashSet;
 
 use serde::Serialize;
 
+use crate::model::NodeKind;
 use crate::view::GraphIndex;
 use crate::voice::Voice;
 
@@ -82,6 +83,48 @@ impl Rng {
             items.swap(index, other);
         }
     }
+}
+
+/// True when a file is a boilerplate marker, empty file, static asset, or
+/// logic-free re-export barrel (`__init__.py`, empty `mod.rs`, barrel
+/// `index.ts`, `*.d.ts`, `index.html`, etc.) that should not appear as a Quiz
+/// target or distractor choice.
+pub(super) fn is_boilerplate_file(index: &GraphIndex, file_idx: usize) -> bool {
+    let node = &index.nodes[file_idx];
+    let name = node.name.to_ascii_lowercase();
+    let has_logic = index.children[file_idx].iter().any(|&child| {
+        matches!(
+            index.nodes[child].kind,
+            NodeKind::Function | NodeKind::Class
+        )
+    });
+
+    if name == "__init__.py" && !has_logic {
+        return true;
+    }
+    if matches!(
+        name.as_str(),
+        "mod.rs"
+            | "index.ts"
+            | "index.tsx"
+            | "index.js"
+            | "index.jsx"
+            | "index.mjs"
+            | "index.cjs"
+            | "lib.rs"
+    ) && !has_logic
+    {
+        return true;
+    }
+    if !has_logic
+        && (node.loc.unwrap_or(0) == 0 || matches!(node.subkind.as_deref(), Some("html" | "css")))
+    {
+        return true;
+    }
+    if name.ends_with(".d.ts") && !has_logic {
+        return true;
+    }
+    false
 }
 
 /// Combines wrong choices and the right choice, shuffles them, and returns
