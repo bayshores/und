@@ -29,9 +29,28 @@ use crate::model::{Confidence, EdgeKind, NodeKind};
 use crate::pins::in_pinned_folder;
 use crate::view::GraphIndex;
 
-/// How much a word in a name counts, compared with a word in a path or
-/// in a comment.
+/// How much a word in a name counts, compared with a word in a comment.
 const NAME_WEIGHT: f64 = 3.0;
+
+/// How much a word in a file's folder/module path counts, compared with a
+/// word in a comment.
+const PATH_WEIGHT: f64 = 2.2;
+
+/// Architectural symbol boosts: types (classes, structs, traits) and exported
+/// symbols are stronger anchors than private helper methods.
+const CLASS_KIND_WEIGHT: f64 = 1.25;
+const EXPORTED_WEIGHT: f64 = 1.15;
+const PRIVATE_METHOD_WEIGHT: f64 = 0.85;
+
+/// A QA harness or fixture file counts this much, unless the task asks about
+/// QA, fixtures, or tests.
+const QA_FIXTURE_WEIGHT: f64 = 0.45;
+
+/// Floor for a file that only matches a low-rarity subset of the task's words.
+const FILE_ONE_TERM_FLOOR: f64 = 0.25;
+
+/// Multiplier added per extra distinct query term matched within one file.
+const FILE_CO_OCCURRENCE_BONUS: f64 = 0.45;
 
 /// The two numbers of BM25, at their usual values. `K1` is how fast a
 /// repeated word stops adding score, `B` how much a long text is
@@ -83,12 +102,13 @@ const NAMES_SHOWN: usize = 2;
 
 /// Words that say nothing about where to look.
 const STOP_WORDS: &[&str] = &[
-    "a", "all", "also", "an", "and", "any", "are", "as", "at", "be", "been", "but", "by", "can",
-    "could", "do", "does", "for", "from", "has", "have", "how", "i", "if", "in", "into", "is",
-    "it", "its", "me", "my", "need", "not", "of", "on", "or", "our", "please", "should", "so",
-    "some", "that", "the", "their", "them", "then", "there", "these", "they", "this", "those",
-    "to", "want", "was", "we", "were", "what", "when", "where", "which", "who", "why", "will",
-    "with", "would", "you", "your",
+    "a", "about", "all", "also", "an", "and", "any", "are", "as", "at", "be", "been", "but", "by",
+    "can", "could", "do", "does", "for", "from", "happen", "happening", "happens", "has", "have",
+    "how", "i", "if", "in", "into", "is", "it", "its", "just", "me", "my", "need", "not", "of",
+    "on", "or", "our", "please", "really", "should", "so", "some", "tell", "that", "the", "their",
+    "them", "then", "there", "these", "they", "thing", "things", "this", "those", "to", "very",
+    "want", "was", "we", "were", "what", "when", "where", "which", "who", "why", "will", "with",
+    "work", "worked", "working", "works", "would", "you", "your",
 ];
 
 #[derive(Debug, Clone)]
@@ -167,13 +187,20 @@ pub fn words(text: &str) -> Vec<String> {
             prev = None;
             continue;
         }
-        let starts_word = prev.is_some_and(|p| {
-            (p.is_lowercase() && c.is_uppercase())
-                || (p.is_uppercase()
-                    && c.is_uppercase()
-                    && chars.get(i + 1).is_some_and(|next| next.is_lowercase()))
-                || (p.is_alphabetic() != c.is_alphabetic())
+        let is_dim_suffix = prev.is_some_and(|p| {
+            matches!(p, '2' | '3' | '4')
+                && word.len() == 1
+                && c.eq_ignore_ascii_case(&'d')
+                && chars.get(i + 1).is_none_or(|next| !next.is_lowercase())
         });
+        let starts_word = !is_dim_suffix
+            && prev.is_some_and(|p| {
+                (p.is_lowercase() && c.is_uppercase())
+                    || (p.is_uppercase()
+                        && c.is_uppercase()
+                        && chars.get(i + 1).is_some_and(|next| next.is_lowercase()))
+                    || (p.is_alphabetic() != c.is_alphabetic())
+            });
         if starts_word && !word.is_empty() {
             out.push(std::mem::take(&mut word));
         }
@@ -194,13 +221,30 @@ fn stem(word: &str) -> String {
     if !word.is_ascii() {
         return word;
     }
+    if word.len() >= 5 && (word.ends_with("ies") || word.ends_with("ied")) {
+        let keep = word.len() - 3;
+        word.truncate(keep);
+        word.push('y');
+        return word;
+    }
     loop {
         let cut = ["ing", "ed", "es", "s", "e"]
             .iter()
             .find(|ending| word.ends_with(**ending) && word.len() - ending.len() >= 3)
-            .map(|ending| word.len() - ending.len());
+            .map(|ending| (*ending, word.len() - ending.len()));
         match cut {
-            Some(len) => word.truncate(len),
+            Some((ending, len)) => {
+                word.truncate(len);
+                if matches!(ending, "ing" | "ed") && word.len() >= 4 {
+                    let bytes = word.as_bytes();
+                    let last = bytes[bytes.len() - 1];
+                    if bytes[bytes.len() - 2] == last
+                        && matches!(last, b'b' | b'd' | b'g' | b'm' | b'n' | b'p' | b'r' | b't')
+                    {
+                        word.pop();
+                    }
+                }
+            }
             None => return word,
         }
     }
@@ -258,7 +302,8 @@ impl GraphIndex {
         let total = entries.len().max(1) as f64;
         let mean_length = (entries.iter().map(|e| e.length).sum::<f64>() / total).max(1.0);
         let mut text_score = vec![0.0f64; self.nodes.len()];
-        for (word, short) in &asked {
+        let mut term_rarity = vec![0.0f64; asked.len()];
+        for (term_idx, (word, short)) in asked.iter().enumerate() {
             let with_word = entries
                 .iter()
                 .filter(|e| e.counts.contains_key(short))
@@ -267,7 +312,11 @@ impl GraphIndex {
                 pack.unmatched.push(word.clone());
                 continue;
             }
-            let rarity = (1.0 + (total - with_word + 0.5) / (with_word + 0.5)).ln();
+            // Squaring IDF sharpens term rarity so specific concepts ("3d",
+            // "projection") are not drowned out by common verbs ("render").
+            let idf = (1.0 + (total - with_word + 0.5) / (with_word + 0.5)).ln();
+            let rarity = idf * idf;
+            term_rarity[term_idx] = rarity;
             for entry in &entries {
                 let Some(&count) = entry.counts.get(short) else {
                     continue;
@@ -276,17 +325,41 @@ impl GraphIndex {
                 text_score[entry.node] += rarity * count * (K1 + 1.0) / (count + K1 * long);
             }
         }
-        // A text with several of the words is a better match than one
-        // that repeats a single word.
-        let found = (asked.len() - pack.unmatched.len()) as f64;
-        if found > 1.0 {
+        // Symbol-kind weighting: types and exported items are stronger anchors
+        // than private UI helper methods.
+        for entry in &entries {
+            if text_score[entry.node] <= 0.0 {
+                continue;
+            }
+            let node = &self.nodes[entry.node];
+            if !is_file(node.kind) {
+                if node.kind == NodeKind::Class {
+                    text_score[entry.node] *= CLASS_KIND_WEIGHT;
+                }
+                if node.exported {
+                    text_score[entry.node] *= EXPORTED_WEIGHT;
+                } else if node.subkind.as_deref() == Some("method") {
+                    text_score[entry.node] *= PRIVATE_METHOD_WEIGHT;
+                }
+            }
+        }
+        // A text with several of the words (especially the rare ones) is a
+        // better match than one that repeats a single common word.
+        let found = asked.len() - pack.unmatched.len();
+        let total_rarity: f64 = term_rarity.iter().sum();
+        if found > 1 && total_rarity > 0.0 {
             for entry in &entries {
-                let held = asked
+                if text_score[entry.node] <= 0.0 {
+                    continue;
+                }
+                let held_rarity: f64 = asked
                     .iter()
-                    .filter(|(_, short)| entry.counts.contains_key(short))
-                    .count() as f64;
-                if held > 0.0 {
-                    let share = (held - 1.0) / (found - 1.0);
+                    .enumerate()
+                    .filter(|(_, (_, short))| entry.counts.contains_key(short))
+                    .map(|(i, _)| term_rarity[i])
+                    .sum();
+                if held_rarity > 0.0 {
+                    let share = held_rarity / total_rarity;
                     text_score[entry.node] *= ONE_WORD_WEIGHT + (1.0 - ONE_WORD_WEIGHT) * share;
                 }
             }
@@ -298,6 +371,10 @@ impl GraphIndex {
         let about_tests = asked
             .iter()
             .any(|(_, short)| matches!(short.as_str(), "test" | "spec"));
+        let about_qa = about_tests
+            || asked
+                .iter()
+                .any(|(_, short)| matches!(short.as_str(), "qa" | "fixtur" | "benchmark"));
         let files: Vec<usize> = (0..self.nodes.len())
             .filter(|&i| is_file(self.nodes[i].kind))
             .collect();
@@ -315,6 +392,7 @@ impl GraphIndex {
                 inside[number[file]].push(symbol);
             }
         }
+        let entry_of: BTreeMap<usize, &Entry> = entries.iter().map(|e| (e.node, e)).collect();
         let mut start = vec![0.0f64; files.len()];
         for (n, &file) in files.iter().enumerate() {
             inside[n].sort_by(|&a, &b| {
@@ -329,8 +407,41 @@ impl GraphIndex {
                 score += share * text_score[symbol];
                 share *= 0.5;
             }
-            if self.is_test(file) && !about_tests {
+            // File-level multi-term co-occurrence and rarity coverage: a file
+            // whose path, comment, and symbols together cover rare and
+            // multiple query terms outranks a file repeating one common word.
+            if found > 1 && total_rarity > 0.0 && score > 0.0 {
+                let mut matched_terms = 0usize;
+                let mut matched_rarity = 0.0f64;
+                for (i, (_, short)) in asked.iter().enumerate() {
+                    if term_rarity[i] <= 0.0 {
+                        continue;
+                    }
+                    let in_file = entry_of
+                        .get(&file)
+                        .is_some_and(|e| e.counts.contains_key(short));
+                    let in_symbol = !in_file
+                        && inside[n].iter().any(|&sym| {
+                            entry_of
+                                .get(&sym)
+                                .is_some_and(|e| e.counts.contains_key(short))
+                        });
+                    if in_file || in_symbol {
+                        matched_terms += 1;
+                        matched_rarity += term_rarity[i];
+                    }
+                }
+                if matched_terms > 0 {
+                    let coverage = matched_rarity / total_rarity;
+                    let co_bonus = 1.0 + FILE_CO_OCCURRENCE_BONUS * (matched_terms - 1) as f64;
+                    score *=
+                        (FILE_ONE_TERM_FLOOR + (1.0 - FILE_ONE_TERM_FLOOR) * coverage) * co_bonus;
+                }
+            }
+            if self.is_test_like(file) && !about_tests {
                 score *= TEST_WEIGHT;
+            } else if !about_qa && is_qa_or_fixture(&self.nodes[file].id) {
+                score *= QA_FIXTURE_WEIGHT;
             }
             start[n] = score;
         }
@@ -380,16 +491,26 @@ impl GraphIndex {
 
         // Step 3: move the scores along the links between files.
         let links = self.pack_links(&number);
+        let mut out_degree = vec![0usize; files.len()];
+        for &(from, _) in links.keys() {
+            out_degree[from] += 1;
+        }
         let mut roads: Vec<Vec<(usize, f64)>> = vec![Vec::new(); files.len()];
         for (&(from, to), link) in &links {
             let mut weight = (link.count as f64).sqrt();
             if link.exact == 0 {
                 weight *= LIKELY_WEIGHT;
             }
-            // A file that everything uses says little about one task.
-            let common = 1.0 + (1.0 + self.users[files[to]] as f64).ln();
-            roads[from].push((to, weight / common));
-            roads[to].push((from, weight * BACK_WEIGHT));
+            // A file that everything uses, or a top-level hub that imports
+            // dozens of files, says little about one specific subsystem.
+            let common_to = 1.0 + (1.0 + self.users[files[to]] as f64).ln();
+            let common_from = if out_degree[from] > 4 {
+                1.0 + ((out_degree[from] - 3) as f64).ln()
+            } else {
+                1.0
+            };
+            roads[from].push((to, weight / common_to));
+            roads[to].push((from, weight * BACK_WEIGHT / common_from));
         }
         let leaving: Vec<f64> = roads
             .iter()
@@ -416,8 +537,10 @@ impl GraphIndex {
         }
         for (n, &file) in files.iter().enumerate() {
             // A test the person pinned is wanted as much as any file.
-            if self.is_test(file) && !about_tests && !pinned_file(n) {
+            if self.is_test_like(file) && !about_tests && !pinned_file(n) {
                 score[n] *= TEST_WEIGHT;
+            } else if !about_qa && !pinned_file(n) && is_qa_or_fixture(&self.nodes[file].id) {
+                score[n] *= QA_FIXTURE_WEIGHT;
             }
         }
 
@@ -430,7 +553,6 @@ impl GraphIndex {
                 .then_with(|| self.nodes[files[a]].id.cmp(&self.nodes[files[b]].id))
         });
         let top = order.first().map_or(0.0, |&n| score[n]);
-        let entry_of: BTreeMap<usize, &Entry> = entries.iter().map(|e| (e.node, e)).collect();
         for n in order {
             // A file the person pinned is always listed.
             if !pinned_file(n) {
@@ -568,7 +690,7 @@ impl GraphIndex {
             if is_file(node.kind) {
                 // The folders of the path. The file name was counted above.
                 let folders = node.id.rsplit_once('/').map_or("", |(folders, _)| folders);
-                add(folders, 1.0, false);
+                add(folders, PATH_WEIGHT, false);
             }
             if let Some(text) = node.doc.as_ref().or(node.summary.as_ref()) {
                 add(text, 1.0, true);
@@ -576,6 +698,22 @@ impl GraphIndex {
             entries.push(entry);
         }
         entries
+    }
+
+    fn is_test_like(&self, file: usize) -> bool {
+        if self.is_test(file) {
+            return true;
+        }
+        let lower = self.nodes[file].id.to_ascii_lowercase();
+        let name = lower.rsplit('/').next().unwrap_or(&lower);
+        name == "tests.rs"
+            || name.ends_with("_tests.rs")
+            || name.ends_with("_test.rs")
+            || name.ends_with(".test.ts")
+            || name.ends_with(".spec.ts")
+            || name.ends_with("_test.py")
+            || name.ends_with("_test.go")
+            || lower.split('/').any(|seg| seg == "tests" || seg == "__tests__")
     }
 
     /// The links between files, by (number of the file that uses,
@@ -607,6 +745,14 @@ impl GraphIndex {
 
 fn is_file(kind: NodeKind) -> bool {
     matches!(kind, NodeKind::File | NodeKind::Document | NodeKind::Config)
+}
+
+fn is_qa_or_fixture(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower
+        .split('/')
+        .any(|seg| matches!(seg, "qa" | "fixtures" | "__fixtures__"))
+        || lower.contains("_fixtures.")
 }
 
 /// The words of the task, as written, that are in `found`.
@@ -690,6 +836,10 @@ mod tests {
         assert_eq!(words("login_redirect-url"), ["login", "redirect", "url"]);
         assert_eq!(words("HTTPServer2"), ["http", "server", "2"]);
         assert_eq!(words("src/auth/Login.tsx"), ["src", "auth", "login", "tsx"]);
+        assert_eq!(words("3d"), ["3d"]);
+        assert_eq!(words("3DCanvas"), ["3d", "canvas"]);
+        assert_eq!(words("render3D"), ["render", "3d"]);
+        assert_eq!(words("scene_2d"), ["scene", "2d"]);
         assert_eq!(words("  "), Vec::<String>::new());
     }
 
@@ -698,10 +848,97 @@ mod tests {
         for word in ["redirects", "redirected", "redirecting"] {
             assert_eq!(stem(word), "redirect", "{word}");
         }
+        assert_eq!(stem("rendering"), stem("render"));
+        assert_eq!(stem("rendered"), stem("render"));
+        assert_eq!(stem("scanning"), stem("scan"));
+        assert_eq!(stem("queries"), stem("query"));
         assert_eq!(stem("caches"), stem("cache"));
         assert_eq!(stem("addresses"), stem("address"));
         // Too short to cut.
         assert_eq!(stem("is"), "is");
+    }
+
+    #[test]
+    fn conceptual_3d_rendering_ranks_canvas_above_generic_ui_render_methods() {
+        let index = index_of(&[
+            (
+                "crates/app/src/views/welcome.rs",
+                "//! Welcome screen layout.\n\
+                 pub struct WelcomeView;\n\
+                 impl WelcomeView {\n\
+                   fn render_header(&self) {}\n\
+                   fn render_body(&self) {}\n\
+                   fn render_footer(&self) {}\n\
+                   fn render_pill(&self) {}\n\
+                   fn render_tabs(&self) {}\n\
+                   fn render_badge(&self) {}\n\
+                   fn render_panel(&self) {}\n\
+                 }\n",
+            ),
+            (
+                "crates/app/src/views/settings.rs",
+                "//! Settings screen.\n\
+                 pub struct SettingsView;\n\
+                 impl SettingsView {\n\
+                   fn render_row(&self) {}\n\
+                   fn render_toggle(&self) {}\n\
+                   fn render_group(&self) {}\n\
+                 }\n",
+            ),
+            (
+                "crates/app/src/views/sidebar.rs",
+                "//! Sidebar view.\n\
+                 pub struct SidebarView;\n\
+                 impl SidebarView {\n\
+                   fn render_list(&self) {}\n\
+                   fn render_item(&self) {}\n\
+                 }\n",
+            ),
+            (
+                "crates/app/src/canvas/parts_geom.rs",
+                "//! 3D camera projection and box geometry helpers.\n\
+                 pub struct Camera3D;\n\
+                 pub fn project_3d_box() {}\n",
+            ),
+            (
+                "crates/app/src/canvas/parts_paint.rs",
+                "//! Renders the 3D scene frame onto the canvas.\n\
+                 use crate::canvas::parts_geom::project_3d_box;\n\
+                 pub fn render_3d_scene() { project_3d_box(); }\n",
+            ),
+            (
+                "crates/app/src/qa/perf_fixtures.rs",
+                "//! Synthetic 3D scene benchmark fixture.\n\
+                 pub fn render_3d_fixture() {}\n",
+            ),
+        ]);
+        let pack = index.pack("how does 3d rendering work", &[], &PackOptions::default());
+        let ranked = paths(&pack);
+        assert!(
+            ranked.len() >= 2,
+            "expected at least 2 ranked files, got {pack:#?}"
+        );
+        assert!(
+            ranked[0].starts_with("crates/app/src/canvas/"),
+            "expected a canvas/3D file first, got {ranked:?}"
+        );
+        let paint_pos = ranked
+            .iter()
+            .position(|p| *p == "crates/app/src/canvas/parts_paint.rs")
+            .expect("canvas/parts_paint.rs must be ranked");
+        let geom_pos = ranked
+            .iter()
+            .position(|p| *p == "crates/app/src/canvas/parts_geom.rs")
+            .expect("canvas/parts_geom.rs must be ranked");
+        if let Some(welcome_pos) = ranked
+            .iter()
+            .position(|p| *p == "crates/app/src/views/welcome.rs")
+        {
+            assert!(
+                paint_pos < welcome_pos && geom_pos < welcome_pos,
+                "canvas 3D files must rank above generic UI welcome.rs: {ranked:?}"
+            );
+        }
     }
 
     #[test]

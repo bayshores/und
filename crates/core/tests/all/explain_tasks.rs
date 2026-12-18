@@ -11,10 +11,10 @@ use rusqlite::Connection;
 use serde_json::json;
 use und_core::explain::{
     apply_change, apply_features, apply_way, change_estimate, change_explanation_of,
-    change_meta_key, change_task, estimate, features_task, lesson_estimate, lesson_task, way_task,
-    ChangeExplanation, NoteKind, Refused, Task, Words, CHANGE_PART_LIMIT, CHANGE_PART_TEXT_LIMIT,
-    CHANGE_SUMMARY_LIMIT, ESTIMATE_LEAVES_OUT, FUNCTIONS_LISTED, FUNCTIONS_SHOWN, LINES_SHOWN,
-    TASK_CHAR_LIMIT,
+    change_meta_key, change_task, estimate, features_task, lesson_estimate, lesson_task,
+    pack_way_batches, way_task, ChangeExplanation, NoteKind, Refused, Task, Words,
+    CHANGE_PART_LIMIT, CHANGE_PART_TEXT_LIMIT, CHANGE_SUMMARY_LIMIT, ESTIMATE_LEAVES_OUT,
+    FUNCTIONS_LISTED, FUNCTIONS_SHOWN, LINES_SHOWN, TASK_CHAR_LIMIT,
 };
 use und_core::impact::{ChangeStatus, ChangedPart, DiffLine, DiffLineKind, Symbol};
 use und_core::requests::requests_in_store;
@@ -509,10 +509,11 @@ fn the_estimate_counts_the_real_texts_within_a_margin_of_a_rough_count() {
         let mut store = project.store();
         let index = GraphIndex::new(store.load_graph().unwrap());
 
-        // Before any feature: task B for features assumed from task A.
+        // Before any feature: task B for features assumed from task A, batched.
         let before = estimate(&index, &store, &project.root, 1_000).unwrap();
         assert!(before.assumed);
         assert!(before.features >= 1 && before.features <= 5);
+        assert!(before.calls <= 3, "batched estimate should stay <= 3 calls: {before:?}");
         assert_eq!(before.task_a, project.task_a().input_tokens);
 
         apply_features(&mut store, &answer(answer_file), "Claude Code").unwrap();
@@ -526,13 +527,14 @@ fn the_estimate_counts_the_real_texts_within_a_margin_of_a_rough_count() {
             .collect();
         assert_eq!(after.features, keys.len());
         let task_a = project.task_a();
-        let tasks_b: Vec<Task> = keys.iter().map(|key| project.task_b(key)).collect();
+        let batches = pack_way_batches(&index, &store, &project.root, &keys).unwrap();
+        let tasks_b: Vec<Task> = batches.into_iter().map(|(_, t)| t).collect();
         assert_eq!(after.task_a, task_a.input_tokens);
         assert_eq!(
             after.tasks_b,
             tasks_b.iter().map(|task| task.input_tokens).sum::<usize>()
         );
-        assert_eq!(after.calls, 1 + keys.len());
+        assert_eq!(after.calls, 1 + tasks_b.len());
         assert_eq!(after.agent, 1_000 * after.calls);
         let sum = after.task_a + after.tasks_b + after.answers + after.agent;
         assert!(after.total.abs_diff(sum) <= 50 && after.total.is_multiple_of(100));
@@ -571,14 +573,16 @@ fn the_estimate_leaves_hidden_features_out() {
 
     store.hide_feature(&keys[0], true).unwrap();
     let fewer = estimate(&index, &store, &project.root, 1_000).unwrap();
+    let shown_keys: Vec<String> = keys[1..].to_vec();
+    let fewer_batches = pack_way_batches(&index, &store, &project.root, &shown_keys).unwrap();
     assert!(!fewer.assumed);
     assert_eq!(fewer.features, keys.len() - 1);
-    assert_eq!(fewer.calls, keys.len());
+    assert_eq!(fewer.calls, 1 + fewer_batches.len());
     assert_eq!(
         fewer.tasks_b,
-        keys[1..]
+        fewer_batches
             .iter()
-            .map(|key| project.task_b(key).input_tokens)
+            .map(|(_, task)| task.input_tokens)
             .sum::<usize>()
     );
     assert!(fewer.total < all.total);

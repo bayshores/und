@@ -4162,14 +4162,19 @@ impl ShellWindow {
             .subject_id
             .as_deref()
             .and_then(|id| focus_target_for_file(scene, words, &proj.index, id));
+        let visible_target = |id: &str| match focus_target_for_file(scene, words, &proj.index, id) {
+            Some(t @ (FocusTarget::Block(_) | FocusTarget::Slab(_))) => Some(t),
+            _ => None,
+        };
         let mut choices = Vec::with_capacity(question.choices.len());
         for (index, choice) in question.choices.iter().enumerate() {
+            // Only pin choices that have a real rendered 3D block or slab on
+            // the scene — never fall back to `FocusTarget::Ground` over empty floor.
             let target = choice
                 .file
                 .as_deref()
-                .and_then(|file| focus_target_for_file(scene, words, &proj.index, file))
-                .or_else(|| focus_target_for_file(scene, words, &proj.index, &choice.id))
-                .or_else(|| (!scene.grounds.is_empty()).then_some(FocusTarget::Ground(0)));
+                .and_then(&visible_target)
+                .or_else(|| visible_target(&choice.id));
             let Some(target) = target else {
                 continue;
             };
@@ -4512,6 +4517,7 @@ impl ShellWindow {
             return div().into_any_element();
         };
         let focus = self.build_quiz_focus(&proj.quiz, proj);
+        let pinned_choices: Vec<usize> = focus.choices.iter().map(|c| c.index).collect();
         let focus_key = 20_000 + proj.quiz.question_index as u64;
         let picture = self
             .parts_focus_element(theme, focus_key, TabFocus::Quiz(focus), window, cx)
@@ -4541,6 +4547,7 @@ impl ShellWindow {
                 project_root: &proj.root,
                 index: &proj.index,
                 quiz: &proj.quiz,
+                pinned_choices: &pinned_choices,
                 theme,
             },
             QuizSheetActions {

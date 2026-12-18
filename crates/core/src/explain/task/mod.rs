@@ -35,12 +35,17 @@ mod source;
 pub(in crate::explain) use prompt::{
     DATA_END, DATA_START, PLAIN_ABOUT, PLAIN_STOP, PROGRAMMER_ABOUT, PROGRAMMER_STOP,
 };
-pub use prompt::{ESTIMATE_LEAVES_OUT, FEATURES_TASK, WAY_TASK};
+pub use prompt::{ESTIMATE_LEAVES_OUT, FEATURES_TASK, WAYS_BATCH_TASK, WAY_TASK};
 pub(crate) use source::tokens;
 pub(in crate::explain) use source::{
     code_text, code_text_within, data, data_line, finish_task, read_source_bytes, TASK_HEADER_LEN,
 };
 pub use source::{Estimate, Task, FUNCTIONS_SHOWN, LINES_SHOWN, TASK_CHAR_LIMIT};
+
+/// Maximum number of features packed into a single batched task B call.
+/// Keeps a typical 3-to-6 feature project at 2 to 3 total agent calls
+/// (1 task A + 1–2 batched task B calls) instead of 4 to 7 separate calls.
+pub const WAYS_PER_BATCH: usize = 3;
 
 /// The most functions task A lists. The least used of the rest are left
 /// out and counted.
@@ -693,27 +698,23 @@ pub fn way_task(index: &GraphIndex, store: &Store, root: &Path, key: &str) -> Re
     Ok(finish_task(body, STOP_ANSWER_TOKENS * STOPS_ASSUMED))
 }
 
-/// The text of task B for one feature: (key, name, about) and the ids it
-/// covers.
-fn way_text(
+/// One feature's `# Feature`, `# Code`, and `# Requests` section inside a
+/// task B or batched task B data block, fitting within `section_budget` chars.
+fn feature_way_section(
     index: &GraphIndex,
     requests: &Requests,
     root: &Path,
     hashes: &HashMap<String, String>,
     (key, name, about): (&str, &str, &str),
     functions: &[String],
+    section_budget: usize,
 ) -> String {
-    let mut text = WAY_TASK.to_string();
-    text.push('\n');
-    text.push_str(DATA_START);
+    let mut text = String::new();
     text.push_str("\n# Feature\n");
     text.push_str(&format!("key: {}\n", data_line(key, 80)));
     text.push_str(&format!("name: {}\n", data_line(name, 80)));
     text.push_str(&format!("about: {}\n", data_line(about, 300)));
-    let tail = format!("{DATA_END}\n\nAnswer now with the JSON object only.\n");
-    // Reserve space for the task header, any requests section, and the closing lines.
-    let code_budget =
-        TASK_CHAR_LIMIT.saturating_sub(TASK_HEADER_LEN + text.len() + tail.len() + 2048);
+    let code_budget = section_budget.saturating_sub(text.len() + 2048);
     let (code, shown) = code_text_within(index, root, hashes, functions, code_budget);
     text.push_str(&code);
     let between = request_lines(index, requests, |ends| {
@@ -721,7 +722,7 @@ fn way_text(
     });
     if !between.is_empty() {
         text.push_str("\n# Requests\n");
-        let req_limit = TASK_CHAR_LIMIT.saturating_sub(TASK_HEADER_LEN + tail.len() + 64);
+        let req_limit = section_budget.saturating_sub(64);
         let mut omitted = 0;
         for line in between {
             if text.len() + line.len() + 1 > req_limit {
@@ -739,8 +740,190 @@ fn way_text(
             ));
         }
     }
+    text
+}
+
+/// The text of task B for one feature: (key, name, about) and the ids it
+/// covers.
+fn way_text(
+    index: &GraphIndex,
+    requests: &Requests,
+    root: &Path,
+    hashes: &HashMap<String, String>,
+    (key, name, about): (&str, &str, &str),
+    functions: &[String],
+) -> String {
+    let mut text = WAY_TASK.to_string();
+    text.push('\n');
+    text.push_str(DATA_START);
+    let tail = format!("{DATA_END}\n\nAnswer now with the JSON object only.\n");
+    let section_budget = TASK_CHAR_LIMIT.saturating_sub(TASK_HEADER_LEN + text.len() + tail.len());
+    text.push_str(&feature_way_section(
+        index,
+        requests,
+        root,
+        hashes,
+        (key, name, about),
+        functions,
+        section_budget,
+    ));
     text.push_str(&tail);
     text
+}
+
+/// Metadata and function list for one feature inside a batched Task B call.
+type WayBatchItem<'a> = ((&'a str, &'a str, &'a str), &'a [String]);
+
+/// Builds a batched task B covering all `keys` in a single agent call.
+/// When `keys` has a single entry, delegates to `way_task`.
+pub fn ways_batch_task(
+    index: &GraphIndex,
+    store: &Store,
+    root: &Path,
+    keys: &[String],
+) -> Result<Task> {
+    if keys.is_empty() {
+        bail!("no features were given for the batched walk-through task");
+    }
+    if keys.len() == 1 {
+        return way_task(index, store, root, &keys[0]);
+    }
+    let stored = store.features()?;
+    let requests = requests_in_store(index, store)?;
+    let hashes = store.file_hashes()?;
+    let mut selected = Vec::with_capacity(keys.len());
+    for key in keys {
+        let Some(feature) = stored.iter().find(|f| &f.key == key) else {
+            bail!("there is no feature with the key {key}");
+        };
+        selected.push(feature);
+    }
+    let items: Vec<WayBatchItem<'_>> = selected
+        .iter()
+        .map(|f| {
+            (
+                (f.key.as_str(), f.name.as_str(), f.about.as_str()),
+                f.body.functions.as_slice(),
+            )
+        })
+        .collect();
+    let body = ways_batch_text(index, &requests, root, &hashes, &items);
+    let body = match store.words()? {
+        Words::Plain => body,
+        Words::Programmer => body.replacen(PLAIN_STOP, PROGRAMMER_STOP, 1),
+    };
+    Ok(finish_task(
+        body,
+        STOP_ANSWER_TOKENS * STOPS_ASSUMED * keys.len(),
+    ))
+}
+
+fn ways_batch_text(
+    index: &GraphIndex,
+    requests: &Requests,
+    root: &Path,
+    hashes: &HashMap<String, String>,
+    items: &[WayBatchItem<'_>],
+) -> String {
+    let mut text = WAYS_BATCH_TASK.to_string();
+    text.push('\n');
+    text.push_str(DATA_START);
+    let tail = format!("{DATA_END}\n\nAnswer now with the JSON object only.\n");
+    let total_budget = TASK_CHAR_LIMIT.saturating_sub(TASK_HEADER_LEN + text.len() + tail.len());
+    let per_feature = (total_budget / items.len().max(1)).max(2_400);
+    for (idx, &(meta, functions)) in items.iter().enumerate() {
+        let remaining_features = items.len() - idx;
+        let remaining_chars = TASK_CHAR_LIMIT.saturating_sub(
+            TASK_HEADER_LEN + text.len() + tail.len() + (remaining_features - 1) * 512,
+        );
+        let budget = per_feature.min(remaining_chars);
+        text.push_str(&feature_way_section(
+            index, requests, root, hashes, meta, functions, budget,
+        ));
+    }
+    text.push_str(&tail);
+    text
+}
+
+/// Greedily packs `keys` into batched task B calls of up to `WAYS_PER_BATCH`
+/// features whose combined source code stays comfortably under `TASK_CHAR_LIMIT`.
+pub fn pack_way_batches(
+    index: &GraphIndex,
+    store: &Store,
+    root: &Path,
+    keys: &[String],
+) -> Result<Vec<(Vec<String>, Task)>> {
+    if keys.is_empty() {
+        return Ok(Vec::new());
+    }
+    let stored = store.features()?;
+    let requests = requests_in_store(index, store)?;
+    let hashes = store.file_hashes()?;
+    let words = store.words()?;
+
+    let mut sections: Vec<(String, usize)> = Vec::with_capacity(keys.len());
+    for key in keys {
+        let Some(feature) = stored.iter().find(|f| &f.key == key) else {
+            bail!("there is no feature with the key {key}");
+        };
+        let section = feature_way_section(
+            index,
+            &requests,
+            root,
+            &hashes,
+            (&feature.key, &feature.name, &feature.about),
+            &feature.body.functions,
+            TASK_CHAR_LIMIT / 2,
+        );
+        sections.push((key.clone(), section.len()));
+    }
+
+    let overhead_chars =
+        TASK_HEADER_LEN + WAYS_BATCH_TASK.len() + DATA_START.len() + DATA_END.len() + 64;
+    let payload_limit = TASK_CHAR_LIMIT.saturating_sub(overhead_chars);
+
+    let mut groups: Vec<Vec<String>> = Vec::new();
+    let mut cur_keys: Vec<String> = Vec::new();
+    let mut cur_chars: usize = 0;
+    for (key, len) in sections {
+        let full = !cur_keys.is_empty()
+            && (cur_keys.len() >= WAYS_PER_BATCH || cur_chars + len > payload_limit);
+        if full {
+            groups.push(std::mem::take(&mut cur_keys));
+            cur_chars = 0;
+        }
+        cur_chars += len;
+        cur_keys.push(key);
+    }
+    if !cur_keys.is_empty() {
+        groups.push(cur_keys);
+    }
+
+    let mut out = Vec::with_capacity(groups.len());
+    for group in groups {
+        let task = if group.len() == 1 {
+            way_task(index, store, root, &group[0])?
+        } else {
+            let items: Vec<WayBatchItem<'_>> = group
+                .iter()
+                .filter_map(|k| stored.iter().find(|f| &f.key == k))
+                .map(|f| {
+                    (
+                        (f.key.as_str(), f.name.as_str(), f.about.as_str()),
+                        f.body.functions.as_slice(),
+                    )
+                })
+                .collect();
+            let body = ways_batch_text(index, &requests, root, &hashes, &items);
+            let body = match words {
+                Words::Plain => body,
+                Words::Programmer => body.replacen(PLAIN_STOP, PROGRAMMER_STOP, 1),
+            };
+            finish_task(body, STOP_ANSWER_TOKENS * STOPS_ASSUMED * group.len())
+        };
+        out.push((group, task));
+    }
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -748,11 +931,11 @@ fn way_text(
 // ---------------------------------------------------------------------------
 
 /// What explaining the project in `root` costs, about, shown before
-/// anything is spent. It counts the real texts of task A and of a task B
-/// for each stored feature (or for 5 assumed features when none is
-/// stored), the answers, and `agent_overhead` tokens for each call: the
-/// agent's own instructions, which und cannot see. What it leaves out is
-/// listed in `ESTIMATE_LEAVES_OUT`.
+/// anything is spent. It counts the real texts of task A and the batched
+/// task B calls for stored features (or for 5 assumed features packed into
+/// batches when none is stored), the answers, and `agent_overhead` tokens
+/// for each call: the agent's own instructions, which und cannot see.
+/// What it leaves out is listed in `ESTIMATE_LEAVES_OUT`.
 pub fn estimate(
     index: &GraphIndex,
     store: &Store,
@@ -764,52 +947,79 @@ pub fn estimate(
     let task_a = features_task(index, &requests, store)?;
     let stored = store.features()?;
     let assumed = stored.is_empty();
-    let tasks_b: Vec<usize> = if assumed {
+    let (feature_count, tasks_b): (usize, Vec<usize>) = if assumed {
         let ranked = ranked_functions(index, &requests);
-        ranked
+        let chunks: Vec<Vec<String>> = ranked
             .chunks(FUNCTIONS_ASSUMED)
             .take(FEATURES_ASSUMED)
             .map(|chunk| {
-                let ids: Vec<String> = chunk
+                chunk
                     .iter()
                     .map(|&at| index.nodes()[at].id.clone())
-                    .collect();
-                let about = "a sentence about the feature";
-                let text = way_text(
-                    index,
-                    &requests,
-                    root,
-                    &hashes,
-                    ("doing-something", "doing something", about),
-                    &ids,
-                );
+                    .collect()
+            })
+            .collect();
+        let feature_count = chunks.len();
+        let about = "a sentence about the feature";
+        let batch_tokens: Vec<usize> = chunks
+            .chunks(WAYS_PER_BATCH)
+            .map(|batch| {
+                let text = if batch.len() == 1 {
+                    way_text(
+                        index,
+                        &requests,
+                        root,
+                        &hashes,
+                        ("doing-something", "doing something", about),
+                        &batch[0],
+                    )
+                } else {
+                    let items: Vec<WayBatchItem<'_>> = batch
+                        .iter()
+                        .map(|ids| {
+                            (
+                                ("doing-something", "doing something", about),
+                                ids.as_slice(),
+                            )
+                        })
+                        .collect();
+                    ways_batch_text(index, &requests, root, &hashes, &items)
+                };
                 tokens(&finish_task(text, 0).text)
             })
-            .collect()
+            .collect();
+        (feature_count, batch_tokens)
     } else {
         // A hidden feature, or one whose code is gone from the map, gets
         // no task B in the job, so it has none here.
-        let mut counts = Vec::new();
-        for feature in stored.iter().filter(|f| !f.hidden && !f.gone) {
-            counts.push(way_task(index, store, root, &feature.key)?.input_tokens);
-        }
-        counts
+        let keys: Vec<String> = stored
+            .iter()
+            .filter(|f| !f.hidden && !f.gone)
+            .map(|f| f.key.clone())
+            .collect();
+        let batches = pack_way_batches(index, store, root, &keys)?;
+        let counts: Vec<usize> = batches.iter().map(|(_, t)| t.input_tokens).collect();
+        (keys.len(), counts)
     };
-    let mut estimate = add_up(task_a.input_tokens, &tasks_b, agent_overhead);
+    let mut estimate = add_up(task_a.input_tokens, feature_count, &tasks_b, agent_overhead);
     estimate.assumed = assumed;
     Ok(estimate)
 }
 
-/// The arithmetic of `estimate`: task A's tokens, each task B's tokens,
-/// and the agent's tokens per call.
-fn add_up(task_a: usize, tasks_b: &[usize], agent_overhead: usize) -> Estimate {
-    let features = tasks_b.len();
+/// The arithmetic of `estimate`: task A's tokens, the number of features,
+/// each batched task B call's tokens, and the agent's tokens per call.
+fn add_up(
+    task_a: usize,
+    features: usize,
+    way_call_tokens: &[usize],
+    agent_overhead: usize,
+) -> Estimate {
     let answers =
         FEATURE_ANSWER_TOKENS * FEATURES_ASSUMED + STOP_ANSWER_TOKENS * STOPS_ASSUMED * features;
-    let calls = 1 + features;
+    let calls = 1 + way_call_tokens.len();
     Estimate::from_parts(
         task_a,
-        tasks_b.iter().sum(),
+        way_call_tokens.iter().sum(),
         features,
         answers,
         agent_overhead * calls,
@@ -825,17 +1035,19 @@ mod tests {
     fn the_estimate_adds_up_its_parts() {
         let task_a = "x".repeat(4000); // 1,000 tokens
         let task_b = "y".repeat(2002); // 501 tokens
-        let estimate = add_up(tokens(&task_a), &[tokens(&task_b); 3], 2_000);
+        // 3 features batched into 1 task B call -> 2 calls total (1 task A + 1 task B batch).
+        let estimate = add_up(tokens(&task_a), 3, &[tokens(&task_b)], 2_000);
         assert_eq!(estimate.task_a, 1_000);
-        assert_eq!(estimate.tasks_b, 1_503);
-        // 60 x 5 for answer A, 70 x 8 for each of 3 answers B.
+        assert_eq!(estimate.tasks_b, 501);
+        assert_eq!(estimate.features, 3);
+        // 60 x 5 for answer A, 70 x 8 for each of 3 features.
         assert_eq!(estimate.answers, 300 + 3 * 560);
-        assert_eq!(estimate.calls, 4);
-        assert_eq!(estimate.agent, 8_000);
-        // 1,000 + 1,503 + 1,980 + 8,000 = 12,483, rounded to 12,500.
-        assert_eq!(estimate.total, 12_500);
-        assert_eq!(add_up(1, &[], 0).total, 300, "301 rounds to 300");
-        assert_eq!(add_up(50, &[], 0).total, 400, "350 rounds up");
+        assert_eq!(estimate.calls, 2);
+        assert_eq!(estimate.agent, 4_000);
+        // 1,000 + 501 + 1,980 + 4,000 = 7,481, rounded to 7,500.
+        assert_eq!(estimate.total, 7_500);
+        assert_eq!(add_up(1, 0, &[], 0).total, 300, "301 rounds to 300");
+        assert_eq!(add_up(50, 0, &[], 0).total, 400, "350 rounds up");
         assert_eq!(tokens("héllo"), 2, "characters, not bytes");
     }
 

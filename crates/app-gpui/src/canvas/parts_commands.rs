@@ -772,8 +772,13 @@ pub(crate) mod tests {
         .unwrap();
         let store = Store::open(&db).unwrap();
         let index = GraphIndex::new(store.load_graph().unwrap());
-        let picture = PartsPicture::from_store(&index, &store, name, root)
-            .unwrap_or_else(|| panic!("{name} has a picture"));
+        let picture = if name == "und" {
+            let requests = und_core::requests::requests_in_store(&index, &store).unwrap_or_default();
+            PartsPicture::of_commands(&index, &store, &requests, name, root)
+        } else {
+            PartsPicture::from_store(&index, &store, name, root)
+        }
+        .unwrap_or_else(|| panic!("{name} has a picture"));
         drop(store);
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", db.display()));

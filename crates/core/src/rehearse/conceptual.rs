@@ -3,7 +3,10 @@
 
 use std::collections::{HashSet, VecDeque};
 
-use super::{shuffle_choices_with_answer, Choice, Question, RehearseOptions, Rng, CHOICES};
+use super::{
+    is_boilerplate_file, shuffle_choices_with_answer, Choice, Question, RehearseOptions, Rng,
+    CHOICES,
+};
 use crate::explain::{Explained, Feature, FeatureStage};
 use crate::lang::is_test_path;
 use crate::model::NodeKind;
@@ -27,6 +30,7 @@ impl GraphIndex {
                 self.nodes[node].kind == NodeKind::File
                     && self.file_of[node] == Some(node)
                     && !is_test_path(&self.nodes[node].id)
+                    && !is_boilerplate_file(self, node)
             })
             .collect();
 
@@ -82,13 +86,13 @@ impl GraphIndex {
             .iter()
             .filter_map(|id| self.by_id.get(id).copied())
             .filter_map(|at| self.file_of[at])
-            .find(|&f| !is_test_path(&self.nodes[f].id))
+            .find(|&f| !is_test_path(&self.nodes[f].id) && !is_boilerplate_file(self, f))
             .or_else(|| {
                 feature
                     .files
                     .iter()
                     .filter_map(|path| self.by_id.get(path).copied())
-                    .find(|&f| !is_test_path(&self.nodes[f].id))
+                    .find(|&f| !is_test_path(&self.nodes[f].id) && !is_boilerplate_file(self, f))
             })
     }
 

@@ -43,123 +43,33 @@ summary: It holds code in src/.
 
 [
   {
-    "kind": "calls",
-    "prompt": "Which of these does `main` (in src/app.ts) call?",
+    "kind": "entry_point",
+    "prompt": "Where does code in src/ start when it runs?",
     "choices": [
-      {
-        "label": "Store.report",
-        "id": "src/store.ts#Store.report",
-        "file": "src/store.ts"
-      },
-      {
-        "label": "Shape.describe",
-        "id": "src/lib/shapes.ts#Shape.describe",
-        "file": "src/lib/shapes.ts"
-      },
-      {
-        "label": "Circle.constructor",
-        "id": "src/lib/shapes.ts#Circle.constructor",
-        "file": "src/lib/shapes.ts"
-      },
-      {
-        "label": "Circle.area",
-        "id": "src/lib/shapes.ts#Circle.area",
-        "file": "src/lib/shapes.ts"
-      }
-    ],
-    "answer": 0,
-    "explanation": "`main` calls `Store.report` on line 11 of src/app.ts.",
-    "node": "src/app.ts#main",
-    "view": "src/app.ts"
-  },
-  {
-    "kind": "defined_in",
-    "prompt": "Which file holds `main`?",
-    "choices": [
-      {
-        "label": "src/lib/math.ts",
-        "id": "src/lib/math.ts",
-        "file": "src/lib/math.ts"
-      },
       {
         "label": "src/store.ts",
         "id": "src/store.ts",
         "file": "src/store.ts"
       },
       {
-        "label": "src/lib/index.ts",
-        "id": "src/lib/index.ts",
-        "file": "src/lib/index.ts"
+        "label": "src/lib/shapes.ts",
+        "id": "src/lib/shapes.ts",
+        "file": "src/lib/shapes.ts"
       },
       {
         "label": "src/app.ts",
         "id": "src/app.ts",
         "file": "src/app.ts"
-      }
-    ],
-    "answer": 3,
-    "explanation": "`main` is written in src/app.ts, lines 5 to 12.",
-    "node": "src/app.ts#main",
-    "view": "src/app.ts"
-  },
-  {
-    "kind": "called_by",
-    "prompt": "Which of these calls `add` (from src/lib/math.ts)?",
-    "choices": [
-      {
-        "label": "Store.keep",
-        "id": "src/store.ts#Store.keep",
-        "file": "src/store.ts"
       },
       {
-        "label": "Circle.show",
-        "id": "src/lib/shapes.ts#Circle.show",
-        "file": "src/lib/shapes.ts"
-      },
-      {
-        "label": "main",
-        "id": "src/app.ts#main",
-        "file": "src/app.ts"
-      },
-      {
-        "label": "Store.report",
-        "id": "src/store.ts#Store.report",
-        "file": "src/store.ts"
+        "label": "src/lib/math.ts",
+        "id": "src/lib/math.ts",
+        "file": "src/lib/math.ts"
       }
     ],
     "answer": 2,
-    "explanation": "`main` calls `add` on line 6 of src/app.ts.",
-    "node": "src/lib/math.ts#add",
-    "view": "src/lib/math.ts"
-  },
-  {
-    "kind": "imports",
-    "prompt": "Which of these files does `src/lib/shapes.ts` load with an `import` line?",
-    "choices": [
-      {
-        "label": "src/app.ts",
-        "id": "src/app.ts",
-        "file": "src/app.ts"
-      },
-      {
-        "label": "src/store.ts",
-        "id": "src/store.ts",
-        "file": "src/store.ts"
-      },
-      {
-        "label": "src/lib/index.ts",
-        "id": "src/lib/index.ts",
-        "file": "src/lib/index.ts"
-      },
-      {
-        "label": "src/lib/math.ts",
-        "id": "src/lib/math.ts",
-        "file": "src/lib/math.ts"
-      }
-    ],
-    "answer": 3,
-    "explanation": "src/lib/shapes.ts loads src/lib/math.ts on line 1.",
-    "node": "src/lib/shapes.ts",
+    "explanation": "`src/app.ts` is the starting file of code in src/, and the rest of the code is reached from there.",
+    "node": "src/app.ts",
     "view": "layer:code-src"
   },
   {
@@ -167,16 +77,6 @@ summary: It holds code in src/.
     "prompt": "You change `Store` in src/store.ts. Which of these files uses it, so it could break?",
     "choices": [
       {
-        "label": "src/lib/index.ts",
-        "id": "src/lib/index.ts",
-        "file": "src/lib/index.ts"
-      },
-      {
-        "label": "src/lib/math.ts",
-        "id": "src/lib/math.ts",
-        "file": "src/lib/math.ts"
-      },
-      {
         "label": "src/app.ts",
         "id": "src/app.ts",
         "file": "src/app.ts"
@@ -185,21 +85,26 @@ summary: It holds code in src/.
         "label": "src/lib/shapes.ts",
         "id": "src/lib/shapes.ts",
         "file": "src/lib/shapes.ts"
+      },
+      {
+        "label": "src/lib/math.ts",
+        "id": "src/lib/math.ts",
+        "file": "src/lib/math.ts"
       }
     ],
-    "answer": 2,
+    "answer": 0,
     "explanation": "`main` in src/app.ts calls `Store` (line 8), so a change to it can break that file.",
     "node": "src/store.ts#Store",
     "view": "src/store.ts"
   },
   {
     "kind": "calls",
-    "prompt": "Which of these does `main` (in src/app.ts) call?",
+    "prompt": "Which of these does `Circle.area` (in src/lib/shapes.ts) call?",
     "choices": [
       {
-        "label": "Circle.area",
-        "id": "src/lib/shapes.ts#Circle.area",
-        "file": "src/lib/shapes.ts"
+        "label": "add",
+        "id": "src/lib/math.ts#add",
+        "file": "src/lib/math.ts"
       },
       {
         "label": "Shape.describe",
@@ -207,50 +112,20 @@ summary: It holds code in src/.
         "file": "src/lib/shapes.ts"
       },
       {
-        "label": "Circle",
-        "id": "src/lib/shapes.ts#Circle",
-        "file": "src/lib/shapes.ts"
+        "label": "Store.report",
+        "id": "src/store.ts#Store.report",
+        "file": "src/store.ts"
       },
       {
-        "label": "Shape.area",
-        "id": "src/lib/shapes.ts#Shape.area",
-        "file": "src/lib/shapes.ts"
-      }
-    ],
-    "answer": 2,
-    "explanation": "`main` calls `Circle` on line 7 of src/app.ts.",
-    "node": "src/app.ts#main",
-    "view": "src/app.ts"
-  },
-  {
-    "kind": "defined_in",
-    "prompt": "Which file holds `add`?",
-    "choices": [
-      {
-        "label": "src/lib/index.ts",
-        "id": "src/lib/index.ts",
-        "file": "src/lib/index.ts"
-      },
-      {
-        "label": "src/lib/shapes.ts",
-        "id": "src/lib/shapes.ts",
-        "file": "src/lib/shapes.ts"
-      },
-      {
-        "label": "src/app.ts",
-        "id": "src/app.ts",
+        "label": "main",
+        "id": "src/app.ts#main",
         "file": "src/app.ts"
-      },
-      {
-        "label": "src/lib/math.ts",
-        "id": "src/lib/math.ts",
-        "file": "src/lib/math.ts"
       }
     ],
-    "answer": 3,
-    "explanation": "`add` is written in src/lib/math.ts, lines 2 to 4.",
-    "node": "src/lib/math.ts#add",
-    "view": "src/lib/math.ts"
+    "answer": 0,
+    "explanation": "`Circle.area` calls `add` on line 19 of src/lib/shapes.ts.",
+    "node": "src/lib/shapes.ts#Circle.area",
+    "view": "src/lib/shapes.ts#Circle"
   },
   {
     "kind": "called_by",
@@ -262,11 +137,6 @@ summary: It holds code in src/.
         "file": "src/store.ts"
       },
       {
-        "label": "Shape.describe",
-        "id": "src/lib/shapes.ts#Shape.describe",
-        "file": "src/lib/shapes.ts"
-      },
-      {
         "label": "Store.keep",
         "id": "src/store.ts#Store.keep",
         "file": "src/store.ts"
@@ -275,114 +145,22 @@ summary: It holds code in src/.
         "label": "Circle.area",
         "id": "src/lib/shapes.ts#Circle.area",
         "file": "src/lib/shapes.ts"
+      },
+      {
+        "label": "Shape.describe",
+        "id": "src/lib/shapes.ts#Shape.describe",
+        "file": "src/lib/shapes.ts"
       }
     ],
-    "answer": 3,
+    "answer": 2,
     "explanation": "`Circle.area` calls `add` on line 19 of src/lib/shapes.ts.",
     "node": "src/lib/math.ts#add",
     "view": "src/lib/math.ts"
-  }
-]
-[
-  {
-    "kind": "calls",
-    "prompt": "Which of these does `main` (in src/app.ts) call?",
-    "choices": [
-      {
-        "label": "Shape.area",
-        "id": "src/lib/shapes.ts#Shape.area",
-        "file": "src/lib/shapes.ts"
-      },
-      {
-        "label": "Circle",
-        "id": "src/lib/shapes.ts#Circle",
-        "file": "src/lib/shapes.ts"
-      },
-      {
-        "label": "Circle.constructor",
-        "id": "src/lib/shapes.ts#Circle.constructor",
-        "file": "src/lib/shapes.ts"
-      },
-      {
-        "label": "Shape.describe",
-        "id": "src/lib/shapes.ts#Shape.describe",
-        "file": "src/lib/shapes.ts"
-      }
-    ],
-    "answer": 1,
-    "explanation": "`main` calls `Circle` on line 7 of src/app.ts.",
-    "node": "src/app.ts#main",
-    "view": "src/app.ts"
-  },
-  {
-    "kind": "defined_in",
-    "prompt": "Which file holds `add`?",
-    "choices": [
-      {
-        "label": "src/store.ts",
-        "id": "src/store.ts",
-        "file": "src/store.ts"
-      },
-      {
-        "label": "src/lib/math.ts",
-        "id": "src/lib/math.ts",
-        "file": "src/lib/math.ts"
-      },
-      {
-        "label": "src/lib/index.ts",
-        "id": "src/lib/index.ts",
-        "file": "src/lib/index.ts"
-      },
-      {
-        "label": "src/lib/shapes.ts",
-        "id": "src/lib/shapes.ts",
-        "file": "src/lib/shapes.ts"
-      }
-    ],
-    "answer": 1,
-    "explanation": "`add` is written in src/lib/math.ts, lines 2 to 4.",
-    "node": "src/lib/math.ts#add",
-    "view": "src/lib/math.ts"
-  },
-  {
-    "kind": "called_by",
-    "prompt": "Which of these calls `Circle.show` (from src/lib/shapes.ts)?",
-    "choices": [
-      {
-        "label": "add",
-        "id": "src/lib/math.ts#add",
-        "file": "src/lib/math.ts"
-      },
-      {
-        "label": "main",
-        "id": "src/app.ts#main",
-        "file": "src/app.ts"
-      },
-      {
-        "label": "Shape.describe",
-        "id": "src/lib/shapes.ts#Shape.describe",
-        "file": "src/lib/shapes.ts"
-      },
-      {
-        "label": "Store.keep",
-        "id": "src/store.ts#Store.keep",
-        "file": "src/store.ts"
-      }
-    ],
-    "answer": 1,
-    "explanation": "`main` calls `Circle.show` on line 10 of src/app.ts.",
-    "node": "src/lib/shapes.ts#Circle.show",
-    "view": "src/lib/shapes.ts#Circle"
   },
   {
     "kind": "imports",
     "prompt": "Which of these files does `src/lib/shapes.ts` load with an `import` line?",
     "choices": [
-      {
-        "label": "src/lib/index.ts",
-        "id": "src/lib/index.ts",
-        "file": "src/lib/index.ts"
-      },
       {
         "label": "src/app.ts",
         "id": "src/app.ts",
@@ -399,10 +177,40 @@ summary: It holds code in src/.
         "file": "src/store.ts"
       }
     ],
-    "answer": 2,
+    "answer": 1,
     "explanation": "src/lib/shapes.ts loads src/lib/math.ts on line 1.",
     "node": "src/lib/shapes.ts",
     "view": "layer:code-src"
+  },
+  {
+    "kind": "defined_in",
+    "prompt": "Which file holds `main`?",
+    "choices": [
+      {
+        "label": "src/app.ts",
+        "id": "src/app.ts",
+        "file": "src/app.ts"
+      },
+      {
+        "label": "src/lib/shapes.ts",
+        "id": "src/lib/shapes.ts",
+        "file": "src/lib/shapes.ts"
+      },
+      {
+        "label": "src/lib/math.ts",
+        "id": "src/lib/math.ts",
+        "file": "src/lib/math.ts"
+      },
+      {
+        "label": "src/store.ts",
+        "id": "src/store.ts",
+        "file": "src/store.ts"
+      }
+    ],
+    "answer": 0,
+    "explanation": "`main` is written in src/app.ts, lines 5 to 12.",
+    "node": "src/app.ts#main",
+    "view": "src/app.ts"
   },
   {
     "kind": "affected",
@@ -414,22 +222,17 @@ summary: It holds code in src/.
         "file": "src/lib/math.ts"
       },
       {
-        "label": "src/lib/shapes.ts",
-        "id": "src/lib/shapes.ts",
-        "file": "src/lib/shapes.ts"
-      },
-      {
         "label": "src/app.ts",
         "id": "src/app.ts",
         "file": "src/app.ts"
       },
       {
-        "label": "src/lib/index.ts",
-        "id": "src/lib/index.ts",
-        "file": "src/lib/index.ts"
+        "label": "src/lib/shapes.ts",
+        "id": "src/lib/shapes.ts",
+        "file": "src/lib/shapes.ts"
       }
     ],
-    "answer": 2,
+    "answer": 1,
     "explanation": "`main` in src/app.ts calls `Store.report` (line 11), so a change to it can break that file.",
     "node": "src/store.ts#Store.report",
     "view": "src/store.ts#Store"
@@ -439,9 +242,236 @@ summary: It holds code in src/.
     "prompt": "Which of these does `main` (in src/app.ts) call?",
     "choices": [
       {
-        "label": "Store",
-        "id": "src/store.ts#Store",
+        "label": "Circle",
+        "id": "src/lib/shapes.ts#Circle",
+        "file": "src/lib/shapes.ts"
+      },
+      {
+        "label": "Circle.constructor",
+        "id": "src/lib/shapes.ts#Circle.constructor",
+        "file": "src/lib/shapes.ts"
+      },
+      {
+        "label": "Shape.describe",
+        "id": "src/lib/shapes.ts#Shape.describe",
+        "file": "src/lib/shapes.ts"
+      },
+      {
+        "label": "Shape.area",
+        "id": "src/lib/shapes.ts#Shape.area",
+        "file": "src/lib/shapes.ts"
+      }
+    ],
+    "answer": 0,
+    "explanation": "`main` calls `Circle` on line 7 of src/app.ts.",
+    "node": "src/app.ts#main",
+    "view": "src/app.ts"
+  }
+]
+[
+  {
+    "kind": "entry_point",
+    "prompt": "Where does code in src/ start when it runs?",
+    "choices": [
+      {
+        "label": "src/lib/math.ts",
+        "id": "src/lib/math.ts",
+        "file": "src/lib/math.ts"
+      },
+      {
+        "label": "src/lib/shapes.ts",
+        "id": "src/lib/shapes.ts",
+        "file": "src/lib/shapes.ts"
+      },
+      {
+        "label": "src/app.ts",
+        "id": "src/app.ts",
+        "file": "src/app.ts"
+      },
+      {
+        "label": "src/store.ts",
+        "id": "src/store.ts",
         "file": "src/store.ts"
+      }
+    ],
+    "answer": 2,
+    "explanation": "`src/app.ts` is the starting file of code in src/, and the rest of the code is reached from there.",
+    "node": "src/app.ts",
+    "view": "layer:code-src"
+  },
+  {
+    "kind": "affected",
+    "prompt": "You change `Store.report` in src/store.ts. Which of these files uses it, so it could break?",
+    "choices": [
+      {
+        "label": "src/lib/shapes.ts",
+        "id": "src/lib/shapes.ts",
+        "file": "src/lib/shapes.ts"
+      },
+      {
+        "label": "src/lib/math.ts",
+        "id": "src/lib/math.ts",
+        "file": "src/lib/math.ts"
+      },
+      {
+        "label": "src/app.ts",
+        "id": "src/app.ts",
+        "file": "src/app.ts"
+      }
+    ],
+    "answer": 2,
+    "explanation": "`main` in src/app.ts calls `Store.report` (line 11), so a change to it can break that file.",
+    "node": "src/store.ts#Store.report",
+    "view": "src/store.ts#Store"
+  },
+  {
+    "kind": "calls",
+    "prompt": "Which of these does `Circle.area` (in src/lib/shapes.ts) call?",
+    "choices": [
+      {
+        "label": "main",
+        "id": "src/app.ts#main",
+        "file": "src/app.ts"
+      },
+      {
+        "label": "Circle.show",
+        "id": "src/lib/shapes.ts#Circle.show",
+        "file": "src/lib/shapes.ts"
+      },
+      {
+        "label": "Store.keep",
+        "id": "src/store.ts#Store.keep",
+        "file": "src/store.ts"
+      },
+      {
+        "label": "add",
+        "id": "src/lib/math.ts#add",
+        "file": "src/lib/math.ts"
+      }
+    ],
+    "answer": 3,
+    "explanation": "`Circle.area` calls `add` on line 19 of src/lib/shapes.ts.",
+    "node": "src/lib/shapes.ts#Circle.area",
+    "view": "src/lib/shapes.ts#Circle"
+  },
+  {
+    "kind": "called_by",
+    "prompt": "Which of these calls `add` (from src/lib/math.ts)?",
+    "choices": [
+      {
+        "label": "Store.report",
+        "id": "src/store.ts#Store.report",
+        "file": "src/store.ts"
+      },
+      {
+        "label": "Circle.area",
+        "id": "src/lib/shapes.ts#Circle.area",
+        "file": "src/lib/shapes.ts"
+      },
+      {
+        "label": "Store.keep",
+        "id": "src/store.ts#Store.keep",
+        "file": "src/store.ts"
+      },
+      {
+        "label": "Circle.show",
+        "id": "src/lib/shapes.ts#Circle.show",
+        "file": "src/lib/shapes.ts"
+      }
+    ],
+    "answer": 1,
+    "explanation": "`Circle.area` calls `add` on line 19 of src/lib/shapes.ts.",
+    "node": "src/lib/math.ts#add",
+    "view": "src/lib/math.ts"
+  },
+  {
+    "kind": "imports",
+    "prompt": "Which of these files does `src/lib/shapes.ts` load with an `import` line?",
+    "choices": [
+      {
+        "label": "src/store.ts",
+        "id": "src/store.ts",
+        "file": "src/store.ts"
+      },
+      {
+        "label": "src/lib/math.ts",
+        "id": "src/lib/math.ts",
+        "file": "src/lib/math.ts"
+      },
+      {
+        "label": "src/app.ts",
+        "id": "src/app.ts",
+        "file": "src/app.ts"
+      }
+    ],
+    "answer": 1,
+    "explanation": "src/lib/shapes.ts loads src/lib/math.ts on line 1.",
+    "node": "src/lib/shapes.ts",
+    "view": "layer:code-src"
+  },
+  {
+    "kind": "defined_in",
+    "prompt": "Which file holds `add`?",
+    "choices": [
+      {
+        "label": "src/lib/shapes.ts",
+        "id": "src/lib/shapes.ts",
+        "file": "src/lib/shapes.ts"
+      },
+      {
+        "label": "src/app.ts",
+        "id": "src/app.ts",
+        "file": "src/app.ts"
+      },
+      {
+        "label": "src/store.ts",
+        "id": "src/store.ts",
+        "file": "src/store.ts"
+      },
+      {
+        "label": "src/lib/math.ts",
+        "id": "src/lib/math.ts",
+        "file": "src/lib/math.ts"
+      }
+    ],
+    "answer": 3,
+    "explanation": "`add` is written in src/lib/math.ts, lines 2 to 4.",
+    "node": "src/lib/math.ts#add",
+    "view": "src/lib/math.ts"
+  },
+  {
+    "kind": "affected",
+    "prompt": "You change `Store` in src/store.ts. Which of these files uses it, so it could break?",
+    "choices": [
+      {
+        "label": "src/lib/shapes.ts",
+        "id": "src/lib/shapes.ts",
+        "file": "src/lib/shapes.ts"
+      },
+      {
+        "label": "src/lib/math.ts",
+        "id": "src/lib/math.ts",
+        "file": "src/lib/math.ts"
+      },
+      {
+        "label": "src/app.ts",
+        "id": "src/app.ts",
+        "file": "src/app.ts"
+      }
+    ],
+    "answer": 2,
+    "explanation": "`main` in src/app.ts calls `Store` (line 8), so a change to it can break that file.",
+    "node": "src/store.ts#Store",
+    "view": "src/store.ts"
+  },
+  {
+    "kind": "calls",
+    "prompt": "Which of these does `main` (in src/app.ts) call?",
+    "choices": [
+      {
+        "label": "Circle.constructor",
+        "id": "src/lib/shapes.ts#Circle.constructor",
+        "file": "src/lib/shapes.ts"
       },
       {
         "label": "Shape.area",
@@ -449,8 +479,8 @@ summary: It holds code in src/.
         "file": "src/lib/shapes.ts"
       },
       {
-        "label": "Circle.constructor",
-        "id": "src/lib/shapes.ts#Circle.constructor",
+        "label": "Circle",
+        "id": "src/lib/shapes.ts#Circle",
         "file": "src/lib/shapes.ts"
       },
       {
@@ -459,106 +489,16 @@ summary: It holds code in src/.
         "file": "src/lib/shapes.ts"
       }
     ],
-    "answer": 0,
-    "explanation": "`main` calls `Store` on line 8 of src/app.ts.",
-    "node": "src/app.ts#main",
-    "view": "src/app.ts"
-  },
-  {
-    "kind": "defined_in",
-    "prompt": "Which file holds `main`?",
-    "choices": [
-      {
-        "label": "src/lib/index.ts",
-        "id": "src/lib/index.ts",
-        "file": "src/lib/index.ts"
-      },
-      {
-        "label": "src/lib/math.ts",
-        "id": "src/lib/math.ts",
-        "file": "src/lib/math.ts"
-      },
-      {
-        "label": "src/lib/shapes.ts",
-        "id": "src/lib/shapes.ts",
-        "file": "src/lib/shapes.ts"
-      },
-      {
-        "label": "src/app.ts",
-        "id": "src/app.ts",
-        "file": "src/app.ts"
-      }
-    ],
-    "answer": 3,
-    "explanation": "`main` is written in src/app.ts, lines 5 to 12.",
-    "node": "src/app.ts#main",
-    "view": "src/app.ts"
-  },
-  {
-    "kind": "called_by",
-    "prompt": "Which of these calls `Store.report` (from src/store.ts)?",
-    "choices": [
-      {
-        "label": "Shape.describe",
-        "id": "src/lib/shapes.ts#Shape.describe",
-        "file": "src/lib/shapes.ts"
-      },
-      {
-        "label": "Store.keep",
-        "id": "src/store.ts#Store.keep",
-        "file": "src/store.ts"
-      },
-      {
-        "label": "main",
-        "id": "src/app.ts#main",
-        "file": "src/app.ts"
-      },
-      {
-        "label": "add",
-        "id": "src/lib/math.ts#add",
-        "file": "src/lib/math.ts"
-      }
-    ],
     "answer": 2,
-    "explanation": "`main` calls `Store.report` on line 11 of src/app.ts.",
-    "node": "src/store.ts#Store.report",
-    "view": "src/store.ts#Store"
+    "explanation": "`main` calls `Circle` on line 7 of src/app.ts.",
+    "node": "src/app.ts#main",
+    "view": "src/app.ts"
   }
 ]
 [
   {
-    "kind": "calls",
-    "prompt": "Which of these does `main` (in src/app.ts) call?",
-    "choices": [
-      {
-        "label": "add",
-        "id": "src/lib/math.ts#add",
-        "file": "src/lib/math.ts"
-      },
-      {
-        "label": "Shape.area",
-        "id": "src/lib/shapes.ts#Shape.area",
-        "file": "src/lib/shapes.ts"
-      },
-      {
-        "label": "Shape.describe",
-        "id": "src/lib/shapes.ts#Shape.describe",
-        "file": "src/lib/shapes.ts"
-      },
-      {
-        "label": "Circle.constructor",
-        "id": "src/lib/shapes.ts#Circle.constructor",
-        "file": "src/lib/shapes.ts"
-      }
-    ],
-    "answer": 0,
-    "explanation": "`main` calls `add` on line 6 of src/app.ts.",
-    "node": "src/app.ts#main",
-    "view": "src/app.ts"
-  },
-  {
-    "kind": "defined_in",
-    "prompt": "Which file holds `add`?",
+    "kind": "entry_point",
+    "prompt": "Where does code in src/ start when it runs?",
     "choices": [
       {
         "label": "src/app.ts",
@@ -566,14 +506,14 @@ summary: It holds code in src/.
         "file": "src/app.ts"
       },
       {
-        "label": "src/lib/math.ts",
-        "id": "src/lib/math.ts",
-        "file": "src/lib/math.ts"
-      },
-      {
         "label": "src/store.ts",
         "id": "src/store.ts",
         "file": "src/store.ts"
+      },
+      {
+        "label": "src/lib/math.ts",
+        "id": "src/lib/math.ts",
+        "file": "src/lib/math.ts"
       },
       {
         "label": "src/lib/shapes.ts",
@@ -581,69 +521,9 @@ summary: It holds code in src/.
         "file": "src/lib/shapes.ts"
       }
     ],
-    "answer": 1,
-    "explanation": "`add` is written in src/lib/math.ts, lines 2 to 4.",
-    "node": "src/lib/math.ts#add",
-    "view": "src/lib/math.ts"
-  },
-  {
-    "kind": "called_by",
-    "prompt": "Which of these calls `Store.report` (from src/store.ts)?",
-    "choices": [
-      {
-        "label": "add",
-        "id": "src/lib/math.ts#add",
-        "file": "src/lib/math.ts"
-      },
-      {
-        "label": "Store.keep",
-        "id": "src/store.ts#Store.keep",
-        "file": "src/store.ts"
-      },
-      {
-        "label": "main",
-        "id": "src/app.ts#main",
-        "file": "src/app.ts"
-      },
-      {
-        "label": "Circle.constructor",
-        "id": "src/lib/shapes.ts#Circle.constructor",
-        "file": "src/lib/shapes.ts"
-      }
-    ],
-    "answer": 2,
-    "explanation": "`main` calls `Store.report` on line 11 of src/app.ts.",
-    "node": "src/store.ts#Store.report",
-    "view": "src/store.ts#Store"
-  },
-  {
-    "kind": "imports",
-    "prompt": "Which of these files does `src/lib/shapes.ts` load with an `import` line?",
-    "choices": [
-      {
-        "label": "src/lib/index.ts",
-        "id": "src/lib/index.ts",
-        "file": "src/lib/index.ts"
-      },
-      {
-        "label": "src/app.ts",
-        "id": "src/app.ts",
-        "file": "src/app.ts"
-      },
-      {
-        "label": "src/lib/math.ts",
-        "id": "src/lib/math.ts",
-        "file": "src/lib/math.ts"
-      },
-      {
-        "label": "src/store.ts",
-        "id": "src/store.ts",
-        "file": "src/store.ts"
-      }
-    ],
-    "answer": 2,
-    "explanation": "src/lib/shapes.ts loads src/lib/math.ts on line 1.",
-    "node": "src/lib/shapes.ts",
+    "answer": 0,
+    "explanation": "`src/app.ts` is the starting file of code in src/, and the rest of the code is reached from there.",
+    "node": "src/app.ts",
     "view": "layer:code-src"
   },
   {
@@ -651,19 +531,14 @@ summary: It holds code in src/.
     "prompt": "You change `Store` in src/store.ts. Which of these files uses it, so it could break?",
     "choices": [
       {
-        "label": "src/lib/index.ts",
-        "id": "src/lib/index.ts",
-        "file": "src/lib/index.ts"
+        "label": "src/lib/shapes.ts",
+        "id": "src/lib/shapes.ts",
+        "file": "src/lib/shapes.ts"
       },
       {
         "label": "src/app.ts",
         "id": "src/app.ts",
         "file": "src/app.ts"
-      },
-      {
-        "label": "src/lib/shapes.ts",
-        "id": "src/lib/shapes.ts",
-        "file": "src/lib/shapes.ts"
       },
       {
         "label": "src/lib/math.ts",
@@ -678,43 +553,123 @@ summary: It holds code in src/.
   },
   {
     "kind": "calls",
-    "prompt": "Which of these does `main` (in src/app.ts) call?",
+    "prompt": "Which of these does `Circle.area` (in src/lib/shapes.ts) call?",
     "choices": [
-      {
-        "label": "Shape.area",
-        "id": "src/lib/shapes.ts#Shape.area",
-        "file": "src/lib/shapes.ts"
-      },
-      {
-        "label": "Circle.constructor",
-        "id": "src/lib/shapes.ts#Circle.constructor",
-        "file": "src/lib/shapes.ts"
-      },
       {
         "label": "Shape.describe",
         "id": "src/lib/shapes.ts#Shape.describe",
         "file": "src/lib/shapes.ts"
       },
       {
-        "label": "Store.keep",
-        "id": "src/store.ts#Store.keep",
+        "label": "main",
+        "id": "src/app.ts#main",
+        "file": "src/app.ts"
+      },
+      {
+        "label": "Store.report",
+        "id": "src/store.ts#Store.report",
         "file": "src/store.ts"
+      },
+      {
+        "label": "add",
+        "id": "src/lib/math.ts#add",
+        "file": "src/lib/math.ts"
       }
     ],
     "answer": 3,
-    "explanation": "`main` calls `Store.keep` on line 9 of src/app.ts.",
-    "node": "src/app.ts#main",
-    "view": "src/app.ts"
+    "explanation": "`Circle.area` calls `add` on line 19 of src/lib/shapes.ts.",
+    "node": "src/lib/shapes.ts#Circle.area",
+    "view": "src/lib/shapes.ts#Circle"
+  },
+  {
+    "kind": "called_by",
+    "prompt": "Which of these calls `add` (from src/lib/math.ts)?",
+    "choices": [
+      {
+        "label": "Circle.area",
+        "id": "src/lib/shapes.ts#Circle.area",
+        "file": "src/lib/shapes.ts"
+      },
+      {
+        "label": "Store.report",
+        "id": "src/store.ts#Store.report",
+        "file": "src/store.ts"
+      },
+      {
+        "label": "Store.keep",
+        "id": "src/store.ts#Store.keep",
+        "file": "src/store.ts"
+      },
+      {
+        "label": "Circle.constructor",
+        "id": "src/lib/shapes.ts#Circle.constructor",
+        "file": "src/lib/shapes.ts"
+      }
+    ],
+    "answer": 0,
+    "explanation": "`Circle.area` calls `add` on line 19 of src/lib/shapes.ts.",
+    "node": "src/lib/math.ts#add",
+    "view": "src/lib/math.ts"
+  },
+  {
+    "kind": "imports",
+    "prompt": "Which of these files does `src/lib/shapes.ts` load with an `import` line?",
+    "choices": [
+      {
+        "label": "src/lib/math.ts",
+        "id": "src/lib/math.ts",
+        "file": "src/lib/math.ts"
+      },
+      {
+        "label": "src/store.ts",
+        "id": "src/store.ts",
+        "file": "src/store.ts"
+      },
+      {
+        "label": "src/app.ts",
+        "id": "src/app.ts",
+        "file": "src/app.ts"
+      }
+    ],
+    "answer": 0,
+    "explanation": "src/lib/shapes.ts loads src/lib/math.ts on line 1.",
+    "node": "src/lib/shapes.ts",
+    "view": "layer:code-src"
   },
   {
     "kind": "defined_in",
-    "prompt": "Which file holds `main`?",
+    "prompt": "Which file holds `add`?",
     "choices": [
       {
-        "label": "src/lib/index.ts",
-        "id": "src/lib/index.ts",
-        "file": "src/lib/index.ts"
+        "label": "src/lib/shapes.ts",
+        "id": "src/lib/shapes.ts",
+        "file": "src/lib/shapes.ts"
       },
+      {
+        "label": "src/app.ts",
+        "id": "src/app.ts",
+        "file": "src/app.ts"
+      },
+      {
+        "label": "src/lib/math.ts",
+        "id": "src/lib/math.ts",
+        "file": "src/lib/math.ts"
+      },
+      {
+        "label": "src/store.ts",
+        "id": "src/store.ts",
+        "file": "src/store.ts"
+      }
+    ],
+    "answer": 2,
+    "explanation": "`add` is written in src/lib/math.ts, lines 2 to 4.",
+    "node": "src/lib/math.ts#add",
+    "view": "src/lib/math.ts"
+  },
+  {
+    "kind": "affected",
+    "prompt": "You change `Store.report` in src/store.ts. Which of these files uses it, so it could break?",
+    "choices": [
       {
         "label": "src/lib/math.ts",
         "id": "src/lib/math.ts",
@@ -726,24 +681,29 @@ summary: It holds code in src/.
         "file": "src/app.ts"
       },
       {
-        "label": "src/store.ts",
-        "id": "src/store.ts",
-        "file": "src/store.ts"
+        "label": "src/lib/shapes.ts",
+        "id": "src/lib/shapes.ts",
+        "file": "src/lib/shapes.ts"
       }
     ],
-    "answer": 2,
-    "explanation": "`main` is written in src/app.ts, lines 5 to 12.",
-    "node": "src/app.ts#main",
-    "view": "src/app.ts"
+    "answer": 1,
+    "explanation": "`main` in src/app.ts calls `Store.report` (line 11), so a change to it can break that file.",
+    "node": "src/store.ts#Store.report",
+    "view": "src/store.ts#Store"
   },
   {
-    "kind": "called_by",
-    "prompt": "Which of these calls `Store` (from src/store.ts)?",
+    "kind": "calls",
+    "prompt": "Which of these does `main` (in src/app.ts) call?",
     "choices": [
       {
-        "label": "Store.keep",
-        "id": "src/store.ts#Store.keep",
-        "file": "src/store.ts"
+        "label": "Shape.describe",
+        "id": "src/lib/shapes.ts#Shape.describe",
+        "file": "src/lib/shapes.ts"
+      },
+      {
+        "label": "Circle.constructor",
+        "id": "src/lib/shapes.ts#Circle.constructor",
+        "file": "src/lib/shapes.ts"
       },
       {
         "label": "add",
@@ -751,19 +711,14 @@ summary: It holds code in src/.
         "file": "src/lib/math.ts"
       },
       {
-        "label": "main",
-        "id": "src/app.ts#main",
-        "file": "src/app.ts"
-      },
-      {
-        "label": "Circle.show",
-        "id": "src/lib/shapes.ts#Circle.show",
+        "label": "Shape.area",
+        "id": "src/lib/shapes.ts#Shape.area",
         "file": "src/lib/shapes.ts"
       }
     ],
     "answer": 2,
-    "explanation": "`main` calls `Store` on line 8 of src/app.ts.",
-    "node": "src/store.ts#Store",
-    "view": "src/store.ts"
+    "explanation": "`main` calls `add` on line 6 of src/app.ts.",
+    "node": "src/app.ts#main",
+    "view": "src/app.ts"
   }
 ]

@@ -46,11 +46,24 @@ pub(super) struct BridgeSpec {
 
 pub(super) struct GeneralBridge {
     pub(super) from_file: usize,
+    pub(super) from_group: usize,
     pub(super) from_node: usize,
     pub(super) to_file: usize,
     pub(super) to_group: usize,
     pub(super) to_node: usize,
     pub(super) weight: usize,
+}
+
+pub(super) struct GeneralBridgeSpec {
+    pub(super) sender_pos: usize,
+    pub(super) answer_pos: usize,
+    pub(super) from_file: usize,
+    pub(super) from_node: usize,
+    pub(super) to_file: usize,
+    pub(super) to_node: usize,
+    pub(super) path: String,
+    pub(super) from: CodePlace,
+    pub(super) to: CodePlace,
 }
 
 pub(super) fn cap_general_bridges(
@@ -135,6 +148,327 @@ pub(super) fn build_general_bridge_specs(
             })
         })
         .collect()
+}
+
+pub(super) fn build_general_bank_bridge_specs(
+    nodes: &[Node],
+    groups: &[GeneralGroup],
+    group_to_sender_pos: &BTreeMap<usize, usize>,
+    group_to_answer_pos: &BTreeMap<usize, usize>,
+    chosen: &[GeneralBridge],
+) -> Vec<GeneralBridgeSpec> {
+    chosen
+        .iter()
+        .filter_map(|cand| {
+            let &sender_pos = group_to_sender_pos.get(&cand.from_group)?;
+            let &answer_pos = group_to_answer_pos.get(&cand.to_group)?;
+            Some(GeneralBridgeSpec {
+                sender_pos,
+                answer_pos,
+                from_file: cand.from_file,
+                from_node: cand.from_node,
+                to_file: cand.to_file,
+                to_node: cand.to_node,
+                path: bridge_target_name(nodes, cand.to_file, cand.to_node),
+                from: CodePlace {
+                    part: groups[cand.from_group].part,
+                    file: cand.from_file,
+                    function: (cand.from_node != cand.from_file).then_some(cand.from_node),
+                    line: nodes[cand.from_node].start_line.unwrap_or(1),
+                },
+                to: CodePlace {
+                    part: groups[cand.to_group].part,
+                    file: cand.to_file,
+                    function: (cand.to_node != cand.to_file).then_some(cand.to_node),
+                    line: nodes[cand.to_node].start_line.unwrap_or(1),
+                },
+            })
+        })
+        .collect()
+}
+
+/// 2D-clustered assembly for `layout_general`: arranges sending grounds on the
+/// back bank (`z = near`) and answering grounds on the front bank (`z <= gap_edge`),
+/// keeps every ground in a compact 2D row/column footprint, and routes straight
+/// non-crossing bridges across the central aisle (`GAP`).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn assemble_general_scene(
+    index: &GraphIndex,
+    senders: &[GroundInput<'_>],
+    answers: &[GroundInput<'_>],
+    bridge_specs: &[GeneralBridgeSpec],
+    first_rank: &BTreeMap<usize, usize>,
+    left_out_bridges: usize,
+) -> PartsScene {
+    if senders.is_empty() {
+        return PartsScene {
+            grounds: Vec::new(),
+            bridges: Vec::new(),
+            left_out_bridges,
+            other_requests: 0,
+            left_out_features: 0,
+        };
+    }
+    if answers.is_empty() {
+        let rows = rows_of_ordered(index, senders[0].draft, first_rank, false);
+        let width = content_width(&rows) + 2.0 * GROUND_MARGIN;
+        let depth = ground_depth(rows.len());
+        let ground = place_input_ground(
+            index,
+            &senders[0],
+            GroundSide::Sends,
+            rows,
+            (0.0, width),
+            (0.0, depth),
+            |row| GROUND_MARGIN + row as f32 * (SLAB_DEPTH + ROW_GAP),
+        );
+        return PartsScene {
+            grounds: vec![ground],
+            bridges: Vec::new(),
+            left_out_bridges,
+            other_requests: 0,
+            left_out_features: 0,
+        };
+    }
+
+    let sender_count = senders.len();
+
+    // 1. Place answering grounds side by side along `x`, flush along the gap
+    //    edge (`z = gap_edge`). Rows are already shaped into a compact 2D grid
+    //    by `layout_general`, so we preserve those explicit rows directly.
+    let answer_rows: Vec<Vec<Vec<SlabDraft>>> = answers
+        .iter()
+        .map(|ans| rows_of_ordered(index, ans.draft, first_rank, false))
+        .collect();
+    let gap_edge = answer_rows
+        .iter()
+        .map(|rows| ground_depth(rows.len()))
+        .fold(0.0_f32, f32::max);
+
+    let mut answer_grounds: Vec<PartsGround> = Vec::with_capacity(answers.len());
+    let mut x = 0.0_f32;
+    for (ans, rows) in answers.iter().zip(answer_rows) {
+        let width = content_width(&rows) + 2.0 * GROUND_MARGIN;
+        let depth = ground_depth(rows.len());
+        let ground = place_input_ground(
+            index,
+            ans,
+            GroundSide::Answers,
+            rows,
+            (x, width),
+            (gap_edge - depth, depth),
+            |row| gap_edge - GROUND_MARGIN - SLAB_DEPTH - row as f32 * (SLAB_DEPTH + ROW_GAP),
+        );
+        answer_grounds.push(ground);
+        x += width + GROUND_GAP_X;
+    }
+    let answer_span_right = (x - GROUND_GAP_X).max(0.0);
+
+    // 2. Map each bridge spec to its landing block on row 0 of an answering
+    //    ground so bridges cross only open aisle air without intersecting blocks.
+    let mut to_blocks: BTreeMap<BlockRef, Vec<usize>> = BTreeMap::new();
+    for (idx, spec) in bridge_specs.iter().enumerate() {
+        let Some(ans_ground) = answer_grounds.get(spec.answer_pos) else {
+            continue;
+        };
+        let found = ans_ground.slabs.iter().enumerate().find_map(|(s, slab)| {
+            if slab.file != spec.to_file || slab.row != 0 {
+                return None;
+            }
+            let b = slab
+                .blocks
+                .iter()
+                .position(|block| block.node == spec.to_node)
+                .unwrap_or(0);
+            (!slab.blocks.is_empty()).then_some(BlockRef {
+                ground: sender_count + spec.answer_pos,
+                slab: s,
+                block: b,
+            })
+        });
+        if let Some(block_ref) = found {
+            to_blocks.entry(block_ref).or_default().push(idx);
+        }
+    }
+
+    let mut lanes: Vec<(usize, BlockRef, f32)> = Vec::new();
+    for (block, indices) in to_blocks {
+        let ans_idx = block.ground - sender_count;
+        let area = answer_grounds[ans_idx].slabs[block.slab].blocks[block.block].area;
+        let count = indices.len() as f32;
+        let filled = count * BRIDGE_WIDTH + (count - 1.0) * LANE_GAP;
+        let mut lane_x = area.x + (area.width - filled) / 2.0;
+        for idx in indices {
+            lanes.push((idx, block, lane_x));
+            lane_x += BRIDGE_WIDTH + LANE_GAP;
+        }
+    }
+    lanes.sort_by(|a, b| a.2.total_cmp(&b.2));
+
+    // 3. Measure and horizontally position the sending bank (`1..=3` grounds)
+    //    directly across the aisle from their target bridge lanes.
+    let sender_rows: Vec<Vec<Vec<SlabDraft>>> = senders
+        .iter()
+        .map(|s| rows_of_ordered(index, s.draft, first_rank, false))
+        .collect();
+    let mut sender_widths: Vec<f32> = Vec::with_capacity(sender_count);
+    let mut sender_xs: Vec<f32> = Vec::with_capacity(sender_count);
+
+    for (i, rows) in sender_rows.iter().enumerate() {
+        let natural_w = content_width(rows) + 2.0 * GROUND_MARGIN;
+        let my_lanes: Vec<f32> = lanes
+            .iter()
+            .filter(|(idx, _, _)| bridge_specs[*idx].sender_pos == i)
+            .map(|&(_, _, lx)| lx)
+            .collect();
+        let (width, desired_center) = if my_lanes.is_empty() {
+            let slot = if sender_count == 1 {
+                answer_span_right / 2.0
+            } else {
+                answer_span_right * (i as f32 + 0.5) / sender_count as f32
+            };
+            (natural_w, slot)
+        } else {
+            let low = my_lanes.iter().copied().fold(f32::INFINITY, f32::min);
+            let high = my_lanes
+                .iter()
+                .map(|lx| lx + BRIDGE_WIDTH)
+                .fold(f32::NEG_INFINITY, f32::max);
+            let span_w = (high - low) + 2.0 * GROUND_MARGIN;
+            let max_expanded = if sender_count == 1 {
+                natural_w.max(span_w)
+            } else {
+                natural_w.max(span_w.min(natural_w + 180.0))
+            };
+            (max_expanded, (low + high) / 2.0)
+        };
+        sender_widths.push(width);
+        sender_xs.push(desired_center - width / 2.0);
+    }
+
+    // Keep multiple sending grounds cleanly separated by `GROUND_GAP_X` and
+    // balanced over the answering bank.
+    if sender_count >= 2 {
+        for i in 1..sender_count {
+            let min_x = sender_xs[i - 1] + sender_widths[i - 1] + GROUND_GAP_X;
+            if sender_xs[i] < min_x {
+                sender_xs[i] = min_x;
+            }
+        }
+        let bank_left = sender_xs[0];
+        let bank_right = sender_xs[sender_count - 1] + sender_widths[sender_count - 1];
+        let bank_mid = (bank_left + bank_right) / 2.0;
+        let ans_mid = answer_span_right / 2.0;
+        let shift = (ans_mid - bank_mid).clamp(-120.0, 120.0);
+        // Apply centering shift only if it doesn't reduce the number of
+        // bridges landing cleanly on their sending ground.
+        let count_hits = |delta: f32| -> usize {
+            lanes
+                .iter()
+                .filter(|&&(idx, _, lx)| {
+                    let s = bridge_specs[idx].sender_pos;
+                    let left = sender_xs[s] + delta + GROUND_MARGIN - 0.5;
+                    let right = sender_xs[s] + delta + sender_widths[s] - GROUND_MARGIN + 0.5;
+                    lx >= left && lx + BRIDGE_WIDTH <= right
+                })
+                .count()
+        };
+        if count_hits(shift) >= count_hits(0.0) {
+            for sx in &mut sender_xs {
+                *sx += shift;
+            }
+        }
+    }
+
+    let near = gap_edge + GAP;
+    let mut grounds: Vec<PartsGround> = Vec::with_capacity(sender_count + answer_grounds.len());
+    for ((sender, rows), (&sx, &sw)) in senders
+        .iter()
+        .zip(sender_rows)
+        .zip(sender_xs.iter().zip(sender_widths.iter()))
+    {
+        let depth = ground_depth(rows.len());
+        let ground = place_input_ground(
+            index,
+            sender,
+            GroundSide::Sends,
+            rows,
+            (sx, sw),
+            (near, depth),
+            |row| near + GROUND_MARGIN + row as f32 * (SLAB_DEPTH + ROW_GAP),
+        );
+        grounds.push(ground);
+    }
+    grounds.extend(answer_grounds);
+
+    // 4. Emit only bridges that start cleanly on their sending ground's front
+    //    edge and land unobstructed on their target block's gap-facing wall.
+    let mut bridges = Vec::with_capacity(lanes.len());
+    let mut dropped_bridges = 0usize;
+    for (idx, to_block, lane_x) in lanes {
+        let spec = &bridge_specs[idx];
+        let from_ground = &grounds[spec.sender_pos];
+        let left_bound = from_ground.area.x + GROUND_MARGIN - 0.5;
+        let right_bound = from_ground.area.x + from_ground.area.width - GROUND_MARGIN + 0.5;
+        if lane_x < left_bound || lane_x + BRIDGE_WIDTH > right_bound {
+            dropped_bridges += 1;
+            continue;
+        }
+        let Some(from_slab) = from_ground
+            .slabs
+            .iter()
+            .position(|slab| slab.file == spec.from_file)
+        else {
+            dropped_bridges += 1;
+            continue;
+        };
+        let from_block = from_ground.slabs[from_slab]
+            .blocks
+            .iter()
+            .position(|block| block.node == spec.from_node)
+            .map(|block| BlockRef {
+                ground: spec.sender_pos,
+                slab: from_slab,
+                block,
+            });
+        let end = grounds[to_block.ground].slabs[to_block.slab].blocks[to_block.block].area;
+        let start_z = end.z + end.depth;
+        bridges.push(PartsBridge {
+            method: None,
+            path: spec.path.clone(),
+            from: spec.from.clone(),
+            to: spec.to.clone(),
+            from_slab: SlabRef {
+                ground: spec.sender_pos,
+                slab: from_slab,
+            },
+            from_block,
+            to_block,
+            area: Box3 {
+                x: lane_x,
+                y: SLAB_HEIGHT,
+                z: start_z,
+                width: BRIDGE_WIDTH,
+                height: BRIDGE_HEIGHT,
+                depth: near + GROUND_MARGIN - start_z,
+            },
+        });
+    }
+
+    let mut scene = PartsScene {
+        grounds,
+        bridges,
+        left_out_bridges: left_out_bridges + dropped_bridges,
+        other_requests: 0,
+        left_out_features: 0,
+    };
+    let left = scene
+        .grounds
+        .iter()
+        .map(|ground| ground.area.x)
+        .fold(f32::INFINITY, f32::min);
+    scene.shift_x(-left);
+    scene
 }
 
 /// Shared 3D geometry assembly for `build_parts`, `layout_general`, and

@@ -69,8 +69,8 @@ pub(crate) fn find(grammar: Grammar, root: Node, bytes: &[u8]) -> Found {
         Grammar::Rust => rust(root, bytes),
         Grammar::Python => python(root, bytes),
         Grammar::TypeScript | Grammar::Tsx => script::find(root, bytes),
-        // Put together for the whole package: see `cobra`.
-        Grammar::Go => Found::default(),
+        // Put together for the whole package (Go: see `cobra`), or not yet extracted.
+        _ => Found::default(),
     };
     found
         .commands

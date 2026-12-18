@@ -166,12 +166,12 @@ fn render_image_pane(image: &ScreenImage, kind: ArtifactKind, theme: &ThemeToken
     // Size the viewport closely to the image's natural aspect ratio so there is
     // never a huge empty box around a wide or tall visual.
     let (box_w, box_h) = if aspect >= 1.0 {
-        let w = (aspect * 380.0).clamp(420.0, 620.0);
+        let w = (aspect * 380.0).clamp(420.0, 580.0);
         let h = (w / aspect).clamp(240.0, 460.0);
         (w, h)
     } else {
         let h = 460.0_f32;
-        let w = (h * aspect).clamp(320.0, 560.0);
+        let w = (h * aspect).clamp(320.0, 540.0);
         (w, h)
     };
     let render_img = image.render_image();
@@ -395,7 +395,7 @@ fn render_companion_pane(
         .id("visual-lightbox-companion")
         .debug_selector(|| "visual-lightbox-companion".to_string())
         .relative()
-        .w(px(336.0))
+        .w(px(376.0))
         .flex_shrink_0()
         .flex()
         .flex_col()

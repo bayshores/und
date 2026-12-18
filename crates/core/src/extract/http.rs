@@ -40,6 +40,7 @@ pub(crate) fn find(grammar: Grammar, root: Node, bytes: &[u8]) -> Vec<RawHttp> {
         Grammar::Python => python(root, bytes),
         Grammar::Rust => rust(root, bytes),
         Grammar::Go => go(root, bytes),
+        _ => Vec::new(),
     }
 }
 

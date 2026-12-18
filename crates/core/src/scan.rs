@@ -73,6 +73,9 @@ pub struct ScanReport {
     /// Code files left out because they contain binary bytes (a NUL byte in
     /// the first 8 KB or invalid UTF-8).
     pub skipped_binary: Vec<String>,
+    /// Exact skip reason for each entry in `skipped_binary` (`ContainsNulByte`
+    /// vs `InvalidUtf8`), so callers never mislabel a NUL-byte file as invalid UTF-8.
+    pub skipped_binary_reasons: Vec<(String, BinarySkipReason)>,
     pub db_path: PathBuf,
     /// Whether the map was saved in the project (or `--db`) or fell back to
     /// und's private cache folder because `.und` is read-only.
@@ -111,24 +114,43 @@ enum FileOutcome {
     },
 }
 
+/// Why a code file was skipped as binary/unreadable text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BinarySkipReason {
+    /// Contains a NUL (`\0`) byte in the first 8 KB.
+    ContainsNulByte,
+    /// Contains bytes that are not valid UTF-8.
+    InvalidUtf8,
+}
+
+impl BinarySkipReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            BinarySkipReason::ContainsNulByte => "contains NUL byte / binary",
+            BinarySkipReason::InvalidUtf8 => "not valid UTF-8 text",
+        }
+    }
+}
+
 /// What happened when reading and parsing one code file.
 enum CodeOutcome {
     Parsed(Box<Processed>),
-    Binary,
+    Binary(BinarySkipReason),
     Failed(String),
 }
 
 /// How many leading bytes to check for NUL when detecting binary files.
 const BINARY_CHECK_BYTES: usize = 8192;
 
-/// Returns `Some(text)` when `bytes` are valid UTF-8 and contain no NUL byte in
-/// the first 8 KB. Otherwise returns `None` so binary files are skipped cleanly.
-fn as_utf8_source(bytes: &[u8]) -> Option<&str> {
+/// Returns `Ok(text)` when `bytes` are valid UTF-8 and contain no NUL byte in
+/// the first 8 KB. Otherwise returns the exact [`BinarySkipReason`] so NUL-byte
+/// files are never mislabeled as invalid UTF-8.
+fn as_utf8_source(bytes: &[u8]) -> std::result::Result<&str, BinarySkipReason> {
     let prefix = &bytes[..bytes.len().min(BINARY_CHECK_BYTES)];
     if prefix.contains(&0) {
-        return None;
+        return Err(BinarySkipReason::ContainsNulByte);
     }
-    std::str::from_utf8(bytes).ok()
+    std::str::from_utf8(bytes).map_err(|_| BinarySkipReason::InvalidUtf8)
 }
 
 /// What happened to one source file during the scan.
@@ -386,6 +408,7 @@ fn try_fast_unchanged_scan(
         problems: Vec::new(),
         skipped_large: skipped_large.to_vec(),
         skipped_binary: Vec::new(),
+        skipped_binary_reasons: Vec::new(),
         db_path: db_path.to_path_buf(),
         map_location: store.map_location(),
         elapsed: started.elapsed(),
@@ -451,6 +474,7 @@ fn scan_inner(
             problems: Vec::new(),
             skipped_large,
             skipped_binary: Vec::new(),
+            skipped_binary_reasons: Vec::new(),
             db_path,
             map_location: MapLocation::InProject,
             elapsed: started.elapsed(),
@@ -565,6 +589,7 @@ fn scan_inner(
     let mut summaries = Vec::new();
     let mut problems = Vec::new();
     let mut skipped_binary = Vec::new();
+    let mut skipped_binary_reasons = Vec::new();
     let mut hashes: Vec<Option<(String, bool, bool)>> = Vec::with_capacity(found.len());
     // The hash of the own lines of each definition, per file.
     let mut body_of: Vec<Vec<Option<String>>> = Vec::with_capacity(found.len());
@@ -597,8 +622,9 @@ fn scan_inner(
                     }
                 }
             }
-            FileOutcome::Code(CodeOutcome::Binary) => {
+            FileOutcome::Code(CodeOutcome::Binary(reason)) => {
                 skipped_binary.push(file.path.clone());
+                skipped_binary_reasons.push((file.path.clone(), reason));
                 continue;
             }
             FileOutcome::Code(CodeOutcome::Failed(reason)) => {
@@ -653,6 +679,7 @@ fn scan_inner(
             problems,
             skipped_large,
             skipped_binary,
+            skipped_binary_reasons,
             db_path,
             map_location: MapLocation::InProject,
             elapsed: started.elapsed(),
@@ -908,6 +935,7 @@ fn scan_inner(
         problems,
         skipped_large,
         skipped_binary,
+        skipped_binary_reasons,
         db_path,
         map_location: store.map_location(),
         elapsed: started.elapsed(),
@@ -978,8 +1006,9 @@ fn process_code_file(
         Ok(bytes) => bytes,
         Err(e) => return CodeOutcome::Failed(format!("could not read: {e}")),
     };
-    let Some(source) = as_utf8_source(&bytes) else {
-        return CodeOutcome::Binary;
+    let source = match as_utf8_source(&bytes) {
+        Ok(source) => source,
+        Err(reason) => return CodeOutcome::Binary(reason),
     };
     let hash = blake3::hash(&bytes).to_hex().to_string();
 
@@ -1582,6 +1611,21 @@ mod tests {
         assert_eq!(first.files[0].path, "good.py");
         assert_eq!(first.files_total, 1);
         assert_eq!(first.skipped_binary, vec!["bad_utf8.py", "nul_blob.py"]);
+        assert_eq!(
+            first.skipped_binary_reasons,
+            vec![
+                ("bad_utf8.py".to_string(), BinarySkipReason::InvalidUtf8),
+                ("nul_blob.py".to_string(), BinarySkipReason::ContainsNulByte),
+            ]
+        );
+        assert_eq!(
+            BinarySkipReason::ContainsNulByte.as_str(),
+            "contains NUL byte / binary"
+        );
+        assert_eq!(
+            BinarySkipReason::InvalidUtf8.as_str(),
+            "not valid UTF-8 text"
+        );
         let py = first.stats.get("python").expect("python stats");
         assert_eq!(py.files, 1);
         assert_eq!(py.refs_outside, 0);

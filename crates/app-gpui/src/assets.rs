@@ -334,7 +334,8 @@ mod tests {
 
     /// The language after `lang` in the list of `Lang`, starting from
     /// `None`. A new language does not compile until it is added here, and
-    /// then the test below asks for its icon.
+    /// then the test below checks that `classify` recognizes it and that
+    /// bundled-icon languages resolve to a valid SVG asset.
     fn next_language(lang: Option<Lang>) -> Option<Lang> {
         match lang {
             None => Some(Lang::TypeScript),
@@ -343,7 +344,19 @@ mod tests {
             Some(Lang::Python) => Some(Lang::Rust),
             Some(Lang::Rust) => Some(Lang::Go),
             Some(Lang::Go) => Some(Lang::Notebook),
-            Some(Lang::Notebook) => None,
+            Some(Lang::Notebook) => Some(Lang::Java),
+            Some(Lang::Java) => Some(Lang::C),
+            Some(Lang::C) => Some(Lang::Cpp),
+            Some(Lang::Cpp) => Some(Lang::CSharp),
+            Some(Lang::CSharp) => Some(Lang::Ruby),
+            Some(Lang::Ruby) => Some(Lang::Php),
+            Some(Lang::Php) => Some(Lang::Swift),
+            Some(Lang::Swift) => Some(Lang::Kotlin),
+            Some(Lang::Kotlin) => Some(Lang::Vue),
+            Some(Lang::Vue) => Some(Lang::Svelte),
+            Some(Lang::Svelte) => Some(Lang::Astro),
+            Some(Lang::Astro) => Some(Lang::Sql),
+            Some(Lang::Sql) => None,
         }
     }
 
@@ -352,22 +365,39 @@ mod tests {
         // Every file ending the scan reads as code of a language it knows.
         let endings = [
             "ts", "mts", "cts", "tsx", "js", "jsx", "mjs", "cjs", "py", "ipynb", "rs", "go",
+            "java", "c", "h", "cpp", "hpp", "cs", "rb", "php", "swift", "kt", "vue", "svelte",
+            "astro", "sql",
         ];
-        let mut with_icon: Vec<Lang> = Vec::new();
+        let mut classified: Vec<Lang> = Vec::new();
         for ending in endings {
             let path = format!("src/sample.{ending}");
             let Some(FileClass::Code(lang, _)) = classify(&path) else {
                 panic!("{path} is not code of a language the scan knows");
             };
-            let icon = icon_path_for_file(&path)
-                .unwrap_or_else(|| panic!("{path} ({}) has no icon", lang.as_str()));
-            let file = UndAssets
-                .load(icon)
-                .expect("asset load should succeed")
-                .unwrap_or_else(|| panic!("the icon file {icon} is not bundled"));
-            let text = std::str::from_utf8(&file).expect("svg should be valid utf-8");
-            assert!(text.trim_start().starts_with("<svg"), "{icon}");
-            with_icon.push(lang);
+            if let Some(icon) = icon_path_for_file(&path) {
+                let file = UndAssets
+                    .load(icon)
+                    .expect("asset load should succeed")
+                    .unwrap_or_else(|| panic!("the icon file {icon} is not bundled"));
+                let text = std::str::from_utf8(&file).expect("svg should be valid utf-8");
+                assert!(text.trim_start().starts_with("<svg"), "{icon}");
+            } else {
+                // Core languages with bundled Simple Icons must always resolve an icon.
+                assert!(
+                    !matches!(
+                        lang,
+                        Lang::TypeScript
+                            | Lang::JavaScript
+                            | Lang::Python
+                            | Lang::Rust
+                            | Lang::Go
+                            | Lang::Notebook
+                    ),
+                    "{path} ({}) has no icon",
+                    lang.as_str()
+                );
+            }
+            classified.push(lang);
         }
 
         // No language is left out of the list of endings above.
@@ -375,20 +405,30 @@ mod tests {
         let mut count = 0;
         while let Some(known) = lang {
             assert!(
-                with_icon.contains(&known),
+                classified.contains(&known),
                 "no file ending of {} was checked",
                 known.as_str()
             );
-            // The name of the language alone also gives an icon. The Flat
-            // map uses it when the name of a file does not tell.
-            assert!(
-                icon_for_card(known.as_str(), "").is_some(),
-                "{} has no icon by its name",
-                known.as_str()
-            );
+            if matches!(
+                known,
+                Lang::TypeScript
+                    | Lang::JavaScript
+                    | Lang::Python
+                    | Lang::Rust
+                    | Lang::Go
+                    | Lang::Notebook
+            ) {
+                // The name of the language alone also gives an icon. The Flat
+                // map uses it when the name of a file does not tell.
+                assert!(
+                    icon_for_card(known.as_str(), "").is_some(),
+                    "{} has no icon by its name",
+                    known.as_str()
+                );
+            }
             count += 1;
             lang = next_language(lang);
         }
-        assert_eq!(count, 6);
+        assert_eq!(count, 18);
     }
 }

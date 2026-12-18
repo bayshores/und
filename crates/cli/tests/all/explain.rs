@@ -259,7 +259,7 @@ fn the_first_form_shows_the_estimate_then_what_is_out_of_date() {
     let said = ok(und(&[path], ""));
     assert!(said.starts_with("Nothing is explained yet."), "{said}");
     assert!(
-        said.contains("Explaining the project takes 4 calls"),
+        said.contains("Explaining the project takes 2 calls"),
         "{said}"
     );
     assert!(said.contains("Nothing has been spent yet."), "{said}");

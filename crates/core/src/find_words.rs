@@ -151,18 +151,25 @@ pub fn name_words(name: &str) -> Vec<String> {
         }
         let before = k.checked_sub(1).map(|b| chars[b]);
         let after = chars.get(k + 1).copied();
-        let starts = match before {
-            None => true,
-            Some(b) if !b.is_alphanumeric() => true,
-            // `deleteScan`: a capital after a small letter.
-            Some(b) if ch.is_uppercase() && (b.is_lowercase() || b.is_ascii_digit()) => true,
-            // `HTTPServer`: the last capital of a run before a small letter.
-            Some(b) if ch.is_uppercase() && b.is_uppercase() => {
-                after.is_some_and(char::is_lowercase)
-            }
-            // `scan2`: digits are a word of their own.
-            Some(b) => ch.is_ascii_digit() != b.is_ascii_digit(),
-        };
+        let is_dim_suffix = before.is_some_and(|b| {
+            matches!(b, '2' | '3' | '4')
+                && word.len() == 1
+                && ch.eq_ignore_ascii_case(&'d')
+                && after.is_none_or(|a| !a.is_lowercase())
+        });
+        let starts = !is_dim_suffix
+            && match before {
+                None => true,
+                Some(b) if !b.is_alphanumeric() => true,
+                // `deleteScan`: a capital after a small letter.
+                Some(b) if ch.is_uppercase() && (b.is_lowercase() || b.is_ascii_digit()) => true,
+                // `HTTPServer`: the last capital of a run before a small letter.
+                Some(b) if ch.is_uppercase() && b.is_uppercase() => {
+                    after.is_some_and(char::is_lowercase)
+                }
+                // `scan2`: digits are a word of their own.
+                Some(b) => ch.is_ascii_digit() != b.is_ascii_digit(),
+            };
         if starts && !word.is_empty() {
             words.push(std::mem::take(&mut word));
         }
@@ -219,8 +226,16 @@ pub fn words_to_match(text: &str) -> Vec<(String, bool)> {
     words
 }
 
-/// A word without a plural "s": "scans" is "scan".
+/// A word without simple inflection endings: "scans" -> "scan",
+/// "rendering" -> "render", "rendered" -> "render".
 fn stem(word: &str) -> &str {
+    for ending in ["ing", "ed"] {
+        if let Some(short) = word.strip_suffix(ending) {
+            if short.len() >= 3 {
+                return short;
+            }
+        }
+    }
     match word.strip_suffix('s') {
         Some(short) if short.len() >= 3 && !short.ends_with('s') => short,
         _ => word,
@@ -364,6 +379,8 @@ mod tests {
         assert_eq!(name_words("DELETE /scans/*"), ["delete", "scans"]);
         assert_eq!(name_words("upload-video.ts"), ["upload", "video", "ts"]);
         assert_eq!(name_words("UploadVideo"), ["upload", "video"]);
+        assert_eq!(name_words("render3D"), ["render", "3d"]);
+        assert_eq!(name_words("scene_3d"), ["scene", "3d"]);
     }
 
     #[test]

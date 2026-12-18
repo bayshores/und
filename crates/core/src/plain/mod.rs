@@ -13,10 +13,12 @@ mod roles;
 
 pub use gloss::{line_glosses, GlossKind, LineGloss};
 pub use labels::{
-    disambiguate_labels, disambiguate_labels_with_hints, middle_truncate_path, truncate_ellipsis,
+    disambiguate_file_names, disambiguate_labels, disambiguate_labels_with_hints,
+    middle_truncate_path, truncate_ellipsis,
 };
 pub use roles::{
     humanize_words, plain_role_for_file, plain_role_for_file_with_override, plain_summary_for_file,
+    plain_summary_for_file_in_graph,
 };
 
 /// Generic folder names that do not add useful context to an `index` or `mod`

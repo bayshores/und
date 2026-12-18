@@ -32,9 +32,9 @@ use super::lock::RunLock;
 use super::task::{Estimate, STOPS_ASSUMED, STOP_ANSWER_TOKENS};
 use super::{
     apply_change, apply_features_in_run, apply_said_recipe_in_run, apply_update_in_run,
-    apply_way_in_run, change_task, features_task, gone_features, lesson_task, map_looks_different,
-    recipe_task, update_task, way_task, ChangeExplanation, Refused, SaidRecipe, Task,
-    MAP_LOOKS_DIFFERENT,
+    apply_way_in_run, apply_ways_batch_in_run, change_task, features_task, gone_features,
+    lesson_task, map_looks_different, pack_way_batches, recipe_task, update_task, way_task,
+    ChangeExplanation, Refused, SaidRecipe, Task, MAP_LOOKS_DIFFERENT,
 };
 use crate::agents::{self, AgentCommand, Limits, RunError, RunOutput};
 use crate::enrich::{apply_lesson, Lesson};
@@ -176,6 +176,11 @@ pub struct Job {
     /// others have plenty of time.
     #[doc(hidden)]
     pub way_timeouts: HashMap<String, Duration>,
+    /// Pack multiple features into batched task B calls (default `true`) to
+    /// cut repeated agent system-prompt overhead. Setting `false` or setting
+    /// per-feature `way_timeouts` runs one call per feature.
+    #[doc(hidden)]
+    pub batch_ways: bool,
 }
 
 /// Which answer the workers get, and so how it is checked and stored.
@@ -189,6 +194,12 @@ enum Answer {
 enum Message {
     Started(String),
     Answered(String, Result<RunOutput, RunError>),
+}
+
+/// A batched-way worker's message to the job.
+enum BatchMessage {
+    Started(Vec<String>),
+    Answered(Vec<String>, Result<RunOutput, RunError>),
 }
 
 /// Sets its flags when dropped, so every way out of the receive loop (an
@@ -231,6 +242,7 @@ impl Job {
             lesson_timeout: LESSON_TIMEOUT,
             change_timeout: CHANGE_TIMEOUT,
             way_timeouts: HashMap::new(),
+            batch_ways: true,
         }
     }
 
@@ -673,6 +685,8 @@ impl Job {
     }
 
     /// Task B for every stored feature, in the order of the picture.
+    /// Packs features into combined batched calls by default to slash
+    /// repeated agent system-prompt overhead while keeping exact code checks.
     fn find_ways(
         &self,
         store: &mut Store,
@@ -681,11 +695,183 @@ impl Job {
         on_event: &mut impl FnMut(JobEvent),
     ) -> Result<()> {
         let index = GraphIndex::new(store.load_graph()?);
+        if self.batch_ways && self.way_timeouts.is_empty() && report.features.len() > 1 {
+            let batches = pack_way_batches(&index, store, &self.root, &report.features)?;
+            let retry_keys =
+                self.ask_way_batches(store, cancel, report, on_event, batches.into())?;
+            if !retry_keys.is_empty() && !report.stopped && !report.files_changed {
+                let mut fallback_tasks = VecDeque::new();
+                for key in retry_keys {
+                    fallback_tasks
+                        .push_back((key.clone(), way_task(&index, store, &self.root, &key)?));
+                }
+                self.ask_each(store, cancel, report, on_event, fallback_tasks, Answer::Way)?;
+            }
+            return Ok(());
+        }
         let mut tasks = VecDeque::new();
         for key in &report.features {
             tasks.push_back((key.clone(), way_task(&index, store, &self.root, key)?));
         }
         self.ask_each(store, cancel, report, on_event, tasks, Answer::Way)
+    }
+
+    /// Runs batched Task B calls (up to `WAYS_AT_ONCE` concurrently), validating
+    /// and storing every feature's way as each batch returns. Returns any feature
+    /// keys omitted by a partial/single-feature batch answer so the caller can
+    /// fall back to individual `way_task` calls cleanly.
+    fn ask_way_batches(
+        &self,
+        store: &mut Store,
+        cancel: &AtomicBool,
+        report: &mut JobReport,
+        on_event: &mut impl FnMut(JobEvent),
+        batches: VecDeque<(Vec<String>, Task)>,
+    ) -> Result<Vec<String>> {
+        if cancel.load(Ordering::Relaxed) {
+            report.stopped = true;
+            for (keys, _) in batches {
+                for key in keys {
+                    Self::fail(report, on_event, key, NOT_STARTED_FOR_STOP.to_string());
+                }
+            }
+            return Ok(Vec::new());
+        }
+        let mut retry_keys: Vec<String> = Vec::new();
+        let queue = Mutex::new(batches);
+        let halt = AtomicBool::new(false);
+        let finished = AtomicBool::new(false);
+        let (sender, receiver) = mpsc::channel::<BatchMessage>();
+        std::thread::scope(|scope| -> Result<()> {
+            let flags = [&halt, &finished];
+            let _stop = StopOnExit(&flags);
+            scope.spawn(|| {
+                while !finished.load(Ordering::Relaxed) {
+                    if cancel.load(Ordering::Relaxed) {
+                        halt.store(true, Ordering::Relaxed);
+                    }
+                    std::thread::sleep(WATCH_TICK);
+                }
+            });
+            for _ in 0..WAYS_AT_ONCE {
+                let sender = sender.clone();
+                let (queue, halt, agent) = (&queue, &halt, &self.agent);
+                scope.spawn(move || {
+                    let _guard = HaltOnPanic(halt);
+                    loop {
+                        if halt.load(Ordering::Relaxed) || cancel.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let Some((keys, task)) =
+                            queue.lock().ok().and_then(|mut queue| queue.pop_front())
+                        else {
+                            break;
+                        };
+                        let timeout = self
+                            .way_timeout
+                            .saturating_mul(u32::try_from(keys.len().max(1)).unwrap_or(1));
+                        let limits = Limits::with_timeout(timeout);
+                        let _ = sender.send(BatchMessage::Started(keys.clone()));
+                        let answer = agents::run(agent, &task.text, limits, halt, |_| {});
+                        if sender.send(BatchMessage::Answered(keys, answer)).is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+            drop(sender);
+            loop {
+                let message = match receiver.recv_timeout(Duration::from_millis(100)) {
+                    Ok(message) => message,
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                };
+                match message {
+                    BatchMessage::Started(keys) => {
+                        for key in keys {
+                            on_event(JobEvent::Reading(key));
+                        }
+                    }
+                    BatchMessage::Answered(keys, Err(error)) => {
+                        let reason = match error {
+                            RunError::Cancelled { .. } if report.files_changed => {
+                                STOPPED_FOR_CHANGED_FILES.to_string()
+                            }
+                            error => error.to_string(),
+                        };
+                        for key in keys {
+                            Self::fail(report, on_event, key, reason.clone());
+                        }
+                    }
+                    BatchMessage::Answered(keys, Ok(output)) => {
+                        self.count(report, &output, on_event);
+                        if report.files_changed {
+                            for key in keys {
+                                Self::fail(report, on_event, key, CHANGED_FILES.to_string());
+                            }
+                            continue;
+                        }
+                        if let Some(reason) = self.files_changed(store)? {
+                            report.files_changed = true;
+                            halt.store(true, Ordering::Relaxed);
+                            for key in keys {
+                                Self::fail(report, on_event, key, reason.clone());
+                            }
+                            continue;
+                        }
+                        if keys.len() == 1 {
+                            let key = &keys[0];
+                            match Self::store_answer(
+                                store,
+                                Answer::Way,
+                                key,
+                                &output.text,
+                                report.run,
+                            )? {
+                                Ok(()) => {
+                                    report.ways.push(key.clone());
+                                    on_event(JobEvent::WayStored(key.clone()));
+                                }
+                                Err(reason) => Self::fail(report, on_event, key.clone(), reason),
+                            }
+                        } else {
+                            let outcomes =
+                                apply_ways_batch_in_run(store, &keys, &output.text, report.run)?;
+                            let any_stored = outcomes.iter().any(|(_, r)| r.is_ok());
+                            for (key, outcome) in outcomes {
+                                match outcome {
+                                    Ok(_) => {
+                                        report.ways.push(key.clone());
+                                        on_event(JobEvent::WayStored(key));
+                                    }
+                                    Err(reason)
+                                        if any_stored
+                                            && reason == "the batch answer left this feature out" =>
+                                    {
+                                        retry_keys.push(key);
+                                    }
+                                    Err(reason) => Self::fail(report, on_event, key, reason),
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        report.stopped |= cancel.load(Ordering::Relaxed);
+        let left = queue.into_inner().unwrap_or_default();
+        for (keys, _) in left {
+            let reason = if report.files_changed {
+                NOT_STARTED_FOR_CHANGED_FILES
+            } else {
+                NOT_STARTED_FOR_STOP
+            };
+            for key in keys {
+                Self::fail(report, on_event, key, reason.to_string());
+            }
+        }
+        Ok(retry_keys)
     }
 
     /// Task B only for the shown features that have no stored way yet, in
@@ -967,30 +1153,29 @@ pub fn stopped_missing_ways(store: &Store) -> Result<Vec<String>> {
     missing_ways(store)
 }
 
-/// What finishing the missing ways (`missing_ways`) costs, about: each
-/// remaining feature's task B text, 70 tokens per stop for 8 stops per
-/// answer, and `agent_overhead` per call, rounded to the nearest 100.
-/// Task A's parts are zero. Hidden features, features whose code is gone,
-/// and features that already have a way are not counted.
+/// What finishing the missing ways (`missing_ways`) costs, about: the
+/// batched task B calls for the remaining features, 70 tokens per stop for
+/// 8 stops per feature, and `agent_overhead` per batched call, rounded to
+/// the nearest 100. Task A's parts are zero. Hidden features, features whose
+/// code is gone, and features that already have a way are not counted.
 pub fn continue_estimate(
     index: &GraphIndex,
     store: &Store,
     root: &Path,
     agent_overhead: usize,
 ) -> Result<Estimate> {
-    let mut texts = Vec::new();
-    for key in missing_ways(store)? {
-        texts.push(way_task(index, store, root, &key)?.input_tokens);
-    }
-    let calls = texts.len();
-    let tasks_b: usize = texts.iter().sum();
-    let answers = STOP_ANSWER_TOKENS * STOPS_ASSUMED * calls;
+    let missing = missing_ways(store)?;
+    let features = missing.len();
+    let batches = pack_way_batches(index, store, root, &missing)?;
+    let calls = batches.len();
+    let tasks_b: usize = batches.iter().map(|(_, t)| t.input_tokens).sum();
+    let answers = STOP_ANSWER_TOKENS * STOPS_ASSUMED * features;
     let agent = agent_overhead * calls;
     let sum = tasks_b + answers + agent;
     Ok(Estimate {
         task_a: 0,
         tasks_b,
-        features: calls,
+        features,
         assumed: false,
         answers,
         agent,

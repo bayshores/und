@@ -143,13 +143,58 @@ fn fake_agent(folder: &Path, task_a: &[Step], ways: &[(&str, Vec<Step>)]) -> Age
             lines.join("\r\n")
         };
         let mut script = String::from("@echo off\r\n");
+        script.push_str("findstr /C:\"\\\"ways\\\": [\" \"%~1\" >nul && goto batch_ways\r\n");
         for (at, (key, _)) in ways.iter().enumerate() {
             script.push_str(&format!(
                 "findstr /C:\"key: {key}\" \"%~1\" >nul && goto key{at}\r\n"
             ));
         }
         script.push_str(&render(task_a, None));
-        script.push_str("\r\n");
+        script.push_str("\r\n:batch_ways\r\n");
+        script.push_str("setlocal enabledelayedexpansion\r\n");
+        script.push_str("set \"sep=\"\r\n");
+        script.push_str("<nul set /p ={\"ways\":[\r\n");
+        let mut batch_label = 0usize;
+        for (at, (key, steps)) in ways.iter().enumerate() {
+            script.push_str(&format!(
+                "findstr /C:\"key: {key}\" \"%~1\" >nul || goto bskip{at}\r\n"
+            ));
+            for step in steps {
+                match step {
+                    Step::Answer => {
+                        script.push_str(&format!(
+                            "if defined sep (<nul set /p =,)\r\ntype \"{}\"\r\nset \"sep=1\"\r\n",
+                            text(&answer(Some(key)))
+                        ));
+                    }
+                    Step::Update => {
+                        script.push_str(&format!(
+                            "if defined sep (<nul set /p =,)\r\ntype \"{}\"\r\nset \"sep=1\"\r\n",
+                            text(&update(Some(key)))
+                        ));
+                    }
+                    Step::Print(file) => {
+                        script.push_str(&format!(
+                            "if defined sep (<nul set /p =,)\r\ntype \"{}\"\r\nset \"sep=1\"\r\n",
+                            text(file)
+                        ));
+                    }
+                    Step::Hang => script.push_str("ping -n 600 127.0.0.1 >nul\r\n"),
+                    Step::WaitFor(file) => {
+                        batch_label += 1;
+                        script.push_str(&format!(":bwait{batch_label}\r\nif exist \"{}\" goto bdone{batch_label}\r\nping -n 2 127.0.0.1 >nul\r\ngoto bwait{batch_label}\r\n:bdone{batch_label}\r\n", text(file)));
+                    }
+                    Step::Append(file, word) => {
+                        batch_label += 1;
+                        script.push_str(&format!(":bappend{batch_label}\r\n(echo {word}>>\"{}\") 2>nul || (ping -n 1 127.0.0.1 >nul & goto bappend{batch_label})\r\n", text(file)));
+                    }
+                    #[cfg(unix)]
+                    Step::RecordPid(_) => unreachable!(),
+                }
+            }
+            script.push_str(&format!(":bskip{at}\r\n"));
+        }
+        script.push_str("echo ]}\r\nexit /b 0\r\n");
         for (at, (key, steps)) in ways.iter().enumerate() {
             script.push_str(&format!(":key{at}\r\n{}\r\n", render(steps, Some(key))));
         }
@@ -180,7 +225,52 @@ fn fake_agent(folder: &Path, task_a: &[Step], ways: &[(&str, Vec<Step>)]) -> Age
             lines.push(":".to_string());
             lines.join("\n")
         };
-        let mut script = String::from("task=$(cat)\ncase \"$task\" in\n");
+        let mut script = String::from("task=$(cat)\n");
+        // Batched task B prompt asks for `{"ways": [...]}` with multiple `key:` lines.
+        script.push_str("case \"$task\" in\n  *'\"ways\": ['*)\n");
+        script.push_str("    printf '{\"ways\":['\n    sep=''\n");
+        for (key, steps) in ways {
+            script.push_str(&format!("    case \"$task\" in *\"key: {key}\"*) \n"));
+            for step in steps {
+                match step {
+                    Step::Answer => {
+                        script.push_str(&format!(
+                            "      printf '%s' \"$sep\"\n      cat '{}'\n      sep=','\n",
+                            text(&answer(Some(key)))
+                        ));
+                    }
+                    Step::Append(file, word) => {
+                        script.push_str(&format!("      echo {word} >> '{}'\n", text(file)));
+                    }
+                    Step::Hang => script.push_str("      sleep 600\n"),
+                    Step::WaitFor(file) => {
+                        script.push_str(&format!(
+                            "      while [ ! -e '{}' ]; do sleep 0.02; done\n",
+                            text(file)
+                        ));
+                    }
+                    Step::Print(file) => {
+                        script.push_str(&format!(
+                            "      printf '%s' \"$sep\"\n      cat '{}'\n      sep=','\n",
+                            text(file)
+                        ));
+                    }
+                    Step::Update => {
+                        script.push_str(&format!(
+                            "      printf '%s' \"$sep\"\n      cat '{}'\n      sep=','\n",
+                            text(&update(Some(key)))
+                        ));
+                    }
+                    #[cfg(unix)]
+                    Step::RecordPid(file) => {
+                        script.push_str(&format!("      echo \"{key} $$\" >> '{}'\n", text(file)));
+                    }
+                }
+            }
+            script.push_str("    ;; esac\n");
+        }
+        script.push_str("    printf ']}'\n    exit 0\n  ;;\nesac\n");
+        script.push_str("case \"$task\" in\n");
         for (key, steps) in ways {
             script.push_str(&format!(
                 "  *\"key: {key}\"*)\n{}\n  ;;\n",
@@ -237,7 +327,8 @@ fn a_job_stores_the_features_then_a_way_for_each() {
     assert_eq!(sorted(&report.ways), sorted(&KEYS.map(String::from)));
     assert!(report.failed.is_empty(), "{:?}", report.failed);
     assert!(report.error.is_none() && !report.stopped && !report.files_changed);
-    assert_eq!(report.calls, 4);
+    // Batched default: 1 Task A + 1 batched Task B covering all 3 features = 2 calls!
+    assert_eq!(report.calls, 2);
     assert!(report.used > 0 && !report.used_exact);
     assert_eq!(stored(&project), (3, 3));
 
@@ -343,7 +434,8 @@ fn an_agent_that_changes_a_file_in_task_b_stops_the_job() {
         ),
     ];
     let agent = fake_agent(&folder, &[Step::Answer], &ways);
-    let job = Job::new(&project, None, agent, 0);
+    let mut job = Job::new(&project, None, agent, 0);
+    job.batch_ways = false;
     let started = Instant::now();
     let report = job
         .run(&AtomicBool::new(false), |event| {
@@ -434,7 +526,8 @@ fn at_most_two_agents_run_at_the_same_time() {
         Step::Answer,
     ];
     let agent = fake_agent(&folder, &[Step::Answer], &each_key(steps));
-    let job = Job::new(&project, None, agent, 0);
+    let mut job = Job::new(&project, None, agent, 0);
+    job.batch_ways = false;
     let mut readings = 0;
     let report = job
         .run(&AtomicBool::new(false), |event| {
@@ -484,6 +577,7 @@ fn an_error_of_und_in_task_b_stops_the_agents_and_finishes_the_row() {
     ];
     let agent = fake_agent(&folder, &[Step::Answer], &ways);
     let mut job = Job::new(&project, None, agent, 0);
+    job.batch_ways = false;
     job.way_timeout = Duration::from_secs(600);
     let db = Store::default_path(&project);
     let mut broken = false;
@@ -547,7 +641,8 @@ fn a_stop_while_the_job_is_busy_still_kills_both_agents() {
         &[Step::Answer],
         &each_key(vec![Step::RecordPid(pids.clone()), Step::Hang]),
     );
-    let job = Job::new(&project, None, agent, 0);
+    let mut job = Job::new(&project, None, agent, 0);
+    job.batch_ways = false;
     let cancel = AtomicBool::new(false);
     let mut readings = 0;
     let mut left = Vec::new();
@@ -1145,7 +1240,8 @@ fn stop_after_first_way(name: &str) -> (PathBuf, PathBuf) {
         (KEYS[2], vec![Step::Hang]),
     ];
     let agent = fake_agent(&folder, &[Step::Answer], &ways);
-    let job = Job::new(&project, None, agent, 0);
+    let mut job = Job::new(&project, None, agent, 0);
+    job.batch_ways = false;
     let cancel = AtomicBool::new(false);
     let report = job
         .run(&cancel, |event| {
@@ -1179,7 +1275,7 @@ fn stopping_after_one_way_records_missing_ways_and_continue_ways_finishes_only_t
     let cont_est = continue_estimate(&index, &store, &project, 1_000).unwrap();
     assert_eq!(cont_est.task_a, 0);
     assert_eq!(cont_est.features, 2);
-    assert_eq!(cont_est.calls, 2);
+    assert_eq!(cont_est.calls, 1);
     assert!(!cont_est.assumed);
     assert!(cont_est.total > 0 && cont_est.total < full_est.total);
     drop(store);
@@ -1211,7 +1307,7 @@ fn stopping_after_one_way_records_missing_ways_and_continue_ways_finishes_only_t
         sorted(&report.ways),
         sorted(&[KEYS[1].to_string(), KEYS[2].to_string()])
     );
-    assert_eq!(report.calls, 2);
+    assert_eq!(report.calls, 1);
     assert!(report.used > 0 && !report.used_exact);
     assert!(report.failed.is_empty() && report.error.is_none() && !report.stopped);
     assert!(!events
@@ -1279,7 +1375,9 @@ fn stopping_again_mid_resume_preserves_newly_completed_ways() {
         &ways,
     );
     let cancel = AtomicBool::new(false);
-    let report = Job::continue_ways(&project, None, agent, 0)
+    let mut job = Job::continue_ways(&project, None, agent, 0);
+    job.batch_ways = false;
+    let report = job
         .run(&cancel, |event| {
             if event == JobEvent::WayStored(KEYS[1].into()) {
                 cancel.store(true, Ordering::Relaxed);

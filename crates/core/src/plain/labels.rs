@@ -89,6 +89,44 @@ pub fn disambiguate_labels(items: &[(String, String)]) -> Vec<String> {
     disambiguate_labels_with_hints(&borrowed)
 }
 
+/// Disambiguate colliding file names across `(file_name, relative_path)` pairs.
+///
+/// Unique file names (compared case-insensitively) stay as-is (`"store.ts"`).
+/// When two or more entries share the same file name, each colliding item gets
+/// the shortest unique folder prefix (`"core/types.ts"` vs `"dashboard/types.ts"`).
+pub fn disambiguate_file_names(items: &[(&str, &str)]) -> Vec<String> {
+    if items.is_empty() {
+        return Vec::new();
+    }
+    let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (idx, (name, _)) in items.iter().enumerate() {
+        groups
+            .entry(name.trim().to_ascii_lowercase())
+            .or_default()
+            .push(idx);
+    }
+    let mut out: Vec<String> = items.iter().map(|(name, _)| (*name).to_string()).collect();
+    for indices in groups.values() {
+        if indices.len() < 2 {
+            continue;
+        }
+        let paths: Vec<&str> = indices.iter().map(|&idx| items[idx].1).collect();
+        let qualifiers = shortest_unique_qualifiers(&paths);
+        for (&idx, qualifier) in indices.iter().zip(qualifiers) {
+            let name = items[idx].0;
+            if qualifier.is_empty() || qualifier == name {
+                continue;
+            }
+            if qualifier.ends_with(&format!("/{name}")) {
+                out[idx] = qualifier;
+            } else {
+                out[idx] = format!("{qualifier}/{name}");
+            }
+        }
+    }
+    out
+}
+
 fn all_unique_and_nonempty_str(candidates: &[&str]) -> bool {
     if candidates.iter().any(|c| c.is_empty()) {
         return false;
@@ -410,5 +448,18 @@ mod tests {
         let clipped = truncate_ellipsis("super-long-module-name · another-folder", 20);
         assert!(clipped.ends_with('…'));
         assert!(clipped.chars().count() <= 20);
+    }
+
+    #[test]
+    fn disambiguate_file_names_uses_shortest_unique_folder_prefix() {
+        let items = [
+            ("types.ts", "packages/core/src/types.ts"),
+            ("types.ts", "packages/dashboard/src/types.ts"),
+            ("store.ts", "packages/core/src/store.ts"),
+        ];
+        assert_eq!(
+            disambiguate_file_names(&items),
+            vec!["core/types.ts", "dashboard/types.ts", "store.ts"]
+        );
     }
 }

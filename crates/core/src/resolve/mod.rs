@@ -17,6 +17,7 @@
 
 pub mod go;
 pub(crate) mod http;
+pub mod polyglot;
 pub mod python;
 pub mod rust;
 pub mod tsjs;
@@ -32,6 +33,7 @@ use crate::model::{
     ImportKind, Node, NodeKind, Ref, RefKind,
 };
 use go::GoResolver;
+use polyglot::{CCppResolver, CSharpResolver, JvmResolver, PhpResolver, RubyResolver, SwiftResolver};
 use python::PythonResolver;
 use rust::{RustResolver, Start};
 use tsjs::{dir_of, ImportTarget, TsJsResolver};
@@ -508,12 +510,33 @@ const JS_BUILTIN_TYPES: &[&str] = &[
 ];
 
 /// Languages that share call/type/method namespaces when looking for a name
-/// across the project: JS/TS call each other, and notebooks run Python.
+/// across the project: JS/TS/Vue/Svelte/Astro call each other, notebooks run
+/// Python, C/C++ share headers, and Java/Kotlin interoperate on the JVM.
 fn family(lang: Lang) -> Lang {
     match lang {
-        Lang::JavaScript => Lang::TypeScript,
+        Lang::JavaScript | Lang::Vue | Lang::Svelte | Lang::Astro => Lang::TypeScript,
         Lang::Notebook => Lang::Python,
+        Lang::Cpp => Lang::C,
+        Lang::Kotlin => Lang::Java,
         other => other,
+    }
+}
+
+/// Languages whose files inside the same folder (or project-wide for SQL)
+/// share top-level symbols without requiring an explicit import statement.
+fn uses_folder_packages(lang: Lang) -> bool {
+    matches!(
+        family(lang),
+        Lang::Go | Lang::Java | Lang::CSharp | Lang::Swift | Lang::Sql
+    )
+}
+
+fn package_key(lang: Lang, path: &str) -> (Lang, &str) {
+    let fam = family(lang);
+    if fam == Lang::Sql {
+        (Lang::Sql, "")
+    } else {
+        (fam, dir_of(path))
     }
 }
 
@@ -572,10 +595,11 @@ struct Linker<'a> {
     /// something defined in them.
     reach: Vec<HashSet<usize>>,
     resolvers: &'a Resolvers,
-    /// Go packages. Each one is the list of `.go` files of one folder.
+    /// Language-scoped packages (Go folders, JVM packages, C# namespaces,
+    /// Swift targets, SQL project schemas). Each entry is a list of file indices.
     packages: Vec<Vec<usize>>,
-    /// Folder -> its place in `packages`.
-    package_of_dir: HashMap<&'a str, usize>,
+    /// (language family, folder) -> its place in `packages`.
+    package_of_dir: HashMap<(Lang, &'a str), usize>,
     /// Method -> the type it belongs to, for methods written outside
     /// their type (Go methods, Rust `impl` blocks).
     owners: HashMap<DefRef, DefRef>,
@@ -591,15 +615,35 @@ struct Resolvers {
     python: PythonResolver,
     rust: RustResolver,
     go: GoResolver,
+    c_cpp: CCppResolver,
+    jvm: JvmResolver,
+    csharp: CSharpResolver,
+    ruby: RubyResolver,
+    php: PhpResolver,
+    swift: SwiftResolver,
 }
 
 impl Resolvers {
-    fn load(root: &Path, paths: &[String]) -> Resolvers {
+    fn load(root: &Path, paths: &[String], files: &[ProjectFile]) -> Resolvers {
+        let mut csharp = CSharpResolver::load(root, paths);
+        for file in files {
+            if matches!(file.class, FileClass::Code(Lang::CSharp, _)) {
+                if let Some(ns) = file.facts.as_ref().and_then(|f| f.package.as_deref()) {
+                    csharp.register_namespace(ns, dir_of(&file.path));
+                }
+            }
+        }
         Resolvers {
             tsjs: TsJsResolver::load(root, paths),
             python: PythonResolver::load(root, paths),
             rust: RustResolver::load(root, paths),
             go: GoResolver::load(root, paths),
+            c_cpp: CCppResolver::load(root, paths),
+            jvm: JvmResolver::load(root, paths),
+            csharp,
+            ruby: RubyResolver::load(root, paths),
+            php: PhpResolver::load(root, paths),
+            swift: SwiftResolver::load(root, paths),
         }
     }
 
@@ -613,7 +657,20 @@ impl Resolvers {
             }
             Lang::Rust => self.rust.resolve(source, importer),
             Lang::Go => self.go.resolve(source, importer),
-            Lang::JavaScript | Lang::Notebook => unreachable!("mapped by family()"),
+            Lang::C => self.c_cpp.resolve(source, importer),
+            Lang::Java => self.jvm.resolve(source, importer),
+            Lang::CSharp => self.csharp.resolve(source, importer),
+            Lang::Ruby => self.ruby.resolve(source, importer),
+            Lang::Php => self.php.resolve(source, importer),
+            Lang::Swift => self.swift.resolve(source, importer),
+            Lang::Sql => ImportTarget::External,
+            Lang::JavaScript
+            | Lang::Notebook
+            | Lang::Cpp
+            | Lang::Kotlin
+            | Lang::Vue
+            | Lang::Svelte
+            | Lang::Astro => unreachable!("mapped by family()"),
         }
     }
 
@@ -650,7 +707,7 @@ impl Resolvers {
 /// Build the graph for the whole project.
 pub fn build_graph(root: &Path, files: &[ProjectFile]) -> Linked {
     let all_paths: Vec<String> = files.iter().map(|f| f.path.clone()).collect();
-    let resolvers = Resolvers::load(root, &all_paths);
+    let resolvers = Resolvers::load(root, &all_paths, files);
     let mut linker = Linker::new(files, &resolvers);
     linker.link_owners();
     linker.build()
@@ -665,16 +722,19 @@ impl<'a> Linker<'a> {
             .collect();
         let mut submodules = Vec::with_capacity(files.len());
 
-        // A Go package is all the `.go` files of one folder.
+        // Folder/namespace packages for Go, JVM (Java/Kotlin), C#, Swift, and SQL.
         let mut packages: Vec<Vec<usize>> = Vec::new();
-        let mut package_of_dir: HashMap<&str, usize> = HashMap::new();
+        let mut package_of_dir: HashMap<(Lang, &str), usize> = HashMap::new();
         for (file_index, file) in files.iter().enumerate() {
-            if matches!(file.class, FileClass::Code(Lang::Go, _)) {
-                let package = *package_of_dir.entry(dir_of(&file.path)).or_insert_with(|| {
-                    packages.push(Vec::new());
-                    packages.len() - 1
-                });
-                packages[package].push(file_index);
+            if let FileClass::Code(lang, _) = file.class {
+                if uses_folder_packages(lang) {
+                    let key = package_key(lang, &file.path);
+                    let package = *package_of_dir.entry(key).or_insert_with(|| {
+                        packages.push(Vec::new());
+                        packages.len() - 1
+                    });
+                    packages[package].push(file_index);
+                }
             }
         }
 
@@ -724,8 +784,9 @@ impl<'a> Linker<'a> {
                             // under the name its package gives itself.
                             let local: &str = if lang == Lang::Go && name.local.is_empty() {
                                 let declared = match &target {
-                                    ImportTarget::Folder(dir) => {
-                                        package_of_dir.get(dir.as_str()).and_then(|&package| {
+                                    ImportTarget::Folder(dir) => package_of_dir
+                                        .get(&(Lang::Go, dir.as_str()))
+                                        .and_then(|&package| {
                                             packages[package].iter().find_map(|&member| {
                                                 let name = files[member]
                                                     .facts
@@ -734,8 +795,7 @@ impl<'a> Linker<'a> {
                                                     .as_deref()?;
                                                 (!name.ends_with("_test")).then_some(name)
                                             })
-                                        })
-                                    }
+                                        }),
                                     _ => None,
                                 };
                                 declared.unwrap_or_else(|| go::default_package_name(&import.source))
@@ -796,26 +856,42 @@ impl<'a> Linker<'a> {
         }
     }
 
-    /// The files that `file` imports everything from: `from x import *`.
-    fn wildcard_targets(&self, file: usize) -> impl Iterator<Item = usize> + '_ {
+    /// The files that `file` imports everything from: `from x import *`,
+    /// `#include "foo.h"`, `require_relative "foo"`, `using MyApp.Services;`,
+    /// `import com.example.shop.*;`.
+    fn wildcard_targets(&self, file: usize) -> Vec<usize> {
         let imports = self
             .facts(file)
             .map(|facts| facts.imports.as_slice())
             .unwrap_or(&[]);
-        imports
-            .iter()
-            .enumerate()
-            .filter_map(move |(import_index, import)| {
-                let binds = import.kind == ImportKind::Import
-                    || (import.kind == ImportKind::ReExport && self.lang(file) == Some(Lang::Rust));
-                let is_wildcard =
-                    binds && import.names.iter().any(|n| n.name == "*" && n.local == "*");
-                if is_wildcard {
-                    self.target_file(file, import_index)
-                } else {
-                    None
+        let lang = self.lang(file);
+        let fam = lang.map(family);
+        let mut out = Vec::new();
+        for (import_index, import) in imports.iter().enumerate() {
+            let binds = matches!(import.kind, ImportKind::Import | ImportKind::Require)
+                || (import.kind == ImportKind::ReExport && lang == Some(Lang::Rust));
+            let is_wildcard =
+                binds && import.names.iter().any(|n| n.name == "*" && n.local == "*");
+            if !is_wildcard {
+                continue;
+            }
+            match &self.import_targets[file][import_index] {
+                ImportTarget::File(path) => {
+                    if let Some(&idx) = self.index_of.get(path.as_str()) {
+                        out.push(idx);
+                    }
                 }
-            })
+                ImportTarget::Folder(dir) => {
+                    if let Some(fam) = fam {
+                        if let Some(&pkg) = self.package_of_dir.get(&(fam, dir.as_str())) {
+                            out.extend(self.packages[pkg].iter().copied());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
     }
 
     /// The project file an import leads to, as a file index.
@@ -952,7 +1028,10 @@ impl<'a> Linker<'a> {
             return match &self.import_targets[file][import] {
                 ImportTarget::External => Lookup::External,
                 ImportTarget::Missing => Lookup::ImportedValue,
-                ImportTarget::Folder(dir) => match self.package_of_dir.get(dir.as_str()) {
+                ImportTarget::Folder(dir) => match self
+                    .lang(file)
+                    .and_then(|lang| self.package_of_dir.get(&(family(lang), dir.as_str())))
+                {
                     Some(&package) => Lookup::Package(package),
                     None => Lookup::ImportedValue,
                 },
@@ -972,9 +1051,11 @@ impl<'a> Linker<'a> {
             };
         }
 
-        // In Go, the files of one folder share their top-level names.
-        if self.lang(file) == Some(Lang::Go) {
-            let own_package = self.package_of_dir.get(dir_of(&self.files[file].path));
+        // In Go, JVM (Java/Kotlin), C#, Swift, and SQL, files of the same
+        // package/folder (or project schema for SQL) share their top-level names.
+        if let Some(lang) = self.lang(file).filter(|&l| uses_folder_packages(l)) {
+            let key = package_key(lang, &self.files[file].path);
+            let own_package = self.package_of_dir.get(&key);
             if let Some(def) = own_package.and_then(|&package| self.find_in_package(package, name))
             {
                 return Lookup::Def(def);
@@ -1345,8 +1426,11 @@ impl<'a> Linker<'a> {
                 let target = self.target_file(file, import_index);
                 near.extend(target);
                 if let ImportTarget::Folder(dir) = &self.import_targets[file][import_index] {
-                    if let Some(&package) = self.package_of_dir.get(dir.as_str()) {
-                        near.extend(self.packages[package].iter().copied());
+                    if let Some(lang) = self.lang(file) {
+                        if let Some(&package) = self.package_of_dir.get(&(family(lang), dir.as_str()))
+                        {
+                            near.extend(self.packages[package].iter().copied());
+                        }
                     }
                 }
                 for (name_index, name) in import.names.iter().enumerate() {
@@ -1364,8 +1448,9 @@ impl<'a> Linker<'a> {
                     }
                 }
             }
-            if self.lang(file) == Some(Lang::Go) {
-                if let Some(&package) = self.package_of_dir.get(dir_of(&project_file.path)) {
+            if let Some(lang) = self.lang(file).filter(|&l| uses_folder_packages(l)) {
+                let key = package_key(lang, &project_file.path);
+                if let Some(&package) = self.package_of_dir.get(&key) {
                     near.extend(self.packages[package].iter().copied());
                 }
             }
@@ -1693,10 +1778,13 @@ impl<'a> Linker<'a> {
                     // about the file the crate starts in.
                     ImportTarget::File(_) if lang == Some(Lang::Rust) && !targets.is_empty() => {}
                     ImportTarget::File(path) => targets.insert(0, path),
-                    // A Go package: link to the files of it that this file
-                    // uses. If we saw no use, link to all of them.
+                    // A folder package (Go, JVM wildcard, C# namespace, Swift target):
+                    // link to the files of it that this file uses. If we saw no use,
+                    // link to all non-test files of it.
                     ImportTarget::Folder(dir) => {
-                        if let Some(&package) = self.package_of_dir.get(dir.as_str()) {
+                        if let Some(&package) =
+                            lang.and_then(|l| self.package_of_dir.get(&(family(l), dir.as_str())))
+                        {
                             let members = &self.packages[package];
                             let mut used: Vec<usize> = outcomes[file_index]
                                 .iter()
@@ -1983,7 +2071,9 @@ impl Linker<'_> {
             // Go: the files of one folder that say the same `package`
             // share their top-level names.
             if self.lang(file) == Some(Lang::Go) {
-                let package = *self.package_of_dir.get(dir_of(&self.files[file].path))?;
+                let package = *self
+                    .package_of_dir
+                    .get(&(Lang::Go, dir_of(&self.files[file].path)))?;
                 return self.packages[package].iter().find_map(|&member| {
                     let same_package = self.facts(member)?.package == facts.package;
                     let data = self.data_in(member, name, None).filter(|_| same_package)?;

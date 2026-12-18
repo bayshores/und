@@ -65,6 +65,8 @@ pub struct QuizSheetProps<'a> {
     pub project_root: &'a Path,
     pub index: &'a GraphIndex,
     pub quiz: &'a QuizSessionSlot,
+    /// Choice indices that have a visible 3D block/slab pin on the map.
+    pub pinned_choices: &'a [usize],
     pub theme: &'a ThemeTokens,
 }
 
@@ -254,14 +256,17 @@ pub fn render_quiz_sheet(props: QuizSheetProps<'_>, actions: QuizSheetActions) -
                         props.index,
                         question,
                         Some(wrong),
+                        Some(props.pinned_choices),
                         theme,
                         Rc::clone(&actions.on_pick_choice),
                     ))
                     .into_any_element()
             }
-            None => render_choices_body(
+            None => render_choices_body_without(
                 props.index,
                 question,
+                None,
+                Some(props.pinned_choices),
                 theme,
                 Rc::clone(&actions.on_pick_choice),
             ),
@@ -545,13 +550,14 @@ fn second_try_color(theme: &ThemeTokens) -> u32 {
 }
 
 /// Renders the 4 clickable choices (A through D) before the user answers.
+#[allow(dead_code)]
 pub(crate) fn render_choices_body(
     index: &GraphIndex,
     question: &Question,
     theme: &ThemeTokens,
     on_pick: QuizChoiceAction,
 ) -> AnyElement {
-    render_choices_body_without(index, question, None, theme, on_pick)
+    render_choices_body_without(index, question, None, None, theme, on_pick)
 }
 
 /// Renders the clickable choices without the choice `left_out`: the one
@@ -560,6 +566,7 @@ fn render_choices_body_without(
     index: &GraphIndex,
     question: &Question,
     left_out: Option<usize>,
+    pinned_choices: Option<&[usize]>,
     theme: &ThemeTokens,
     on_pick: QuizChoiceAction,
 ) -> AnyElement {
@@ -585,6 +592,17 @@ fn render_choices_body_without(
                     middle_truncate_path(&file_id, 44)
                 };
             let cb = Rc::clone(&on_pick);
+            let is_pinned = pinned_choices.is_none_or(|pins| pins.contains(&idx));
+            let badge_bg = if is_pinned {
+                theme.surface_elevated
+            } else {
+                theme.surface_primary
+            };
+            let letter_color = if is_pinned {
+                theme.text_primary
+            } else {
+                theme.text_secondary
+            };
 
             div()
                 .id(SharedString::from(format!("quiz-choice-btn-{idx}")))
@@ -609,11 +627,15 @@ fn render_choices_body_without(
                     GlassSurfaceTone::Card,
                 ))
                 .child(
-                    glass_card(theme, theme.surface_elevated, 7.0)
+                    glass_card(theme, badge_bg, 7.0)
                         .debug_selector(move || format!("quiz-choice-letter-{idx}"))
                         .w(px(26.0))
                         .h(px(26.0))
                         .flex_shrink_0()
+                        .when(is_pinned, |el| {
+                            el.border_1()
+                                .border_color(rgba((theme.accent_outgoing << 8) | 0x66))
+                        })
                         .flex()
                         .items_center()
                         .justify_center()
@@ -623,7 +645,7 @@ fn render_choices_body_without(
                                 .font_family(FONT_UI_FAMILY)
                                 .text_size(px(13.0))
                                 .font_weight(FontWeight::BOLD)
-                                .text_color(rgb(theme.text_primary))
+                                .text_color(rgb(letter_color))
                                 .child(letter),
                         ),
                 )

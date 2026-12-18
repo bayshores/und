@@ -49,78 +49,73 @@ summary: It holds top-level code and code in shop/.
 
 [
   {
+    "kind": "entry_point",
+    "prompt": "Where does the top-level code start when it runs?",
+    "choices": [
+      {
+        "label": "shop/pay.py",
+        "id": "shop/pay.py",
+        "file": "shop/pay.py"
+      },
+      {
+        "label": "main.py",
+        "id": "main.py",
+        "file": "main.py"
+      },
+      {
+        "label": "shop/cart.py",
+        "id": "shop/cart.py",
+        "file": "shop/cart.py"
+      }
+    ],
+    "answer": 1,
+    "explanation": "`main.py` is the starting file of the top-level code, and the rest of the code is reached from there.",
+    "node": "main.py",
+    "view": "layer:code"
+  },
+  {
     "kind": "calls",
     "prompt": "Which of these does `run` (in main.py) call?",
     "choices": [
+      {
+        "label": "Cart.__init__",
+        "id": "shop/cart.py#Cart.__init__",
+        "file": "shop/cart.py"
+      },
       {
         "label": "Cart.total",
         "id": "shop/cart.py#Cart.total",
         "file": "shop/cart.py"
       },
       {
-        "label": "Base.total",
-        "id": "shop/cart.py#Base.total",
-        "file": "shop/cart.py"
-      },
-      {
-        "label": "Card.charge",
-        "id": "shop/pay.py#Card.charge",
-        "file": "shop/pay.py"
-      },
-      {
         "label": "refund",
         "id": "shop/pay.py#refund",
         "file": "shop/pay.py"
+      },
+      {
+        "label": "Base.describe",
+        "id": "shop/cart.py#Base.describe",
+        "file": "shop/cart.py"
       }
     ],
-    "answer": 3,
+    "answer": 2,
     "explanation": "`run` calls `refund` on line 9 of main.py.",
     "node": "main.py#run",
     "view": "main.py"
   },
   {
-    "kind": "defined_in",
-    "prompt": "Which file holds `Card.charge`?",
-    "choices": [
-      {
-        "label": "main.py",
-        "id": "main.py",
-        "file": "main.py"
-      },
-      {
-        "label": "shop/cart.py",
-        "id": "shop/cart.py",
-        "file": "shop/cart.py"
-      },
-      {
-        "label": "shop/pay.py",
-        "id": "shop/pay.py",
-        "file": "shop/pay.py"
-      },
-      {
-        "label": "shop/__init__.py",
-        "id": "shop/__init__.py",
-        "file": "shop/__init__.py"
-      }
-    ],
-    "answer": 2,
-    "explanation": "`Card.charge` is written in shop/pay.py, lines 2 to 3.",
-    "node": "shop/pay.py#Card.charge",
-    "view": "shop/pay.py#Card"
-  },
-  {
     "kind": "called_by",
-    "prompt": "Which of these calls `Base.total` (from shop/cart.py)?",
+    "prompt": "Which of these calls `Cart` (from shop/cart.py)?",
     "choices": [
       {
-        "label": "Cart.__init__",
-        "id": "shop/cart.py#Cart.__init__",
+        "label": "Cart.checkout",
+        "id": "shop/cart.py#Cart.checkout",
         "file": "shop/cart.py"
       },
       {
-        "label": "Base.describe",
-        "id": "shop/cart.py#Base.describe",
-        "file": "shop/cart.py"
+        "label": "Card.charge",
+        "id": "shop/pay.py#Card.charge",
+        "file": "shop/pay.py"
       },
       {
         "label": "refund",
@@ -133,292 +128,10 @@ summary: It holds top-level code and code in shop/.
         "file": "main.py"
       }
     ],
-    "answer": 1,
-    "explanation": "`Base.describe` calls `Base.total` on line 7 of shop/cart.py.",
-    "node": "shop/cart.py#Base.total",
-    "view": "shop/cart.py#Base"
-  },
-  {
-    "kind": "imports",
-    "prompt": "Which of these files does `shop/__init__.py` load with an `import` line?",
-    "choices": [
-      {
-        "label": "shop/cart.py",
-        "id": "shop/cart.py",
-        "file": "shop/cart.py"
-      },
-      {
-        "label": "main.py",
-        "id": "main.py",
-        "file": "main.py"
-      },
-      {
-        "label": "shop/pay.py",
-        "id": "shop/pay.py",
-        "file": "shop/pay.py"
-      }
-    ],
-    "answer": 0,
-    "explanation": "shop/__init__.py loads shop/cart.py on line 1.",
-    "node": "shop/__init__.py",
-    "view": "layer:code-shop"
-  },
-  {
-    "kind": "calls",
-    "prompt": "Which of these does `Cart.checkout` (in shop/cart.py) call?",
-    "choices": [
-      {
-        "label": "Cart.__init__",
-        "id": "shop/cart.py#Cart.__init__",
-        "file": "shop/cart.py"
-      },
-      {
-        "label": "run",
-        "id": "main.py#run",
-        "file": "main.py"
-      },
-      {
-        "label": "Base.describe",
-        "id": "shop/cart.py#Base.describe",
-        "file": "shop/cart.py"
-      }
-    ],
-    "answer": 2,
-    "explanation": "`Cart.checkout` calls `Base.describe` on line 24 of shop/cart.py.",
-    "node": "shop/cart.py#Cart.checkout",
-    "view": "shop/cart.py#Cart"
-  },
-  {
-    "kind": "defined_in",
-    "prompt": "Which file holds `run`?",
-    "choices": [
-      {
-        "label": "shop/__init__.py",
-        "id": "shop/__init__.py",
-        "file": "shop/__init__.py"
-      },
-      {
-        "label": "shop/cart.py",
-        "id": "shop/cart.py",
-        "file": "shop/cart.py"
-      },
-      {
-        "label": "main.py",
-        "id": "main.py",
-        "file": "main.py"
-      },
-      {
-        "label": "shop/pay.py",
-        "id": "shop/pay.py",
-        "file": "shop/pay.py"
-      }
-    ],
-    "answer": 2,
-    "explanation": "`run` is written in main.py, lines 6 to 11.",
-    "node": "main.py#run",
-    "view": "main.py"
-  },
-  {
-    "kind": "called_by",
-    "prompt": "Which of these calls `Cart.total` (from shop/cart.py)?",
-    "choices": [
-      {
-        "label": "Card.charge",
-        "id": "shop/pay.py#Card.charge",
-        "file": "shop/pay.py"
-      },
-      {
-        "label": "Cart.checkout",
-        "id": "shop/cart.py#Cart.checkout",
-        "file": "shop/cart.py"
-      },
-      {
-        "label": "Cart.__init__",
-        "id": "shop/cart.py#Cart.__init__",
-        "file": "shop/cart.py"
-      },
-      {
-        "label": "run",
-        "id": "main.py#run",
-        "file": "main.py"
-      }
-    ],
-    "answer": 1,
-    "explanation": "`Cart.checkout` calls `Cart.total` on line 23 of shop/cart.py.",
-    "node": "shop/cart.py#Cart.total",
-    "view": "shop/cart.py#Cart"
-  },
-  {
-    "kind": "calls",
-    "prompt": "Which of these does `Cart.__init__` (in shop/cart.py) call?",
-    "choices": [
-      {
-        "label": "run",
-        "id": "main.py#run",
-        "file": "main.py"
-      },
-      {
-        "label": "Cart.checkout",
-        "id": "shop/cart.py#Cart.checkout",
-        "file": "shop/cart.py"
-      },
-      {
-        "label": "Card.charge",
-        "id": "shop/pay.py#Card.charge",
-        "file": "shop/pay.py"
-      },
-      {
-        "label": "Card",
-        "id": "shop/pay.py#Card",
-        "file": "shop/pay.py"
-      }
-    ],
     "answer": 3,
-    "explanation": "`Cart.__init__` calls `Card` on line 17 of shop/cart.py.",
-    "node": "shop/cart.py#Cart.__init__",
-    "view": "shop/cart.py#Cart"
-  }
-]
-[
-  {
-    "kind": "calls",
-    "prompt": "Which of these does `run` (in main.py) call?",
-    "choices": [
-      {
-        "label": "Card.charge",
-        "id": "shop/pay.py#Card.charge",
-        "file": "shop/pay.py"
-      },
-      {
-        "label": "Cart.__init__",
-        "id": "shop/cart.py#Cart.__init__",
-        "file": "shop/cart.py"
-      },
-      {
-        "label": "Cart",
-        "id": "shop/cart.py#Cart",
-        "file": "shop/cart.py"
-      },
-      {
-        "label": "Cart.total",
-        "id": "shop/cart.py#Cart.total",
-        "file": "shop/cart.py"
-      }
-    ],
-    "answer": 2,
     "explanation": "`run` calls `Cart` on line 7 of main.py.",
-    "node": "main.py#run",
-    "view": "main.py"
-  },
-  {
-    "kind": "defined_in",
-    "prompt": "Which file holds `run`?",
-    "choices": [
-      {
-        "label": "shop/pay.py",
-        "id": "shop/pay.py",
-        "file": "shop/pay.py"
-      },
-      {
-        "label": "main.py",
-        "id": "main.py",
-        "file": "main.py"
-      },
-      {
-        "label": "shop/__init__.py",
-        "id": "shop/__init__.py",
-        "file": "shop/__init__.py"
-      },
-      {
-        "label": "shop/cart.py",
-        "id": "shop/cart.py",
-        "file": "shop/cart.py"
-      }
-    ],
-    "answer": 1,
-    "explanation": "`run` is written in main.py, lines 6 to 11.",
-    "node": "main.py#run",
-    "view": "main.py"
-  },
-  {
-    "kind": "called_by",
-    "prompt": "Which of these calls `refund` (from shop/pay.py)?",
-    "choices": [
-      {
-        "label": "Base.total",
-        "id": "shop/cart.py#Base.total",
-        "file": "shop/cart.py"
-      },
-      {
-        "label": "run",
-        "id": "main.py#run",
-        "file": "main.py"
-      },
-      {
-        "label": "Card.charge",
-        "id": "shop/pay.py#Card.charge",
-        "file": "shop/pay.py"
-      },
-      {
-        "label": "Cart.total",
-        "id": "shop/cart.py#Cart.total",
-        "file": "shop/cart.py"
-      }
-    ],
-    "answer": 1,
-    "explanation": "`run` calls `refund` on line 9 of main.py.",
-    "node": "shop/pay.py#refund",
-    "view": "shop/pay.py"
-  },
-  {
-    "kind": "imports",
-    "prompt": "Which of these files does `shop/__init__.py` load with an `import` line?",
-    "choices": [
-      {
-        "label": "shop/pay.py",
-        "id": "shop/pay.py",
-        "file": "shop/pay.py"
-      },
-      {
-        "label": "shop/cart.py",
-        "id": "shop/cart.py",
-        "file": "shop/cart.py"
-      },
-      {
-        "label": "main.py",
-        "id": "main.py",
-        "file": "main.py"
-      }
-    ],
-    "answer": 1,
-    "explanation": "shop/__init__.py loads shop/cart.py on line 1.",
-    "node": "shop/__init__.py",
-    "view": "layer:code-shop"
-  },
-  {
-    "kind": "calls",
-    "prompt": "Which of these does `Cart.checkout` (in shop/cart.py) call?",
-    "choices": [
-      {
-        "label": "Cart.__init__",
-        "id": "shop/cart.py#Cart.__init__",
-        "file": "shop/cart.py"
-      },
-      {
-        "label": "Cart.total",
-        "id": "shop/cart.py#Cart.total",
-        "file": "shop/cart.py"
-      },
-      {
-        "label": "run",
-        "id": "main.py#run",
-        "file": "main.py"
-      }
-    ],
-    "answer": 1,
-    "explanation": "`Cart.checkout` calls `Cart.total` on line 23 of shop/cart.py.",
-    "node": "shop/cart.py#Cart.checkout",
-    "view": "shop/cart.py#Cart"
+    "node": "shop/cart.py#Cart",
+    "view": "shop/cart.py"
   },
   {
     "kind": "defined_in",
@@ -438,11 +151,6 @@ summary: It holds top-level code and code in shop/.
         "label": "shop/cart.py",
         "id": "shop/cart.py",
         "file": "shop/cart.py"
-      },
-      {
-        "label": "shop/__init__.py",
-        "id": "shop/__init__.py",
-        "file": "shop/__init__.py"
       }
     ],
     "answer": 0,
@@ -451,8 +159,38 @@ summary: It holds top-level code and code in shop/.
     "view": "shop/pay.py"
   },
   {
+    "kind": "calls",
+    "prompt": "Which of these does `run` (in main.py) call?",
+    "choices": [
+      {
+        "label": "Cart.__init__",
+        "id": "shop/cart.py#Cart.__init__",
+        "file": "shop/cart.py"
+      },
+      {
+        "label": "Card.charge",
+        "id": "shop/pay.py#Card.charge",
+        "file": "shop/pay.py"
+      },
+      {
+        "label": "Base.describe",
+        "id": "shop/cart.py#Base.describe",
+        "file": "shop/cart.py"
+      },
+      {
+        "label": "Cart.checkout",
+        "id": "shop/cart.py#Cart.checkout",
+        "file": "shop/cart.py"
+      }
+    ],
+    "answer": 3,
+    "explanation": "`run` calls `Cart.checkout` on line 8 of main.py.",
+    "node": "main.py#run",
+    "view": "main.py"
+  },
+  {
     "kind": "called_by",
-    "prompt": "Which of these calls `Card.charge` (from shop/pay.py)?",
+    "prompt": "Which of these calls `Cart.checkout` (from shop/cart.py)?",
     "choices": [
       {
         "label": "run",
@@ -460,29 +198,54 @@ summary: It holds top-level code and code in shop/.
         "file": "main.py"
       },
       {
-        "label": "Cart.checkout",
-        "id": "shop/cart.py#Cart.checkout",
-        "file": "shop/cart.py"
-      },
-      {
-        "label": "Base.total",
-        "id": "shop/cart.py#Base.total",
-        "file": "shop/cart.py"
-      },
-      {
         "label": "refund",
         "id": "shop/pay.py#refund",
         "file": "shop/pay.py"
+      },
+      {
+        "label": "Card.charge",
+        "id": "shop/pay.py#Card.charge",
+        "file": "shop/pay.py"
+      },
+      {
+        "label": "Cart.__init__",
+        "id": "shop/cart.py#Cart.__init__",
+        "file": "shop/cart.py"
       }
     ],
-    "answer": 1,
-    "explanation": "`Cart.checkout` calls `Card.charge` on line 23 of shop/cart.py.",
+    "answer": 0,
+    "explanation": "`run` calls `Cart.checkout` on line 8 of main.py.",
+    "node": "shop/cart.py#Cart.checkout",
+    "view": "shop/cart.py#Cart"
+  },
+  {
+    "kind": "defined_in",
+    "prompt": "Which file holds `Card.charge`?",
+    "choices": [
+      {
+        "label": "shop/pay.py",
+        "id": "shop/pay.py",
+        "file": "shop/pay.py"
+      },
+      {
+        "label": "shop/cart.py",
+        "id": "shop/cart.py",
+        "file": "shop/cart.py"
+      },
+      {
+        "label": "main.py",
+        "id": "main.py",
+        "file": "main.py"
+      }
+    ],
+    "answer": 0,
+    "explanation": "`Card.charge` is written in shop/pay.py, lines 2 to 3.",
     "node": "shop/pay.py#Card.charge",
     "view": "shop/pay.py#Card"
   },
   {
     "kind": "calls",
-    "prompt": "Which of these does `Cart.__init__` (in shop/cart.py) call?",
+    "prompt": "Which of these does `run` (in main.py) call?",
     "choices": [
       {
         "label": "Base.describe",
@@ -490,40 +253,65 @@ summary: It holds top-level code and code in shop/.
         "file": "shop/cart.py"
       },
       {
-        "label": "Card",
-        "id": "shop/pay.py#Card",
-        "file": "shop/pay.py"
-      },
-      {
-        "label": "Base.total",
-        "id": "shop/cart.py#Base.total",
-        "file": "shop/cart.py"
-      },
-      {
-        "label": "run",
-        "id": "main.py#run",
-        "file": "main.py"
-      }
-    ],
-    "answer": 1,
-    "explanation": "`Cart.__init__` calls `Card` on line 17 of shop/cart.py.",
-    "node": "shop/cart.py#Cart.__init__",
-    "view": "shop/cart.py#Cart"
-  }
-]
-[
-  {
-    "kind": "calls",
-    "prompt": "Which of these does `run` (in main.py) call?",
-    "choices": [
-      {
         "label": "Cart.total",
         "id": "shop/cart.py#Cart.total",
         "file": "shop/cart.py"
       },
       {
-        "label": "Cart.__init__",
-        "id": "shop/cart.py#Cart.__init__",
+        "label": "Card.charge",
+        "id": "shop/pay.py#Card.charge",
+        "file": "shop/pay.py"
+      },
+      {
+        "label": "Cart",
+        "id": "shop/cart.py#Cart",
+        "file": "shop/cart.py"
+      }
+    ],
+    "answer": 3,
+    "explanation": "`run` calls `Cart` on line 7 of main.py.",
+    "node": "main.py#run",
+    "view": "main.py"
+  }
+]
+[
+  {
+    "kind": "entry_point",
+    "prompt": "Where does the top-level code start when it runs?",
+    "choices": [
+      {
+        "label": "shop/cart.py",
+        "id": "shop/cart.py",
+        "file": "shop/cart.py"
+      },
+      {
+        "label": "shop/pay.py",
+        "id": "shop/pay.py",
+        "file": "shop/pay.py"
+      },
+      {
+        "label": "main.py",
+        "id": "main.py",
+        "file": "main.py"
+      }
+    ],
+    "answer": 2,
+    "explanation": "`main.py` is the starting file of the top-level code, and the rest of the code is reached from there.",
+    "node": "main.py",
+    "view": "layer:code"
+  },
+  {
+    "kind": "calls",
+    "prompt": "Which of these does `run` (in main.py) call?",
+    "choices": [
+      {
+        "label": "Card.charge",
+        "id": "shop/pay.py#Card.charge",
+        "file": "shop/pay.py"
+      },
+      {
+        "label": "Cart.total",
+        "id": "shop/cart.py#Cart.total",
         "file": "shop/cart.py"
       },
       {
@@ -532,15 +320,130 @@ summary: It holds top-level code and code in shop/.
         "file": "shop/cart.py"
       },
       {
-        "label": "Card.charge",
-        "id": "shop/pay.py#Card.charge",
-        "file": "shop/pay.py"
+        "label": "Cart.__init__",
+        "id": "shop/cart.py#Cart.__init__",
+        "file": "shop/cart.py"
       }
     ],
     "answer": 2,
     "explanation": "`run` calls `Cart` on line 7 of main.py.",
     "node": "main.py#run",
     "view": "main.py"
+  },
+  {
+    "kind": "called_by",
+    "prompt": "Which of these calls `refund` (from shop/pay.py)?",
+    "choices": [
+      {
+        "label": "Card.charge",
+        "id": "shop/pay.py#Card.charge",
+        "file": "shop/pay.py"
+      },
+      {
+        "label": "Cart.total",
+        "id": "shop/cart.py#Cart.total",
+        "file": "shop/cart.py"
+      },
+      {
+        "label": "Base.total",
+        "id": "shop/cart.py#Base.total",
+        "file": "shop/cart.py"
+      },
+      {
+        "label": "run",
+        "id": "main.py#run",
+        "file": "main.py"
+      }
+    ],
+    "answer": 3,
+    "explanation": "`run` calls `refund` on line 9 of main.py.",
+    "node": "shop/pay.py#refund",
+    "view": "shop/pay.py"
+  },
+  {
+    "kind": "defined_in",
+    "prompt": "Which file holds `run`?",
+    "choices": [
+      {
+        "label": "main.py",
+        "id": "main.py",
+        "file": "main.py"
+      },
+      {
+        "label": "shop/pay.py",
+        "id": "shop/pay.py",
+        "file": "shop/pay.py"
+      },
+      {
+        "label": "shop/cart.py",
+        "id": "shop/cart.py",
+        "file": "shop/cart.py"
+      }
+    ],
+    "answer": 0,
+    "explanation": "`run` is written in main.py, lines 6 to 11.",
+    "node": "main.py#run",
+    "view": "main.py"
+  },
+  {
+    "kind": "calls",
+    "prompt": "Which of these does `run` (in main.py) call?",
+    "choices": [
+      {
+        "label": "Cart.checkout",
+        "id": "shop/cart.py#Cart.checkout",
+        "file": "shop/cart.py"
+      },
+      {
+        "label": "Cart.__init__",
+        "id": "shop/cart.py#Cart.__init__",
+        "file": "shop/cart.py"
+      },
+      {
+        "label": "Base.describe",
+        "id": "shop/cart.py#Base.describe",
+        "file": "shop/cart.py"
+      },
+      {
+        "label": "Card.charge",
+        "id": "shop/pay.py#Card.charge",
+        "file": "shop/pay.py"
+      }
+    ],
+    "answer": 0,
+    "explanation": "`run` calls `Cart.checkout` on line 8 of main.py.",
+    "node": "main.py#run",
+    "view": "main.py"
+  },
+  {
+    "kind": "called_by",
+    "prompt": "Which of these calls `Cart.checkout` (from shop/cart.py)?",
+    "choices": [
+      {
+        "label": "Cart.__init__",
+        "id": "shop/cart.py#Cart.__init__",
+        "file": "shop/cart.py"
+      },
+      {
+        "label": "run",
+        "id": "main.py#run",
+        "file": "main.py"
+      },
+      {
+        "label": "refund",
+        "id": "shop/pay.py#refund",
+        "file": "shop/pay.py"
+      },
+      {
+        "label": "Base.total",
+        "id": "shop/cart.py#Base.total",
+        "file": "shop/cart.py"
+      }
+    ],
+    "answer": 1,
+    "explanation": "`run` calls `Cart.checkout` on line 8 of main.py.",
+    "node": "shop/cart.py#Cart.checkout",
+    "view": "shop/cart.py#Cart"
   },
   {
     "kind": "defined_in",
@@ -552,60 +455,62 @@ summary: It holds top-level code and code in shop/.
         "file": "shop/cart.py"
       },
       {
-        "label": "main.py",
-        "id": "main.py",
-        "file": "main.py"
-      },
-      {
         "label": "shop/pay.py",
         "id": "shop/pay.py",
         "file": "shop/pay.py"
       },
       {
-        "label": "shop/__init__.py",
-        "id": "shop/__init__.py",
-        "file": "shop/__init__.py"
+        "label": "main.py",
+        "id": "main.py",
+        "file": "main.py"
       }
     ],
-    "answer": 2,
+    "answer": 1,
     "explanation": "`Card.charge` is written in shop/pay.py, lines 2 to 3.",
     "node": "shop/pay.py#Card.charge",
     "view": "shop/pay.py#Card"
   },
   {
-    "kind": "called_by",
-    "prompt": "Which of these calls `Cart.checkout` (from shop/cart.py)?",
+    "kind": "calls",
+    "prompt": "Which of these does `run` (in main.py) call?",
     "choices": [
+      {
+        "label": "Cart.total",
+        "id": "shop/cart.py#Cart.total",
+        "file": "shop/cart.py"
+      },
+      {
+        "label": "Card.charge",
+        "id": "shop/pay.py#Card.charge",
+        "file": "shop/pay.py"
+      },
       {
         "label": "refund",
         "id": "shop/pay.py#refund",
         "file": "shop/pay.py"
       },
       {
-        "label": "run",
-        "id": "main.py#run",
-        "file": "main.py"
-      },
-      {
-        "label": "Base.total",
-        "id": "shop/cart.py#Base.total",
-        "file": "shop/cart.py"
-      },
-      {
-        "label": "Cart.__init__",
-        "id": "shop/cart.py#Cart.__init__",
+        "label": "Base.describe",
+        "id": "shop/cart.py#Base.describe",
         "file": "shop/cart.py"
       }
     ],
-    "answer": 1,
-    "explanation": "`run` calls `Cart.checkout` on line 8 of main.py.",
-    "node": "shop/cart.py#Cart.checkout",
-    "view": "shop/cart.py#Cart"
-  },
+    "answer": 2,
+    "explanation": "`run` calls `refund` on line 9 of main.py.",
+    "node": "main.py#run",
+    "view": "main.py"
+  }
+]
+[
   {
-    "kind": "imports",
-    "prompt": "Which of these files does `shop/__init__.py` load with an `import` line?",
+    "kind": "entry_point",
+    "prompt": "Where does the top-level code start when it runs?",
     "choices": [
+      {
+        "label": "main.py",
+        "id": "main.py",
+        "file": "main.py"
+      },
       {
         "label": "shop/pay.py",
         "id": "shop/pay.py",
@@ -615,26 +520,111 @@ summary: It holds top-level code and code in shop/.
         "label": "shop/cart.py",
         "id": "shop/cart.py",
         "file": "shop/cart.py"
-      },
-      {
-        "label": "main.py",
-        "id": "main.py",
-        "file": "main.py"
       }
     ],
-    "answer": 1,
-    "explanation": "shop/__init__.py loads shop/cart.py on line 1.",
-    "node": "shop/__init__.py",
-    "view": "layer:code-shop"
+    "answer": 0,
+    "explanation": "`main.py` is the starting file of the top-level code, and the rest of the code is reached from there.",
+    "node": "main.py",
+    "view": "layer:code"
   },
   {
     "kind": "calls",
     "prompt": "Which of these does `run` (in main.py) call?",
     "choices": [
       {
+        "label": "Card.charge",
+        "id": "shop/pay.py#Card.charge",
+        "file": "shop/pay.py"
+      },
+      {
+        "label": "Cart",
+        "id": "shop/cart.py#Cart",
+        "file": "shop/cart.py"
+      },
+      {
+        "label": "Cart.total",
+        "id": "shop/cart.py#Cart.total",
+        "file": "shop/cart.py"
+      },
+      {
         "label": "Base.describe",
         "id": "shop/cart.py#Base.describe",
         "file": "shop/cart.py"
+      }
+    ],
+    "answer": 1,
+    "explanation": "`run` calls `Cart` on line 7 of main.py.",
+    "node": "main.py#run",
+    "view": "main.py"
+  },
+  {
+    "kind": "called_by",
+    "prompt": "Which of these calls `Cart.checkout` (from shop/cart.py)?",
+    "choices": [
+      {
+        "label": "run",
+        "id": "main.py#run",
+        "file": "main.py"
+      },
+      {
+        "label": "Base.describe",
+        "id": "shop/cart.py#Base.describe",
+        "file": "shop/cart.py"
+      },
+      {
+        "label": "refund",
+        "id": "shop/pay.py#refund",
+        "file": "shop/pay.py"
+      },
+      {
+        "label": "Base.total",
+        "id": "shop/cart.py#Base.total",
+        "file": "shop/cart.py"
+      }
+    ],
+    "answer": 0,
+    "explanation": "`run` calls `Cart.checkout` on line 8 of main.py.",
+    "node": "shop/cart.py#Cart.checkout",
+    "view": "shop/cart.py#Cart"
+  },
+  {
+    "kind": "defined_in",
+    "prompt": "Which file holds `Card.charge`?",
+    "choices": [
+      {
+        "label": "shop/pay.py",
+        "id": "shop/pay.py",
+        "file": "shop/pay.py"
+      },
+      {
+        "label": "main.py",
+        "id": "main.py",
+        "file": "main.py"
+      },
+      {
+        "label": "shop/cart.py",
+        "id": "shop/cart.py",
+        "file": "shop/cart.py"
+      }
+    ],
+    "answer": 0,
+    "explanation": "`Card.charge` is written in shop/pay.py, lines 2 to 3.",
+    "node": "shop/pay.py#Card.charge",
+    "view": "shop/pay.py#Card"
+  },
+  {
+    "kind": "calls",
+    "prompt": "Which of these does `run` (in main.py) call?",
+    "choices": [
+      {
+        "label": "Base.total",
+        "id": "shop/cart.py#Base.total",
+        "file": "shop/cart.py"
+      },
+      {
+        "label": "Card.charge",
+        "id": "shop/pay.py#Card.charge",
+        "file": "shop/pay.py"
       },
       {
         "label": "Cart.total",
@@ -645,17 +635,42 @@ summary: It holds top-level code and code in shop/.
         "label": "refund",
         "id": "shop/pay.py#refund",
         "file": "shop/pay.py"
-      },
-      {
-        "label": "Base.total",
-        "id": "shop/cart.py#Base.total",
-        "file": "shop/cart.py"
       }
     ],
-    "answer": 2,
+    "answer": 3,
     "explanation": "`run` calls `refund` on line 9 of main.py.",
     "node": "main.py#run",
     "view": "main.py"
+  },
+  {
+    "kind": "called_by",
+    "prompt": "Which of these calls `refund` (from shop/pay.py)?",
+    "choices": [
+      {
+        "label": "Card.charge",
+        "id": "shop/pay.py#Card.charge",
+        "file": "shop/pay.py"
+      },
+      {
+        "label": "run",
+        "id": "main.py#run",
+        "file": "main.py"
+      },
+      {
+        "label": "Base.describe",
+        "id": "shop/cart.py#Base.describe",
+        "file": "shop/cart.py"
+      },
+      {
+        "label": "Cart.__init__",
+        "id": "shop/cart.py#Cart.__init__",
+        "file": "shop/cart.py"
+      }
+    ],
+    "answer": 1,
+    "explanation": "`run` calls `refund` on line 9 of main.py.",
+    "node": "shop/pay.py#refund",
+    "view": "shop/pay.py"
   },
   {
     "kind": "defined_in",
@@ -667,79 +682,49 @@ summary: It holds top-level code and code in shop/.
         "file": "main.py"
       },
       {
-        "label": "shop/pay.py",
-        "id": "shop/pay.py",
-        "file": "shop/pay.py"
-      },
-      {
-        "label": "shop/__init__.py",
-        "id": "shop/__init__.py",
-        "file": "shop/__init__.py"
-      },
-      {
         "label": "shop/cart.py",
         "id": "shop/cart.py",
         "file": "shop/cart.py"
+      },
+      {
+        "label": "shop/pay.py",
+        "id": "shop/pay.py",
+        "file": "shop/pay.py"
       }
     ],
-    "answer": 3,
+    "answer": 1,
     "explanation": "`Base.describe` is written in shop/cart.py, lines 6 to 7.",
     "node": "shop/cart.py#Base.describe",
     "view": "shop/cart.py#Base"
   },
   {
-    "kind": "called_by",
-    "prompt": "Which of these calls `Base.total` (from shop/cart.py)?",
+    "kind": "calls",
+    "prompt": "Which of these does `run` (in main.py) call?",
     "choices": [
       {
-        "label": "refund",
-        "id": "shop/pay.py#refund",
+        "label": "Card.charge",
+        "id": "shop/pay.py#Card.charge",
         "file": "shop/pay.py"
       },
       {
-        "label": "Cart.__init__",
-        "id": "shop/cart.py#Cart.__init__",
+        "label": "Base.total",
+        "id": "shop/cart.py#Base.total",
         "file": "shop/cart.py"
       },
       {
-        "label": "Base.describe",
-        "id": "shop/cart.py#Base.describe",
+        "label": "Cart.checkout",
+        "id": "shop/cart.py#Cart.checkout",
         "file": "shop/cart.py"
       },
       {
-        "label": "run",
-        "id": "main.py#run",
-        "file": "main.py"
+        "label": "Cart.total",
+        "id": "shop/cart.py#Cart.total",
+        "file": "shop/cart.py"
       }
     ],
     "answer": 2,
-    "explanation": "`Base.describe` calls `Base.total` on line 7 of shop/cart.py.",
-    "node": "shop/cart.py#Base.total",
-    "view": "shop/cart.py#Base"
-  },
-  {
-    "kind": "calls",
-    "prompt": "Which of these does `Cart.checkout` (in shop/cart.py) call?",
-    "choices": [
-      {
-        "label": "Cart.__init__",
-        "id": "shop/cart.py#Cart.__init__",
-        "file": "shop/cart.py"
-      },
-      {
-        "label": "refund",
-        "id": "shop/pay.py#refund",
-        "file": "shop/pay.py"
-      },
-      {
-        "label": "run",
-        "id": "main.py#run",
-        "file": "main.py"
-      }
-    ],
-    "answer": 1,
-    "explanation": "`Cart.checkout` calls `refund` on line 25 of shop/cart.py.",
-    "node": "shop/cart.py#Cart.checkout",
-    "view": "shop/cart.py#Cart"
+    "explanation": "`run` calls `Cart.checkout` on line 8 of main.py.",
+    "node": "main.py#run",
+    "view": "main.py"
   }
 ]

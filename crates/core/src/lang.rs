@@ -12,6 +12,18 @@ pub enum Lang {
     Rust,
     Go,
     Notebook,
+    Java,
+    C,
+    Cpp,
+    CSharp,
+    Ruby,
+    Php,
+    Swift,
+    Kotlin,
+    Vue,
+    Svelte,
+    Astro,
+    Sql,
 }
 
 impl Lang {
@@ -23,12 +35,24 @@ impl Lang {
             Lang::Rust => "rust",
             Lang::Go => "go",
             Lang::Notebook => "notebook",
+            Lang::Java => "java",
+            Lang::C => "c",
+            Lang::Cpp => "cpp",
+            Lang::CSharp => "csharp",
+            Lang::Ruby => "ruby",
+            Lang::Php => "php",
+            Lang::Swift => "swift",
+            Lang::Kotlin => "kotlin",
+            Lang::Vue => "vue",
+            Lang::Svelte => "svelte",
+            Lang::Astro => "astro",
+            Lang::Sql => "sql",
         }
     }
 }
 
-/// Which tree-sitter grammar parses a file. Two files of the same language
-/// can need different grammars (`.ts` and `.tsx`).
+/// Which tree-sitter grammar (or structured extractor) parses a file. Two files
+/// of the same language can need different grammars (`.ts` and `.tsx`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Grammar {
     TypeScript,
@@ -38,6 +62,18 @@ pub enum Grammar {
     Python,
     Rust,
     Go,
+    Java,
+    C,
+    Cpp,
+    CSharp,
+    Ruby,
+    Php,
+    Swift,
+    Kotlin,
+    Vue,
+    Svelte,
+    Astro,
+    Sql,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,21 +137,28 @@ pub fn classify(path: &str) -> Option<FileClass> {
         "ipynb" => FileClass::Code(Lang::Notebook, Grammar::Python),
         "rs" => FileClass::Code(Lang::Rust, Grammar::Rust),
         "go" => FileClass::Code(Lang::Go, Grammar::Go),
-        "java" => FileClass::OtherCode("java"),
-        "kt" | "kts" => FileClass::OtherCode("kotlin"),
-        "rb" => FileClass::OtherCode("ruby"),
-        "php" => FileClass::OtherCode("php"),
-        "swift" => FileClass::OtherCode("swift"),
-        "c" | "h" => FileClass::OtherCode("c"),
-        "cc" | "cpp" | "cxx" | "hpp" | "hh" => FileClass::OtherCode("cpp"),
-        "cs" => FileClass::OtherCode("csharp"),
+        "java" => FileClass::Code(Lang::Java, Grammar::Java),
+        "kt" | "kts" => FileClass::Code(Lang::Kotlin, Grammar::Kotlin),
+        "rb" => FileClass::Code(Lang::Ruby, Grammar::Ruby),
+        "php" => FileClass::Code(Lang::Php, Grammar::Php),
+        "swift" => FileClass::Code(Lang::Swift, Grammar::Swift),
+        "c" | "h" => FileClass::Code(Lang::C, Grammar::C),
+        "cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx" => FileClass::Code(Lang::Cpp, Grammar::Cpp),
+        "cs" => FileClass::Code(Lang::CSharp, Grammar::CSharp),
+        "sql" => FileClass::Code(Lang::Sql, Grammar::Sql),
+        "vue" => FileClass::Code(Lang::Vue, Grammar::Vue),
+        "svelte" => FileClass::Code(Lang::Svelte, Grammar::Svelte),
+        "astro" => FileClass::Code(Lang::Astro, Grammar::Astro),
+
+        "zig" => FileClass::OtherCode("zig"),
         "scala" => FileClass::OtherCode("scala"),
         "dart" => FileClass::OtherCode("dart"),
+        "ex" | "exs" => FileClass::OtherCode("elixir"),
         "lua" => FileClass::OtherCode("lua"),
         "sh" | "bash" | "zsh" => FileClass::OtherCode("shell"),
-        "sql" => FileClass::OtherCode("sql"),
-        "vue" => FileClass::OtherCode("vue"),
-        "svelte" => FileClass::OtherCode("svelte"),
+        "graphql" | "gql" => FileClass::OtherCode("graphql"),
+        "proto" => FileClass::OtherCode("protobuf"),
+        "tf" | "tfvars" => FileClass::OtherCode("terraform"),
         "css" | "scss" | "less" => FileClass::OtherCode("css"),
         "html" | "htm" => FileClass::OtherCode("html"),
 
@@ -160,6 +203,7 @@ const TEST_FOLDERS: &[&str] = &[
 
 /// Is this path a test file, or data for tests? Used for `tested_by` edges.
 pub fn is_test_path(path: &str) -> bool {
+    let orig_name = path.rsplit('/').next().unwrap_or(path);
     let lower = path.to_ascii_lowercase();
     let (folders, file_name) = lower.rsplit_once('/').unwrap_or(("", &lower));
     let stem = file_name.split('.').next().unwrap_or(file_name);
@@ -172,4 +216,15 @@ pub fn is_test_path(path: &str) -> bool {
         || file_name.starts_with("test_")
         || file_name.ends_with("_test.go")
         || file_name.ends_with("_test.py")
+        || file_name.ends_with("_spec.rb")
+        || file_name.ends_with("_test.rb")
+        || file_name.ends_with("_test.c")
+        || file_name.ends_with("_test.cpp")
+        || orig_name.ends_with("Test.java")
+        || orig_name.ends_with("Tests.java")
+        || orig_name.ends_with("Test.kt")
+        || orig_name.ends_with("Tests.cs")
+        || orig_name.ends_with("Test.cs")
+        || orig_name.ends_with("Test.php")
+        || orig_name.ends_with("Tests.swift")
 }

@@ -699,6 +699,21 @@ pub fn spoken_part_name(name: &str) -> String {
 /// program, so it reads after "there's the ...". Other parts give the
 /// first sentence of their description.
 pub(crate) fn spoken_description(part: &Part) -> String {
+    let default_desc = program_description(part.kind, part.made_with);
+    // When a folder README, manifest description, or AI gave a specific
+    // description (different from the generic fallback), surface it directly.
+    if part.named_by_ai || !part.description.starts_with(&default_desc) {
+        let sentence = first_sentence(&part.description).trim_end_matches('.');
+        let spoken = lower_first_char(sentence);
+        if !spoken.is_empty() {
+            return match part.made_with {
+                Some(name) if !spoken.to_ascii_lowercase().contains(&name.to_ascii_lowercase()) => {
+                    format!("{spoken}, made with {name}")
+                }
+                _ => spoken,
+            };
+        }
+    }
     let with = |text: &str| match part.made_with {
         Some(name) => format!("{text}, made with {name}"),
         None => text.to_string(),
@@ -714,27 +729,34 @@ pub(crate) fn spoken_description(part: &Part) -> String {
         PartKind::Library => "code that other programs use".to_string(),
         _ => {
             let sentence = first_sentence(&part.description).trim_end_matches('.');
-            let mut letters = sentence.chars();
-            match letters.next() {
-                Some(first) => first.to_lowercase().chain(letters).collect(),
-                None => String::new(),
-            }
+            lower_first_char(sentence)
         }
     }
 }
 
-/// The description, then the first sentence of the folder's own README.
-/// The README of the whole project is about all of it, so it is left out.
-/// Duplicate or overlapping sentences are dropped so descriptions never read
-/// as two glued copies.
+fn lower_first_char(text: &str) -> String {
+    let mut letters = text.chars();
+    match letters.next() {
+        Some(first) => first.to_lowercase().chain(letters).collect(),
+        None => String::new(),
+    }
+}
+
+/// Combines the folder's own README or manifest description with the generic
+/// fallback. The README of the whole project (`folder == ""`) is about all of
+/// it, so it is left out here. When a folder has its own description, it leads
+/// so callers showing `first_sentence(&part.description)` display the real
+/// project-specific description instead of generic boilerplate.
 fn with_readme(description: String, folder: &str, readmes: &BTreeMap<String, String>) -> String {
     match readmes.get(folder).filter(|_| !folder.is_empty()) {
         Some(readme) => {
             let readme_line = shorten(first_sentence(readme), 200);
-            if description.starts_with("Code in ") {
+            if description.starts_with("Code in ")
+                || description.starts_with("Code that other programs use.")
+            {
                 clean_join_sentences(&[&readme_line])
             } else {
-                clean_join_sentences(&[&description, &readme_line])
+                clean_join_sentences(&[&readme_line, &description])
             }
         }
         None => clean_join_sentences(&[&description]),
@@ -811,39 +833,141 @@ fn ensure_period(text: &str) -> String {
     }
 }
 
-/// Two parts with the same name get their folder, or their package's
-/// name, after it: "Library (crates/core)". When one of them is at least
-/// twice as big as any other, it is the main one and keeps the plain
-/// name: "Command-line tool" beside "Command-line tool (npm)".
-fn tell_apart(parts: &mut [(Place, Part)], sizes: &BTreeMap<Place, usize>, manifests: &[Manifest]) {
+/// Parts that share a kind name get a short, distinct qualifier after it:
+/// their clean package name (e.g. `@scope/core` -> `core`) or a concise
+/// unique folder suffix (e.g. `crates/core`, `viewer`). Every colliding part
+/// is qualified so two parts of the same kind never read as "the library
+/// (plugin) to the library".
+fn tell_apart(
+    parts: &mut [(Place, Part)],
+    _sizes: &BTreeMap<Place, usize>,
+    manifests: &[Manifest],
+) {
     let mut by_name: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     for (number, (_, part)) in parts.iter().enumerate() {
         by_name.entry(part.name.clone()).or_default().push(number);
     }
     for numbers in by_name.values().filter(|numbers| numbers.len() > 1) {
-        let mut by_size = numbers.clone();
-        by_size.sort_by_key(|&number| std::cmp::Reverse(sizes[&parts[number].0]));
-        let size = |number: usize| sizes[&parts[number].0];
-        let main = (size(by_size[0]) >= 2 * size(by_size[1])).then_some(by_size[0]);
-        for &number in numbers {
-            if Some(number) == main {
-                continue;
-            }
-            let (place, part) = &mut parts[number];
-            let package = match place {
-                Place::Program(manifest) => manifests[*manifest].name.clone(),
-                _ => None,
-            };
-            let folder = part.folder.trim_end_matches('/').to_string();
-            let which = if folder.is_empty() {
-                package.unwrap_or_else(|| "top folder".to_string())
-            } else {
-                folder
-            };
+        let qualifiers = distinct_part_qualifiers(numbers, parts, manifests);
+        for (&number, which) in numbers.iter().zip(qualifiers) {
+            let (_, part) = &mut parts[number];
             part.name = format!("{} ({which})", part.name);
             part.id = format!("{}-{}", part.id, slug(&which));
         }
     }
+}
+
+/// Computes short, distinct qualifiers for a group of parts that share a base
+/// `PartKind` name, preferring clean manifest package names and concise folder
+/// suffixes over long nested workspace paths.
+fn distinct_part_qualifiers(
+    numbers: &[usize],
+    parts: &[(Place, Part)],
+    manifests: &[Manifest],
+) -> Vec<String> {
+    let raw_folders: Vec<String> = numbers
+        .iter()
+        .map(|&n| parts[n].1.folder.trim_end_matches('/').to_string())
+        .collect();
+    let pkg_names: Vec<Option<&str>> = numbers
+        .iter()
+        .map(|&n| match &parts[n].0 {
+            Place::Program(m) => manifests[*m]
+                .name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+            _ => None,
+        })
+        .collect();
+
+    // Pass 1: clean short package names when every part in the group has one
+    // (or short trailing folder segment for deep paths).
+    let short_candidates: Vec<String> = numbers
+        .iter()
+        .enumerate()
+        .map(|(i, _)| {
+            if let Some(pkg) = pkg_names[i] {
+                return clean_package_short_name(pkg);
+            }
+            let folder = &raw_folders[i];
+            if folder.is_empty() {
+                "top folder".to_string()
+            } else {
+                let segs: Vec<&str> = folder.split('/').filter(|s| !s.is_empty()).collect();
+                if segs.len() <= 2 {
+                    folder.clone()
+                } else {
+                    segs.last().copied().unwrap_or(folder).to_string()
+                }
+            }
+        })
+        .collect();
+    if all_unique_ci(&short_candidates) {
+        return short_candidates;
+    }
+
+    // Pass 2: full manifest package names when available, falling back to
+    // progressively deeper trailing folder suffixes.
+    let max_depth = raw_folders
+        .iter()
+        .map(|f| f.split('/').filter(|s| !s.is_empty()).count())
+        .max()
+        .unwrap_or(0);
+    for depth in 2..=max_depth.max(2) {
+        let candidates: Vec<String> = numbers
+            .iter()
+            .enumerate()
+            .map(|(i, _)| {
+                let folder = &raw_folders[i];
+                if folder.is_empty() {
+                    pkg_names[i]
+                        .map(str::to_string)
+                        .unwrap_or_else(|| "top folder".to_string())
+                } else {
+                    let segs: Vec<&str> = folder.split('/').filter(|s| !s.is_empty()).collect();
+                    let start = segs.len().saturating_sub(depth);
+                    segs[start..].join("/")
+                }
+            })
+            .collect();
+        if all_unique_ci(&candidates) {
+            return candidates;
+        }
+    }
+
+    // Final fallback: raw folder or package name.
+    numbers
+        .iter()
+        .enumerate()
+        .map(|(i, _)| {
+            if !raw_folders[i].is_empty() {
+                raw_folders[i].clone()
+            } else {
+                pkg_names[i]
+                    .map(str::to_string)
+                    .unwrap_or_else(|| "top folder".to_string())
+            }
+        })
+        .collect()
+}
+
+/// `@understand-anything/core` -> `core`; `github.com/org/repo/pkg` -> `pkg`.
+fn clean_package_short_name(pkg: &str) -> String {
+    let trimmed = pkg.trim();
+    if let Some((_, short)) = trimmed.rsplit_once('/') {
+        if !short.is_empty() {
+            return short.to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
+fn all_unique_ci(items: &[String]) -> bool {
+    let mut seen = std::collections::HashSet::with_capacity(items.len());
+    items
+        .iter()
+        .all(|item| !item.is_empty() && seen.insert(item.to_ascii_lowercase()))
 }
 
 /// The folder all the paths share, ending in `/`; empty when none.
@@ -1090,5 +1214,42 @@ mod tests {
         assert_eq!(parts[part_of[1]].folder, "server/");
         assert_eq!(parts[part_of[1]].made_with, Some("Koa"));
         assert_eq!(parts[part_of[2]].kind, PartKind::Tests);
+    }
+
+    #[test]
+    fn monorepo_libraries_all_get_clean_distinct_package_names() {
+        let mut root_plugin = manifest("understand-anything-plugin/", Family::Js, &[], false);
+        root_plugin.name = Some("understand-anything-plugin".to_string());
+        let mut core_pkg = manifest(
+            "understand-anything-plugin/packages/core/",
+            Family::Js,
+            &[],
+            false,
+        );
+        core_pkg.name = Some("@understand-anything/core".to_string());
+        let mut viewer_pkg = manifest(
+            "understand-anything-plugin/packages/viewer/",
+            Family::Js,
+            &["commander"],
+            true,
+        );
+        viewer_pkg.name = Some("@understand-anything/viewer".to_string());
+
+        let manifests = [root_plugin, core_pkg, viewer_pkg];
+        // Make `core` much larger than `plugin` to ensure BOTH still get distinct qualifiers.
+        let got = sorted(
+            &[
+                "understand-anything-plugin/src/index.ts",
+                "understand-anything-plugin/packages/core/src/a.ts",
+                "understand-anything-plugin/packages/core/src/b.ts",
+                "understand-anything-plugin/packages/core/src/c.ts",
+                "understand-anything-plugin/packages/core/src/d.ts",
+                "understand-anything-plugin/packages/viewer/src/cli.ts",
+            ],
+            &manifests,
+        );
+        assert_eq!(got[0].1, "Library (understand-anything-plugin)");
+        assert_eq!(got[1].1, "Library (core)");
+        assert_eq!(got[5].1, "Command-line tool");
     }
 }

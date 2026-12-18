@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use super::exact::{filename_gives_away, mentions};
+use super::exact::{filename_gives_away, mentions, symbol_gives_away};
 use super::*;
 use crate::explain::{Arrangement, Explained, Feature, FeatureBody, FeatureStage, Recipe};
 use crate::plain::test_index;
@@ -467,5 +467,120 @@ fn hub_impact_excludes_transitively_affected_features_from_distractors() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn rejects_trivially_guessable_symbol_trivia_and_filters_boilerplate_files() {
+    // Name-matching giveaways are rejected.
+    assert!(symbol_gives_away("GraphIndex.searchEngine", "SearchEngine"));
+    assert!(symbol_gives_away("createParser", "Parser"));
+    assert!(symbol_gives_away("Store.save", "save_all"));
+    assert!(!symbol_gives_away("getScan", "getJson"));
+    assert!(!symbol_gives_away("start", "createScan"));
+
+    let sources = [
+        ("backend/app/__init__.py", ""),
+        ("backend/app/api/__init__.py", ""),
+        ("src/lib/index.ts", "export * from './math';\n"),
+        (
+            "src/graph.ts",
+            "import { SearchEngine } from './engine';\nimport { formatNode } from './format';\nexport class GraphIndex {\n  searchEngine() { return SearchEngine(); }\n  renderSummary() { return formatNode('a'); }\n}\n",
+        ),
+        (
+            "src/engine.ts",
+            "export function SearchEngine() { return 1; }\n",
+        ),
+        (
+            "src/format.ts",
+            "export function formatNode(x: string) { return x; }\n",
+        ),
+        (
+            "src/lib/math.ts",
+            "export function add(a: number, b: number) { return a + b; }\n",
+        ),
+        (
+            "src/theme.ts",
+            "export function palette() { return '#000'; }\n",
+        ),
+        (
+            "src/router.ts",
+            "export function navigate() { return '/'; }\n",
+        ),
+    ];
+    let index = test_index(&sources);
+    let read = reader_for(&sources);
+
+    let mut total = 0;
+    for seed in 1..=12 {
+        for q in index
+            .rehearse(10, seed, &read)
+            .into_iter()
+            .chain(index.rehearse_distinct_files(10, seed, &read))
+        {
+            total += 1;
+            // No boilerplate marker or empty barrel may appear in node or choices.
+            for path in std::iter::once(q.node.as_str())
+                .chain(q.choices.iter().map(|c| c.id.as_str()))
+                .chain(q.choices.iter().filter_map(|c| c.file.as_deref()))
+            {
+                assert!(
+                    !path.ends_with("__init__.py") && !path.ends_with("src/lib/index.ts"),
+                    "boilerplate file leaked into quiz question: {q:?}"
+                );
+            }
+            // Never ask trivially guessable `searchEngine -> SearchEngine`.
+            if matches!(q.kind, "calls" | "called_by") {
+                assert!(
+                    !(q.prompt.contains("searchEngine")
+                        && q.choices[q.answer].label == "SearchEngine"),
+                    "trivially guessable symbol-trivia leaked: {q:?}"
+                );
+            }
+        }
+    }
+    assert!(total > 0);
+}
+
+#[test]
+fn zero_ai_quiz_prioritizes_architectural_questions_on_webapp_fixture() {
+    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/webapp");
+    let db_path = std::env::temp_dir().join(format!("und-quiz-arch-{}.db", std::process::id()));
+    let _ = std::fs::remove_file(&db_path);
+    let report = crate::scan(&crate::ScanOptions {
+        root: root.clone(),
+        db_path: Some(db_path.clone()),
+        force: true,
+    })
+    .unwrap();
+    let index = GraphIndex::new(
+        crate::store::Store::open(&report.db_path)
+            .unwrap()
+            .load_graph()
+            .unwrap(),
+    );
+    let read = |path: &str| std::fs::read_to_string(root.join(path)).ok();
+
+    let qs = index.rehearse_distinct_files(6, 1, &read);
+    assert!(!qs.is_empty());
+    // Must include architectural questions (`part_bridge` or `entry_point`) before AI runs.
+    assert!(
+        qs.iter()
+            .any(|q| matches!(q.kind, "part_bridge" | "entry_point" | "hub_dependents")),
+        "expected architectural questions before AI runs: {qs:?}"
+    );
+    // Zero `__init__.py` or `index.html` choices on webapp!
+    for q in &qs {
+        for choice in &q.choices {
+            let file = choice.file.as_deref().unwrap_or("");
+            assert!(
+                !file.ends_with("__init__.py") && !file.ends_with("index.html"),
+                "unrendered boilerplate file leaked into webapp quiz choice: {q:?}"
+            );
+        }
+    }
+
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{suffix}", db_path.display()));
     }
 }

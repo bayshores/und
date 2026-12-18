@@ -6,13 +6,22 @@
 //! The capture names in the query (`@def.function`, `@ref.call`, ...) tell
 //! this code what each match means.
 
+mod c_cpp;
 mod commands;
+mod csharp;
 mod data;
 mod go;
 mod http;
+mod java;
+mod kotlin;
 pub mod notebook;
+mod php;
 mod python;
+mod ruby;
 mod rust;
+mod sfc;
+mod sql;
+mod swift;
 mod typescript;
 
 use std::sync::LazyLock;
@@ -28,7 +37,7 @@ use crate::model::{
 
 /// Raise this number whenever extraction changes what it produces. Cached
 /// facts made by an older version are thrown away and rebuilt.
-pub const EXTRACTOR_VERSION: u32 = 18;
+pub const EXTRACTOR_VERSION: u32 = 19;
 
 /// Exact line count for a source file.
 pub(crate) fn count_lines(source: &str) -> u32 {
@@ -196,6 +205,70 @@ static GO: LazyLock<Spec> = LazyLock::new(|| {
     )
 });
 
+static JAVA: LazyLock<Spec> = LazyLock::new(|| {
+    Spec::new(
+        tree_sitter_java::LANGUAGE.into(),
+        include_str!("../../queries/java.scm"),
+        &java::HOOKS,
+    )
+});
+
+static C: LazyLock<Spec> = LazyLock::new(|| {
+    Spec::new(
+        tree_sitter_c::LANGUAGE.into(),
+        include_str!("../../queries/c.scm"),
+        &c_cpp::HOOKS,
+    )
+});
+
+static CPP: LazyLock<Spec> = LazyLock::new(|| {
+    Spec::new(
+        tree_sitter_cpp::LANGUAGE.into(),
+        include_str!("../../queries/cpp.scm"),
+        &c_cpp::HOOKS,
+    )
+});
+
+static CSHARP: LazyLock<Spec> = LazyLock::new(|| {
+    Spec::new(
+        tree_sitter_c_sharp::LANGUAGE.into(),
+        include_str!("../../queries/csharp.scm"),
+        &csharp::HOOKS,
+    )
+});
+
+static RUBY: LazyLock<Spec> = LazyLock::new(|| {
+    Spec::new(
+        tree_sitter_ruby::LANGUAGE.into(),
+        include_str!("../../queries/ruby.scm"),
+        &ruby::HOOKS,
+    )
+});
+
+static PHP: LazyLock<Spec> = LazyLock::new(|| {
+    Spec::new(
+        tree_sitter_php::LANGUAGE_PHP.into(),
+        include_str!("../../queries/php.scm"),
+        &php::HOOKS,
+    )
+});
+
+static SWIFT: LazyLock<Spec> = LazyLock::new(|| {
+    Spec::new(
+        tree_sitter_swift::LANGUAGE.into(),
+        include_str!("../../queries/swift.scm"),
+        &swift::HOOKS,
+    )
+});
+
+static KOTLIN: LazyLock<Spec> = LazyLock::new(|| {
+    Spec::new(
+        tree_sitter_kotlin_ng::LANGUAGE.into(),
+        include_str!("../../queries/kotlin.scm"),
+        &kotlin::HOOKS,
+    )
+});
+
 fn spec_for(grammar: Grammar) -> &'static Spec {
     match grammar {
         Grammar::TypeScript => &TYPESCRIPT,
@@ -203,6 +276,17 @@ fn spec_for(grammar: Grammar) -> &'static Spec {
         Grammar::Python => &PYTHON,
         Grammar::Rust => &RUST,
         Grammar::Go => &GO,
+        Grammar::Java => &JAVA,
+        Grammar::C => &C,
+        Grammar::Cpp => &CPP,
+        Grammar::CSharp => &CSHARP,
+        Grammar::Ruby => &RUBY,
+        Grammar::Php => &PHP,
+        Grammar::Swift => &SWIFT,
+        Grammar::Kotlin => &KOTLIN,
+        Grammar::Vue | Grammar::Svelte | Grammar::Astro | Grammar::Sql => {
+            unreachable!("handled before tree-sitter spec lookup")
+        }
     }
 }
 
@@ -226,6 +310,14 @@ struct RawBind {
 
 /// Parse `source` and return its facts.
 pub fn extract(grammar: Grammar, source: &str) -> Result<FileFacts> {
+    match grammar {
+        Grammar::Vue => return sfc::extract_sfc(sfc::SfcKind::Vue, source),
+        Grammar::Svelte => return sfc::extract_sfc(sfc::SfcKind::Svelte, source),
+        Grammar::Astro => return sfc::extract_sfc(sfc::SfcKind::Astro, source),
+        Grammar::Sql => return sql::extract_sql(source),
+        _ => {}
+    }
+
     let spec = spec_for(grammar);
     let bytes = source.as_bytes();
 
@@ -715,11 +807,19 @@ const NOT_A_DESCRIPTION: &[&str] = &[
 /// describes the file, not the statement.
 const FILE_HEADER_KINDS: &[&str] = &[
     "package_clause",
+    "package_declaration",
+    "package_header",
     "import_statement",
     "import_from_statement",
     "future_import_statement",
     "import_declaration",
+    "import",
     "use_declaration",
+    "using_directive",
+    "namespace_definition",
+    "namespace_declaration",
+    "file_scoped_namespace_declaration",
+    "preproc_include",
     "extern_crate_declaration",
 ];
 
