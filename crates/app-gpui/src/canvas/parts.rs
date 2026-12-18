@@ -5587,10 +5587,15 @@ impl PartsState {
     }
 
     /// The scroll wheel moves the picture. It follows the hand: no glide.
+    /// Clamped proportionally to viewport size and zoom so the 3D scene stays
+    /// reachable and never slides completely off-screen behind bottom panels.
     pub fn pan_by(&mut self, dx: f32, dy: f32) {
         let mut camera = self.camera_now();
-        camera.pan_x = (camera.pan_x + dx).clamp(-2400.0, 2400.0);
-        camera.pan_y = (camera.pan_y + dy).clamp(-2400.0, 2400.0);
+        let (rw, rh) = self.memo.borrow().room.unwrap_or((1200.0, 720.0));
+        let max_x = (rw * 0.42 * camera.zoom).clamp(160.0, 2400.0);
+        let max_y = (rh * 0.36 * camera.zoom).clamp(120.0, 2400.0);
+        camera.pan_x = (camera.pan_x + dx).clamp(-max_x, max_x);
+        camera.pan_y = (camera.pan_y + dy).clamp(-max_y, max_y);
         self.move_camera(camera, false);
     }
 

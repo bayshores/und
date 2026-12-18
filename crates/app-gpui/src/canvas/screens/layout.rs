@@ -5,17 +5,19 @@ use std::collections::HashMap;
 
 use gpui::{point, size, Bounds, FontWeight};
 use und_core::layout_parts::BlockRef;
+use und_core::parts::PartKind;
 use und_core::screens::ArtifactKind;
 
 use crate::canvas::draw::shape::Pt;
 use crate::canvas::parts_frame::{
-    bounds_of, box_outline, lay_out, overlaps, DrawOp, Laid, Measure, Piece, Target,
+    bounds_of, box_outline, lay_out, overlaps, BoundedHull, DrawOp, Laid, Measure, Piece, Target,
 };
 use crate::canvas::parts_looks as looks;
 
 use super::model::LoadedScreen;
 use super::obstacles::{
-    block_anchor, collect_hard_exclusions, compute_limits, find_callout_place, frame_edge_toward,
+    block_anchor, collect_hard_exclusions, collect_label_exclusions,
+    collect_major_label_exclusions, compute_limits, find_callout_place, frame_edge_toward,
     inflated, point_in_bounds, rect_inside, search_frame_place, search_local_offsets, stand_bounds,
     SettledObstacles, ViewportLimits,
 };
@@ -46,7 +48,13 @@ const PIN_TEXT_PAD_LEFT: f32 = 18.0;
 const PIN_TEXT_PAD_RIGHT: f32 = 8.0;
 
 pub(super) const STACK_LAYER_OFFSET: f32 = 4.0;
-const STACK_BADGE_HEADROOM: f32 = 20.0;
+const STACK_BADGE_HEADROOM: f32 = 24.0;
+/// Maximum simultaneous compact visual pins shown in dense scenes so dense
+/// multi-visual repos never collapse into an overlapping pile of pills.
+const MAX_COMPACT_PINS: usize = 6;
+/// Maximum pixel distance from a pin to its 3D block anchor so pins always
+/// stay honestly tethered to their block instead of floating in empty sky.
+const MAX_PIN_TETHER_DIST: f32 = 148.0;
 
 const ORBIT_DY: &[f32] = &[
     0.0, -16.0, 16.0, -32.0, 32.0, -56.0, 56.0, -88.0, 88.0, -124.0,
@@ -215,17 +223,63 @@ fn group_visual_stacks<'a>(
     };
 
     let mut groups: Vec<StackGroup<'a>> = Vec::new();
-    let mut group_by_block: HashMap<BlockRef, usize> = HashMap::new();
+    // Consolidate multi-section Jupyter notebook outputs by slab (one clean
+    // visual stack per `.ipynb` notebook) when a project has multiple notebooks
+    // with visuals OR more than 4 visual blocks total, so multi-notebook repos
+    // like Group036_FA26 produce 1 crisp stack per notebook instead of 8-10
+    // overlapping pills, while small single-notebook repos keep each section's
+    // chart and DataFrame table visible side by side.
+    let (distinct_blocks, distinct_nb_slabs) = {
+        let mut seen_blocks: Vec<BlockRef> = Vec::new();
+        let mut seen_nb_slabs: Vec<(usize, usize)> = Vec::new();
+        for &(_, at) in input.active {
+            if !seen_blocks.contains(&at) {
+                seen_blocks.push(at);
+            }
+            if input
+                .scene
+                .grounds
+                .get(at.ground)
+                .is_some_and(|g| g.kind == PartKind::Notebook)
+                && !seen_nb_slabs.contains(&(at.ground, at.slab))
+            {
+                seen_nb_slabs.push((at.ground, at.slab));
+            }
+        }
+        (seen_blocks.len(), seen_nb_slabs.len())
+    };
+    let consolidate_notebooks =
+        distinct_blocks > MAX_EXPANDED_CARDS && (distinct_nb_slabs >= 2 || distinct_blocks > 4);
+    #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+    enum StackKey {
+        NotebookSlab(usize, usize),
+        Block(BlockRef),
+    }
+    let mut group_by_key: HashMap<StackKey, usize> = HashMap::new();
+    let mut member_blocks: Vec<Vec<BlockRef>> = Vec::new();
     for &(screen, at) in input.active {
-        if let Some(&idx) = group_by_block.get(&at) {
+        let is_notebook = consolidate_notebooks
+            && input
+                .scene
+                .grounds
+                .get(at.ground)
+                .is_some_and(|g| g.kind == PartKind::Notebook);
+        let key = if is_notebook {
+            StackKey::NotebookSlab(at.ground, at.slab)
+        } else {
+            StackKey::Block(at)
+        };
+        if let Some(&idx) = group_by_key.get(&key) {
             groups[idx].members.push(screen);
+            member_blocks[idx].push(at);
             groups[idx].min_id = groups[idx].min_id.min(screen.id);
         } else {
             let hull = box_outline(input.view, &input.scene.block(at).area);
             let rect = bounds_of(&hull);
             let anchor = block_anchor(input.scene, input.view, at);
             let idx = groups.len();
-            group_by_block.insert(at, idx);
+            group_by_key.insert(key, idx);
+            member_blocks.push(vec![at]);
             groups.push(StackGroup {
                 at,
                 block_rect: rect,
@@ -244,7 +298,21 @@ fn group_visual_stacks<'a>(
         }
     }
 
-    for group in &mut groups {
+    for (idx, group) in groups.iter_mut().enumerate() {
+        // When a notebook slab consolidates multiple sections, order visual
+        // images (charts/diagrams/screens) before plain tables while keeping
+        // original cell order within each kind, so the hero badge reads
+        // "1 of N · chart" instead of starting at "3 of N · chart".
+        if consolidate_notebooks && group.members.len() > 1 {
+            let mut order: Vec<usize> = (0..group.members.len()).collect();
+            order.sort_by_key(|&i| group.members[i].is_table());
+            let sorted_members: Vec<&'a LoadedScreen> =
+                order.iter().map(|&i| group.members[i]).collect();
+            let sorted_blocks: Vec<BlockRef> =
+                order.iter().map(|&i| member_blocks[idx][i]).collect();
+            group.members = sorted_members;
+            member_blocks[idx] = sorted_blocks;
+        }
         group.emphasized = group.members.iter().any(|s| is_id_emphasized(s.id));
         group.lead_idx = input
             .selected
@@ -254,6 +322,11 @@ fn group_visual_stacks<'a>(
                 _ => None,
             })
             .or_else(|| {
+                input
+                    .hovered_block
+                    .and_then(|hb| member_blocks[idx].iter().position(|&b| b == hb))
+            })
+            .or_else(|| {
                 group
                     .members
                     .iter()
@@ -261,10 +334,32 @@ fn group_visual_stacks<'a>(
             })
             .or_else(|| {
                 has_emphasis_filter
-                    .then(|| group.members.iter().position(|s| is_id_emphasized(s.id)))
+                    .then(|| {
+                        group
+                            .members
+                            .iter()
+                            .position(|s| is_id_emphasized(s.id) && !s.is_table())
+                            .or_else(|| group.members.iter().position(|s| is_id_emphasized(s.id)))
+                    })
+                    .flatten()
+            })
+            // When consolidated across multiple notebook sections, prefer a
+            // rich chart/screenshot/diagram over a plain table as the lead
+            // visual; single-block stacks keep their exact first output.
+            .or_else(|| {
+                consolidate_notebooks
+                    .then(|| group.members.iter().position(|s| !s.is_table()))
                     .flatten()
             })
             .unwrap_or(0);
+        // Anchor the stack at the exact block owning its lead visual.
+        let lead_block = member_blocks[idx][group.lead_idx];
+        if lead_block != group.at {
+            group.at = lead_block;
+            let hull = box_outline(input.view, &input.scene.block(lead_block).area);
+            group.block_rect = bounds_of(&hull);
+            group.anchor = block_anchor(input.scene, input.view, lead_block);
+        }
         let lead = group.members[group.lead_idx];
         group.pin_label = pin_label_for(lead, group.members.len());
         let text_w = measure.width(&group.pin_label, PIN_FONT_SIZE, FontWeight::MEDIUM, true);
@@ -279,12 +374,26 @@ fn group_visual_stacks<'a>(
         };
     }
 
+    // Hide stacks whose 3D block anchor has been panned completely off-screen
+    // so panning/zooming never leaves orphaned pins frozen in empty sky.
+    let (rw, rh) = input.room;
+    groups.retain(|g| {
+        g.anchor.x >= -24.0
+            && g.anchor.x <= rw + 24.0
+            && g.anchor.y >= -24.0
+            && g.anchor.y <= rh + 36.0
+    });
+
     // Order stacks by a 100% camera-invariant key (emphasized first, then
-    // richest visual stack, then deterministic lowest screen id) so rotating
-    // the 3D scene NEVER swaps which stack leads or flips placement priority.
+    // stacks with a real chart/screenshot, then richest visual stack, then
+    // deterministic lowest screen id) so rotating the 3D scene NEVER swaps
+    // which stack leads or flips placement priority.
     groups.sort_by(|a, b| {
+        let a_has_visual = a.members.iter().any(|s| !s.is_table());
+        let b_has_visual = b.members.iter().any(|s| !s.is_table());
         b.emphasized
             .cmp(&a.emphasized)
+            .then_with(|| b_has_visual.cmp(&a_has_visual))
             .then_with(|| b.members.len().cmp(&a.members.len()))
             .then_with(|| a.min_id.cmp(&b.min_id))
     });
@@ -400,6 +509,7 @@ fn place_expanded_cards<'a>(
     input: &ScreenEmit<'a>,
     limits: ViewportLimits,
     hard_exclusions: &[Bounds<f32>],
+    label_exclusions: &[Bounds<f32>],
     settled: &mut Option<SettledObstacles<'_>>,
 ) -> (Vec<PlacedScreen<'a>>, Vec<usize>, Vec<Bounds<f32>>) {
     let building = looks::is_building(input.scene);
@@ -413,6 +523,9 @@ fn place_expanded_cards<'a>(
                 .iter()
                 .any(|excl| overlaps(stand, excl, 0.0))
             && !taken.iter().any(|other| overlaps(stand, other, SCREEN_GAP))
+    };
+    let hard_and_label_clear = |stand: &Bounds<f32>, taken: &[Bounds<f32>]| -> bool {
+        hard_clear(stand, taken) && !label_exclusions.iter().any(|lbl| overlaps(stand, lbl, 0.0))
     };
 
     for (rank, &(group_idx, reveal, interactive)) in expand_plan.iter().enumerate() {
@@ -455,40 +568,74 @@ fn place_expanded_cards<'a>(
 
         let placed_frame: Option<Bounds<f32>> = if input.orbiting {
             // Smooth 3D-anchored drag placement: stay locked to the projected
-            // 3D block above its post with continuous clamping and minimal
-            // obstacle separation — NEVER run a full-screen repack grid scan.
+            // 3D block above its post with continuous clamping, avoiding every
+            // rendered ground/file/block label so cards never cover text while
+            // orbiting.
             let candidate = Bounds {
                 origin: point(anchored_x, anchored_y),
                 size: size(fw, fh),
             };
-            if hard_clear(&stack.stand_bounds(candidate), &taken_stands) {
+            let orbit_cost = |cx: f32, cy: f32| {
+                let base = (cx - anchored_x).hypot(cy - anchored_y);
+                if let Some(prev) = prev_origin {
+                    base + (cx - prev.x).hypot(cy - prev.y) * PREV_ORIGIN_ORBIT_WEIGHT
+                } else {
+                    base
+                }
+            };
+            if hard_and_label_clear(&stack.stand_bounds(candidate), &taken_stands) {
                 Some(candidate)
             } else {
-                let mut extra = Vec::with_capacity(taken_stands.len() * 3);
+                // Only use tight vertical/nearby offsets to clear labels during
+                // orbit drag so cards glide smoothly instead of teleporting
+                // across the viewport, while still separating cleanly from
+                // other expanded stands.
+                let mut stand_extra = Vec::with_capacity(taken_stands.len() * 3);
                 for excl in &taken_stands {
-                    extra.push((excl.origin.x - total_w - SCREEN_GAP, anchored_y));
-                    extra.push((excl.origin.x + excl.size.width + SCREEN_GAP, anchored_y));
-                    extra.push((anchored_x, excl.origin.y - stand_h - SCREEN_GAP));
+                    stand_extra.push((excl.origin.x - total_w - SCREEN_GAP, anchored_y));
+                    stand_extra.push((excl.origin.x + excl.size.width + SCREEN_GAP, anchored_y));
+                    stand_extra.push((anchored_x, excl.origin.y - stand_h - SCREEN_GAP));
                 }
+                const ORBIT_LABEL_DX: &[f32] = &[0.0, -16.0, 16.0];
+                const ORBIT_LABEL_DY: &[f32] = &[0.0, -16.0, -32.0, -48.0, 16.0];
+                let within_step = |cand: Bounds<f32>| -> bool {
+                    prev_origin.is_none_or(|prev| {
+                        (cand.origin.x - prev.x).hypot(cand.origin.y - prev.y) <= 52.0
+                    })
+                };
                 search_local_offsets(
                     (anchored_x, anchored_y),
                     (fw, fh),
                     (limits.min_x, x_max),
                     (y_min, y_max),
-                    ORBIT_DX,
-                    ORBIT_DY,
-                    &extra,
+                    ORBIT_LABEL_DX,
+                    ORBIT_LABEL_DY,
+                    &[],
                     false,
-                    |cand| hard_clear(&stack.stand_bounds(cand), &taken_stands),
-                    |cx, cy| {
-                        let base = (cx - anchored_x).hypot(cy - anchored_y);
-                        if let Some(prev) = prev_origin {
-                            base + (cx - prev.x).hypot(cy - prev.y) * PREV_ORIGIN_ORBIT_WEIGHT
-                        } else {
-                            base
-                        }
+                    |cand| {
+                        within_step(cand)
+                            && hard_and_label_clear(&stack.stand_bounds(cand), &taken_stands)
                     },
+                    orbit_cost,
                 )
+                .or_else(|| {
+                    if hard_clear(&stack.stand_bounds(candidate), &taken_stands) {
+                        Some(candidate)
+                    } else {
+                        search_local_offsets(
+                            (anchored_x, anchored_y),
+                            (fw, fh),
+                            (limits.min_x, x_max),
+                            (y_min, y_max),
+                            ORBIT_DX,
+                            ORBIT_DY,
+                            &stand_extra,
+                            false,
+                            |cand| hard_clear(&stack.stand_bounds(cand), &taken_stands),
+                            orbit_cost,
+                        )
+                    }
+                })
             }
         } else {
             // Settled placement: prefer clean block-free sky directly above the
@@ -576,7 +723,7 @@ fn place_expanded_cards<'a>(
                         origin: point(anchored_x, anchored_y),
                         size: size(fw, fh),
                     };
-                    if hard_clear(&stack.stand_bounds(cand), &taken_stands) {
+                    if hard_and_label_clear(&stack.stand_bounds(cand), &taken_stands) {
                         return Some(cand);
                     }
                     search_local_offsets(
@@ -588,9 +735,26 @@ fn place_expanded_cards<'a>(
                         DENSE_FALLBACK_DY,
                         &[],
                         false,
-                        |c| hard_clear(&stack.stand_bounds(c), &taken_stands),
+                        |c| hard_and_label_clear(&stack.stand_bounds(c), &taken_stands),
                         |cx, cy| (cx - anchored_x).hypot(cy - anchored_y),
                     )
+                    .or_else(|| {
+                        if hard_clear(&stack.stand_bounds(cand), &taken_stands) {
+                            return Some(cand);
+                        }
+                        search_local_offsets(
+                            (anchored_x, anchored_y),
+                            (fw, fh),
+                            (limits.min_x, x_max),
+                            (y_min, y_max),
+                            DENSE_FALLBACK_DX,
+                            DENSE_FALLBACK_DY,
+                            &[],
+                            false,
+                            |c| hard_clear(&stack.stand_bounds(c), &taken_stands),
+                            |cx, cy| (cx - anchored_x).hypot(cy - anchored_y),
+                        )
+                    })
                 })
             } else {
                 // 1-2 visual scenes: full clean sky search preserving Board B7
@@ -623,7 +787,7 @@ fn place_expanded_cards<'a>(
         };
 
         // Use spring-damped resting origin from PartsMemo when available and
-        // still clear of every hard exclusion and placed stand.
+        // still clear of every hard exclusion, rendered label, and placed stand.
         let frame = if let Some(prev) = prev_origin.filter(|_| !input.reduce_motion) {
             let candidate = Bounds {
                 origin: point(
@@ -632,7 +796,7 @@ fn place_expanded_cards<'a>(
                 ),
                 size: goal_frame.size,
             };
-            if hard_clear(&stack.stand_bounds(candidate), &taken_stands) {
+            if hard_and_label_clear(&stack.stand_bounds(candidate), &taken_stands) {
                 candidate
             } else {
                 goal_frame
@@ -665,6 +829,7 @@ fn place_expanded_cards<'a>(
     (placed_expanded, expanded_group_set, taken_stands)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn place_compact_pins<'a>(
     groups: &[StackGroup<'a>],
     dense: bool,
@@ -672,6 +837,8 @@ fn place_compact_pins<'a>(
     expanded_count: usize,
     limits: ViewportLimits,
     hard_exclusions: &[Bounds<f32>],
+    label_exclusions: &[Bounds<f32>],
+    block_hulls: Option<&[BoundedHull]>,
     taken_stands: &[Bounds<f32>],
 ) -> (Vec<PlacedPin<'a>>, Vec<Bounds<f32>>) {
     let mut placed_pins: Vec<PlacedPin<'a>> = Vec::new();
@@ -680,16 +847,36 @@ fn place_compact_pins<'a>(
         return (placed_pins, taken_pins);
     }
 
-    let pin_clear = |r: &Bounds<f32>, taken_pins: &[Bounds<f32>]| -> bool {
+    let pin_clear_labels = |r: &Bounds<f32>, anchor: Pt, taken_pins: &[Bounds<f32>]| -> bool {
+        let edge = frame_edge_toward(*r, anchor);
+        if (edge.x - anchor.x).hypot(edge.y - anchor.y) > MAX_PIN_TETHER_DIST {
+            return false;
+        }
         rect_inside(r, limits.min_x, limits.top, limits.max_x, limits.bottom)
             && !hard_exclusions.iter().any(|excl| overlaps(r, excl, 0.0))
+            && !label_exclusions.iter().any(|lbl| overlaps(r, lbl, 0.0))
             && !taken_stands.iter().any(|s| overlaps(r, s, PIN_GAP))
             && !taken_pins.iter().any(|p| overlaps(r, p, PIN_GAP))
+    };
+    let pin_clear_all = |r: &Bounds<f32>, anchor: Pt, taken_pins: &[Bounds<f32>]| -> bool {
+        if !pin_clear_labels(r, anchor, taken_pins) {
+            return false;
+        }
+        if let Some(hulls) = block_hulls {
+            let padded = inflated(r, 2.0);
+            if hulls.iter().any(|h| h.meets_rect(&padded)) {
+                return false;
+            }
+        }
+        true
     };
 
     for (group_idx, group) in groups.iter().enumerate() {
         if expanded_group_set.contains(&group_idx) {
             continue;
+        }
+        if placed_pins.len() >= MAX_COMPACT_PINS {
+            break;
         }
         let screen = group.members[group.lead_idx];
         let pw = group.pin_w;
@@ -706,7 +893,7 @@ fn place_compact_pins<'a>(
             ),
             size: size(pw, ph),
         };
-        let found = if pin_clear(&pref_rect, &taken_pins) {
+        let found = if pin_clear_all(&pref_rect, group.anchor, &taken_pins) {
             Some(pref_rect)
         } else {
             search_local_offsets(
@@ -717,10 +904,28 @@ fn place_compact_pins<'a>(
                 PIN_DX,
                 PIN_DY,
                 &[],
-                true,
-                |cand| pin_clear(&cand, &taken_pins),
+                false,
+                |cand| pin_clear_all(&cand, group.anchor, &taken_pins),
                 |cx, cy| (cx - pref_x).hypot(cy - pref_y),
             )
+            .or_else(|| {
+                if pin_clear_labels(&pref_rect, group.anchor, &taken_pins) {
+                    Some(pref_rect)
+                } else {
+                    search_local_offsets(
+                        (pref_x, pref_y),
+                        (pw, ph),
+                        (limits.min_x, pin_max_x),
+                        (limits.top, pin_max_y),
+                        PIN_DX,
+                        PIN_DY,
+                        &[],
+                        false,
+                        |cand| pin_clear_labels(&cand, group.anchor, &taken_pins),
+                        |cx, cy| (cx - pref_x).hypot(cy - pref_y),
+                    )
+                }
+            })
         };
 
         if let Some(rect) = found {
@@ -873,8 +1078,11 @@ pub(super) fn compute_visual_layout<'a>(
         input.line_bounds,
         input.row_bounds,
         input.story_exclusion,
+        input.headline_exclusion,
         measure,
     );
+    let label_exclusions = collect_label_exclusions(ops, measure);
+    let major_label_exclusions = collect_major_label_exclusions(ops, measure);
     let limits = compute_limits(
         input.room,
         input.line_bounds,
@@ -897,6 +1105,11 @@ pub(super) fn compute_visual_layout<'a>(
 
     let groups = group_visual_stacks(input, limits, measure);
     let (dense, expand_plan) = plan_visual_hierarchy(&groups, input);
+    let expanded_label_exclusions = if input.orbiting {
+        major_label_exclusions.as_slice()
+    } else {
+        label_exclusions.as_slice()
+    };
     let (placed_expanded, expanded_group_set, taken_stands) = place_expanded_cards(
         &groups,
         dense,
@@ -904,6 +1117,7 @@ pub(super) fn compute_visual_layout<'a>(
         input,
         limits,
         &hard_exclusions,
+        expanded_label_exclusions,
         &mut settled,
     );
     let (placed_pins, taken_pins) = place_compact_pins(
@@ -913,6 +1127,8 @@ pub(super) fn compute_visual_layout<'a>(
         placed_expanded.len(),
         limits,
         &hard_exclusions,
+        &label_exclusions,
+        input.block_hulls,
         &taken_stands,
     );
     let placed_callouts = if placed_expanded.is_empty() && placed_pins.is_empty() {

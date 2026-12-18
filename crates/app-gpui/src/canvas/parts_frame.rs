@@ -860,10 +860,25 @@ impl FrameView {
         bare: bool,
         top: Option<f32>,
     ) -> Option<Self> {
+        Self::framed_in(scene, camera, room, bare, top, None)
+    }
+
+    pub fn framed_in(
+        scene: &PartsScene,
+        camera: StackCamera,
+        room: (f32, f32),
+        bare: bool,
+        top: Option<f32>,
+        bottom: Option<f32>,
+    ) -> Option<Self> {
         let (side, top, bottom) = if bare {
             (0.0, 0.0, 0.0)
         } else {
-            (PICTURE_SIDE, top.unwrap_or(PICTURE_TOP), PICTURE_BOTTOM)
+            (
+                PICTURE_SIDE,
+                top.unwrap_or(PICTURE_TOP),
+                bottom.unwrap_or(PICTURE_BOTTOM),
+            )
         };
         let width = room.0 - 2.0 * side;
         let height = room.1 - top - bottom;
@@ -3330,7 +3345,17 @@ fn build_frame_inner(input: &FrameInput, measure: &dyn Measure) -> Frame {
     let run_top_line = run.and_then(|run| run.top_line_pieces(colors, LINE_SIZE));
     let screens_allowed = !bare
         && found.is_none()
-        && mode.run.is_none()
+        && !matches!(
+            mode.run,
+            Some(
+                RunRow::Working { .. }
+                    | RunRow::Failed { .. }
+                    | RunRow::Offer {
+                        target: RunTarget::Lesson(_),
+                        ..
+                    }
+            )
+        )
         && lights.is_none()
         && candidate_picker.is_none()
         && explained.is_none_or(|ex| ex.progress == Progress::Shown);
@@ -3992,7 +4017,7 @@ fn build_frame_inner(input: &FrameInput, measure: &dyn Measure) -> Frame {
     // visuals stand in the picture, reserve clean sky above the scene
     // so cards above top blocks stay clear of the headline and tab overlays.
     let picture_top = if !active_screens.is_empty() && has_tab_focus {
-        Some(156.0)
+        Some(104.0)
     } else if !active_screens.is_empty() {
         Some(
             (line_origin.y + line_h + crate::canvas::screens::SKY_HEADROOM).max(PICTURE_TOP + 64.0),
@@ -4004,6 +4029,20 @@ fn build_frame_inner(input: &FrameInput, measure: &dyn Measure) -> Frame {
     } else {
         None
     };
+    let picture_bottom = if has_tab_focus && tray.is_none() {
+        Some(24.0)
+    } else {
+        None
+    };
+    let effective_bottom_pad = picture_bottom.unwrap_or(PICTURE_BOTTOM);
+    // In Story/Quiz/Changes full-canvas workspaces, the top-left beat title is
+    // rendered as a GPUI overlay div above the canvas at (24, 18). Reserve its
+    // corner rectangle so neither ground labels nor visual cards ever collide
+    // with it, while leaving the center and right upper sky completely open.
+    let tab_headline_exclusion = has_tab_focus.then(|| Bounds {
+        origin: point(16.0, 12.0),
+        size: size(430.0_f32.min(room.0 * 0.46), 66.0),
+    });
     // While a way is followed the picture stands above the tray: its room
     // ends higher by as much as the tray needs more than the key row did,
     // gliding there as following begins and back after "done".
@@ -4017,12 +4056,13 @@ fn build_frame_inner(input: &FrameInput, measure: &dyn Measure) -> Frame {
     // The view fitted to a scene: the one that shows, or each one a
     // carried block can lead to.
     let fit_of = |scene: &PartsScene, words: &PartsWords| -> Option<FrameView> {
-        let view = FrameView::framed(
+        let view = FrameView::framed_in(
             scene,
             camera,
             (fit_width.unwrap_or(room.0), room.1),
             bare,
             picture_top,
+            picture_bottom,
         );
         // On the picture by feature, the picture may take the side margins
         // for its block names, but no more.
@@ -4120,11 +4160,11 @@ fn build_frame_inner(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 let width = fit_width.unwrap_or(room.0);
                 let middle = point(
                     width / 2.0,
-                    (picture_top.unwrap_or(PICTURE_TOP) + room.1 - PICTURE_BOTTOM) / 2.0,
+                    (picture_top.unwrap_or(PICTURE_TOP) + room.1 - effective_bottom_pad) / 2.0,
                 );
                 // Measured on the picture as framed, before the camera's own
                 // zoom and pan: a reader who zooms in may take the names out.
-                let framed = FrameView::framed(
+                let framed = FrameView::framed_in(
                     scene,
                     StackCamera {
                         zoom: 1.0,
@@ -4135,6 +4175,7 @@ fn build_frame_inner(input: &FrameInput, measure: &dyn Measure) -> Frame {
                     (width, room.1),
                     bare,
                     picture_top,
+                    picture_bottom,
                 )
                 .unwrap_or(view);
                 let scaled_from = |view: FrameView, k: f32| FrameView {
@@ -5631,6 +5672,8 @@ fn build_frame_inner(input: &FrameInput, measure: &dyn Measure) -> Frame {
             &block_hulls,
             &ground_name_rects,
             room,
+            effective_bottom_pad,
+            tab_headline_exclusion,
         );
         if let Some(at) = placed {
             let rect = Bounds {
@@ -6460,15 +6503,16 @@ fn build_frame_inner(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 ),
             }
         } else if has_tab_focus {
+            // In Story/Quiz/Changes, the bottom panel is a separate flex
+            // sibling outside this canvas, so do not carve a second bottom bar
+            // out of `room`.
             Bounds {
-                origin: point(0.0, (room.1 - 104.0).max(0.0)),
-                size: size(room.0, 104.0),
+                origin: point(0.0, (room.1 - 8.0).max(0.0)),
+                size: size(room.0, 8.0),
             }
         } else {
             row_bounds
         };
-        let story_exclusion = matches!(tab_focus, Some(crate::canvas::parts::TabFocus::Story(_)))
-            .then(|| crate::canvas::screens::story_exclusion_bounds(room));
         let screen_out = crate::canvas::screens::emit_screens(
             &mut ops,
             &mut hits,
@@ -6487,7 +6531,8 @@ fn build_frame_inner(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 hovered_block,
                 items: mode.items,
                 orbiting: mode.orbiting,
-                story_exclusion,
+                story_exclusion: None,
+                headline_exclusion: tab_headline_exclusion,
                 screen_anchors: mode.screen_anchors,
                 emphasized_ids: (!emphasized_screen_ids.is_empty())
                     .then_some(emphasized_screen_ids.as_slice()),

@@ -215,6 +215,16 @@ impl ShellWindow {
             return;
         };
         if let Some(focus) = self.parts.tab_focus.clone() {
+            // Clicking any 3D visual card or compact pin in Story, Quiz, or
+            // Changes opens the Visual Inspector Lightbox directly.
+            if let Some(Target::Screen(id)) = target {
+                self.parts.screen_warning = None;
+                self.parts.edit = Default::default();
+                self.parts.selected = Some(Target::Screen(id));
+                sound::play(Moment::Select);
+                cx.notify();
+                return;
+            }
             match focus.as_ref() {
                 TabFocus::Quiz(quiz) => {
                     if !quiz.answered {

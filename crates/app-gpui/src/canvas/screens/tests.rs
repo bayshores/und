@@ -2263,7 +2263,7 @@ fn dense_eight_stacks_hierarchy_story_exclusion_and_zero_orbit_teleportation() {
 
     // 3. Story tab (`TabFocus::Story`) across rotated orbit angles:
     //    - <= 2 expanded cards
-    //    - ZERO overlap with the bottom 780x230 centered Story bar zone
+    //    - ZERO overlap with the top-left Story headline zone
     //    - ZERO card-on-card / card-on-pin / pin-on-pin overlap
     //    - ZERO card teleportation (> 60px jump per 5-degree orbit step)
     let story_focus = TabFocus::Story(StoryFocus {
@@ -2275,7 +2275,10 @@ fn dense_eight_stacks_hierarchy_story_exclusion_and_zero_orbit_teleportation() {
         frame_targets: false,
         highlight_all_grounds: false,
     });
-    let story_excl = story_exclusion_bounds(room);
+    let story_headline_excl = Bounds {
+        origin: point(16.0, 12.0),
+        size: gpui::size(430.0_f32.min(room.0 * 0.46), 66.0),
+    };
     let mut prev_pos: HashMap<i64, Pt> = HashMap::new();
     for step in 0..72 {
         let camera = StackCamera {
@@ -2313,8 +2316,8 @@ fn dense_eight_stacks_hierarchy_story_exclusion_and_zero_orbit_teleportation() {
             expanded.iter().chain(pins.iter()).copied().collect();
         for (i, (id_a, a)) in all_rects.iter().enumerate() {
             assert!(
-                !overlaps(a, &story_excl, 0.0),
-                "orbit step {step}: visual {id_a} overlaps Story bar exclusion zone {story_excl:?}: {a:?}"
+                !overlaps(a, &story_headline_excl, 0.0),
+                "orbit step {step}: visual {id_a} overlaps Story headline zone {story_headline_excl:?}: {a:?}"
             );
             for (id_b, b) in &all_rects[i + 1..] {
                 assert!(
@@ -2402,12 +2405,12 @@ fn stack_metrics_scales_layers_and_padding_consistently() {
     let pair = StackMetrics::for_len(2);
     assert_eq!(pair.back_layers, 1);
     assert_eq!(pair.back_off, 4.0);
-    assert_eq!(pair.pad_top, 24.0);
+    assert_eq!(pair.pad_top, 28.0);
 
     let many = StackMetrics::for_len(6);
     assert_eq!(many.back_layers, 2);
     assert_eq!(many.back_off, 8.0);
-    assert_eq!(many.pad_top, 28.0);
+    assert_eq!(many.pad_top, 32.0);
     assert_eq!(many.pad_right, 8.0);
 }
 
@@ -2432,4 +2435,431 @@ fn search_local_offsets_finds_closest_clear_spot_and_respects_first_row_stop() {
     .expect("finds clear spot on row 0");
     assert_eq!(found.origin.y, 100.0);
     assert!((found.origin.x - 100.0).abs() == 50.0);
+}
+
+#[test]
+fn multi_notebook_consolidates_per_file_with_zero_label_overlaps_across_orbit_and_pan() {
+    use crate::canvas::parts::{StoryFocus, TabFocus};
+    use crate::canvas::stack::StackCamera;
+
+    let dir = std::env::temp_dir().join(format!(
+        "und-multi-nb-orbit-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("modules")).unwrap();
+    std::fs::write(
+        dir.join("README.md"),
+        "This is your group repo for your final project for COGS108.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("modules/superstar_moves.py"),
+        "def find_moves():\n    return []\n\ndef compare_moves():\n    return find_moves()\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("modules/eda_plots.py"),
+        "def plot_lebron_vs_other_players():\n    return None\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("modules/final_analysis.py"),
+        "def lebron_vs_other_superstars():\n    return None\n",
+    )
+    .unwrap();
+
+    // Create 3 realistic `.ipynb` notebooks each with multiple sections so
+    // layout_notebook builds a 2-ground (notebook + code) scene matching real
+    // data-science repos.
+    let nb_json = |title: &str, call: &str| {
+        serde_json::json!({
+            "cells": [
+                {"cell_type": "markdown", "source": [format!("# {title}\n")]},
+                {"cell_type": "code", "source": ["from modules.superstar_moves import compare_moves\ncompare_moves()\n"], "outputs": []},
+                {"cell_type": "markdown", "source": ["## Exploratory Data Analysis\n"]},
+                {"cell_type": "code", "source": [format!("{call}\n")], "outputs": []},
+                {"cell_type": "markdown", "source": ["## Results and Modeling\n"]},
+                {"cell_type": "code", "source": ["x = 1 + 1\n"], "outputs": []}
+            ],
+            "metadata": {},
+            "nbformat": 4,
+            "nbformat_minor": 5
+        })
+        .to_string()
+    };
+    std::fs::write(
+        dir.join("01-DataCheckpoint.ipynb"),
+        nb_json("Data Cleaning and Wrangling", "from modules.eda_plots import plot_lebron_vs_other_players\nplot_lebron_vs_other_players()"),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("02-EDACheckpoint.ipynb"),
+        nb_json("Exploratory NBA Team Analysis", "from modules.eda_plots import plot_lebron_vs_other_players\nplot_lebron_vs_other_players()"),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("03-FinalProject.ipynb"),
+        nb_json("Lebron impact on team performance and playing style", "from modules.final_analysis import lebron_vs_other_superstars\nlebron_vs_other_superstars()"),
+    )
+    .unwrap();
+
+    let db = dir.join(".und").join("graph.db");
+    und_core::scan(&ScanOptions {
+        root: dir.clone(),
+        db_path: Some(db.clone()),
+        force: true,
+    })
+    .unwrap();
+    let store = Store::open(&db).unwrap();
+    let index = GraphIndex::new(store.load_graph().unwrap());
+    let picture = PartsPicture::from_store(&index, &store, "Group036_FA26", &dir)
+        .expect("notebook project produces a 3D PartsPicture");
+
+    // Attach 36 mixed charts & tables spread across ALL notebook section blocks
+    // (3 notebooks x 3 sections x 4 outputs each = 36 outputs across 9 blocks).
+    let plot_img = test_screen_image([118, 178, 245]);
+    let mut screens: Vec<LoadedScreen> = Vec::new();
+    let mut next_id = 1i64;
+    for ground in &picture.scene.grounds {
+        if ground.kind != und_core::parts::PartKind::Notebook {
+            continue;
+        }
+        for slab in &ground.slabs {
+            for block in &slab.blocks {
+                let node = &index.nodes()[block.node];
+                for k in 0..4 {
+                    let is_table = k % 2 == 0;
+                    screens.push(LoadedScreen {
+                        id: next_id,
+                        node: block.node,
+                        fallback_node: Some(slab.file),
+                        target_id: node.id.clone(),
+                        file: index.nodes()[slab.file].id.clone(),
+                        start_line: node.start_line,
+                        end_line: node.end_line,
+                        function_name: node.name.clone(),
+                        place: format!("{}#cell-{}", index.nodes()[slab.file].id, k + 1),
+                        kind: if is_table {
+                            ArtifactKind::Table
+                        } else {
+                            ArtifactKind::Plot
+                        },
+                        source: Source::NotebookOutput,
+                        caption: Some(format!("output {k}")),
+                        cell_ref: Some(format!("cell:{k}:0")),
+                        label: None,
+                        out_of_date: false,
+                        image: (!is_table).then(|| plot_img.clone()),
+                        table: is_table.then(|| TableSnapshot {
+                            caption: None,
+                            headers: vec!["team".into(), "win_pct".into()],
+                            rows: vec![vec!["LAL".into(), "0.64".into()]],
+                            total_rows: 10,
+                            total_cols: 2,
+                        }),
+                    });
+                    next_id += 1;
+                }
+            }
+        }
+    }
+    assert!(
+        screens.len() >= 24,
+        "expected dense multi-section outputs, got {}",
+        screens.len()
+    );
+
+    let theme = ThemeTokens::static_noir();
+    let colors = PartsColors::of(&theme);
+    let measure = FontMeasure::new(&fonts_folder());
+    // Realistic Story canvas room above the bottom floating Story bar on a laptop window.
+    let story_room = (1280.0_f32, 520.0_f32);
+    let story_focus = TabFocus::Story(StoryFocus {
+        step: 0,
+        ..StoryFocus::default()
+    });
+    let story_headline = Bounds {
+        origin: point(16.0, 12.0),
+        size: gpui::size(430.0, 66.0),
+    };
+
+    for step in 0..36 {
+        let camera = StackCamera {
+            turn: FIRST_CAMERA.turn + step as f32 * 10.0,
+            ..FIRST_CAMERA
+        };
+        let frame = build_frame(
+            &FrameInput {
+                scene: &picture.scene,
+                words: &picture.words,
+                camera,
+                colors: &colors,
+                size: story_room,
+                t: 30.0,
+                reduce_motion: true,
+                pointer: None,
+                press: None,
+                follow: [None; 3],
+                mode: PartsMode {
+                    screens: &screens,
+                    tab_focus: Some(&story_focus),
+                    orbiting: step > 0,
+                    ..Default::default()
+                },
+            },
+            &measure,
+        );
+
+        let mut expanded_ids: Vec<i64> = Vec::new();
+        let mut pin_rects: Vec<(i64, Bounds<f32>)> = Vec::new();
+        let mut label_rects: Vec<(String, Bounds<f32>)> = Vec::new();
+        for op in &frame.ops {
+            match op {
+                DrawOp::Rect {
+                    bounds,
+                    border: Some(_),
+                    what: Thing::Screen(id),
+                    ..
+                } => {
+                    if bounds.size.height >= 50.0 {
+                        if !expanded_ids.contains(id) {
+                            expanded_ids.push(*id);
+                        }
+                    } else if (bounds.size.height - PIN_HEIGHT).abs() < 1.0 {
+                        pin_rects.push((*id, *bounds));
+                    }
+                }
+                DrawOp::Text {
+                    text,
+                    what: Thing::GroundName(_) | Thing::FileName(_),
+                    ..
+                } => {
+                    if let Some(b) = op_bounds(op, &measure) {
+                        label_rects.push((text.clone(), b));
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(
+            expanded_ids.len(),
+            1,
+            "step {step}: expected 1 expanded lead chart card, got {}",
+            expanded_ids.len()
+        );
+        assert!(
+            pin_rects.len() <= 2,
+            "step {step}: 3 notebooks must consolidate into <= 2 compact pins (not 8-pill spaghetti), got {}",
+            pin_rects.len()
+        );
+        for (pid, pr) in &pin_rects {
+            assert!(
+                !overlaps(pr, &story_headline, 0.0),
+                "step {step}: pin {pid} overlapped Story headline"
+            );
+            for (lbl, lr) in &label_rects {
+                assert!(
+                    !overlaps(pr, lr, 0.0),
+                    "step {step}: pin {pid} ({pr:?}) overlapped label `{lbl}` ({lr:?})"
+                );
+            }
+        }
+    }
+
+    // Story Beat 1 on generic course template README uses the real notebook topic + lead notebook file.
+    let overview = index.overview();
+    let story = crate::canvas::overview::StoryState::from_project_with_story(
+        "Group036_FA26",
+        &index,
+        &overview,
+        None,
+        None,
+        &[],
+        12,
+    );
+    let stop1 = &story.stops[0];
+    assert!(
+        stop1.explanation.to_lowercase().contains("lebron"),
+        "expected Story beat 1 to surface lead notebook topic instead of course template README, got: {}",
+        stop1.explanation
+    );
+    assert!(
+        stop1
+            .key_files
+            .iter()
+            .any(|f| f.file_name.ends_with(".ipynb")),
+        "expected Story beat 1 key files to include lead notebook, got: {:?}",
+        stop1.key_files
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+#[ignore = "writes SVG+PNG frames for a real project when UND_VERIFY_PROJECT and UND_QA_OUT are set"]
+fn verify_real_project_frames_svg_and_png() {
+    use crate::canvas::parts::{StoryFocus, TabFocus};
+    use crate::canvas::parts_frame::{RunRow, RunTarget};
+    use crate::canvas::parts_svg::{to_svg, write_svg_and_png};
+    use crate::canvas::stack::StackCamera;
+
+    let Some(project_dir) = std::env::var_os("UND_VERIFY_PROJECT").map(std::path::PathBuf::from)
+    else {
+        return;
+    };
+    let Some(out_dir) = std::env::var_os("UND_QA_OUT").map(std::path::PathBuf::from) else {
+        return;
+    };
+    let _ = std::fs::create_dir_all(&out_dir);
+
+    let db = out_dir.join("graph.db");
+    let _ = std::fs::remove_file(&db);
+    let shelf = und_core::screens::Shelf::at(&out_dir.join("shelf"));
+    let report = und_core::scan::scan_with_shelf(
+        &ScanOptions {
+            root: project_dir.clone(),
+            db_path: Some(db),
+            force: true,
+        },
+        &shelf,
+    )
+    .expect("scan project with shelf");
+    let store = Store::open(&report.db_path).expect("open project graph.db");
+    let index = GraphIndex::new(store.load_graph().expect("load graph"));
+    let project_name = project_dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("project");
+    let picture = PartsPicture::from_store_with_shelf(
+        &index,
+        &store,
+        project_name,
+        &project_dir,
+        Some(&shelf),
+    )
+    .expect("build PartsPicture");
+    println!(
+        "loaded {} screens (general={}, grounds={})",
+        picture.screens.len(),
+        picture.general,
+        picture.scene.grounds.len()
+    );
+
+    let theme = ThemeTokens::static_noir();
+    let colors = PartsColors::of(&theme);
+    let fonts = fonts_folder();
+    let measure = FontMeasure::new(&fonts);
+    let story_focus = TabFocus::Story(StoryFocus {
+        step: 0,
+        ..StoryFocus::default()
+    });
+
+    struct VerifyCase {
+        name: &'static str,
+        room: (f32, f32),
+        camera: StackCamera,
+        is_story: bool,
+        with_offer: bool,
+        orbiting: bool,
+    }
+    let cases = [
+        VerifyCase {
+            name: "01-map-offer",
+            room: (1280.0, 740.0),
+            camera: FIRST_CAMERA,
+            is_story: false,
+            with_offer: true,
+            orbiting: false,
+        },
+        VerifyCase {
+            name: "02-story-rest",
+            room: (1280.0, 520.0),
+            camera: FIRST_CAMERA,
+            is_story: true,
+            with_offer: false,
+            orbiting: false,
+        },
+        VerifyCase {
+            name: "03-story-orbit-105",
+            room: (1280.0, 520.0),
+            camera: StackCamera {
+                turn: 105.0,
+                ..FIRST_CAMERA
+            },
+            is_story: true,
+            with_offer: false,
+            orbiting: true,
+        },
+        VerifyCase {
+            name: "04-story-orbit-195",
+            room: (1280.0, 520.0),
+            camera: StackCamera {
+                turn: 195.0,
+                ..FIRST_CAMERA
+            },
+            is_story: true,
+            with_offer: false,
+            orbiting: true,
+        },
+        VerifyCase {
+            name: "05-story-orbit-285",
+            room: (1280.0, 520.0),
+            camera: StackCamera {
+                turn: 285.0,
+                ..FIRST_CAMERA
+            },
+            is_story: true,
+            with_offer: false,
+            orbiting: true,
+        },
+        VerifyCase {
+            name: "06-story-panned-down",
+            room: (1280.0, 520.0),
+            camera: StackCamera {
+                pan_y: 185.0,
+                ..FIRST_CAMERA
+            },
+            is_story: true,
+            with_offer: false,
+            orbiting: false,
+        },
+    ];
+
+    let offer = RunRow::Offer {
+        agent: "Claude Code",
+        estimate: 39_900,
+        target: RunTarget::Project,
+    };
+    for case in cases {
+        let frame = build_frame(
+            &FrameInput {
+                scene: &picture.scene,
+                words: &picture.words,
+                camera: case.camera,
+                colors: &colors,
+                size: case.room,
+                t: 30.0,
+                reduce_motion: true,
+                pointer: None,
+                press: None,
+                follow: [None; 3],
+                mode: PartsMode {
+                    screens: &picture.screens,
+                    general: picture.general,
+                    tab_focus: case.is_story.then_some(&story_focus),
+                    run: case.with_offer.then_some(offer),
+                    orbiting: case.orbiting,
+                    ..Default::default()
+                },
+            },
+            &measure,
+        );
+        let svg = to_svg(&frame.ops, case.room.0, case.room.1, colors.canvas, &fonts);
+        let (svg_path, png_path) = write_svg_and_png(&out_dir, case.name, &svg);
+        println!("wrote {} (png: {:?})", svg_path.display(), png_path);
+    }
 }
