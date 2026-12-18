@@ -2,6 +2,29 @@
 
 All notable changes to und are listed here. The newest is at the top.
 
+## 0.3.0 (2026-12-17)
+
+This release is a major upgrade to und's 3D map, language coverage, AI explanations, offline sharing, and built-in Update Manager.
+
+**3D map, desktop experience, and notebooks**
+
+- Redesigned the 3D map for large multi-part repositories into a balanced 2D-clustered archipelago with readable roof labels, glowing cross-part bridges, clickable walkthroughs, and up to 8x faster rendering on large monorepos.
+- Stopped the CLI view from hiding desktop and web apps in hybrid repositories, filtered internal hidden hook commands out of CLI views, and kept ground labels clear of bridges and buttons.
+- Added floating code-verified Ask bar, full-canvas Story walkthrough, Jupyter Notebook (`.ipynb`) & dataset support with embedded plots and DataFrame tables, and a Liquid Glass Visual Lightbox.
+- Removed the duplicate Ask button on Story, lifted the 3D scene above the bottom Story bar so ground labels stay uncovered, removed orphaned Walkthrough headings, eliminated phantom Quiz pins on empty floor, and fixed single-line Lightbox code wrapping.
+
+**Update Manager, auto-updates, and in-app changelogs**
+
+- Added a dedicated Updates section in Settings with current version status, last-checked time, direct Install and restart and Check now buttons, automatic update controls (Off / Ask first / Auto), and collapsible What's new release notes that work offline and merge live GitHub releases.
+- Upgraded automatic updates so updates deferred while a scan or coding agent is running install automatically as soon as work finishes.
+- Upgraded the floating update notice to Liquid Glass with a one-click What's new button and added a subtle update-ready indicator dot on the Settings button.
+
+**18 languages, sharper search, unified AI, and offline HTML export**
+
+- Expanded real language parsing from 6 to 18 languages: added tree-sitter extractors and import/call resolvers for Java, C, C++, C#, Ruby, PHP, Swift, and Kotlin, embedded script and frontmatter extraction for Vue, Svelte, and Astro, and SQL schema extraction.
+- Added zero-AI project and part summaries from README files, manifests, and module doc comments, disambiguated duplicate filenames in Tour, unified and batched `und explain` (cutting repeated prompt overhead by ~50%), and upgraded Quiz to focus on architecture instead of boilerplate or name-matching trivia.
+- Upgraded `und ask` conceptual search with term-rarity and path boosting, aggregated child method links in `und query about <Class>`, wrapped overflowing SVG export titles, and added self-contained offline interactive HTML maps (`und export --format html` / `--html`).
+
 ## 0.2.4 (2026-12-04)
 
 This patch release fixes in-app updates on macOS.

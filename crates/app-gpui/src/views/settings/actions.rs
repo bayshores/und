@@ -9,7 +9,7 @@ use crate::theme::{
     AgentChoice, EditorPreference, SpendRule, ThemeId, ThemeMode, ThemeStore, ThemeTokens,
 };
 use crate::theme_import;
-use crate::updates::center::{self, UpdateCenter};
+use crate::updates::center::{self, Phase, UpdateCenter};
 use crate::updates::Choice;
 use crate::views::agent_logo::{AgentBadgeState, AgentBrand};
 use crate::views::welcome::agent_view;
@@ -52,10 +52,16 @@ pub enum Pick {
     CliCopy,
     /// "Check now" for a newer version.
     CheckNow,
+    /// "Install and restart" when a newer version is available.
+    InstallNow,
     /// How updates go by themselves: 0 off, 1 ask first, 2 install.
     Auto(u8),
     /// Pre-releases are offered (`true`) or skipped.
     Prereleases(bool),
+    /// Copy the `.deb` terminal update command.
+    CopyUpdateCommand,
+    /// Expand or collapse a release changelog entry by version string.
+    ToggleRelease(String),
 }
 
 /// A key of the panel, once the window has read it.
@@ -87,12 +93,13 @@ impl PanelKey {
 
 impl SettingsPopover {
     /// Every keyboard-navigable choice in the active section, row by row,
-    /// starting with the 3 section navigation items.
+    /// starting with the 4 section navigation items.
     fn rows(&self, cx: &Context<Self>) -> Vec<Vec<Pick>> {
         let mut rows = vec![vec![
             Pick::Section(SettingsSection::Themes),
             Pick::Section(SettingsSection::Agents),
             Pick::Section(SettingsSection::General),
+            Pick::Section(SettingsSection::Updates),
         ]];
 
         match self.section {
@@ -152,11 +159,24 @@ impl SettingsPopover {
                         rows.push(vec![Pick::CliCopy]);
                     }
                 }
+            }
+            SettingsSection::Updates => {
                 if let Some(center) = cx.try_global::<UpdateCenter>() {
-                    rows.push(vec![Pick::CheckNow]);
+                    if matches!(center.phase, Phase::Available(_)) {
+                        rows.push(vec![Pick::InstallNow, Pick::CheckNow]);
+                    } else {
+                        rows.push(vec![Pick::CheckNow]);
+                    }
+                    if matches!(center.phase, Phase::Command(_, _)) {
+                        rows.push(vec![Pick::CopyUpdateCommand]);
+                    }
                     let modes = if center.installs_by_itself() { 3 } else { 2 };
                     rows.push((0..modes).map(Pick::Auto).collect());
                     rows.push(vec![Pick::Prereleases(false), Pick::Prereleases(true)]);
+                    let prereleases = cx.global::<ThemeStore>().settings.include_prereleases;
+                    for entry in center.changelog(prereleases) {
+                        rows.push(vec![Pick::ToggleRelease(entry.version.to_string())]);
+                    }
                 }
             }
         }
@@ -315,7 +335,18 @@ impl SettingsPopover {
                     .is_some_and(UpdateCenter::working)
                 {
                     sound::play(Moment::Select);
+                    self.update_cmd_copied = false;
                     center::check(cx, true);
+                    cx.notify();
+                }
+            }
+            Pick::InstallNow => {
+                if matches!(
+                    cx.try_global::<UpdateCenter>().map(|c| &c.phase),
+                    Some(Phase::Available(_))
+                ) {
+                    sound::play(Moment::Select);
+                    center::install_now(cx);
                     cx.notify();
                 }
             }
@@ -333,6 +364,25 @@ impl SettingsPopover {
             Pick::Prereleases(on) => {
                 sound::play(Moment::Select);
                 center::choose(cx, Choice::Prereleases(on));
+                cx.notify();
+            }
+            Pick::CopyUpdateCommand => {
+                let command = cx
+                    .try_global::<UpdateCenter>()
+                    .and_then(|c| match &c.phase {
+                        Phase::Command(_, cmd) => Some(cmd.clone()),
+                        _ => None,
+                    });
+                if let Some(cmd) = command {
+                    sound::play(Moment::Select);
+                    cx.write_to_clipboard(ClipboardItem::new_string(cmd));
+                    self.update_cmd_copied = true;
+                    cx.notify();
+                }
+            }
+            Pick::ToggleRelease(version) => {
+                sound::play(Moment::Select);
+                self.toggle_release_expanded(&version);
                 cx.notify();
             }
         }

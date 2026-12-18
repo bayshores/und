@@ -118,6 +118,41 @@ fn a_newer_version_is_found_with_what_is_new() {
 }
 
 #[test]
+fn check_all_returns_sorted_releases_alongside_availability() {
+    let list = json!([
+        {"tag_name": "v0.2.0", "draft": false, "prerelease": false, "body": "old", "assets": []},
+        {"tag_name": "v0.3.0", "draft": false, "prerelease": false, "body": "## What's new\n- Newer", "assets": []},
+        {"tag_name": "v0.2.4", "draft": false, "prerelease": false, "body": "mid", "assets": []},
+    ]);
+    let fake = Fake::with(&[(
+        RELEASES_URL,
+        Reply::Body(serde_json::to_vec(&list).unwrap()),
+    )]);
+    let downloader = Downloader::new(fake);
+
+    let outcome = check_all(&downloader, &current("0.2.4"), &settings(), true).unwrap();
+    let tags: Vec<&str> = outcome.releases.iter().map(|r| r.tag.as_str()).collect();
+    assert_eq!(tags, ["v0.3.0", "v0.2.4", "v0.2.0"]);
+    assert_eq!(
+        outcome.available.as_ref().map(|r| r.tag.as_str()),
+        Some("v0.3.0")
+    );
+
+    // Even when skipped or already up to date, check_all still returns the full sorted list.
+    let skipped = AppSettings {
+        skipped_update: Some("0.3.0".to_string()),
+        ..settings()
+    };
+    let skipped_outcome = check_all(&downloader, &current("0.2.4"), &skipped, true).unwrap();
+    assert_eq!(skipped_outcome.releases.len(), 3);
+    assert_eq!(skipped_outcome.available, None);
+
+    let up_to_date = check_all(&downloader, &current("0.3.0"), &settings(), true).unwrap();
+    assert_eq!(up_to_date.releases.len(), 3);
+    assert_eq!(up_to_date.available, None);
+}
+
+#[test]
 fn the_same_version_is_not_offered() {
     let shop = shop(&[]);
     let downloader = Downloader::new(shop.transport.clone());

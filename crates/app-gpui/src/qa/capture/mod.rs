@@ -102,6 +102,18 @@ const CAPTURE_SHOTS: &[CaptureShot] = &[
         spike: true,
     },
     CaptureShot {
+        name: "settings_updates",
+        spike: true,
+    },
+    CaptureShot {
+        name: "settings_updates_available",
+        spike: true,
+    },
+    CaptureShot {
+        name: "update_notice",
+        spike: true,
+    },
+    CaptureShot {
         name: "projects_popover",
         spike: false,
     },
@@ -428,6 +440,54 @@ mod macos {
                     }
                     self.update_and_snap(cx, "settings_general_bottom", 40, |_, _, _| {})
                         .await;
+                    let qa_now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_secs());
+                    let _ = cx.update(|cx| {
+                        cx.update_global::<ThemeStore, _>(|store, _| {
+                            store.settings.last_update_check = Some(qa_now);
+                        });
+                        let center = cx.global_mut::<crate::updates::center::UpdateCenter>();
+                        center.phase = crate::updates::center::Phase::UpToDate;
+                        center.dismissed = false;
+                        center.releases.clear();
+                    });
+                    self.update_and_snap(cx, "settings_updates", 40, |view, _, cx| {
+                        view.open_settings(SettingsSection::Updates, cx);
+                    })
+                    .await;
+                    let next_ver = {
+                        let cur = crate::updates::current_version();
+                        semver::Version::new(cur.major, cur.minor + 1, 0)
+                    };
+                    let next_tag = format!("v{next_ver}");
+                    let sample_release = crate::updates::release::Release {
+                        version: next_ver,
+                        tag: next_tag.clone(),
+                        prerelease: false,
+                        notes: "## What's new\n\n- Built-in Update Manager with collapsible release notes\n- Liquid Glass update notice with one-click What's new\n- Deferred automatic updates wait politely until scans and agents finish\n".to_string(),
+                        assets: Vec::new(),
+                        page: format!("https://github.com/bayshores/und/releases/tag/{next_tag}"),
+                    };
+                    let _ = cx.update(|cx| {
+                        let center = cx.global_mut::<crate::updates::center::UpdateCenter>();
+                        center.releases = vec![sample_release.clone()];
+                        center.phase = crate::updates::center::Phase::Available(sample_release);
+                        center.dismissed = false;
+                    });
+                    self.update_and_snap(cx, "settings_updates_available", 40, |_, _, _| {})
+                        .await;
+                    self.update_and_snap(cx, "update_notice", 40, |view, window, cx| {
+                        view.close_themes(cx);
+                        window.dispatch_action(Box::new(ZoomFit), cx);
+                    })
+                    .await;
+                    let _ = cx.update(|cx| {
+                        let center = cx.global_mut::<crate::updates::center::UpdateCenter>();
+                        center.phase = crate::updates::center::Phase::Idle;
+                        center.dismissed = false;
+                        center.releases.clear();
+                    });
                     let _ = self.handle.update(cx, |view, window, cx| {
                         view.close_themes(cx);
                         window.dispatch_action(Box::new(ZoomFit), cx);

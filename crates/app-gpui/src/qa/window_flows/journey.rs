@@ -126,7 +126,7 @@ fn walk_full_user_journey(project: &QaFixtureProject, cx: &mut TestAppContext) {
             tick(cx);
             assert_bespoke_canvas(cx, &format!("Changes {theme_id:?} {w}x{h}"));
 
-            // Back to Map, then open all 3 Settings tabs and check layout geometry.
+            // Back to Map, then open all 4 Settings tabs and check layout geometry.
             cx.update(|window, cx| window.dispatch_action(Box::new(TabMap), cx));
             tick(cx);
 
@@ -134,6 +134,7 @@ fn walk_full_user_journey(project: &QaFixtureProject, cx: &mut TestAppContext) {
                 SettingsSection::Themes,
                 SettingsSection::Agents,
                 SettingsSection::General,
+                SettingsSection::Updates,
             ] {
                 window.update(cx, |view, cx| view.open_settings(section, cx));
                 tick(cx);

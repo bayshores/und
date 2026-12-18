@@ -5,6 +5,7 @@
 //! never speckle over translucent window surfaces, and applies
 //! `WindowControlArea::Drag` strictly to non-interactive brand/spacer elements.
 
+use gpui::prelude::FluentBuilder;
 use gpui::{
     canvas, div, point, px, rgb, rgba, svg, AnimationExt, AnyElement, ClickEvent, FontWeight,
     InteractiveElement, IntoElement, ParentElement, PathBuilder, SharedString, Stateful,
@@ -65,6 +66,7 @@ pub struct ToolbarProps<'a> {
     pub agent_hovered: bool,
     pub agent_hover_gen: u64,
     pub agent_shine_gen: u64,
+    pub update_available: bool,
 }
 
 /// Renders the exact 52px cross-platform titlebar.
@@ -143,6 +145,19 @@ pub fn render_toolbar(
         14.0,
         theme,
     )
+    .gap(px(6.0))
+    .when(props.update_available, |el| {
+        el.child(
+            div()
+                .debug_selector(|| "titlebar-settings-update-dot".to_string())
+                .relative()
+                .w(px(6.0))
+                .h(px(6.0))
+                .rounded_full()
+                .flex_shrink_0()
+                .bg(rgb(theme.accent_primary)),
+        )
+    })
     .on_click(move |_: &ClickEvent, window, cx| on_toggle_themes(window, cx));
 
     let custom_controls =

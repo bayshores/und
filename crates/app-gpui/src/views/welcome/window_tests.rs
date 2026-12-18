@@ -59,7 +59,10 @@ impl SampleProject {
                 "src/theme.ts",
                 "import { names } from './names';\nexport function color(text: string) { return names() + text; }\n",
             ),
-            ("src/names.ts", "export function names() { return 'blue'; }\n"),
+            (
+                "src/names.ts",
+                "export function names() { return 'blue'; }\n",
+            ),
         ];
         for (path, text) in files {
             let file = root.join(path);
@@ -2066,12 +2069,52 @@ fn the_update_notice_and_rows_draw_in_every_state(cx: &mut TestAppContext) {
         });
         step(cx);
     }
-    // "Not now" keeps the version out of the notice and remembers it.
+    // Available update shows the toolbar indicator dot and What's new button,
+    // and clicking What's new opens Settings directly to the Updates section.
+    cx.update(|_, cx| {
+        cx.global_mut::<UpdateCenter>().phase = Phase::Available(release.clone());
+    });
+    window.update_in(cx, |window, _, cx| window.close_themes(cx));
+    step(cx);
+    assert!(
+        cx.debug_bounds("titlebar-settings-update-dot").is_some(),
+        "toolbar Settings dot appears when an update is ready"
+    );
+    let whats_new_bounds = cx
+        .debug_bounds("update-whats-new")
+        .expect("What's new pill on update-notice toast");
+    cx.simulate_click(whats_new_bounds.center(), Modifiers::none());
+    step(cx);
+    assert!(
+        window.read_with(cx, |w, cx| {
+            w.overlays.themes.is_active()
+                && w.themes_popover.read(cx).active_section() == SettingsSection::Updates
+        }),
+        "clicking What's new opens Settings -> Updates"
+    );
+    window.update_in(cx, |window, _, cx| window.close_themes(cx));
+    step(cx);
+
+    // "Not now" keeps the version out of the notice, shrinks the Settings pill
+    // (removing the dot), and remembers the skipped version.
+    let settings_btn_with_dot = cx
+        .debug_bounds("titlebar-settings-btn")
+        .expect("titlebar-settings-btn with dot");
     cx.update(|_, cx| {
         cx.global_mut::<UpdateCenter>().phase = Phase::Available(release);
         crate::updates::center::not_now(cx);
     });
     step(cx);
+    let settings_btn_without_dot = cx
+        .debug_bounds("titlebar-settings-btn")
+        .expect("titlebar-settings-btn without dot");
+    assert!(
+        f32::from(settings_btn_without_dot.size.width)
+            < f32::from(settings_btn_with_dot.size.width) - 4.0,
+        "toolbar Settings pill shrinks once the 6px update dot clears: with={:?} without={:?}",
+        settings_btn_with_dot.size.width,
+        settings_btn_without_dot.size.width
+    );
     cx.update(|_, cx| {
         assert!(cx.global::<UpdateCenter>().dismissed);
         assert_eq!(
@@ -4110,7 +4153,23 @@ fn the_settings_can_be_used_with_the_keyboard_alone(cx: &mut TestAppContext) {
     let now = saved(cx);
     assert!(now.sounds && now.sound_loudness == Loudness::Loud);
 
-    // Updates: look now, how they go by themselves, and pre-releases.
+    // Tab walks through General choices including editors.
+    let gen_start = panel_cursor(&window, cx);
+    let mut seen_general = Vec::new();
+    for _ in 0..40 {
+        cx.simulate_keystrokes("tab");
+        let at = panel_cursor(&window, cx);
+        if at == gen_start {
+            break;
+        }
+        seen_general.push(at);
+    }
+    assert!(seen_general.contains(&Some(Pick::Editor(crate::theme::EditorPreference::ALL[0]))));
+
+    // Switch to the Updates section with keyboard alone: look now, automatic updates, pre-releases.
+    reach(Pick::Section(SettingsSection::Updates), &window, cx);
+    cx.simulate_keystrokes("enter");
+    step(cx);
     cx.update(|_, cx| {
         cx.set_global(crate::updates::center::UpdateCenter::with(
             crate::updates::install::Platform::Windows,
@@ -4146,19 +4205,6 @@ fn the_settings_can_be_used_with_the_keyboard_alone(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("space");
     step(cx);
     assert!(saved(cx).include_prereleases);
-
-    // Tab walks through General choices including editors.
-    let gen_start = panel_cursor(&window, cx);
-    let mut seen_general = Vec::new();
-    for _ in 0..40 {
-        cx.simulate_keystrokes("tab");
-        let at = panel_cursor(&window, cx);
-        if at == gen_start {
-            break;
-        }
-        seen_general.push(at);
-    }
-    assert!(seen_general.contains(&Some(Pick::Editor(crate::theme::EditorPreference::ALL[0]))));
 
     // Switch to the AI & Agents section and open the full agent screen.
     reach(Pick::Section(SettingsSection::Agents), &window, cx);
@@ -6489,14 +6535,9 @@ fn lights_on_dims_after_code_change_and_keeps_sentence_out_of_agent_tasks(cx: &m
     wait_for(&window, cx, "feature is lit", |w| {
         w.parts.shows_lights() && w.parts.has_lit()
     });
-    assert!(window.read_with(cx, |w, _| w
-        .parts
-        .lights
-        .as_ref()
-        .unwrap()
-        .view
-        .dim
-        .is_empty()));
+    assert!(window.read_with(cx, |w, _| {
+        w.parts.lights.as_ref().unwrap().view.dim.is_empty()
+    }));
 
     // Check `features_task` never contains the person's sentence.
     let db = und_core::store::Store::default_path(&project.root);
@@ -10360,11 +10401,12 @@ fn building_explain_running_shows_save_progress_subline(cx: &mut TestAppContext)
     });
     step(cx);
     assert!(shows_parts(&window, cx));
-    assert!(window.read_with(cx, |w, _| w
-        .parts
-        .explain
-        .as_ref()
-        .is_some_and(|r| r.step == crate::canvas::parts_explain::Step::Offer)));
+    assert!(window.read_with(cx, |w, _| {
+        w.parts
+            .explain
+            .as_ref()
+            .is_some_and(|r| r.step == crate::canvas::parts_explain::Step::Offer)
+    }));
 
     // Confirming starts Step::Running on the bespoke 3D picture.
     cx.simulate_keystrokes("enter");

@@ -157,22 +157,49 @@ pub fn due(settings: &AppSettings, now: u64) -> bool {
             .is_none_or(|last| now.saturating_sub(last) >= A_DAY)
 }
 
+/// The full result of looking at GitHub's releases: all parsed releases
+/// (newest-first) and the newest release worth offering, if any.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckOutcome {
+    pub releases: Vec<Release>,
+    pub available: Option<Release>,
+}
+
+/// Looks at the list of releases, returning all parsed releases (newest-first)
+/// and the newest one newer than `current` that should be offered. A manual
+/// look (`honor_not_now` false) shows a version the person said "Not now"
+/// to; the automatic one does not.
+pub fn check_all(
+    downloader: &Downloader,
+    current: &Version,
+    settings: &AppSettings,
+    honor_not_now: bool,
+) -> Result<CheckOutcome, UpdateError> {
+    let body = downloader.fetch_bytes(fetch::RELEASES_URL, fetch::MAX_LIST)?;
+    let mut releases = release::parse_releases(&body).ok_or(UpdateError::BadAnswer)?;
+    releases.sort_by(|a, b| b.version.cmp(&a.version));
+    let found = release::newest(&releases, current, settings.include_prereleases);
+    let available = found.filter(|release| {
+        !(honor_not_now
+            && settings.skipped_update.as_deref() == Some(release.version.to_string().as_str()))
+    });
+    Ok(CheckOutcome {
+        releases,
+        available,
+    })
+}
+
 /// Looks at the list of releases for one newer than `current`. A manual
 /// look (`honor_not_now` false) shows a version the person said "Not now"
 /// to; the automatic one does not.
+#[allow(dead_code)]
 pub fn check(
     downloader: &Downloader,
     current: &Version,
     settings: &AppSettings,
     honor_not_now: bool,
 ) -> Result<Option<Release>, UpdateError> {
-    let body = downloader.fetch_bytes(fetch::RELEASES_URL, fetch::MAX_LIST)?;
-    let releases = release::parse_releases(&body).ok_or(UpdateError::BadAnswer)?;
-    let found = release::newest(&releases, current, settings.include_prereleases);
-    Ok(found.filter(|release| {
-        !(honor_not_now
-            && settings.skipped_update.as_deref() == Some(release.version.to_string().as_str()))
-    }))
+    check_all(downloader, current, settings, honor_not_now).map(|outcome| outcome.available)
 }
 
 /// How many agent runs and scans are going on in this program. No
