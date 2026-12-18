@@ -214,6 +214,7 @@ pub(super) struct SceneObstacles<'a> {
     pub block_hulls: HullSlice<'a>,
     pub bridge_hulls: HullSlice<'a>,
     pub ground_hulls: Vec<BoundedHull>,
+    pub orbit_repel_labels: Vec<Bounds<f32>>,
     pub scene_bounds: Bounds<f32>,
     pub scene_center: Pt,
     pub forbidden_rects: Vec<Bounds<f32>>,
@@ -231,6 +232,7 @@ impl<'a> SceneObstacles<'a> {
         local_bounds: Option<&Bounds<f32>>,
         pre_block_hulls: Option<&'a [BoundedHull]>,
         pre_bridge_hulls: Option<&'a [BoundedHull]>,
+        label_pad: f32,
         measure: &dyn Measure,
     ) -> Self {
         let (block_hulls, bridge_hulls) = match (pre_block_hulls, pre_bridge_hulls) {
@@ -302,6 +304,7 @@ impl<'a> SceneObstacles<'a> {
         if let Some(lb) = local_bounds {
             forbidden_rects.push(inflated(lb, 10.0));
         }
+        let mut orbit_repel_labels = Vec::new();
         for op in ops {
             let keep = match op.what() {
                 Thing::Note(_) => matches!(
@@ -326,7 +329,10 @@ impl<'a> SceneObstacles<'a> {
             };
             if keep {
                 if let Some(b) = op_bounds(op, measure) {
-                    forbidden_rects.push(inflated(&b, NAME_PAD));
+                    if matches!(op.what(), Thing::GroundName(_) | Thing::FileName(_)) {
+                        orbit_repel_labels.push(b);
+                    }
+                    forbidden_rects.push(inflated(&b, label_pad));
                 }
             }
         }
@@ -341,6 +347,7 @@ impl<'a> SceneObstacles<'a> {
             block_hulls,
             bridge_hulls,
             ground_hulls,
+            orbit_repel_labels,
             scene_bounds,
             scene_center,
             forbidden_rects,
@@ -431,17 +438,48 @@ impl<'a> SceneObstacles<'a> {
         min_pen
     }
 
-    /// Smooth non-negative penalty proportional to how deeply `stand` overlaps
-    /// any projected 3D ground slab (0.0 at the diagonal boundary, rising
-    /// smoothly with exact Euclidean penetration depth so orbiting cards prefer
-    /// pure outer sky without any discontinuous jump at a ground slab edge).
+    /// Smooth non-negative penalty proportional to how deeply `stand` (plus a
+    /// soft outer label cushion) overlaps any projected 3D ground slab (0.0
+    /// outside, rising continuously with exact Euclidean penetration depth at
+    /// slope > 1.0 so orbiting cards smoothly glide outside ground rims and
+    /// their outer ground labels without any step-function jump).
     #[inline]
     pub(super) fn ground_overlap_penalty(&self, stand: &Bounds<f32>) -> f32 {
+        // Cushion (~112px horizontal, ~38px vertical) matches outer ground-label
+        // dimensions so orbiting cards glide cleanly outside the ground-label
+        // ring, plus a smooth 28px proximity cushion around GroundName/FileName
+        // labels so cards proactively steer clear before an orbiting label hits.
+        let cushioned = Bounds {
+            origin: point(stand.origin.x - 112.0, stand.origin.y - 38.0),
+            size: size(stand.size.width + 224.0, stand.size.height + 76.0),
+        };
         let mut depth = 0.0_f32;
         for g in &self.ground_hulls {
-            depth += Self::rect_hull_penetration(stand, &g.hull, &g.bounds);
+            depth += Self::rect_hull_penetration(&cushioned, &g.hull, &g.bounds);
         }
-        (depth * 0.75).min(64.0)
+        let mut label_pen = 0.0_f32;
+        let rx0 = stand.origin.x - 28.0;
+        let rx1 = stand.origin.x + stand.size.width + 28.0;
+        let ry0 = stand.origin.y - 28.0;
+        let ry1 = stand.origin.y + stand.size.height + 28.0;
+        let card_cx = stand.origin.x + stand.size.width * 0.5;
+        let on_right = card_cx >= self.scene_center.x;
+        for lbl in &self.orbit_repel_labels {
+            let ox = (rx1.min(lbl.origin.x + lbl.size.width) - rx0.max(lbl.origin.x)).max(0.0);
+            let oy = (ry1.min(lbl.origin.y + lbl.size.height) - ry0.max(lbl.origin.y)).max(0.0);
+            if ox > 0.0 && oy > 0.0 {
+                // Steer outward away from `scene_center.x` into open outer sky
+                // instead of inward into the rotating scene peak.
+                let outward = if on_right {
+                    (lbl.origin.x + lbl.size.width + 28.0 - stand.origin.x).max(0.0)
+                } else {
+                    (stand.origin.x + stand.size.width - (lbl.origin.x - 28.0)).max(0.0)
+                };
+                let v_share = (oy / 28.0).clamp(0.0, 1.0);
+                label_pen += ox.min(oy) + outward * v_share * 0.85;
+            }
+        }
+        depth * 2.2 + label_pen * 3.0
     }
 
     /// True when `stand` clears every block hull (with padding), bridge hull,

@@ -23,9 +23,9 @@ use super::obstacles::{
 use super::render::ScreenEmit;
 use super::{
     BLOCK_PAD, CALLOUT_MAX_W, FOOT_H, FOOT_RY, FRAME_BEZEL, LOCAL_MARGIN, LOCAL_NOTE,
-    MAX_EXPANDED_CARDS, MAX_IMAGE_H, MAX_IMAGE_W, MIN_IMAGE_H, MIN_IMAGE_W, NOTE_HEIGHT, NOTE_SIZE,
-    OUT_OF_DATE_NOTE, PIN_FONT_SIZE, PIN_GAP, PIN_HEIGHT, PIN_MAX_W, PIN_MIN_W, PIN_POST_H,
-    PLACE_SIZE, POST_HEIGHT, SCREEN_EDGE, SCREEN_GAP, TABLE_CARD_H, TABLE_CARD_W,
+    MAX_EXPANDED_CARDS, MAX_IMAGE_H, MAX_IMAGE_W, MIN_IMAGE_H, MIN_IMAGE_W, NAME_PAD, NOTE_HEIGHT,
+    NOTE_SIZE, OUT_OF_DATE_NOTE, PIN_FONT_SIZE, PIN_GAP, PIN_HEIGHT, PIN_MAX_W, PIN_MIN_W,
+    PIN_POST_H, PLACE_SIZE, POST_HEIGHT, SCREEN_EDGE, SCREEN_GAP, TABLE_CARD_H, TABLE_CARD_W,
     VISUALS_LOCAL_NOTE,
 };
 
@@ -529,9 +529,9 @@ fn outer_sky_guide(
     // smoothly steer outward into the open left/right sky flank BEFORE the top
     // channel pinches shut (using a wide 180px ramp so guide_x never whips).
     let top_clearance = scene_bounds.origin.y - stand_h - OUTER_SKY_PAD - y_bounds.0;
-    let pinch_raw = ((60.0 - top_clearance) / 180.0).clamp(0.0, 1.0);
+    let pinch_raw = ((72.0 - top_clearance) / 190.0).clamp(0.0, 1.0);
     let top_pinch = pinch_raw * pinch_raw * (3.0 - 2.0 * pinch_raw);
-    t_side = t_side.max(top_pinch * 0.65);
+    t_side = t_side.max(top_pinch * 0.85);
 
     // Stay centered over `anchor.x`, gently drifting outward toward the left or
     // right sky rail as `anchor` nears the flanks or the top peak narrows.
@@ -698,7 +698,7 @@ fn place_expanded_cards<'a>(
                 let stand = stack.stand_bounds(frame);
                 lb + obs.ground_overlap_penalty(&stand)
             };
-            const MAX_ORBIT_STEP: f32 = 54.0;
+            const MAX_ORBIT_STEP: f32 = 56.0;
             let upper_y_max = (obs.scene_center.y - stand_h - 48.0).clamp(y_min, y_max);
             let local_step = prev_origin.and_then(|prev| {
                 let lx0 = (prev.x - MAX_ORBIT_STEP).max(limits.min_x);
@@ -721,7 +721,7 @@ fn place_expanded_cards<'a>(
                         ),
                         orbit_lb,
                         |f| {
-                            (f.origin.x - prev.x).hypot(f.origin.y - prev.y) <= MAX_ORBIT_STEP
+                            (f.origin.x - prev.x).hypot(f.origin.y - prev.y) <= MAX_ORBIT_STEP + 0.5
                                 && is_clear_tier(f, false, false)
                         },
                         orbit_score,
@@ -1246,6 +1246,7 @@ pub(super) fn compute_visual_layout<'a>(
         (!input.suppress_local_note).then_some(&local_bounds),
         input.block_hulls,
         input.bridge_hulls,
+        if input.orbiting { 2.0 } else { NAME_PAD },
         measure,
     );
 
