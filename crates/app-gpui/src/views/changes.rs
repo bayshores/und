@@ -6,7 +6,6 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::rc::Rc;
 
 use gpui::prelude::FluentBuilder;
@@ -1385,57 +1384,14 @@ fn render_status_card_with_extra(
 
 /// Loads recent Git commit options for the `Change commit` picker (runs off-thread).
 pub fn load_recent_commits(root: &Path) -> Vec<GitCommitOption> {
-    let mut options = vec![GitCommitOption {
-        rev: "HEAD".to_string(),
-        label: "right now".to_string(),
-        subject: "your edits since the last commit".to_string(),
-    }];
-
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args([
-            "-c",
-            "core.fsmonitor=false",
-            "log",
-            "-n",
-            "6",
-            "--format=%h\t%s",
-        ])
-        .output();
-
-    let Ok(output) = output else {
-        return options;
-    };
-    if !output.status.success() {
-        return options;
-    }
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let log_lines: Vec<(&str, &str)> = stdout
-        .lines()
-        .filter_map(|line| line.split_once('\t'))
-        .collect();
-
-    if log_lines.len() >= 2 {
-        options.push(GitCommitOption {
-            rev: "HEAD~1".to_string(),
-            label: "the commit before".to_string(),
-            subject: log_lines[1].1.to_string(),
-        });
-    }
-    for (idx, &(hash, subject)) in log_lines.iter().skip(1).take(5).enumerate() {
-        options.push(GitCommitOption {
-            rev: hash.to_string(),
-            label: if idx == 0 {
-                "1 commit ago".to_string()
-            } else {
-                format!("{} commits ago", idx + 1)
-            },
-            subject: subject.to_string(),
-        });
-    }
-    options
+    und_core::impact::recent_commits(root)
+        .into_iter()
+        .map(|opt| GitCommitOption {
+            rev: opt.rev,
+            label: opt.label,
+            subject: opt.subject,
+        })
+        .collect()
 }
 
 /// Returns `true` when untouched file `aff` directly calls or imports `changed`.
@@ -1455,103 +1411,7 @@ pub fn affected_links_to_changed(aff: &AffectedFile, changed: &ChangedFile) -> b
 
 /// Returns a clean runnable test command for a related test file path.
 pub fn suggested_test_command(project_root: &Path, test_path: &str) -> String {
-    let lower = test_path.to_ascii_lowercase();
-    if lower.ends_with(".rs") {
-        if let Some(rest) = test_path.strip_prefix("crates/") {
-            if let Some((crate_dir, _)) = rest.split_once('/') {
-                if !crate_dir.is_empty()
-                    && crate_dir != "."
-                    && crate_dir != ".."
-                    && !crate_dir.contains('\\')
-                {
-                    let manifest = project_root
-                        .join("crates")
-                        .join(crate_dir)
-                        .join("Cargo.toml");
-                    if let Some(package_name) = cargo_package_name(&manifest) {
-                        return format!("cargo test -p {package_name}");
-                    }
-                }
-                return "cargo test".to_string();
-            }
-        }
-        let stem = test_path
-            .rsplit('/')
-            .next()
-            .unwrap_or(test_path)
-            .trim_end_matches(".rs");
-        return format!("cargo test {stem}");
-    }
-    if lower.ends_with(".ts")
-        || lower.ends_with(".tsx")
-        || lower.ends_with(".js")
-        || lower.ends_with(".jsx")
-    {
-        return format!("npx vitest run {test_path}");
-    }
-    if lower.ends_with(".py") {
-        return format!("pytest {test_path}");
-    }
-    if lower.ends_with(".go") {
-        let dir = test_path.rsplit_once('/').map(|(d, _)| d).unwrap_or(".");
-        return format!("go test ./{dir}/...");
-    }
-    format!("run the test file {test_path}")
-}
-
-/// Reads `[package].name` from a `Cargo.toml` file, returning `None` if the
-/// file cannot be read or does not declare a valid package name.
-fn cargo_package_name(manifest_path: &Path) -> Option<String> {
-    let contents = std::fs::read_to_string(manifest_path).ok()?; // perf-allow: lazy on_click lookup, never called during render
-    parse_cargo_package_name(&contents)
-}
-
-/// Extracts `[package].name` from `Cargo.toml` text without a full TOML crate.
-fn parse_cargo_package_name(contents: &str) -> Option<String> {
-    let mut in_package = false;
-    for raw_line in contents.trim_start_matches('\u{feff}').lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        if line.starts_with('[') {
-            let header = line.split('#').next().unwrap_or("").trim();
-            in_package = header
-                .strip_prefix('[')
-                .and_then(|s| s.strip_suffix(']'))
-                .is_some_and(|s| !s.starts_with('[') && s.trim() == "package");
-            continue;
-        }
-        if !in_package {
-            continue;
-        }
-        let Some((key, value)) = line.split_once('=') else {
-            continue;
-        };
-        if key.trim() != "name" {
-            continue;
-        }
-        let value = value.trim();
-        let (quote, rest) = if let Some(rest) = value.strip_prefix('"') {
-            ('"', rest)
-        } else {
-            ('\'', value.strip_prefix('\'')?)
-        };
-        let (parsed, after) = rest.split_once(quote)?;
-        let trailing = after.trim();
-        if !trailing.is_empty() && !trailing.starts_with('#') {
-            return None;
-        }
-        if !parsed.is_empty()
-            && parsed
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
-        {
-            return Some(parsed.to_string());
-        }
-        return None;
-    }
-    None
+    und_core::impact::suggested_test_command(project_root, test_path)
 }
 
 /// Formats the comparison header title for a Git ref.

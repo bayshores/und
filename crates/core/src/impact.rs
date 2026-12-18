@@ -1116,6 +1116,240 @@ pub fn format_claude_note(impact: &Impact, focused_file: Option<&str>) -> String
     lines.join("\n")
 }
 
+/// One selectable Git comparison point for the Changes UI (desktop and web).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CommitOption {
+    pub rev: String,
+    pub label: String,
+    pub subject: String,
+    /// `"working"`, `"branch"`, or `"commit"`.
+    pub kind: String,
+}
+
+/// Detects the repository's default base branch (e.g. `"main"` or `"master"`),
+/// returning `None` if no standard base ref exists or if `HEAD` is already on it.
+pub fn default_base_branch(root: &Path) -> Option<String> {
+    let current = git(root, &["symbolic-ref", "--short", "HEAD"])
+        .ok()
+        .map(|s| s.trim().to_string());
+
+    let mut candidates: Vec<String> = Vec::new();
+    if let Ok(sym) = git(
+        root,
+        &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
+    ) {
+        let trimmed = sym.trim();
+        if !trimmed.is_empty() {
+            candidates.push(trimmed.to_string());
+            if let Some(short) = trimmed.strip_prefix("origin/") {
+                candidates.push(short.to_string());
+            }
+        }
+    }
+    for name in ["main", "master", "origin/main", "origin/master"] {
+        if !candidates.iter().any(|c| c == name) {
+            candidates.push(name.to_string());
+        }
+    }
+
+    for candidate in candidates {
+        let short = candidate.strip_prefix("origin/").unwrap_or(&candidate);
+        if current.as_deref() == Some(short) {
+            return None;
+        }
+        if git(
+            root,
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("{candidate}^{{commit}}"),
+            ],
+        )
+        .is_ok()
+        {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Computes the merge-base commit between `target_ref` and `HEAD`.
+pub fn resolve_merge_base(root: &Path, target_ref: &str) -> Result<String> {
+    check_commit_name(target_ref)?;
+    let out = git(root, &["merge-base", target_ref, "HEAD"])?;
+    let sha = out.trim();
+    if sha.is_empty() {
+        bail!("git found no common ancestor with `{target_ref}`");
+    }
+    Ok(sha.to_string())
+}
+
+/// Loads recent Git comparison options (`HEAD`, optional `Branch vs <base>` via
+/// `merge-base`, `HEAD~1`, and the last 5 commits).
+pub fn recent_commits(root: &Path) -> Vec<CommitOption> {
+    let mut options = vec![CommitOption {
+        rev: "HEAD".to_string(),
+        label: "right now".to_string(),
+        subject: "your edits since the last commit".to_string(),
+        kind: "working".to_string(),
+    }];
+
+    let mut branch_rev: Option<String> = None;
+    if let Some(base_branch) = default_base_branch(root) {
+        if let Ok(merge_base) = resolve_merge_base(root, &base_branch) {
+            let short_sha = git(root, &["rev-parse", "--short", &merge_base])
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| merge_base.chars().take(7).collect());
+            let head_sha = head_commit(root);
+            if head_sha.as_deref() != Some(merge_base.as_str()) {
+                let short_branch = base_branch.strip_prefix("origin/").unwrap_or(&base_branch);
+                branch_rev = Some(short_sha.clone());
+                options.push(CommitOption {
+                    rev: short_sha,
+                    label: format!("branch vs {short_branch}"),
+                    subject: format!("all changes on this branch since {base_branch}"),
+                    kind: "branch".to_string(),
+                });
+            }
+        }
+    }
+
+    let Ok(stdout) = git(root, &["log", "-n", "6", "--format=%h\t%s"]) else {
+        return options;
+    };
+
+    let log_lines: Vec<(&str, &str)> = stdout
+        .lines()
+        .filter_map(|line| line.split_once('\t'))
+        .collect();
+
+    if log_lines.len() >= 2 {
+        options.push(CommitOption {
+            rev: "HEAD~1".to_string(),
+            label: "the commit before".to_string(),
+            subject: log_lines[1].1.to_string(),
+            kind: "commit".to_string(),
+        });
+    }
+    for (idx, &(hash, subject)) in log_lines.iter().skip(1).take(5).enumerate() {
+        if branch_rev.as_deref() == Some(hash) {
+            continue;
+        }
+        options.push(CommitOption {
+            rev: hash.to_string(),
+            label: if idx == 0 {
+                "1 commit ago".to_string()
+            } else {
+                format!("{} commits ago", idx + 1)
+            },
+            subject: subject.to_string(),
+            kind: "commit".to_string(),
+        });
+    }
+    options
+}
+
+/// Returns a clean runnable test command for a related test file path.
+pub fn suggested_test_command(project_root: &Path, test_path: &str) -> String {
+    let lower = test_path.to_ascii_lowercase();
+    if lower.ends_with(".rs") {
+        if let Some(rest) = test_path.strip_prefix("crates/") {
+            if let Some((crate_dir, _)) = rest.split_once('/') {
+                if !crate_dir.is_empty()
+                    && crate_dir != "."
+                    && crate_dir != ".."
+                    && !crate_dir.contains('\\')
+                {
+                    let manifest = project_root
+                        .join("crates")
+                        .join(crate_dir)
+                        .join("Cargo.toml");
+                    if let Some(package_name) = cargo_package_name(&manifest) {
+                        return format!("cargo test -p {package_name}");
+                    }
+                }
+                return "cargo test".to_string();
+            }
+        }
+        let stem = test_path
+            .rsplit('/')
+            .next()
+            .unwrap_or(test_path)
+            .trim_end_matches(".rs");
+        return format!("cargo test {stem}");
+    }
+    if lower.ends_with(".ts")
+        || lower.ends_with(".tsx")
+        || lower.ends_with(".js")
+        || lower.ends_with(".jsx")
+    {
+        return format!("npx vitest run {test_path}");
+    }
+    if lower.ends_with(".py") {
+        return format!("pytest {test_path}");
+    }
+    if lower.ends_with(".go") {
+        let dir = test_path.rsplit_once('/').map(|(d, _)| d).unwrap_or(".");
+        return format!("go test ./{dir}/...");
+    }
+    format!("run the test file {test_path}")
+}
+
+fn cargo_package_name(manifest_path: &Path) -> Option<String> {
+    let contents = std::fs::read_to_string(manifest_path).ok()?;
+    parse_cargo_package_name(&contents)
+}
+
+fn parse_cargo_package_name(contents: &str) -> Option<String> {
+    let mut in_package = false;
+    for raw_line in contents.trim_start_matches('\u{feff}').lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') {
+            let header = line.split('#').next().unwrap_or("").trim();
+            in_package = header
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .is_some_and(|s| !s.starts_with('[') && s.trim() == "package");
+            continue;
+        }
+        if !in_package {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        if key.trim() != "name" {
+            continue;
+        }
+        let value = value.trim();
+        let (quote, rest) = if let Some(rest) = value.strip_prefix('"') {
+            ('"', rest)
+        } else {
+            ('\'', value.strip_prefix('\'')?)
+        };
+        let (parsed, after) = rest.split_once(quote)?;
+        let trailing = after.trim();
+        if !trailing.is_empty() && !trailing.starts_with('#') {
+            return None;
+        }
+        if !parsed.is_empty()
+            && parsed
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        {
+            return Some(parsed.to_string());
+        }
+        return None;
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1333,5 +1567,70 @@ mod tests {
         assert_eq!(full, expected);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn recent_commits_detects_branch_merge_base_against_main() {
+        let root = std::env::temp_dir().join(format!("und-impact-branch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+
+        let run = |args: &[&str]| {
+            let done = Command::new("git")
+                .args(["-c", "user.name=und", "-c", "user.email=und@example.com"])
+                .args(args)
+                .current_dir(&root)
+                .output()
+                .expect("git is installed");
+            assert!(done.status.success(), "git {args:?}");
+        };
+
+        run(&["init", "-q", "-b", "main"]);
+        std::fs::write(root.join("app.rs"), "fn a() {}\n").unwrap();
+        run(&["add", "-A"]);
+        run(&["commit", "-q", "-m", "initial on main"]);
+
+        run(&["checkout", "-q", "-b", "feature/changes"]);
+        std::fs::write(root.join("app.rs"), "fn a() {}\nfn b() {}\n").unwrap();
+        run(&["add", "-A"]);
+        run(&["commit", "-q", "-m", "add b"]);
+
+        let options = recent_commits(&root);
+        assert_eq!(options[0].rev, "HEAD");
+        assert_eq!(options[0].kind, "working");
+        assert!(
+            options
+                .iter()
+                .any(|o| o.kind == "branch" && o.label == "branch vs main"),
+            "expected branch vs main option, got {options:?}"
+        );
+        assert!(options.iter().any(|o| o.rev == "HEAD~1"));
+        let unique_revs: std::collections::HashSet<&str> =
+            options.iter().map(|o| o.rev.as_str()).collect();
+        assert_eq!(
+            unique_revs.len(),
+            options.len(),
+            "recent_commits should not return duplicate revs: {options:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn suggested_test_command_handles_common_languages() {
+        let root = Path::new("/nonexistent");
+        assert_eq!(
+            suggested_test_command(root, "src/auth.test.ts"),
+            "npx vitest run src/auth.test.ts"
+        );
+        assert_eq!(
+            suggested_test_command(root, "tests/test_api.py"),
+            "pytest tests/test_api.py"
+        );
+        assert_eq!(
+            suggested_test_command(root, "pkg/server/handler_test.go"),
+            "go test ./pkg/server/..."
+        );
     }
 }
