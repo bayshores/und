@@ -1195,6 +1195,7 @@ pub fn recent_commits(root: &Path) -> Vec<CommitOption> {
         kind: "working".to_string(),
     }];
 
+    let mut branch_rev: Option<String> = None;
     if let Some(base_branch) = default_base_branch(root) {
         if let Ok(merge_base) = resolve_merge_base(root, &base_branch) {
             let short_sha = git(root, &["rev-parse", "--short", &merge_base])
@@ -1205,6 +1206,7 @@ pub fn recent_commits(root: &Path) -> Vec<CommitOption> {
             let head_sha = head_commit(root);
             if head_sha.as_deref() != Some(merge_base.as_str()) {
                 let short_branch = base_branch.strip_prefix("origin/").unwrap_or(&base_branch);
+                branch_rev = Some(short_sha.clone());
                 options.push(CommitOption {
                     rev: short_sha,
                     label: format!("branch vs {short_branch}"),
@@ -1233,6 +1235,9 @@ pub fn recent_commits(root: &Path) -> Vec<CommitOption> {
         });
     }
     for (idx, &(hash, subject)) in log_lines.iter().skip(1).take(5).enumerate() {
+        if branch_rev.as_deref() == Some(hash) {
+            continue;
+        }
         options.push(CommitOption {
             rev: hash.to_string(),
             label: if idx == 0 {
@@ -1601,6 +1606,13 @@ mod tests {
             "expected branch vs main option, got {options:?}"
         );
         assert!(options.iter().any(|o| o.rev == "HEAD~1"));
+        let unique_revs: std::collections::HashSet<&str> =
+            options.iter().map(|o| o.rev.as_str()).collect();
+        assert_eq!(
+            unique_revs.len(),
+            options.len(),
+            "recent_commits should not return duplicate revs: {options:?}"
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }

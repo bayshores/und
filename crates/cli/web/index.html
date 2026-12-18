@@ -3115,9 +3115,14 @@ def get_report():
         }
         return out + esc(line.slice(last));
       }
+      const cssEsc = (value) =>
+        typeof CSS !== "undefined" && typeof CSS.escape === "function"
+          ? CSS.escape(String(value))
+          : String(value).replace(/["\\]/g, "\\$&");
       function fileBadge(id) {
         const ext = files[id].path.split(".").pop();
-        return `<span class="py lang-${ext}">${ext}</span>`;
+        const safeClass = String(ext).replace(/[^a-zA-Z0-9_-]/g, "");
+        return `<span class="py lang-${safeClass}">${esc(ext)}</span>`;
       }
       function linkSide(edge, source) {
         if (edge.from === edge.to) return "right";
@@ -3133,7 +3138,7 @@ def get_report():
         return [...sides]
           .map(
             (side) =>
-              `<span class="file-socket ${side}" data-port="file-${file}-${side}" aria-hidden="true"><i class="socket"></i></span>`,
+              `<span class="file-socket ${side}" data-port="file-${esc(file)}-${side}" aria-hidden="true"><i class="socket"></i></span>`,
           )
           .join("");
       }
@@ -3209,7 +3214,9 @@ def get_report():
         node.expanded = true;
         renderNodes();
         const r = $("board").getBoundingClientRect();
-        const el = $("nodes").querySelector(`[data-node="${node.id}"]`);
+        const el = $("nodes").querySelector(
+          `[data-node="${cssEsc(node.id)}"]`,
+        );
         const w = el ? el.offsetWidth : 240;
         const h = el ? el.offsetHeight : 140;
         const s = Math.max(0.85, Math.min(1.15, explore.scale));
@@ -3217,7 +3224,7 @@ def get_report():
         explore.x = r.width / 2 - (node.x + w / 2) * s;
         explore.y = r.height / 2 - (node.y + h / 2) * s;
         explore.fitted = false;
-        camera();
+        transform();
         return true;
       }
       function selectChangedFile(path, { focus = true } = {}) {
@@ -3459,13 +3466,13 @@ def get_report():
             diffPill = `<span class="file-diff-pill affected">AFFECTED</span>`;
           }
         }
-        return `<div class="file-card ${open ? "open" : ""} ${traceFile ? "trace-file" : ""}"><button class="file-title" data-file="${f}" aria-expanded="${open}" title="${files[f].path}">${fileSockets(f, links)}${fileBadge(f)}${short(f)}${diffPill}${icon(open ? "down" : "right")}</button>${open && !split ? fileSource(f) : ""}</div>`;
+        return `<div class="file-card ${open ? "open" : ""} ${traceFile ? "trace-file" : ""}"><button class="file-title" data-file="${esc(f)}" aria-expanded="${open}" title="${esc(files[f].path)}">${fileSockets(f, links)}${fileBadge(f)}${esc(short(f))}${diffPill}${icon(open ? "down" : "right")}</button>${open && !split ? fileSource(f) : ""}</div>`;
       }
       function fileSource(f) {
         const mark = mode === "frontend" ? frontend.highlight : highlight;
         const text = files[f]?.source;
         if (text === null || text === undefined) {
-          return `<div class="source" tabindex="0" aria-label="${short(f)} source"><div class="line"><i>1</i><span class="comment">Loading source…</span></div></div><div class="file-path">${esc(files[f].path)}</div>`;
+          return `<div class="source" tabindex="0" aria-label="${esc(short(f))} source"><div class="line"><i>1</i><span class="comment">Loading source…</span></div></div><div class="file-path">${esc(files[f].path)}</div>`;
         }
         const lines = text
           .split("\n")
@@ -3474,7 +3481,7 @@ def get_report():
               `<div class="line ${mode !== "build" && mark?.file === f && mark.line === i + 1 ? "mark" : ""}"><i>${i + 1}</i><span>${highlightCode(s)}</span></div>`,
           )
           .join("");
-        return `<div class="source" tabindex="0" aria-label="${short(f)} source">${lines}</div><div class="file-path">${esc(files[f].path)}</div>`;
+        return `<div class="source" tabindex="0" aria-label="${esc(short(f))} source">${lines}</div><div class="file-path">${esc(files[f].path)}</div>`;
       }
       function fileGrid(n, links) {
         const split = mode !== "build" && n.open.length > 1;
@@ -3745,7 +3752,7 @@ def get_report():
       }
       function socketPoint(id, side) {
         const el = document.querySelector(
-          `[data-node="${id}"] [data-port="${side}"] .socket`,
+          `[data-node="${cssEsc(id)}"] [data-port="${cssEsc(side)}"] .socket`,
         );
         if (!el) return null;
         const b = el.getBoundingClientRect(),
@@ -4224,14 +4231,14 @@ def get_report():
             .map(([name, value]) => {
               const full = path + name;
               if (typeof value === "string") {
-                const attrs = `class="tree-row ${value === state().activeFile && !(mode === "explore" && grouping) ? "chosen" : ""}" style="--depth:${depth}" title="${files[value].path}"`;
+                const attrs = `class="tree-row ${value === state().activeFile && !(mode === "explore" && grouping) ? "chosen" : ""}" style="--depth:${depth}" title="${esc(files[value].path)}"`;
                 return mode === "explore" && grouping
-                  ? `<label ${attrs}><input type="checkbox" data-pick="${value}" ${picked.has(value) ? "checked" : ""}>${fileBadge(value)}${name}</label>`
-                  : `<button ${attrs} data-open="${value}">${fileBadge(value)}${name}</button>`;
+                  ? `<label ${attrs}><input type="checkbox" data-pick="${esc(value)}" ${picked.has(value) ? "checked" : ""}>${fileBadge(value)}${esc(name)}</label>`
+                  : `<button ${attrs} data-open="${esc(value)}">${fileBadge(value)}${esc(name)}</button>`;
               }
               const closed = collapsedDirs.has(full) && !query;
               return (
-                `<button class="tree-row dir" style="--depth:${depth}" data-dir="${full}" aria-expanded="${!closed}">${icon(closed ? "right" : "down")}${icon("folder")}${name}</button>` +
+                `<button class="tree-row dir" style="--depth:${depth}" data-dir="${esc(full)}" aria-expanded="${!closed}">${icon(closed ? "right" : "down")}${icon("folder")}${esc(name)}</button>` +
                 (closed ? "" : rows(value, full + "/", depth + 1))
               );
             })
@@ -4338,7 +4345,7 @@ def get_report():
         renderNodes();
       }
       function readPreferredMode() {
-        const hashMatch = /mode=(frontend|explore|build)/.exec(
+        const hashMatch = /mode=(frontend|explore|build|changes)/.exec(
           window.location.hash || "",
         );
         if (hashMatch) return hashMatch[1];
@@ -4348,7 +4355,7 @@ def get_report():
           );
           if (
             saved &&
-            ["frontend", "explore", "build"].includes(saved.mode)
+            ["frontend", "explore", "build", "changes"].includes(saved.mode)
           ) {
             return saved.mode;
           }
@@ -4503,7 +4510,7 @@ def get_report():
           openFile(proof.file, proof.line);
           return;
         }
-        if (mode === "explore") {
+        if (mode === "explore" || mode === "changes") {
           openFile(e.fromFile, e.evidence.line);
           notify(
             short(e.fromFile) +
@@ -4517,7 +4524,7 @@ def get_report():
         } else {
           showDialog(
             "Connection",
-            `<p>${esc(nodeBy(e.from).name)} → ${esc(nodeBy(e.to).name)}<br>Value: <code>${e.label}</code></p><button class="soft" id="disconnect">Disconnect</button>`,
+            `<p>${esc(nodeBy(e.from).name)} → ${esc(nodeBy(e.to).name)}<br>Value: <code>${esc(e.label)}</code></p><button class="soft" id="disconnect">Disconnect</button>`,
           );
           $("disconnect").onclick = () => {
             invalidateRun();
@@ -4970,8 +4977,11 @@ def get_report():
           }
         }
         if (t.dataset.affectedFile) {
-          focusPathOnCanvas(t.dataset.affectedFile);
-          notify(`Focused affected file: ${t.dataset.affectedFile}`);
+          if (focusPathOnCanvas(t.dataset.affectedFile)) {
+            notify(`Focused affected file: ${t.dataset.affectedFile}`);
+          } else {
+            notify(`File not shown on module canvas: ${t.dataset.affectedFile}`);
+          }
         }
         if (t.dataset.copyTest) {
           navigator.clipboard

@@ -259,7 +259,7 @@ fn und_s_commands_lead_into_und_core() {
             "trail clear core/src/trail.rs",
             "trail record core/src/trail.rs",
             "trail show core/src/trail.rs",
-            "web core/src/project_file.rs",
+            "web core/src/store.rs",
         ]
     );
     let shared = shared.expect("most commands open the saved map");

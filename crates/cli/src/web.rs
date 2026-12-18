@@ -3,13 +3,13 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::thread;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
@@ -33,12 +33,18 @@ use und_core::{scan, ScanOptions};
 const INDEX_HTML: &str = include_str!("../web/index.html");
 const MAX_FILE_BYTES: u64 = 512 * 1024;
 const MAX_BODY_BYTES: usize = 256 * 1024;
+const MAX_HEADER_LINE_BYTES: usize = 8 * 1024;
 const MAX_HEADERS: usize = 64;
+const MAX_CONCURRENT_CONNECTIONS: usize = 64;
+const SOCKET_READ_TIMEOUT: Duration = Duration::from_secs(15);
+const SOCKET_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_FS_ENTRIES: usize = 500;
 const MAX_EDGES_PER_KIND: usize = 120;
 const MAX_FILES_PER_MODULE: usize = 24;
 const WELCOME_STACK_MAX_BLOCKS: usize = 400;
 const WELCOME_SAMPLE_FACES: usize = 150;
+
+static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 const MODULE_PALETTE: &[(&str, &str)] = &[
     ("#beace9", "terminal"),
@@ -103,6 +109,8 @@ impl FileSymbol {
     }
 }
 
+type FileSymbolsMap = HashMap<String, Vec<FileSymbol>>;
+
 struct ActiveWorkspace {
     root: PathBuf,
     canonical_root: PathBuf,
@@ -110,7 +118,7 @@ struct ActiveWorkspace {
     revision: u64,
     meta: ProjectMeta,
     index: Arc<GraphIndex>,
-    file_symbols: HashMap<String, Vec<FileSymbol>>,
+    file_symbols: Arc<FileSymbolsMap>,
     payload: String,
     files_payload: String,
 }
@@ -118,15 +126,17 @@ struct ActiveWorkspace {
 struct ServerState {
     active: RwLock<Option<ActiveWorkspace>>,
     bind_host: String,
+    bind_port: AtomicU16,
     repos_path: Option<PathBuf>,
     revision_seq: AtomicU64,
 }
 
 impl ServerState {
-    fn new(bind_host: String) -> Self {
+    fn new(bind_host: String, bind_port: u16) -> Self {
         Self {
             active: RwLock::new(None),
             bind_host,
+            bind_port: AtomicU16::new(bind_port),
             repos_path: default_repos_json_path(),
             revision_seq: AtomicU64::new(0),
         }
@@ -137,9 +147,18 @@ impl ServerState {
         Self {
             active: RwLock::new(None),
             bind_host,
+            bind_port: AtomicU16::new(3847),
             repos_path,
             revision_seq: AtomicU64::new(0),
         }
+    }
+
+    fn bind_port(&self) -> u16 {
+        self.bind_port.load(Ordering::Relaxed)
+    }
+
+    fn set_bind_port(&self, port: u16) {
+        self.bind_port.store(port, Ordering::Relaxed);
     }
 
     fn next_revision(&self) -> u64 {
@@ -217,13 +236,13 @@ impl ServerState {
         Ok(Some(payload))
     }
 
-    fn active_file_context(&self) -> Option<(PathBuf, u64, HashMap<String, Vec<FileSymbol>>)> {
+    fn active_file_context(&self) -> Option<(PathBuf, u64, Arc<FileSymbolsMap>)> {
         self.active.read().ok().and_then(|guard| {
             guard.as_ref().map(|ws| {
                 (
                     ws.canonical_root.clone(),
                     ws.revision,
-                    ws.file_symbols.clone(),
+                    Arc::clone(&ws.file_symbols),
                 )
             })
         })
@@ -329,8 +348,18 @@ fn empty_files_json() -> String {
     .to_string()
 }
 
+struct ConnectionGuard {
+    active: Arc<AtomicUsize>,
+}
+
+impl Drop for ConnectionGuard {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 pub fn run(opts: WebOptions) -> Result<()> {
-    let state = Arc::new(ServerState::new(opts.host.clone()));
+    let state = Arc::new(ServerState::new(opts.host.clone(), opts.port));
     if let Some(root) = opts.root {
         state.open_workspace(root, opts.db_path)?;
     } else {
@@ -341,6 +370,7 @@ pub fn run(opts: WebOptions) -> Result<()> {
     let listener = TcpListener::bind(&addr)
         .with_context(|| format!("could not listen on {addr} (try another --port)"))?;
     let local_addr = listener.local_addr()?;
+    state.set_bind_port(local_addr.port());
     let url = format!("http://{}:{}", opts.host, local_addr.port());
 
     println!("und web running at {url}");
@@ -355,12 +385,33 @@ pub fn run(opts: WebOptions) -> Result<()> {
         let _ = open_in_browser(&url);
     }
 
+    let active_connections = Arc::new(AtomicUsize::new(0));
     for stream in listener.incoming() {
-        let Ok(stream) = stream else { continue };
+        let Ok(mut stream) = stream else { continue };
+        let prev = active_connections.fetch_add(1, Ordering::AcqRel);
+        if prev >= MAX_CONCURRENT_CONNECTIONS {
+            active_connections.fetch_sub(1, Ordering::AcqRel);
+            let _ = write_response(
+                &mut stream,
+                "503 Service Unavailable",
+                "application/json; charset=utf-8",
+                br#"{"error":"too many concurrent connections"}"#,
+            );
+            continue;
+        }
+        let guard = ConnectionGuard {
+            active: Arc::clone(&active_connections),
+        };
         let state = Arc::clone(&state);
-        thread::spawn(move || {
-            let _ = handle_connection(stream, &state);
-        });
+        if thread::Builder::new()
+            .spawn(move || {
+                let _guard = guard;
+                let _ = handle_connection(stream, &state);
+            })
+            .is_err()
+        {
+            // `guard` drops automatically here if spawning fails.
+        }
     }
 
     Ok(())
@@ -371,7 +422,7 @@ struct ScannedWorkspace {
     files_payload: String,
     meta: ProjectMeta,
     index: Arc<GraphIndex>,
-    file_symbols: HashMap<String, Vec<FileSymbol>>,
+    file_symbols: Arc<FileSymbolsMap>,
 }
 
 fn scan_and_build_json(
@@ -427,7 +478,7 @@ fn scan_and_build_json(
         files_payload: serde_json::to_string(&files_payload)?,
         meta,
         index: Arc::new(index),
-        file_symbols,
+        file_symbols: Arc::new(file_symbols),
     })
 }
 
@@ -527,14 +578,30 @@ enum ParseError {
     PayloadTooLarge,
 }
 
-fn parse_http_request<R: BufRead>(reader: &mut R) -> Result<Option<HttpRequest>, ParseError> {
-    let mut request_line = String::new();
+fn read_line_limited<R: BufRead>(
+    reader: &mut R,
+    limit: usize,
+) -> Result<Option<String>, ParseError> {
+    let mut buf = Vec::new();
     let n = reader
-        .read_line(&mut request_line)
-        .map_err(|_| ParseError::BadRequest("failed to read request line"))?;
+        .take((limit + 1) as u64)
+        .read_until(b'\n', &mut buf)
+        .map_err(|_| ParseError::BadRequest("failed to read request"))?;
     if n == 0 {
         return Ok(None);
     }
+    if buf.len() > limit {
+        return Err(ParseError::BadRequest("header line too long"));
+    }
+    let line = String::from_utf8(buf)
+        .map_err(|_| ParseError::BadRequest("invalid UTF-8 in HTTP header"))?;
+    Ok(Some(line))
+}
+
+fn parse_http_request<R: BufRead>(reader: &mut R) -> Result<Option<HttpRequest>, ParseError> {
+    let Some(request_line) = read_line_limited(reader, MAX_HEADER_LINE_BYTES)? else {
+        return Ok(None);
+    };
 
     let mut parts = request_line.split_whitespace();
     let Some(method) = parts.next() else {
@@ -549,18 +616,25 @@ fn parse_http_request<R: BufRead>(reader: &mut R) -> Result<Option<HttpRequest>,
     };
 
     let mut headers = HashMap::new();
-    let mut header_line = String::new();
-    for _ in 0..MAX_HEADERS {
-        header_line.clear();
-        let read = reader
-            .read_line(&mut header_line)
-            .map_err(|_| ParseError::BadRequest("failed to read headers"))?;
-        if read == 0 || header_line == "\r\n" || header_line == "\n" {
+    let mut saw_end = false;
+    for _ in 0..=MAX_HEADERS {
+        let Some(header_line) = read_line_limited(reader, MAX_HEADER_LINE_BYTES)? else {
+            saw_end = true;
             break;
+        };
+        if header_line == "\r\n" || header_line == "\n" {
+            saw_end = true;
+            break;
+        }
+        if headers.len() >= MAX_HEADERS {
+            return Err(ParseError::BadRequest("too many headers"));
         }
         if let Some((name, value)) = header_line.split_once(':') {
             headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
         }
+    }
+    if !saw_end {
+        return Err(ParseError::BadRequest("too many headers"));
     }
 
     let content_length = match headers.get("content-length") {
@@ -589,71 +663,141 @@ fn parse_http_request<R: BufRead>(reader: &mut R) -> Result<Option<HttpRequest>,
     }))
 }
 
-fn is_allowed_local_host(host: &str, bind_host: &str) -> bool {
-    let host = host.trim().to_ascii_lowercase();
-    let bare = if let Some(bracketed) = host.strip_prefix('[') {
-        bracketed
-            .split_once(']')
-            .map(|(ip, _)| ip)
-            .unwrap_or(host.as_str())
-    } else {
-        host.split_once(':')
-            .map(|(h, _)| h)
-            .unwrap_or(host.as_str())
-    };
+fn split_authority_host_port(authority: &str) -> Option<(String, Option<u16>)> {
+    let trimmed = authority.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('@')
+        || trimmed.contains('/')
+        || trimmed.contains('?')
+        || trimmed.contains('#')
+        || trimmed.chars().any(char::is_whitespace)
+    {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let (ip, after) = rest.split_once(']')?;
+        if ip.is_empty() {
+            return None;
+        }
+        if after.is_empty() {
+            return Some((ip.to_ascii_lowercase(), None));
+        }
+        let port_str = after.strip_prefix(':')?;
+        let port = port_str.parse::<u16>().ok()?;
+        return Some((ip.to_ascii_lowercase(), Some(port)));
+    }
+    match trimmed.split_once(':') {
+        Some((h, port_str)) => {
+            if h.is_empty() {
+                return None;
+            }
+            let port = port_str.parse::<u16>().ok()?;
+            Some((h.to_ascii_lowercase(), Some(port)))
+        }
+        None => Some((trimmed.to_ascii_lowercase(), None)),
+    }
+}
+
+fn is_allowed_host_name(bare: &str, bind_host: &str) -> bool {
     let bind_lower = bind_host.trim().to_ascii_lowercase();
     matches!(bare, "localhost" | "127.0.0.1" | "::1")
         || (!bind_lower.is_empty() && bare == bind_lower)
 }
 
-fn origin_host(origin: &str) -> Option<&str> {
-    let rest = origin
-        .strip_prefix("http://")
-        .or_else(|| origin.strip_prefix("https://"))?;
-    let authority = rest.split('/').next()?;
-    if authority.is_empty() {
-        None
-    } else {
-        Some(authority)
+fn is_allowed_local_host(host: &str, bind_host: &str, bind_port: u16) -> bool {
+    let Some((bare, port)) = split_authority_host_port(host) else {
+        return false;
+    };
+    if !is_allowed_host_name(&bare, bind_host) {
+        return false;
     }
+    if let Some(p) = port {
+        if bind_port != 0 && p != bind_port {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_allowed_local_origin(
+    origin: &str,
+    bind_host: &str,
+    bind_port: u16,
+) -> Result<(), &'static str> {
+    let (default_port, authority) = if let Some(rest) = origin.strip_prefix("http://") {
+        (80_u16, rest)
+    } else if let Some(rest) = origin.strip_prefix("https://") {
+        (443_u16, rest)
+    } else {
+        return Err("invalid origin header");
+    };
+    let Some((bare, port)) = split_authority_host_port(authority) else {
+        return Err("invalid origin header");
+    };
+    if !is_allowed_host_name(&bare, bind_host) {
+        return Err("cross-origin request blocked");
+    }
+    let effective_port = port.unwrap_or(default_port);
+    if bind_port != 0 && effective_port != bind_port {
+        return Err("cross-origin request blocked");
+    }
+    Ok(())
+}
+
+fn is_mutating_method(method: &str) -> bool {
+    matches!(method, "POST" | "PUT" | "DELETE" | "PATCH")
 }
 
 fn is_mutating_or_sensitive(req: &HttpRequest) -> bool {
-    matches!(req.method.as_str(), "POST" | "PUT" | "DELETE" | "PATCH")
-        || req.path == "/api/projects"
-        || req.path == "/api/changes"
-        || req.path.starts_with("/api/changes/")
-        || req.path.starts_with("/api/fs/")
-        || req.path.starts_with("/api/project/")
-        || req.path.starts_with("/api/welcome/")
+    is_mutating_method(&req.method) || req.path.starts_with("/api/")
 }
 
-fn check_local_request(req: &HttpRequest, bind_host: &str) -> Result<(), &'static str> {
+fn is_json_content_type(content_type: &str) -> bool {
+    let media_type = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    media_type == "application/json" || media_type.ends_with("+json")
+}
+
+fn check_local_request(
+    req: &HttpRequest,
+    bind_host: &str,
+    bind_port: u16,
+) -> Result<(), &'static str> {
     if let Some(host) = req.header("host") {
-        if !is_allowed_local_host(host, bind_host) {
+        if !is_allowed_local_host(host, bind_host, bind_port) {
             return Err("forbidden host");
         }
     }
     if is_mutating_or_sensitive(req) {
         if let Some(site) = req.header("sec-fetch-site") {
-            if site.eq_ignore_ascii_case("cross-site") {
+            let allowed =
+                site.eq_ignore_ascii_case("same-origin") || site.eq_ignore_ascii_case("none");
+            if !allowed {
                 return Err("cross-site request blocked");
             }
         }
         if let Some(origin) = req.header("origin") {
-            let Some(host) = origin_host(origin) else {
-                return Err("invalid origin header");
-            };
-            if !is_allowed_local_host(host, bind_host) {
-                return Err("cross-origin request blocked");
+            is_allowed_local_origin(origin, bind_host, bind_port)?;
+        }
+    }
+    if is_mutating_method(&req.method) && !req.body.is_empty() {
+        if let Some(ct) = req.header("content-type") {
+            if !is_json_content_type(ct) {
+                return Err("unsupported content type");
             }
+        } else if req.header("origin").is_some() {
+            return Err("missing JSON content type");
         }
     }
     Ok(())
 }
 
 fn dispatch_request(req: &HttpRequest, state: &ServerState) -> HttpResponse {
-    if let Err(reason) = check_local_request(req, &state.bind_host) {
+    if let Err(reason) = check_local_request(req, &state.bind_host, state.bind_port()) {
         return HttpResponse::json("403 Forbidden", &json!({ "error": reason }));
     }
 
@@ -1082,9 +1226,13 @@ fn record_recent_project(repos_path: &Path, canonical_root: &Path) -> Result<()>
         fs::create_dir_all(parent)?;
     }
     let body = serde_json::to_string_pretty(&doc)?;
-    let tmp = repos_path.with_extension(format!("json.tmp.{}", std::process::id()));
+    let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = repos_path.with_extension(format!("json.tmp.{}.{seq}", std::process::id()));
     fs::write(&tmp, body)?;
-    fs::rename(&tmp, repos_path)?;
+    if let Err(err) = fs::rename(&tmp, repos_path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err.into());
+    }
     Ok(())
 }
 
@@ -1155,13 +1303,6 @@ fn handle_project_open(req: &HttpRequest, state: &ServerState) -> HttpResponse {
             &json!({ "error": "missing project `path`" }),
         );
     };
-    let db_path = body
-        .get("db")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(expand_user_path);
-
     let candidate = expand_user_path(raw_path);
     if !candidate.exists() {
         return HttpResponse::json(
@@ -1176,7 +1317,7 @@ fn handle_project_open(req: &HttpRequest, state: &ServerState) -> HttpResponse {
         );
     }
 
-    match state.open_workspace(candidate, db_path) {
+    match state.open_workspace(candidate, None) {
         Ok(payload) => HttpResponse::json_raw("200 OK", payload),
         Err(err) => HttpResponse::json(
             "500 Internal Server Error",
@@ -1414,6 +1555,8 @@ where
 }
 
 fn handle_connection(mut stream: TcpStream, state: &ServerState) -> Result<()> {
+    let _ = stream.set_read_timeout(Some(SOCKET_READ_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(SOCKET_WRITE_TIMEOUT));
     let mut reader = BufReader::new(stream.try_clone()?);
     handle_stream(&mut reader, &mut stream, state)
 }
@@ -2062,7 +2205,7 @@ fn build_frontend_payload(
     let mut edges_json: Vec<Value> = Vec::new();
     let mut routes_json: Vec<Value> = Vec::new();
     let mut traces_json: Vec<Value> = Vec::new();
-    let mut seen_edges: BTreeSet<(String, String, String)> = BTreeSet::new();
+    let mut seen_edges: HashMap<(String, String, String), usize> = HashMap::new();
 
     // 1. Collect Renders edges (UI component tree).
     for edge in &graph.edges {
@@ -2087,7 +2230,10 @@ fn build_frontend_payload(
             .copied()
             .unwrap_or(dst.as_str());
         let label = format!("<{sym} />");
-        if seen_edges.insert((from_id.clone(), to_id.clone(), label.clone())) {
+        let key = (from_id.clone(), to_id.clone(), label.clone());
+        if let std::collections::hash_map::Entry::Vacant(slot) = seen_edges.entry(key) {
+            let idx = edges_json.len();
+            slot.insert(idx);
             edges_json.push(json!({
                 "fromFile": from_id,
                 "toFile": to_id,
@@ -2131,18 +2277,32 @@ fn build_frontend_payload(
                         .function
                         .and_then(|f| nodes.get(f))
                         .map(|n| format!("{}()", n.name));
-                    let edge_index = edges_json.len();
-                    if seen_edges.insert((from_id.clone(), to_id.clone(), label.clone())) {
-                        edges_json.push(json!({
-                            "fromFile": from_id,
-                            "toFile": to_id,
-                            "label": label,
-                            "kind": "request",
-                            "line": req.from.line,
-                            "handler": handler,
-                            "traces": [trace_id],
-                        }));
-                    }
+                    let key = (from_id.clone(), to_id.clone(), label.clone());
+                    let edge_index = match seen_edges.get(&key).copied() {
+                        Some(existing_idx) => {
+                            if let Some(traces) = edges_json[existing_idx]["traces"].as_array_mut()
+                            {
+                                if !traces.iter().any(|t| t.as_str() == Some(trace_id.as_str())) {
+                                    traces.push(json!(trace_id));
+                                }
+                            }
+                            existing_idx
+                        }
+                        None => {
+                            let new_idx = edges_json.len();
+                            seen_edges.insert(key, new_idx);
+                            edges_json.push(json!({
+                                "fromFile": from_id,
+                                "toFile": to_id,
+                                "label": label,
+                                "kind": "request",
+                                "line": req.from.line,
+                                "handler": handler,
+                                "traces": [trace_id],
+                            }));
+                            new_idx
+                        }
+                    };
                     routes_json.push(json!({
                         "method": method,
                         "path": route.path,
@@ -2211,18 +2371,31 @@ fn build_frontend_payload(
                 .unwrap_or(dst.as_str());
             let label = sym.to_string();
             let trace_id = format!("req-{req_idx}");
-            let edge_index = edges_json.len();
-            if seen_edges.insert((from_id.clone(), to_id.clone(), label.clone())) {
-                edges_json.push(json!({
-                    "fromFile": from_id,
-                    "toFile": to_id,
-                    "label": label,
-                    "kind": "request",
-                    "line": edge.line.unwrap_or(1),
-                    "handler": format!("{sym}()"),
-                    "traces": [trace_id],
-                }));
-            }
+            let key = (from_id.clone(), to_id.clone(), label.clone());
+            let edge_index = match seen_edges.get(&key).copied() {
+                Some(existing_idx) => {
+                    if let Some(traces) = edges_json[existing_idx]["traces"].as_array_mut() {
+                        if !traces.iter().any(|t| t.as_str() == Some(trace_id.as_str())) {
+                            traces.push(json!(trace_id));
+                        }
+                    }
+                    existing_idx
+                }
+                None => {
+                    let new_idx = edges_json.len();
+                    seen_edges.insert(key, new_idx);
+                    edges_json.push(json!({
+                        "fromFile": from_id,
+                        "toFile": to_id,
+                        "label": label,
+                        "kind": "request",
+                        "line": edge.line.unwrap_or(1),
+                        "handler": format!("{sym}()"),
+                        "traces": [trace_id],
+                    }));
+                    new_idx
+                }
+            };
             traces_json.push(json!({
                 "id": trace_id,
                 "label": label,
@@ -2265,7 +2438,10 @@ fn build_frontend_payload(
             .copied()
             .unwrap_or(dst.as_str());
         let label = format!("{sym}()");
-        if seen_edges.insert((from_id.clone(), to_id.clone(), label.clone())) {
+        let key = (from_id.clone(), to_id.clone(), label.clone());
+        if let std::collections::hash_map::Entry::Vacant(slot) = seen_edges.entry(key) {
+            let idx = edges_json.len();
+            slot.insert(idx);
             edges_json.push(json!({
                 "fromFile": from_id,
                 "toFile": to_id,
@@ -3875,5 +4051,159 @@ mod tests {
         assert_eq!(body["status"], "not_git_repo");
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn local_request_guard_blocks_different_local_port_same_site_and_non_json_post() {
+        let state = ServerState::new_for_test("127.0.0.1".into(), None);
+
+        // Different port on localhost must be blocked.
+        let other_port = make_req(
+            "POST /api/rescan HTTP/1.1\r\nHost: 127.0.0.1:3847\r\nOrigin: http://localhost:3000\r\n\r\n",
+        );
+        assert_eq!(
+            dispatch_request(&other_port, &state).status,
+            "403 Forbidden"
+        );
+
+        // Sec-Fetch-Site: same-site (e.g. another local port) must be blocked.
+        let same_site = make_req(
+            "GET /api/graph HTTP/1.1\r\nHost: 127.0.0.1:3847\r\nSec-Fetch-Site: same-site\r\n\r\n",
+        );
+        assert_eq!(dispatch_request(&same_site, &state).status, "403 Forbidden");
+
+        // Cross-origin GET on /api/graph, /api/files, and /api/file must be blocked.
+        for path in ["/api/graph", "/api/files", "/api/file?path=README.md"] {
+            let req = make_req(&format!(
+                "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:3847\r\nOrigin: https://evil.example\r\n\r\n"
+            ));
+            assert_eq!(
+                dispatch_request(&req, &state).status,
+                "403 Forbidden",
+                "{path} should block cross-origin requests"
+            );
+        }
+
+        // Simple POST with text/plain Content-Type must be blocked.
+        let body = r#"{"path":"/tmp"}"#;
+        let text_plain_post = make_req(&format!(
+            "POST /api/project/open HTTP/1.1\r\nHost: 127.0.0.1:3847\r\nOrigin: http://127.0.0.1:3847\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        ));
+        assert_eq!(
+            dispatch_request(&text_plain_post, &state).status,
+            "403 Forbidden"
+        );
+    }
+
+    #[test]
+    fn parse_http_request_rejects_overlong_lines_and_too_many_headers() {
+        let long_path = "a".repeat(MAX_HEADER_LINE_BYTES + 32);
+        let long_req = format!("GET /{long_path} HTTP/1.1\r\nHost: 127.0.0.1:3847\r\n\r\n");
+        let mut cursor = std::io::Cursor::new(long_req.as_bytes());
+        assert!(matches!(
+            parse_http_request(&mut cursor),
+            Err(ParseError::BadRequest(_))
+        ));
+
+        let mut too_many = String::from("GET /api/graph HTTP/1.1\r\n");
+        for i in 0..=MAX_HEADERS {
+            too_many.push_str(&format!("X-H-{i}: val\r\n"));
+        }
+        too_many.push_str("\r\n");
+        let mut cursor = std::io::Cursor::new(too_many.as_bytes());
+        assert!(matches!(
+            parse_http_request(&mut cursor),
+            Err(ParseError::BadRequest(_))
+        ));
+    }
+
+    #[test]
+    fn frontend_payload_reuses_edge_index_for_duplicate_request_edges() {
+        let graph = Graph {
+            nodes: vec![
+                Node {
+                    id: "web/client.ts".into(),
+                    kind: NodeKind::File,
+                    subkind: Some("typescript".into()),
+                    name: "client.ts".into(),
+                    path: Some("web/client.ts".into()),
+                    start_line: None,
+                    end_line: None,
+                    parent: None,
+                    exported: false,
+                    signature: None,
+                    doc: None,
+                    summary: None,
+                    loc: Some(10),
+                    body_hash: None,
+                },
+                Node {
+                    id: "api/routes.py".into(),
+                    kind: NodeKind::File,
+                    subkind: Some("python".into()),
+                    name: "routes.py".into(),
+                    path: Some("api/routes.py".into()),
+                    start_line: None,
+                    end_line: None,
+                    parent: None,
+                    exported: false,
+                    signature: None,
+                    doc: None,
+                    summary: None,
+                    loc: Some(10),
+                    body_hash: None,
+                },
+                Node {
+                    id: "api/routes.py#get_items".into(),
+                    kind: NodeKind::Function,
+                    subkind: None,
+                    name: "get_items".into(),
+                    path: Some("api/routes.py".into()),
+                    start_line: Some(1),
+                    end_line: Some(4),
+                    parent: Some("api/routes.py".into()),
+                    exported: true,
+                    signature: None,
+                    doc: None,
+                    summary: None,
+                    loc: Some(4),
+                    body_hash: None,
+                },
+            ],
+            edges: vec![
+                Edge {
+                    src: "web/client.ts".into(),
+                    dst: "api/routes.py#get_items".into(),
+                    kind: EdgeKind::Requests,
+                    confidence: Confidence::Exact,
+                    line: Some(3),
+                },
+                Edge {
+                    src: "web/client.ts".into(),
+                    dst: "api/routes.py#get_items".into(),
+                    kind: EdgeKind::Requests,
+                    confidence: Confidence::Exact,
+                    line: Some(7),
+                },
+            ],
+            ..Graph::default()
+        };
+
+        let val = build_web_graph(Path::new("/tmp/dup-req"), &graph);
+        let fe = &val["frontend"];
+        let edges = fe["edges"].as_array().unwrap();
+        let traces = fe["traces"].as_array().unwrap();
+        assert_eq!(edges.len(), 1);
+        assert_eq!(traces.len(), 2);
+        for trace in traces {
+            let idxs = trace["edgeIndices"].as_array().unwrap();
+            assert_eq!(idxs, &[json!(0)]);
+        }
+        assert_eq!(
+            edges[0]["traces"].as_array().unwrap(),
+            &[json!("req-0"), json!("req-1")]
+        );
     }
 }
