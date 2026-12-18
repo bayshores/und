@@ -92,7 +92,9 @@ impl ShellWindow {
         // Ask for the next frame only while something actively moves; sleep on
         // a one-shot timer across quiet bridge-light pauses and caret edges,
         // and stop completely while the window is inactive.
-        if self.parts.keeps_moving(reduce_motion, window_active) {
+        let scene_moving = self.parts.keeps_moving(reduce_motion, true);
+        let keeps_moving = window_active && scene_moving;
+        if keeps_moving {
             self.parts.clear_wake();
             crate::anim::request_next_frame(window, cx, "parts");
         } else if let Some(delay) = self.parts.next_wake_delay(reduce_motion, window_active) {
@@ -130,6 +132,7 @@ impl ShellWindow {
             over_button: self.parts.over_button(),
             mode,
             fading: self.parts.fading(),
+            cache_settled: !scene_moving,
             memo: self.parts.memo.clone(),
             painted_at: self.parts.painted_at.clone(),
             actions: PartsActions {
@@ -155,8 +158,10 @@ impl ShellWindow {
                         }
                     });
                 }),
-                on_release: Rc::new(move |position, _window, cx| {
-                    let _ = on_release.update(cx, |this, cx| this.parts_released(position, cx));
+                on_release: Rc::new(move |position, window, cx| {
+                    let _ = on_release.update(cx, |this, cx| {
+                        this.parts_released(position, window, cx);
+                    });
                 }),
                 on_scroll: Rc::new(move |dx, dy, zooms, _window, cx| {
                     let _ = on_scroll.update(cx, |this, cx| {
@@ -200,7 +205,12 @@ impl ShellWindow {
     /// as a click on the building does, on a bridge or its tag it shows
     /// what happens (follows its request), on a feature's name it shows
     /// how it works, on a button it presses it.
-    fn parts_released(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+    fn parts_released(
+        &mut self,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let PartsClick::Target(target) = self.parts.release(position) else {
             return;
         };
@@ -267,7 +277,10 @@ impl ShellWindow {
                         }
                     }
                 }
-                TabFocus::Story(_) | TabFocus::CatchUp(_) => {}
+                TabFocus::Story(_) => {
+                    self.inspect_story_target(target, cx);
+                }
+                TabFocus::CatchUp(_) => {}
             }
             return;
         }
@@ -322,6 +335,27 @@ impl ShellWindow {
                 _ => {}
             }
             return;
+        }
+        match target {
+            Some(Target::WalkExplainInput) => {
+                window.focus(&self.root_focus);
+                sound::play(Moment::Select);
+                cx.notify();
+                return;
+            }
+            Some(Target::WalkWarningPill) => {
+                self.parts.toggle_walk_warning_expanded();
+                sound::play(Moment::Select);
+                cx.notify();
+                return;
+            }
+            Some(Target::TrayOpenFile) => {
+                if let Some((rel_path, line)) = self.parts.active_tray_file() {
+                    self.open_project_file(&rel_path, line, cx);
+                }
+                return;
+            }
+            _ => {}
         }
         if self.parts.edit.carrying() {
             match target {

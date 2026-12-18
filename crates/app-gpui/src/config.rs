@@ -12,6 +12,9 @@ use std::path::PathBuf;
 /// The folder for the app's own files, or `None` when there is none.
 #[cfg(not(test))]
 pub fn folder() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("UND_SETTINGS_DIR").filter(|value| !value.is_empty()) {
+        return Some(PathBuf::from(dir));
+    }
     dirs::config_dir().map(|dir| dir.join("und"))
 }
 

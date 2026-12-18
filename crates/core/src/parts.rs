@@ -18,6 +18,7 @@ pub enum PartKind {
     Server,
     CommandLine,
     MachineLearning,
+    Notebook,
     Library,
     /// Code with no manifest, one part per top folder.
     Code,
@@ -39,6 +40,7 @@ impl PartKind {
             PartKind::Server => "Server",
             PartKind::CommandLine => "Command-line tool",
             PartKind::MachineLearning => "Machine learning",
+            PartKind::Notebook => "Notebook",
             PartKind::Library => "Library",
             PartKind::Code => "Code",
             PartKind::Extras => "Extras",
@@ -59,6 +61,7 @@ impl PartKind {
             PartKind::Server => "server",
             PartKind::CommandLine => "cli",
             PartKind::MachineLearning => "ml",
+            PartKind::Notebook => "notebook",
             PartKind::Library => "library",
             PartKind::Code => "code",
             PartKind::Extras => "extras",
@@ -221,6 +224,15 @@ const TELLING_PACKAGES: &[(PartKind, &[(&str, &str)])] = &[
             ("github.com/urfave/cli", "urfave/cli"),
         ],
     ),
+    (
+        PartKind::Notebook,
+        &[
+            ("jupyter", "Jupyter"),
+            ("jupyterlab", "Jupyter"),
+            ("ipykernel", "Jupyter"),
+            ("nbformat", "Jupyter"),
+        ],
+    ),
 ];
 
 /// Folder names that tell what a program is when its packages do not.
@@ -231,6 +243,7 @@ const TELLING_FOLDERS: &[(PartKind, &[&str])] = &[
         PartKind::MachineLearning,
         &["ml", "training", "model", "models"],
     ),
+    (PartKind::Notebook, &["notebooks", "notebook", "eda"]),
     (PartKind::CommandLine, &["cli"]),
 ];
 
@@ -295,6 +308,10 @@ enum Place {
     /// A separate program subfolder inside a shared manifest (e.g. `server/`
     /// in a single-`package.json` full-stack app).
     SubProgram(usize, PartKind, String),
+    /// Jupyter notebooks (`.ipynb`), grouped by their folder even without a manifest.
+    Notebook(String),
+    /// Structured dataset files (`.csv`, `.tsv`, `.parquet`, `.feather`).
+    Datasets,
     /// Code with no manifest, by its top folder.
     Code(String),
     /// One of `EXTRA_FOLDERS`, by its number, and the folder found first.
@@ -347,6 +364,16 @@ fn place_of(file: &PartFile, manifests: &[Manifest]) -> Place {
         NodeKind::Document => return Place::Docs,
         NodeKind::Config => return Place::Settings,
         _ => {}
+    }
+    if file.language == Some("dataset") {
+        return Place::Datasets;
+    }
+    if file.language == Some("notebook") || file.path.to_ascii_lowercase().ends_with(".ipynb") {
+        let folder = file
+            .path
+            .rsplit_once('/')
+            .map_or(String::new(), |(dir, _)| format!("{dir}/"));
+        return Place::Notebook(folder);
     }
     if is_settings_code(file.path) {
         return Place::Settings;
@@ -503,6 +530,38 @@ fn make_part(
             "Settings for the project and for the tools that build and check it.",
         ),
         Place::Docs => simple(PartKind::Docs, "Documents, such as README files."),
+        Place::Datasets => Part {
+            id: "datasets".to_string(),
+            name: "Datasets".to_string(),
+            description:
+                "Structured data files (CSV, TSV, Parquet, Feather) read or written by the project."
+                    .to_string(),
+            kind: PartKind::Docs,
+            folder: common_folder(paths),
+            made_with: None,
+            manifest: None,
+            named_by_ai: false,
+        },
+        Place::Notebook(folder) => Part {
+            id: if folder.is_empty() {
+                PartKind::Notebook.slug().to_string()
+            } else {
+                format!("{}-{}", PartKind::Notebook.slug(), slug(folder))
+                    .trim_end_matches('-')
+                    .to_string()
+            },
+            name: PartKind::Notebook.name().to_string(),
+            description: with_readme(
+                program_description(PartKind::Notebook, Some("Jupyter")),
+                folder,
+                readmes,
+            ),
+            kind: PartKind::Notebook,
+            folder: folder.clone(),
+            made_with: Some("Jupyter"),
+            manifest: None,
+            named_by_ai: false,
+        },
         Place::Scripts => simple(
             PartKind::Scripts,
             "Small programs that help set up, build, run or check the project.",
@@ -590,6 +649,7 @@ fn program_description(kind: PartKind, made_with: Option<&str>) -> String {
         PartKind::WebApp => with("The screens people use in a web browser"),
         PartKind::Server => with("Runs on a server and answers requests from apps"),
         PartKind::MachineLearning => with("Trains or runs a machine-learning model"),
+        PartKind::Notebook => with("Interactive notebooks that analyze data and plot results"),
         PartKind::CommandLine => with("A program people run by typing a command in a terminal"),
         _ => "Code that other programs use. It does not run on its own.".to_string(),
     }
@@ -604,6 +664,7 @@ const UND_PART_NAMES: &[&str] = &[
     "Server",
     "Command-line tool",
     "Machine learning",
+    "Notebook",
     "Library",
     "Code",
     "Extras",
@@ -611,6 +672,7 @@ const UND_PART_NAMES: &[&str] = &[
     "Tests",
     "Settings",
     "Docs",
+    "Datasets",
     "Top-level code",
 ];
 
@@ -647,6 +709,7 @@ pub(crate) fn spoken_description(part: &Part) -> String {
         PartKind::WebApp => with("the screens people use in a web browser"),
         PartKind::Server => with("the code on a server that answers the apps"),
         PartKind::MachineLearning => with("code that trains or runs a machine-learning model"),
+        PartKind::Notebook => with("interactive notebooks that analyze data and plot results"),
         PartKind::CommandLine => with("a program you run by typing a command in a terminal"),
         PartKind::Library => "code that other programs use".to_string(),
         _ => {
@@ -990,6 +1053,7 @@ mod tests {
             PartKind::Server,
             PartKind::CommandLine,
             PartKind::MachineLearning,
+            PartKind::Notebook,
             PartKind::Library,
             PartKind::Code,
             PartKind::Extras,
@@ -1003,6 +1067,7 @@ mod tests {
         for (_, name, _) in EXTRA_FOLDERS {
             assert_eq!(spoken_part_name(name), name.to_lowercase());
         }
+        assert_eq!(spoken_part_name("Datasets"), "datasets");
         assert_eq!(spoken_part_name("Web app (admin)"), "web app (admin)");
         assert_eq!(spoken_part_name("Top-level code"), "top-level code");
         // A folder's name and a name an AI gave stay as they are.

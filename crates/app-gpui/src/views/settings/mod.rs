@@ -1,39 +1,37 @@
 //! Multi-section Settings overlay replacing the single stuffed Themes dropdown.
 //!
-//! Compact rounded two-pane layout (`560px` wide, height sized to content up to
-//! `460px` max, `148px` left nav rail with gliding pill highlight) split into
+//! Compact rounded two-pane layout (`600px` wide, height sized to content up to
+//! `500px` max, `140px` left nav rail with gliding pill highlight) split into
 //! 3 lowercase sections: `themes`, `ai & agents`, and `general`. Every control
 //! applies immediately with no Save/Cancel footer.
 
+mod actions;
 mod agents;
 mod general;
+#[cfg(test)]
+mod tests;
 mod themes;
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    div, point, px, rgb, rgba, AnimationExt, BorrowAppContext, BoxShadow, ClickEvent,
-    ClipboardItem, Context, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    PathPromptOptions, Render, SharedString, StatefulInteractiveElement, Styled, Window,
+    div, point, px, rgb, rgba, AnimationExt, BoxShadow, ClickEvent, Context, FontWeight,
+    InteractiveElement, IntoElement, ParentElement, Render, SharedString, Stateful,
+    StatefulInteractiveElement, Styled, Window,
 };
 
 use crate::anim::{ease_out_anim, lerp, TAB_PILL_MS};
 use crate::assets::FONT_UI_FAMILY;
-use crate::cli_tool::{self, CliAction, CliToolCenter};
-use crate::sound::{self, Loudness, Moment};
-use crate::theme::{
-    AgentChoice, EditorPreference, SpendRule, ThemeId, ThemeMode, ThemeStore, ThemeTokens,
-};
-use crate::theme_import;
-use crate::updates::center::{self, UpdateCenter};
-use crate::updates::Choice;
-use crate::views::agent_logo::{
-    resolve_agent_snapshot, AgentBadgeState, AgentBrand, AgentSnapshot, AgentStatusInputs,
-};
+use crate::cli_tool;
+use crate::theme::{ThemeStore, ThemeTokens};
+use crate::views::agent_logo::{resolve_agent_snapshot, AgentSnapshot, AgentStatusInputs};
 use crate::views::glass::{
-    glass_panel, glass_surface_layer, glass_switch_pill, glass_switch_track, setting_row,
-    GlassSurfaceTone, POPOVER_RADIUS,
+    animated_glass_switch, glass_panel, glass_pill, glass_pill_ink, glass_pill_surface,
+    setting_row, AnimatedSwitchOption, GlassPillStyle, GlassSurfaceTone, SwitchClickHandler,
+    SwitchGlideState, PILL_HEIGHT_SWITCH, POPOVER_RADIUS, SETTING_ROW_PX,
 };
 use crate::views::welcome::agent_view;
+
+pub use actions::{PanelKey, Pick};
 
 /// Swatches per row in the Themes section grid.
 pub(super) const SWATCHES_PER_ROW: usize = 3;
@@ -86,7 +84,7 @@ impl SettingsSection {
 
 /// Floating multi-section Settings overlay (`Themes`, `AI & Agents`, `General`).
 pub struct SettingsPopover {
-    section: SettingsSection,
+    pub(super) section: SettingsSection,
     prev_section: SettingsSection,
     section_change_gen: u64,
     pub(super) status_message: Option<(bool, String)>,
@@ -100,75 +98,8 @@ pub struct SettingsPopover {
     mouse_at: Option<gpui::Point<gpui::Pixels>>,
     /// Brief "Copied" confirmation on the command line tool's Copy button.
     pub(super) cli_copied: bool,
-}
-
-/// One interactive choice of the Settings overlay. Both mouse clicks and
-/// keyboard activation dispatch through [`SettingsPopover::pick`].
-#[derive(Debug, Clone, PartialEq)]
-pub enum Pick {
-    /// Left navigation rail section switch.
-    Section(SettingsSection),
-    /// Light, dark, or follow the system (`None`).
-    Mode(Option<ThemeMode>),
-    Theme(ThemeId, ThemeMode),
-    /// The tile that imports a theme file.
-    Import,
-    /// `true` is less motion.
-    Motion(bool),
-    /// Select or show setup for a known coding agent brand.
-    AgentBrand(AgentBrand),
-    /// Turn off in-app coding agent runs.
-    AgentOff,
-    /// Re-check installed coding agents without restart.
-    AgentRefresh,
-    /// When `und` may spend agent tokens.
-    Spend(SpendRule),
-    /// Open the full-screen agent / custom command screen (`ChooseAgent`).
-    Agent,
-    /// Off (`None`), or on at a loudness.
-    Sound(Option<Loudness>),
-    Editor(EditorPreference),
-    /// Install the bundled `und` command line tool.
-    CliInstall,
-    /// Update the `und` command line tool from the bundled copy.
-    CliUpdate,
-    /// Remove the app-managed `und` command line tool.
-    CliRemove,
-    /// Copy the terminal command shown in the command line tool section.
-    CliCopy,
-    /// "Check now" for a newer version.
-    CheckNow,
-    /// How updates go by themselves: 0 off, 1 ask first, 2 install.
-    Auto(u8),
-    /// Pre-releases are offered (`true`) or skipped.
-    Prereleases(bool),
-}
-
-/// A key of the panel, once the window has read it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PanelKey {
-    /// Tab (`false`) or Shift-Tab (`true`).
-    Tab(bool),
-    Left,
-    Right,
-    Up,
-    Down,
-    /// Enter or Space.
-    Pick,
-}
-
-impl PanelKey {
-    pub fn from_key(key: &str, shift: bool) -> Option<Self> {
-        Some(match key {
-            "tab" => Self::Tab(shift),
-            "left" => Self::Left,
-            "right" => Self::Right,
-            "up" => Self::Up,
-            "down" => Self::Down,
-            "enter" | "space" => Self::Pick,
-            _ => return None,
-        })
-    }
+    /// Per-switch gliding indicator state across all 7 Settings segmented switches.
+    pub(super) switch_glides: SwitchGlideState,
 }
 
 impl SettingsPopover {
@@ -187,6 +118,7 @@ impl SettingsPopover {
             cursor: None,
             mouse_at: None,
             cli_copied: false,
+            switch_glides: SwitchGlideState::default(),
         }
     }
 
@@ -236,326 +168,6 @@ impl SettingsPopover {
         )
     }
 
-    /// Every keyboard-navigable choice in the active section, row by row,
-    /// starting with the 3 section navigation items.
-    fn rows(&self, cx: &Context<Self>) -> Vec<Vec<Pick>> {
-        let mut rows = vec![vec![
-            Pick::Section(SettingsSection::Themes),
-            Pick::Section(SettingsSection::Agents),
-            Pick::Section(SettingsSection::General),
-        ]];
-
-        match self.section {
-            SettingsSection::Themes => {
-                let settings = &cx.global::<ThemeStore>().settings;
-                rows.push(vec![
-                    Pick::Mode(Some(ThemeMode::Light)),
-                    Pick::Mode(Some(ThemeMode::Dark)),
-                    Pick::Mode(None),
-                ]);
-                let mut tiles: Vec<Pick> = ThemeId::builtin_light()
-                    .iter()
-                    .chain(ThemeId::builtin_dark().iter())
-                    .filter_map(ThemeTokens::builtin)
-                    .map(|tokens| Pick::Theme(tokens.id, tokens.mode))
-                    .chain(
-                        settings
-                            .imported_themes
-                            .iter()
-                            .map(|tokens| Pick::Theme(tokens.id.clone(), tokens.mode)),
-                    )
-                    .collect();
-                tiles.push(Pick::Import);
-                rows.extend(tiles.chunks(SWATCHES_PER_ROW).map(<[Pick]>::to_vec));
-                rows.push(vec![Pick::Motion(false), Pick::Motion(true)]);
-            }
-            SettingsSection::Agents => {
-                rows.push(vec![Pick::AgentRefresh]);
-                for brand in AgentBrand::ALL {
-                    rows.push(vec![Pick::AgentBrand(brand)]);
-                }
-                rows.push(vec![
-                    Pick::Spend(SpendRule::AskOncePerProject),
-                    Pick::Spend(SpendRule::AskEveryTime),
-                    Pick::Spend(SpendRule::GoAhead),
-                ]);
-                rows.push(vec![Pick::Agent, Pick::AgentOff]);
-            }
-            SettingsSection::General => {
-                rows.push(
-                    std::iter::once(None)
-                        .chain(Loudness::ALL.map(Some))
-                        .map(Pick::Sound)
-                        .collect(),
-                );
-                rows.push(
-                    EditorPreference::ALL
-                        .into_iter()
-                        .map(Pick::Editor)
-                        .collect(),
-                );
-                if let Some(cli) = cx.try_global::<CliToolCenter>() {
-                    if let Some((_, _, action)) = cli.primary_action() {
-                        rows.push(vec![Self::cli_pick(action)]);
-                    }
-                    if cli.command_hint().is_some() {
-                        rows.push(vec![Pick::CliCopy]);
-                    }
-                }
-                if let Some(center) = cx.try_global::<UpdateCenter>() {
-                    rows.push(vec![Pick::CheckNow]);
-                    let modes = if center.installs_by_itself() { 3 } else { 2 };
-                    rows.push((0..modes).map(Pick::Auto).collect());
-                    rows.push(vec![Pick::Prereleases(false), Pick::Prereleases(true)]);
-                }
-            }
-        }
-
-        rows
-    }
-
-    /// A key moves the keyboard's place, or picks what it stands on.
-    /// Left, Right and Tab walk through the choices one by one, Up and
-    /// Down go to the row above or below.
-    pub fn key(&mut self, key: PanelKey, window: &mut Window, cx: &mut Context<Self>) {
-        let rows = self.rows(cx);
-        let flat: Vec<Pick> = rows.iter().flatten().cloned().collect();
-        if flat.is_empty() {
-            return;
-        }
-        let here = self
-            .cursor
-            .as_ref()
-            .and_then(|cursor| flat.iter().position(|pick| pick == cursor));
-        let next = |from: Option<usize>, step: isize| -> usize {
-            match from {
-                None if step < 0 => flat.len() - 1,
-                None => 0,
-                Some(at) => (at as isize + step).rem_euclid(flat.len() as isize) as usize,
-            }
-        };
-        let target = match key {
-            PanelKey::Pick => {
-                if let Some(pick) = self.cursor.clone() {
-                    self.pick(pick, window, cx);
-                }
-                return;
-            }
-            PanelKey::Tab(back) => next(here, if back { -1 } else { 1 }),
-            PanelKey::Left => next(here, -1),
-            PanelKey::Right => next(here, 1),
-            PanelKey::Up | PanelKey::Down => {
-                let Some(at) = here else {
-                    self.cursor = flat.first().cloned();
-                    sound::play(Moment::Select);
-                    cx.notify();
-                    return;
-                };
-                let (row, column) = rows
-                    .iter()
-                    .enumerate()
-                    .find_map(|(row, picks)| {
-                        picks
-                            .iter()
-                            .position(|pick| *pick == flat[at])
-                            .map(|column| (row, column))
-                    })
-                    .unwrap_or((0, 0));
-                let other = (row as isize + if key == PanelKey::Down { 1 } else { -1 })
-                    .rem_euclid(rows.len() as isize) as usize;
-                let column = column.min(rows[other].len() - 1);
-                flat.iter()
-                    .position(|pick| *pick == rows[other][column])
-                    .unwrap_or(0)
-            }
-        };
-        self.cursor = Some(flat[target].clone());
-        sound::play(Moment::Select);
-        cx.notify();
-    }
-
-    /// What a click on a choice, or Enter on it, does.
-    pub fn pick(&mut self, pick: Pick, window: &mut Window, cx: &mut Context<Self>) {
-        match pick {
-            Pick::Section(section) => {
-                sound::play(Moment::Select);
-                self.set_section(section, cx);
-            }
-            Pick::Mode(None) => self.follow_system(cx),
-            Pick::Mode(Some(mode)) => {
-                let id = {
-                    let settings = &cx.global::<ThemeStore>().settings;
-                    match mode {
-                        ThemeMode::Light => settings.light_theme.clone(),
-                        ThemeMode::Dark => settings.dark_theme.clone(),
-                    }
-                };
-                self.select_theme(id, mode, cx);
-            }
-            Pick::Theme(id, mode) => self.select_theme(id, mode, cx),
-            Pick::Import => self.prompt_import_theme(cx),
-            Pick::Motion(less) => {
-                if crate::platform::system_reduce_motion() && !less {
-                    return;
-                }
-                sound::play(Moment::Select);
-                cx.update_global::<ThemeStore, _>(|store, _| {
-                    store.set_less_motion(less);
-                });
-                cx.refresh_windows();
-                cx.notify();
-            }
-            Pick::AgentBrand(brand) => self.pick_agent_brand(brand, cx),
-            Pick::AgentOff => {
-                sound::play(Moment::Select);
-                self.agent_note = None;
-                cx.update_global::<ThemeStore, _>(|store, _| {
-                    store.set_agent(AgentChoice::Off);
-                });
-                self.live_snapshot = None;
-                cx.refresh_windows();
-                cx.notify();
-            }
-            Pick::AgentRefresh => {
-                sound::play(Moment::Select);
-                self.agent_note = None;
-                agent_view::refresh_agents(cx);
-                cx.notify();
-            }
-            Pick::Spend(rule) => {
-                if matches!(cx.global::<ThemeStore>().settings.agent, AgentChoice::Off) {
-                    sound::play(Moment::Cannot);
-                    return;
-                }
-                sound::play(Moment::Select);
-                cx.update_global::<ThemeStore, _>(|store, _| {
-                    store.set_spend(rule);
-                });
-                cx.refresh_windows();
-                cx.notify();
-            }
-            Pick::Agent => window.dispatch_action(Box::new(crate::ChooseAgent), cx),
-            Pick::Sound(choice) => {
-                cx.update_global::<ThemeStore, _>(|store, _| {
-                    let loudness = choice.unwrap_or(store.settings.sound_loudness);
-                    store.set_sounds(choice.is_some(), loudness);
-                });
-                sound::play(Moment::Select);
-                cx.notify();
-            }
-            Pick::Editor(pref) => self.select_editor(pref, cx),
-            Pick::CliInstall => self.trigger_cli_action(CliAction::Install, cx),
-            Pick::CliUpdate => self.trigger_cli_action(CliAction::Update, cx),
-            Pick::CliRemove => self.trigger_cli_action(CliAction::Remove, cx),
-            Pick::CliCopy => {
-                let command = cx
-                    .try_global::<CliToolCenter>()
-                    .and_then(CliToolCenter::command_hint)
-                    .map(|(_, cmd)| cmd.to_string());
-                if let Some(cmd) = command {
-                    sound::play(Moment::Select);
-                    cx.write_to_clipboard(ClipboardItem::new_string(cmd));
-                    self.cli_copied = true;
-                    cx.notify();
-                }
-            }
-            Pick::CheckNow => {
-                if !cx
-                    .try_global::<UpdateCenter>()
-                    .is_some_and(UpdateCenter::working)
-                {
-                    sound::play(Moment::Select);
-                    center::check(cx, true);
-                    cx.notify();
-                }
-            }
-            Pick::Auto(mode) => {
-                sound::play(Moment::Select);
-                let (check, install) = match mode {
-                    0 => (false, false),
-                    1 => (true, false),
-                    _ => (true, true),
-                };
-                center::choose(cx, Choice::AutoCheck(check));
-                center::choose(cx, Choice::AutoInstall(install));
-                cx.notify();
-            }
-            Pick::Prereleases(on) => {
-                sound::play(Moment::Select);
-                center::choose(cx, Choice::Prereleases(on));
-                cx.notify();
-            }
-        }
-    }
-
-    fn pick_agent_brand(&mut self, brand: AgentBrand, cx: &mut Context<Self>) {
-        let snapshot = self.snapshot(cx);
-        let row = snapshot.rows.iter().find(|r| r.brand == brand);
-        let installed = row.is_some_and(|r| r.installed);
-
-        if brand.can_run_in_app() && installed {
-            sound::play(Moment::Select);
-            self.agent_note = None;
-            cx.update_global::<ThemeStore, _>(|store, _| {
-                store.set_agent(AgentChoice::Known(brand.id().to_string()));
-            });
-            self.live_snapshot = None;
-            cx.refresh_windows();
-            cx.notify();
-            return;
-        }
-
-        sound::play(Moment::Press);
-        let mcp_configured = row.is_some_and(|r| r.mcp_configured);
-        let live_connected = row.is_some_and(|r| {
-            matches!(
-                r.state,
-                AgentBadgeState::Connected | AgentBadgeState::Working
-            )
-        });
-        self.agent_note = Some(match brand {
-            AgentBrand::Claude => {
-                "install Claude Code and run `und mcp`, then click Check again".to_string()
-            }
-            AgentBrand::Codex => {
-                "install Codex CLI and add `und mcp` in ~/.codex/config.toml, then Check again"
-                    .to_string()
-            }
-            AgentBrand::Antigravity if live_connected => {
-                "Antigravity is connected to und over MCP right now".to_string()
-            }
-            AgentBrand::Antigravity if mcp_configured => {
-                "Antigravity has und MCP configured — open it in this project to connect"
-                    .to_string()
-            }
-            AgentBrand::Antigravity => {
-                "connect Antigravity via MCP (`und mcp` in ~/.gemini/antigravity/mcp_config.json)"
-                    .to_string()
-            }
-        });
-        cx.notify();
-    }
-
-    pub(super) fn cli_pick(action: CliAction) -> Pick {
-        match action {
-            CliAction::Install => Pick::CliInstall,
-            CliAction::Update => Pick::CliUpdate,
-            CliAction::Remove => Pick::CliRemove,
-        }
-    }
-
-    fn trigger_cli_action(&mut self, action: CliAction, cx: &mut Context<Self>) {
-        if !cx
-            .try_global::<CliToolCenter>()
-            .is_some_and(CliToolCenter::working)
-        {
-            sound::play(Moment::Select);
-            self.cli_copied = false;
-            cli_tool::run_action(cx, action);
-            cx.notify();
-        }
-    }
-
     /// The choice the keyboard stands on, if the keys are in use.
     #[cfg(test)]
     pub fn cursor(&self) -> Option<&Pick> {
@@ -582,103 +194,100 @@ impl SettingsPopover {
         }]
     }
 
-    fn select_theme(&mut self, id: ThemeId, mode: ThemeMode, cx: &mut Context<Self>) {
-        sound::play(Moment::Select);
-        self.status_message = None;
-        cx.update_global::<ThemeStore, _>(|store, _| {
-            store.select_theme(id, mode);
-        });
-        cx.refresh_windows();
-        cx.notify();
-    }
-
-    fn follow_system(&mut self, cx: &mut Context<Self>) {
-        sound::play(Moment::Select);
-        self.status_message = None;
-        cx.update_global::<ThemeStore, _>(|store, _| {
-            store.follow_system_appearance();
-        });
-        cx.refresh_windows();
-        cx.notify();
-    }
-
-    fn select_editor(&mut self, pref: EditorPreference, cx: &mut Context<Self>) {
-        sound::play(Moment::Select);
-        cx.update_global::<ThemeStore, _>(|store, _| {
-            store.set_editor(pref);
-        });
-        cx.refresh_windows();
-        cx.notify();
-    }
-
-    fn prompt_import_theme(&mut self, cx: &mut Context<Self>) {
-        let receiver = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: Some("choose a Ghostty, Zed or iTerm theme file".into()),
-        });
-
-        cx.spawn(async move |this, cx| {
-            let Ok(Ok(Some(paths))) = receiver.await else {
-                return;
-            };
-            let Some(path) = paths.into_iter().next() else {
-                return;
-            };
-            let result = theme_import::import_theme_file(&path);
-            let _ = this.update(cx, |view, cx| {
-                match result {
-                    Ok(theme) => {
-                        let imported_name = theme.name.clone();
-                        cx.update_global::<ThemeStore, _>(|store, _| {
-                            store.import_theme(theme);
-                        });
-                        view.status_message = Some((false, format!("now using {imported_name}")));
-                        cx.refresh_windows();
-                    }
-                    Err(err) => {
-                        view.status_message =
-                            Some((true, format!("couldn't import this theme. {err}")));
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    /// One pill inside a Liquid Glass segmented switch.
-    pub(super) fn pill(
-        id: &str,
-        label: &str,
-        selected: bool,
+    /// Builds one segment option for an animated Settings switch with keyboard
+    /// focus ring and immediate `Pick` click wiring.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn switch_option(
+        &self,
+        id: impl Into<SharedString>,
+        label: impl Into<SharedString>,
+        pick: Pick,
+        locked: bool,
+        debug_selector: Option<&'static str>,
         theme: &ThemeTokens,
-    ) -> gpui::Stateful<gpui::Div> {
-        glass_switch_pill(
-            id.to_string(),
-            label.to_string(),
+        cx: &mut Context<Self>,
+    ) -> AnimatedSwitchOption {
+        let focus_ring = self.ring(&pick, theme);
+        let on_click = (!locked).then(|| {
+            Box::new(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                this.pick(pick.clone(), window, cx);
+            })) as SwitchClickHandler
+        });
+        AnimatedSwitchOption {
+            id: id.into(),
+            label: label.into(),
+            locked,
+            debug_selector,
+            focus_ring,
+            on_click,
+        }
+    }
+
+    /// Builds a compact Settings Liquid Glass action pill with focus ring,
+    /// `debug_selector`, and immediate `Pick` dispatch.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn action_pill(
+        &self,
+        id: impl Into<SharedString>,
+        label: impl Into<SharedString>,
+        style: GlassPillStyle,
+        pick: Pick,
+        disabled: bool,
+        surface_hex: u32,
+        theme: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> Stateful<gpui::Div> {
+        let id = id.into();
+        let selector = id.to_string();
+        glass_pill(id, label, style, PILL_HEIGHT_SWITCH, surface_hex, theme)
+            .debug_selector(move || selector.clone())
+            .shadow(self.ring(&pick, theme))
+            .when(!disabled, |el| {
+                el.on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    this.pick(pick.clone(), window, cx);
+                }))
+            })
+    }
+
+    /// Reusable animated Liquid Glass segmented switch synced with this popover's glide state.
+    pub(super) fn animated_switch(
+        &mut self,
+        track_debug_name: &'static str,
+        options: Vec<AnimatedSwitchOption>,
+        selected: Option<usize>,
+        pad_x: f32,
+        theme: &ThemeTokens,
+        window: &Window,
+    ) -> gpui::Div {
+        let (prev_selected, change_gen) = self.switch_glides.sync(track_debug_name, selected);
+        animated_glass_switch(
+            track_debug_name,
+            options,
             selected,
-            false,
+            prev_selected,
+            change_gen,
+            pad_x,
             theme.popover_bg,
             theme,
+            window,
         )
     }
 
-    /// Single-line hairline row: lowercase label on the left, Liquid Glass switch track on the right.
-    pub(super) fn switch_row(
+    /// Single-line hairline row: lowercase label on the left, animated Liquid Glass switch on the right.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn animated_switch_row(
+        &mut self,
         debug_name: &'static str,
         track_debug_name: &'static str,
         label: String,
-        pills: Vec<gpui::Stateful<gpui::Div>>,
+        options: Vec<AnimatedSwitchOption>,
+        selected: Option<usize>,
         theme: &ThemeTokens,
+        window: &Window,
     ) -> gpui::Div {
-        setting_row(
-            debug_name,
-            label,
-            glass_switch_track(Some(track_debug_name), pills, theme),
-            theme,
-        )
+        let control =
+            self.animated_switch(track_debug_name, options, selected, 10.0, theme, window);
+        setting_row(debug_name, label, control, theme)
     }
 
     fn render_nav_rail(&self, theme: &ThemeTokens, cx: &mut Context<Self>) -> gpui::Div {
@@ -688,23 +297,25 @@ impl SettingsPopover {
             SharedString::from(format!("settings-nav-pill-{}", self.section_change_gen));
 
         let gliding_pill = div()
+            .debug_selector(|| "settings-nav-indicator".to_string())
             .absolute()
             .left(px(10.0))
             .right(px(10.0))
             .top(px(to_y))
             .h(px(NAV_ITEM_HEIGHT))
             .overflow_hidden()
-            .rounded(px(9.0))
-            .bg(rgba(theme.control_active_bg))
-            .child(glass_surface_layer(
-                9.0,
-                theme.mode,
-                GlassSurfaceTone::ToolbarCapsule,
+            .rounded_full()
+            .child(glass_pill_surface(
+                theme.popover_bg,
+                GlassPillStyle::Chosen,
+                theme,
+                false,
             ))
             .with_animation(pill_anim_id, ease_out_anim(TAB_PILL_MS), move |el, t| {
                 el.top(px(lerp(from_y, to_y, t)))
             });
 
+        let active_nav_ink = glass_pill_ink(theme.popover_bg, GlassPillStyle::Chosen, theme);
         let nav_items = SettingsSection::ALL.into_iter().map(|section| {
             let selected = section == self.section;
             let id_str = section.id();
@@ -713,8 +324,8 @@ impl SettingsPopover {
                 .debug_selector(move || id_str.to_string())
                 .w_full()
                 .h(px(NAV_ITEM_HEIGHT))
-                .px(px(10.0))
-                .rounded(px(9.0))
+                .px(px(12.0))
+                .rounded_full()
                 .cursor_pointer()
                 .flex()
                 .items_center()
@@ -726,9 +337,9 @@ impl SettingsPopover {
                     FontWeight::NORMAL
                 })
                 .text_color(if selected {
-                    rgb(theme.text_primary)
+                    active_nav_ink
                 } else {
-                    rgb(theme.text_secondary)
+                    rgb(theme.text_secondary).into()
                 })
                 .when(!selected, |el| {
                     el.hover(|s| {
@@ -736,6 +347,7 @@ impl SettingsPopover {
                             .text_color(rgb(theme.text_primary))
                     })
                 })
+                .active(|s| s.opacity(0.86))
                 .shadow(self.ring(&Pick::Section(section), theme))
                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                     this.pick(Pick::Section(section), window, cx);
@@ -764,6 +376,48 @@ impl SettingsPopover {
     }
 }
 
+/// Shared Settings section header row (bold lowercase title + right-aligned control).
+pub(super) fn section_header(
+    title: &'static str,
+    trailing: impl IntoElement,
+    theme: &ThemeTokens,
+) -> gpui::Div {
+    div()
+        .flex_shrink_0()
+        .px(px(SETTING_ROW_PX))
+        .pt(px(14.0))
+        .pb(px(12.0))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(10.0))
+        .child(
+            div()
+                .font_family(FONT_UI_FAMILY)
+                .text_size(px(14.5))
+                .font_weight(FontWeight::BOLD)
+                .text_color(rgb(theme.text_primary))
+                .child(title),
+        )
+        .child(trailing)
+}
+
+/// Shared inline status/error/setup note aligned to `SETTING_ROW_PX`.
+pub(super) fn inline_note(
+    text: impl Into<SharedString>,
+    color_hex: u32,
+    text_size: f32,
+) -> gpui::Div {
+    div()
+        .flex_shrink_0()
+        .px(px(SETTING_ROW_PX))
+        .pb(px(10.0))
+        .font_family(FONT_UI_FAMILY)
+        .text_size(px(text_size))
+        .text_color(rgb(color_hex))
+        .child(text.into())
+}
+
 impl Default for SettingsPopover {
     fn default() -> Self {
         Self::new()
@@ -777,9 +431,9 @@ impl Render for SettingsPopover {
         let theme = cx.global::<ThemeStore>().active.clone();
 
         let content = match self.section {
-            SettingsSection::Themes => themes::render_themes_section(self, &theme, cx),
+            SettingsSection::Themes => themes::render_themes_section(self, &theme, window, cx),
             SettingsSection::Agents => agents::render_agents_section(self, &theme, window, cx),
-            SettingsSection::General => general::render_general_section(self, &theme, cx),
+            SettingsSection::General => general::render_general_section(self, &theme, window, cx),
         };
 
         glass_panel(
@@ -825,170 +479,5 @@ impl Render for SettingsPopover {
                 .flex_col()
                 .child(div().w_full().pb(px(10.0)).flex().flex_col().child(content)),
         )
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::updates::center::Phase;
-
-    #[test]
-    fn updates_status_uses_plain_sentences_without_label_comma() {
-        for phase in [
-            Phase::Idle,
-            Phase::Checking,
-            Phase::UpToDate,
-            Phase::Installing("0.9.0".to_string()),
-            Phase::Command("0.9.0".to_string(), "sudo apt upgrade und".to_string()),
-            Phase::Failed("could not reach github".to_string()),
-        ] {
-            let line = general::updates_status_sentence(&phase, "0.8.0");
-            assert!(
-                !line.starts_with("updates,"),
-                "unexpected label-comma prefix in {line:?}"
-            );
-            assert!(
-                line.chars().next().is_some_and(char::is_lowercase),
-                "expected lowercase sentence outside button: {line:?}"
-            );
-        }
-        assert_eq!(
-            general::updates_status_sentence(&Phase::UpToDate, "0.8.0"),
-            "you have the newest version"
-        );
-    }
-
-    #[gpui::test]
-    fn settings_popover_rows_align_without_clipping_in_dark_and_light(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        use crate::theme::AppSettings;
-        use crate::updates::center::UpdateCenter;
-
-        for mode in [ThemeMode::Dark, ThemeMode::Light] {
-            cx.update(|app| {
-                let settings = AppSettings {
-                    mode_override: Some(mode),
-                    ..Default::default()
-                };
-                app.set_global(ThemeStore::new(settings, mode, true));
-                app.set_global(UpdateCenter::real());
-                app.set_global(CliToolCenter::real());
-            });
-
-            let (popover, wcx) = cx.add_window_view(|_, _| SettingsPopover::new());
-            wcx.refresh().unwrap();
-
-            // 1. Themes tab: motion row & switch track breathing room inside card.
-            let card = wcx
-                .debug_bounds("settings-card")
-                .expect("settings-card bounds");
-            let motion_row = wcx
-                .debug_bounds("settings-row-motion")
-                .expect("settings-row-motion bounds");
-            let motion_track = wcx
-                .debug_bounds("settings-switch-track-motion")
-                .expect("settings-switch-track-motion bounds");
-            assert!(
-                f32::from(motion_row.right()) <= f32::from(card.right()) + 0.5,
-                "motion row overflows settings-card right edge"
-            );
-            assert!(
-                f32::from(motion_row.size.height) >= 48.0,
-                "motion row height too small: {:?}",
-                motion_row.size.height
-            );
-            assert!(
-                f32::from(motion_track.origin.y - motion_row.origin.y) >= 6.0,
-                "motion track too close to top divider"
-            );
-            assert!(
-                f32::from(motion_row.bottom() - motion_track.bottom()) >= 6.0,
-                "motion track too close to bottom edge"
-            );
-
-            // 2. General tab: equal row heights, shared left edge, stacked editor row with zero right clipping.
-            popover.update(wcx, |this, cx| {
-                this.set_section(SettingsSection::General, cx);
-            });
-            wcx.refresh().unwrap();
-
-            let card = wcx
-                .debug_bounds("settings-card")
-                .expect("settings-card bounds on general");
-            let sounds_row = wcx
-                .debug_bounds("settings-row-sounds")
-                .expect("settings-row-sounds");
-            let editor_row = wcx
-                .debug_bounds("settings-row-editor")
-                .expect("settings-row-editor");
-            let last_editor_pill = wcx
-                .debug_bounds("settings-editor-last-pill")
-                .expect("settings-editor-last-pill");
-            let updates_row = wcx
-                .debug_bounds("settings-row-updates")
-                .expect("settings-row-updates");
-            let auto_row = wcx
-                .debug_bounds("settings-row-auto-updates")
-                .expect("settings-row-auto-updates");
-            let pre_row = wcx
-                .debug_bounds("settings-row-prereleases")
-                .expect("settings-row-prereleases");
-            let sounds_track = wcx
-                .debug_bounds("settings-switch-track-sounds")
-                .expect("settings-switch-track-sounds");
-
-            // Shared left edge across all rows.
-            for (name, row) in [
-                ("editor", editor_row),
-                ("updates", updates_row),
-                ("auto", auto_row),
-                ("pre", pre_row),
-            ] {
-                assert!(
-                    (f32::from(row.origin.x) - f32::from(sounds_row.origin.x)).abs() <= 0.5,
-                    "{name} row left edge mismatch: {:?} vs {:?}",
-                    row.origin.x,
-                    sounds_row.origin.x
-                );
-            }
-            // Equal heights for single-line switch rows (>= 48px, delta <= 1px).
-            for (name, row) in [("auto", auto_row), ("pre", pre_row)] {
-                let h = f32::from(row.size.height);
-                assert!(h >= 48.0, "{name} row compressed below 48px: {h}");
-                assert!(
-                    (h - f32::from(sounds_row.size.height)).abs() <= 1.0,
-                    "{name} row height {h} != sounds row height {:?}",
-                    sounds_row.size.height
-                );
-            }
-            // Breathing room between sounds pill switch and dividers.
-            assert!(f32::from(sounds_track.origin.y - sounds_row.origin.y) >= 6.0);
-            assert!(f32::from(sounds_row.bottom() - sounds_track.bottom()) >= 6.0);
-            // Rightmost editor pill fits strictly inside the card with zero right-edge clipping.
-            assert!(
-                f32::from(last_editor_pill.right()) <= f32::from(card.right()) - 12.0,
-                "editor last pill clipped right edge: pill_right={:?} card_right={:?}",
-                last_editor_pill.right(),
-                card.right()
-            );
-
-            // 3. Agents tab: spend & custom command rows share left edge and min height.
-            popover.update(wcx, |this, cx| {
-                this.set_section(SettingsSection::Agents, cx);
-            });
-            wcx.refresh().unwrap();
-
-            let spend_row = wcx
-                .debug_bounds("settings-row-spend")
-                .expect("settings-row-spend");
-            let agent_row = wcx
-                .debug_bounds("settings-row-agent")
-                .expect("settings-row-agent");
-            assert!(f32::from(spend_row.size.height) >= 48.0);
-            assert!(f32::from(agent_row.size.height) >= 48.0);
-            assert!((f32::from(spend_row.origin.x) - f32::from(agent_row.origin.x)).abs() <= 0.5);
-        }
     }
 }

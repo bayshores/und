@@ -9,11 +9,16 @@ use anyhow::{Context, Result};
 use rayon::prelude::*;
 
 use crate::body_hash::body_hashes;
-use crate::extract::{extract, EXTRACTOR_VERSION};
-use crate::lang::FileClass;
+use crate::extract::{
+    extract,
+    notebook::{extract_notebook, stitch_python_source},
+    EXTRACTOR_VERSION,
+};
+use crate::lang::{classify, FileClass, Lang};
 use crate::manifest::{read_manifests, read_readmes};
 use crate::model::FileFacts;
 use crate::resolve::{build_graph, Linked, ProjectFile, ResolveStats, UnlinkedRef};
+use crate::screens::{self, NotebookVisualInput, Shelf};
 use crate::store::{
     CachedCodeToSave, CachedFile, CachedFileStat, CachedOtherFile, CodeStatToSave, MapLocation,
     OtherFileToSave, ScanCacheSave, Store,
@@ -62,7 +67,8 @@ pub struct ScanReport {
     pub files: Vec<FileSummary>,
     /// Files we could not read, with the reason.
     pub problems: Vec<(String, String)>,
-    /// Classified files left out because they exceed 1 MB.
+    /// Classified files left out because they exceed their per-class size
+    /// limit (`MAX_FILE_BYTES`, or `MAX_NOTEBOOK_BYTES` for `.ipynb`).
     pub skipped_large: Vec<String>,
     /// Code files left out because they contain binary bytes (a NUL byte in
     /// the first 8 KB or invalid UTF-8).
@@ -131,6 +137,9 @@ struct Processed {
     facts: FileFacts,
     /// The hash of the own lines of each of `facts.defs` (`body_hash`).
     body_hashes: Vec<Option<String>>,
+    /// Automatically extracted notebook outputs (plots and DataFrame tables)
+    /// when this file is a parsed `.ipynb` notebook.
+    notebook_visuals: Vec<NotebookVisualInput>,
     reparsed: bool,
     read_from_disk: bool,
 }
@@ -159,12 +168,25 @@ struct CachedScanSummary {
 }
 
 pub fn scan(options: &ScanOptions) -> Result<ScanReport> {
-    scan_inner(options, &|_| {}, &AtomicBool::new(false), false)
+    scan_inner(options, &|_| {}, &AtomicBool::new(false), false, None)
+}
+
+/// Like `scan`, using an explicit local `Shelf` for automatically extracted
+/// notebook visual artifacts (useful in tests to stay isolated from the
+/// user's real settings folder).
+pub fn scan_with_shelf(options: &ScanOptions, shelf: &Shelf) -> Result<ScanReport> {
+    scan_inner(
+        options,
+        &|_| {},
+        &AtomicBool::new(false),
+        false,
+        Some(shelf),
+    )
 }
 
 /// Like `scan`, but also computes `ScanReport::unlinked` when nothing changed.
 pub fn scan_with_unlinked(options: &ScanOptions) -> Result<ScanReport> {
-    scan_inner(options, &|_| {}, &AtomicBool::new(false), true)
+    scan_inner(options, &|_| {}, &AtomicBool::new(false), true, None)
 }
 
 /// `scan`, calling `progress` as it goes: about a hundred times while it
@@ -197,7 +219,19 @@ pub fn scan_until_stopped(
     progress: &(dyn Fn(ScanProgress) + Sync),
     stop: &AtomicBool,
 ) -> Result<ScanReport> {
-    scan_inner(options, progress, stop, false)
+    scan_inner(options, progress, stop, false, None)
+}
+
+/// Like `scan_until_stopped`, writing any auto-extracted notebook visual blobs
+/// into `shelf` when provided (keeping tests, offscreen QA capture, and custom
+/// settings folders aligned with the UI's visual loader).
+pub fn scan_until_stopped_with_shelf(
+    options: &ScanOptions,
+    progress: &(dyn Fn(ScanProgress) + Sync),
+    stop: &AtomicBool,
+    shelf: Option<&Shelf>,
+) -> Result<ScanReport> {
+    scan_inner(options, progress, stop, false, shelf)
 }
 
 fn has_untracked_go_mod(root: &Path, found: &[FoundFile]) -> bool {
@@ -363,6 +397,7 @@ fn scan_inner(
     progress: &(dyn Fn(ScanProgress) + Sync),
     stop: &AtomicBool,
     need_unlinked: bool,
+    shelf_override: Option<&Shelf>,
 ) -> Result<ScanReport> {
     let stopped = || stop.load(Ordering::Relaxed);
     let started = Instant::now();
@@ -478,10 +513,11 @@ fn scan_inner(
                 loc: None,
                 read_from_disk: false,
             },
-            FileClass::Code(_, grammar) => {
+            FileClass::Code(lang, grammar) => {
                 let outcome = process_code_file(
                     &root,
                     file,
+                    lang,
                     grammar,
                     cached.get(&file.path),
                     prev_scan_started_ns,
@@ -505,9 +541,13 @@ fn scan_inner(
                         };
                     }
                 }
-                let loc = std::fs::read(root.join(&file.path))
-                    .ok()
-                    .map(|bytes| crate::extract::count_lines(&String::from_utf8_lossy(&bytes)));
+                let loc = if file.class == FileClass::Dataset {
+                    dataset_line_estimate(&root.join(&file.path), &file.path)
+                } else {
+                    std::fs::read(root.join(&file.path))
+                        .ok()
+                        .map(|bytes| crate::extract::count_lines(&String::from_utf8_lossy(&bytes)))
+                };
                 FileOutcome::Other {
                     loc,
                     read_from_disk: true,
@@ -528,6 +568,7 @@ fn scan_inner(
     let mut hashes: Vec<Option<(String, bool, bool)>> = Vec::with_capacity(found.len());
     // The hash of the own lines of each definition, per file.
     let mut body_of: Vec<Vec<Option<String>>> = Vec::with_capacity(found.len());
+    let mut notebook_visual_sync: Vec<(String, String, Vec<NotebookVisualInput>)> = Vec::new();
     let mut other_changed: Vec<OtherFileToSave<'_>> = Vec::new();
     for (file, outcome) in found.iter().zip(processed) {
         let mut facts = None;
@@ -572,6 +613,13 @@ fn scan_inner(
                         imports: done.facts.imports.len(),
                         reparsed: done.reparsed,
                     });
+                    if lang == Lang::Notebook && done.reparsed {
+                        notebook_visual_sync.push((
+                            file.path.clone(),
+                            done.hash.clone(),
+                            done.notebook_visuals,
+                        ));
+                    }
                 }
                 loc = done.facts.loc;
                 hash = Some((done.hash, done.reparsed, done.read_from_disk));
@@ -808,6 +856,43 @@ fn scan_inner(
     )?;
     store.settle_home(&root, &before)?;
 
+    // Sync automatically extracted Jupyter notebook plots & DataFrame tables
+    // into the local visual store (preserving any user/agent-added visuals).
+    let removed_notebooks: Vec<&String> = removed
+        .iter()
+        .filter(|path| matches!(classify(path), Some(FileClass::Code(Lang::Notebook, _))))
+        .collect();
+    if store.is_mine() && (!notebook_visual_sync.is_empty() || !removed_notebooks.is_empty()) {
+        let owned_shelf = if shelf_override.is_none() {
+            Shelf::person().ok()
+        } else {
+            None
+        };
+        let shelf = shelf_override.or(owned_shelf.as_ref());
+        for gone in removed_notebooks {
+            let res = match shelf {
+                Some(shelf) => screens::remove_notebook_visuals(&store, shelf, gone).map(|_| ()),
+                None => store.remove_notebook_visuals_for_file(gone).map(|_| ()),
+            };
+            if let Err(err) = res {
+                problems.push((
+                    gone.clone(),
+                    format!("could not remove notebook visuals: {err}"),
+                ));
+            }
+        }
+        for (path, file_hash, visuals) in &notebook_visual_sync {
+            if let Err(err) =
+                screens::sync_notebook_visuals(&store, shelf, path, file_hash, visuals)
+            {
+                problems.push((
+                    path.clone(),
+                    format!("could not sync notebook visuals: {err}"),
+                ));
+            }
+        }
+    }
+
     let reparsed = summaries.iter().filter(|s| s.reparsed).count();
     Ok(ScanReport {
         files_total: project_files.len(),
@@ -829,9 +914,42 @@ fn scan_inner(
     })
 }
 
+/// Reads at most 64 KB of a text dataset (`.csv`/`.tsv`) to estimate its row
+/// count without loading multi-megabyte data files into memory. Returns `None`
+/// for binary columnar formats (`.parquet`/`.feather`).
+fn dataset_line_estimate(path: &Path, rel_path: &str) -> Option<u32> {
+    use std::io::Read;
+    if crate::lang::is_binary_dataset(rel_path) {
+        return None;
+    }
+    let meta = std::fs::metadata(path).ok()?;
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut buf = vec![0u8; (meta.len().min(65_536)) as usize];
+    let n = file.read(&mut buf).ok()?;
+    if n == 0 {
+        return Some(0);
+    }
+    let sample = &buf[..n];
+    let newlines = sample.iter().filter(|&&b| b == b'\n').count() as u64;
+    if meta.len() <= n as u64 {
+        let lines = if sample.ends_with(b"\n") {
+            newlines
+        } else {
+            newlines + 1
+        };
+        Some(lines.min(u32::MAX as u64) as u32)
+    } else if newlines > 0 {
+        let est = (newlines.saturating_mul(meta.len()) / n as u64).max(newlines);
+        Some(est.min(u32::MAX as u64) as u32)
+    } else {
+        Some(1)
+    }
+}
+
 fn process_code_file(
     root: &Path,
     file: &FoundFile,
+    lang: Lang,
     grammar: crate::lang::Grammar,
     cached: Option<&CachedFile>,
     prev_scan_started_ns: Option<i64>,
@@ -847,6 +965,7 @@ fn process_code_file(
                         hash: cached.hash.clone(),
                         facts,
                         body_hashes: body_hashes.clone(),
+                        notebook_visuals: Vec::new(),
                         reparsed: false,
                         read_from_disk: false,
                     }));
@@ -867,11 +986,18 @@ fn process_code_file(
     if let Some(cached) = cached {
         if cached.hash == hash {
             if let Ok(facts) = serde_json::from_str::<FileFacts>(&cached.facts_json) {
-                let body_hashes = body_hashes(source, &facts.defs);
+                let body_hashes = match &cached.body_hashes {
+                    Some(hashes) if hashes.len() == facts.defs.len() => hashes.clone(),
+                    _ if lang == Lang::Notebook => stitch_python_source(source)
+                        .map(|stitched| body_hashes(&stitched, &facts.defs))
+                        .unwrap_or_else(|| vec![None; facts.defs.len()]),
+                    _ => body_hashes(source, &facts.defs),
+                };
                 return CodeOutcome::Parsed(Box::new(Processed {
                     hash,
                     facts,
                     body_hashes,
+                    notebook_visuals: Vec::new(),
                     reparsed: false,
                     read_from_disk: true,
                 }));
@@ -879,15 +1005,29 @@ fn process_code_file(
         }
     }
 
-    let facts = match extract(grammar, source) {
-        Ok(facts) => facts,
-        Err(e) => return CodeOutcome::Failed(format!("could not parse: {e}")),
+    let (facts, body_hashes, notebook_visuals) = if lang == Lang::Notebook {
+        match extract_notebook(source) {
+            Ok(extracted) => {
+                let (facts, stitched, visuals) = extracted.into_visual_inputs(&file.path);
+                let hashes = body_hashes(&stitched, &facts.defs);
+                (facts, hashes, visuals)
+            }
+            Err(e) => return CodeOutcome::Failed(format!("could not parse notebook: {e}")),
+        }
+    } else {
+        match extract(grammar, source) {
+            Ok(facts) => {
+                let hashes = body_hashes(source, &facts.defs);
+                (facts, hashes, Vec::new())
+            }
+            Err(e) => return CodeOutcome::Failed(format!("could not parse: {e}")),
+        }
     };
-    let body_hashes = body_hashes(source, &facts.defs);
     CodeOutcome::Parsed(Box::new(Processed {
         hash,
         facts,
         body_hashes,
+        notebook_visuals,
         reparsed: true,
         read_from_disk: true,
     }))

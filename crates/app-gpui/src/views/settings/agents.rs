@@ -1,30 +1,29 @@
 //! `ai & agents` section of the Settings overlay.
 //!
 //! Follows the Luma / Height / Devin pattern:
-//! - Pinned active/connected agent header with real brand logo + `Check again` button.
+//! - Clean section header with `Check again` button.
 //! - Single hairline-divided list for Claude Code, Codex, and Antigravity
 //!   (real brand logos, live status word, sentence-case action pill).
 //! - Hairline rows below for `spend limit` and `custom command`.
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    div, px, rgb, rgba, AnyElement, ClickEvent, Context, FontWeight, InteractiveElement,
-    IntoElement, ParentElement, SharedString, StatefulInteractiveElement, Styled, Window,
+    div, px, rgb, rgba, AnyElement, Context, FontWeight, InteractiveElement, IntoElement,
+    ParentElement, SharedString, Styled, Window,
 };
 
 use crate::assets::FONT_UI_FAMILY;
 use crate::theme::{AgentChoice, SpendRule, ThemeStore, ThemeTokens};
 use crate::views::agent_logo::{render_agent_logo_static, AgentBadgeState, AgentOverviewRow};
 use crate::views::glass::{
-    glass_card, glass_pill, glass_switch_pill, setting_row, GlassPillStyle, CARD_RADIUS,
-    PILL_HEIGHT_SWITCH, SETTING_ROW_PX,
+    glass_card, setting_row, AnimatedSwitchOption, GlassPillStyle, CARD_RADIUS, SETTING_ROW_PX,
 };
 use crate::views::welcome::agent_view;
 
-use super::{Pick, SettingsPopover};
+use super::{inline_note, section_header, Pick, SettingsPopover};
 
 pub(super) fn render_agents_section(
-    popover: &SettingsPopover,
+    popover: &mut SettingsPopover,
     theme: &ThemeTokens,
     window: &mut Window,
     cx: &mut Context<SettingsPopover>,
@@ -34,7 +33,7 @@ pub(super) fn render_agents_section(
     let refreshing = agent_view::agents_refreshing();
     let agent_is_off = matches!(settings.agent, AgentChoice::Off);
 
-    let check_again_btn = glass_pill(
+    let check_again_btn = popover.action_pill(
         "settings-agents-refresh",
         if refreshing {
             "Checking…"
@@ -46,38 +45,12 @@ pub(super) fn render_agents_section(
         } else {
             GlassPillStyle::Quiet
         },
-        PILL_HEIGHT_SWITCH,
+        Pick::AgentRefresh,
+        refreshing,
         theme.popover_bg,
         theme,
-    )
-    .debug_selector(|| "settings-agents-refresh".to_string())
-    .shadow(popover.ring(&Pick::AgentRefresh, theme))
-    .when(!refreshing, |el| {
-        el.on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-            this.pick(Pick::AgentRefresh, window, cx);
-        }))
-    });
-
-    // Clean section header matching `themes` and `general` (no repeated brand/status
-    // above the hairline brand list immediately below).
-    let section_header = div()
-        .flex_shrink_0()
-        .px(px(SETTING_ROW_PX))
-        .pt(px(14.0))
-        .pb(px(12.0))
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(px(10.0))
-        .child(
-            div()
-                .font_family(FONT_UI_FAMILY)
-                .text_size(px(14.5))
-                .font_weight(FontWeight::BOLD)
-                .text_color(rgb(theme.text_primary))
-                .child("coding agents"),
-        )
-        .child(check_again_btn);
+        cx,
+    );
 
     // Single hairline-divided Liquid Glass card for Claude Code, Codex, and Antigravity.
     let agent_rows: Vec<AnyElement> = snapshot
@@ -96,23 +69,24 @@ pub(super) fn render_agents_section(
         .children(agent_rows);
 
     // Spend limit row.
-    let spend_pills: Vec<_> = [
+    let spend_choices = [
         ("spend-once", "Ask once", SpendRule::AskOncePerProject),
         ("spend-every", "Every time", SpendRule::AskEveryTime),
         ("spend-go", "Go ahead", SpendRule::GoAhead),
-    ]
-    .into_iter()
-    .map(|(id, label, rule)| {
-        let selected = !agent_is_off && settings.spend == rule;
-        glass_switch_pill(id, label, selected, agent_is_off, theme.popover_bg, theme)
-            .shadow(popover.ring(&Pick::Spend(rule), theme))
-            .when(!agent_is_off, |el| {
-                el.on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                    this.pick(Pick::Spend(rule), window, cx);
-                }))
-            })
-    })
-    .collect();
+    ];
+    let spend_selected = (!agent_is_off)
+        .then(|| {
+            spend_choices
+                .iter()
+                .position(|(_, _, rule)| settings.spend == *rule)
+        })
+        .flatten();
+    let spend_options: Vec<AnimatedSwitchOption> = spend_choices
+        .into_iter()
+        .map(|(id, label, rule)| {
+            popover.switch_option(id, label, Pick::Spend(rule), agent_is_off, None, theme, cx)
+        })
+        .collect();
 
     // Custom command + Turn AI off controls as two unambiguous standalone
     // Liquid Glass action pills (avoiding an empty 0-of-2 segmented track
@@ -125,7 +99,7 @@ pub(super) fn render_agents_section(
         _ => "Choose…".to_string(),
     };
     let custom_selected = matches!(settings.agent, AgentChoice::Command(_));
-    let custom_pill = glass_pill(
+    let custom_pill = popover.action_pill(
         "agent-custom-cmd",
         custom_label,
         if custom_selected {
@@ -133,22 +107,19 @@ pub(super) fn render_agents_section(
         } else {
             GlassPillStyle::Quiet
         },
-        PILL_HEIGHT_SWITCH,
+        Pick::Agent,
+        false,
         theme.popover_bg,
         theme,
-    )
-    .debug_selector(|| "agent-custom-cmd".to_string())
-    .shadow(popover.ring(&Pick::Agent, theme))
-    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-        this.pick(Pick::Agent, window, cx);
-    }));
+        cx,
+    );
 
     let off_label = if agent_is_off {
         "AI is off"
     } else {
         "Turn AI off"
     };
-    let off_pill = glass_pill(
+    let off_pill = popover.action_pill(
         "agent-off-btn",
         off_label,
         if agent_is_off {
@@ -156,15 +127,12 @@ pub(super) fn render_agents_section(
         } else {
             GlassPillStyle::Quiet
         },
-        PILL_HEIGHT_SWITCH,
+        Pick::AgentOff,
+        false,
         theme.popover_bg,
         theme,
-    )
-    .debug_selector(|| "agent-off-btn".to_string())
-    .shadow(popover.ring(&Pick::AgentOff, theme))
-    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-        this.pick(Pick::AgentOff, window, cx);
-    }));
+        cx,
+    );
 
     let agent_controls = div()
         .debug_selector(|| "settings-switch-track-agent".to_string())
@@ -175,29 +143,25 @@ pub(super) fn render_agents_section(
         .child(custom_pill)
         .child(off_pill);
 
+    let agent_note = popover
+        .agent_note
+        .as_ref()
+        .map(|note| inline_note(note.clone(), theme.text_secondary, 11.5));
+
     div()
         .flex()
         .flex_col()
-        .child(section_header)
+        .child(section_header("coding agents", check_again_btn, theme))
         .child(grouped_list)
-        .when_some(popover.agent_note.as_ref(), |el, note| {
-            el.child(
-                div()
-                    .flex_shrink_0()
-                    .px(px(SETTING_ROW_PX))
-                    .pb(px(10.0))
-                    .font_family(FONT_UI_FAMILY)
-                    .text_size(px(11.5))
-                    .text_color(rgb(theme.text_secondary))
-                    .child(note.clone()),
-            )
-        })
-        .child(SettingsPopover::switch_row(
+        .children(agent_note)
+        .child(popover.animated_switch_row(
             "settings-row-spend",
             "settings-switch-track-spend",
             "spend limit".to_string(),
-            spend_pills,
+            spend_options,
+            spend_selected,
             theme,
+            window,
         ))
         .child(setting_row(
             "settings-row-agent",
@@ -238,24 +202,20 @@ fn render_brand_row(
     } else {
         row.state.status_word()
     };
-    let action_id = SharedString::from(format!("agent-brand-action-{}", brand.id()));
-    let pill = glass_pill(
-        action_id,
+    let pill = popover.action_pill(
+        format!("agent-brand-action-{}", brand.id()),
         action_label,
         if highlighted {
             GlassPillStyle::Chosen
         } else {
             GlassPillStyle::Quiet
         },
-        PILL_HEIGHT_SWITCH,
+        Pick::AgentBrand(brand),
+        false,
         theme.surface_primary,
         theme,
-    )
-    .debug_selector(move || format!("agent-brand-action-{}", brand.id()))
-    .shadow(popover.ring(&Pick::AgentBrand(brand), theme))
-    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-        this.pick(Pick::AgentBrand(brand), window, cx);
-    }));
+        cx,
+    );
 
     div()
         .id(SharedString::from(format!(

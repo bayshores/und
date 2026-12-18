@@ -20,6 +20,8 @@ pub struct PerfSnapshot {
     pub shape_lines: usize,
     pub list_rows_built: usize,
     pub build_territory_calls: usize,
+    pub build_frame_calls: usize,
+    pub quiz_proof_builds: usize,
 }
 
 thread_local! {
@@ -30,6 +32,8 @@ thread_local! {
     static SHAPE_LINES: Cell<usize> = const { Cell::new(0) };
     static LIST_ROWS_BUILT: Cell<usize> = const { Cell::new(0) };
     static BUILD_TERRITORY_CALLS: Cell<usize> = const { Cell::new(0) };
+    static BUILD_FRAME_CALLS: Cell<usize> = const { Cell::new(0) };
+    static QUIZ_PROOF_BUILDS: Cell<usize> = const { Cell::new(0) };
 }
 
 /// Resets all counters on the current thread to zero.
@@ -41,6 +45,8 @@ pub fn reset() {
     SHAPE_LINES.set(0);
     LIST_ROWS_BUILT.set(0);
     BUILD_TERRITORY_CALLS.set(0);
+    BUILD_FRAME_CALLS.set(0);
+    QUIZ_PROOF_BUILDS.set(0);
 }
 
 /// Reads a snapshot of all counters on the current thread.
@@ -53,6 +59,8 @@ pub fn snapshot() -> PerfSnapshot {
         shape_lines: SHAPE_LINES.get(),
         list_rows_built: LIST_ROWS_BUILT.get(),
         build_territory_calls: BUILD_TERRITORY_CALLS.get(),
+        build_frame_calls: BUILD_FRAME_CALLS.get(),
+        quiz_proof_builds: QUIZ_PROOF_BUILDS.get(),
     }
 }
 
@@ -106,6 +114,16 @@ pub fn record_build_territory() {
     BUILD_TERRITORY_CALLS.set(BUILD_TERRITORY_CALLS.get() + 1);
 }
 
+#[inline]
+pub fn record_build_frame() {
+    BUILD_FRAME_CALLS.set(BUILD_FRAME_CALLS.get() + 1);
+}
+
+#[inline]
+pub fn record_quiz_proof_build() {
+    QUIZ_PROOF_BUILDS.set(QUIZ_PROOF_BUILDS.get() + 1);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -122,6 +140,8 @@ mod tests {
         record_shape_line();
         record_list_rows(12);
         record_build_territory();
+        record_build_frame();
+        record_quiz_proof_build();
 
         assert_eq!(
             snapshot(),
@@ -133,6 +153,8 @@ mod tests {
                 shape_lines: 1,
                 list_rows_built: 12,
                 build_territory_calls: 1,
+                build_frame_calls: 1,
+                quiz_proof_builds: 1,
             }
         );
 

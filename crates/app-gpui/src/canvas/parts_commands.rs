@@ -317,10 +317,8 @@ impl CommandWords {
 /// command you can type", the project's name in the accent color.
 pub fn top_line_pieces(project: &str, colors: &PartsColors, size: f32) -> Vec<Piece> {
     vec![
-        Piece::plain(project, colors.accent, size)
-            .bold()
-            .naming(Names::Project),
-        Piece::plain(HEADLINE, colors.text, size).bold(),
+        Piece::plain(project, colors.accent, size).naming(Names::Project),
+        Piece::plain(HEADLINE, colors.text, size),
     ]
 }
 
@@ -1156,6 +1154,7 @@ pub(crate) mod tests {
                 if words.left_out > 0 {
                     want.push(Thing::Key(ActionKey::OtherCommands));
                 }
+                want.push(Thing::Key(ActionKey::AddScreen));
                 assert_eq!(keys, want, "{name}");
                 assert_eq!(
                     said(&frame, Thing::KeyWords(ActionKey::FollowCommand)),

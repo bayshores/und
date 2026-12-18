@@ -18,6 +18,7 @@ mod perf_counters;
 #[cfg(test)]
 mod perf_guards;
 mod platform;
+#[cfg(any(test, feature = "qa-capture"))]
 mod qa;
 mod quit;
 mod sound;
@@ -64,7 +65,9 @@ struct LaunchArgs {
     open_themes: bool,
     theme_override: Option<ThemeId>,
     overrides: LaunchOverrides,
+    #[cfg(feature = "qa-capture")]
     qa_capture_out: Option<PathBuf>,
+    #[cfg(feature = "qa-capture")]
     qa_spike: bool,
 }
 
@@ -102,9 +105,11 @@ fn parse_launch_args() -> LaunchArgs {
             "--select" => {
                 parsed.overrides.initial_select = args.next();
             }
+            #[cfg(feature = "qa-capture")]
             "--qa-capture" => {
                 parsed.qa_capture_out = args.next().map(PathBuf::from);
             }
+            #[cfg(feature = "qa-capture")]
             "--qa-spike" => {
                 parsed.qa_spike = true;
             }
@@ -185,6 +190,7 @@ fn main() {
     // Judge each project's map with the person's own key (`trust`).
     und_core::trust::use_person_settings();
     let args = parse_launch_args();
+    #[cfg(feature = "qa-capture")]
     if let Some(out_dir) = args.qa_capture_out {
         qa::capture::run_cli(out_dir, args.qa_spike);
         return;

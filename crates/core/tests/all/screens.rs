@@ -672,8 +672,8 @@ fn candidates_finds_docs_screenshot_and_readme_images_and_skips_ignored_decoys()
     write_file(&project.root, "assets/ref-demo.jpeg", &jpg);
     write_file(&project.root, "assets/my app.png", &png);
     write_file(&project.root, "assets/unlinked-icon.png", &png);
-    write_file(&project.root, "assets/code-block-only.png", &png);
-    write_file(&project.root, "assets/commented-out.png", &png);
+    write_file(&project.root, "misc/code-block-only.png", &png);
+    write_file(&project.root, "misc/commented-out.png", &png);
 
     // Decoys in ignored or hidden folders.
     write_file(&project.root, "node_modules/x/screen.png", &png);
@@ -693,9 +693,9 @@ fn candidates_finds_docs_screenshot_and_readme_images_and_skips_ignored_decoys()
           ![Spaces](assets/my%20app.png)\n\
           ![Ignored](node_modules/x/screen.png)\n\
           ![Gitignored](ignored_dir/screenshot.png)\n\
-          <!-- ![Commented](assets/commented-out.png) -->\n\
+          <!-- ![Commented](misc/commented-out.png) -->\n\
           ```md\n\
-          ![In code](assets/code-block-only.png)\n\
+          ![In code](misc/code-block-only.png)\n\
           ```\n\
           \n\
           [demo]: assets/ref-demo.jpeg\n",
@@ -777,10 +777,10 @@ fn candidates_does_not_follow_a_symlinked_readme() {
 
     let project = Project::new("candidates-link-readme");
     let png = encoded(&picture(4, 4, RED), ImageFormat::Png);
-    write_file(&project.root, "assets/hero.png", &png);
+    write_file(&project.root, "misc/hero.png", &png);
 
     let outside_readme = project.work.join("outside-readme.md");
-    fs::write(&outside_readme, "![Hero](assets/hero.png)\n").unwrap();
+    fs::write(&outside_readme, "![Hero](misc/hero.png)\n").unwrap();
     let readme_path = project.root.join("README.md");
     let _ = fs::remove_file(&readme_path);
     symlink(&outside_readme, &readme_path).unwrap();
@@ -889,4 +889,316 @@ fn candidates_deduplicates_orders_deterministically_and_caps_at_20() {
         expected.push(format!("docs/screen-{i:02}.png"));
     }
     assert_eq!(rel_paths(&project.root, &first), expected);
+}
+
+#[test]
+fn candidates_discovers_plots_figures_docs_assets_and_nested_readmes() {
+    let project = Project::new("candidates-expanded");
+    let png = encoded(&picture(4, 4, BLUE), ImageFormat::Png);
+
+    write_file(&project.root, "plots/revenue.png", &png);
+    write_file(&project.root, "figures/distribution.png", &png);
+    write_file(&project.root, "docs/architecture.png", &png);
+    write_file(&project.root, "assets/dashboard.png", &png);
+    write_file(&project.root, "assets/app-icon.png", &png); // filtered icon noise
+    write_file(&project.root, "sub/local/diagram.png", &png);
+    write_file(
+        &project.root,
+        "sub/README.md",
+        b"# Submodule\n![Diagram](local/diagram.png)\n",
+    );
+
+    let index = GraphIndex::new(project.store().load_graph().unwrap());
+    let found = screens::candidates(&project.root, &index);
+    assert_eq!(
+        rel_paths(&project.root, &found),
+        vec![
+            "sub/local/diagram.png",
+            "figures/distribution.png",
+            "plots/revenue.png",
+            "assets/dashboard.png",
+            "docs/architecture.png",
+        ]
+    );
+}
+
+#[test]
+fn visual_artifacts_support_file_targets_captions_tables_and_v1_migration() {
+    let project = Project::new("visual-artifacts-v2");
+    let png = encoded(&picture(8, 6, RED), ImageFormat::Png);
+    let shot = project.work.join("images/diagram.png");
+    fs::write(&shot, &png).unwrap();
+
+    // Target a File node directly (not only Function/Class) with kind + caption.
+    let added = screens::add_visual(
+        &project.store(),
+        &project.shelf,
+        &shot,
+        "src/api.ts",
+        screens::AddVisualOptions {
+            kind: screens::ArtifactKind::Diagram,
+            source: Some(Source::Agent),
+            label: Some("claude-code"),
+            caption: Some("API data flow"),
+            cell_ref: None,
+            fallback_file: Some("src/api.ts"),
+        },
+    )
+    .expect("add visual for file target");
+    assert_eq!(added.kind, screens::ArtifactKind::Diagram);
+    assert_eq!(added.caption.as_deref(), Some("API data flow"));
+    assert_eq!(added.label.as_deref(), Some("claude-code"));
+
+    // Store a native TableSnapshot artifact with no PNG file on the shelf.
+    let table = screens::TableSnapshot {
+        caption: Some("Summary metrics".to_string()),
+        headers: vec!["Region".to_string(), "Revenue".to_string()],
+        rows: vec![
+            vec!["North".to_string(), "432.5".to_string()],
+            vec!["South".to_string(), "655.0".to_string()],
+        ],
+        total_rows: 2,
+        total_cols: 2,
+    };
+    let table_art = screens::add_table_visual(
+        &project.store(),
+        "src/api.ts#createScan",
+        &table,
+        screens::AddVisualOptions {
+            kind: screens::ArtifactKind::Table,
+            source: Some(Source::NotebookOutput),
+            caption: Some("Summary metrics"),
+            cell_ref: Some("cell:3:0"),
+            ..Default::default()
+        },
+    )
+    .expect("add table visual");
+    assert_eq!(table_art.kind, screens::ArtifactKind::Table);
+    assert!(table_art.image_hash.is_empty());
+    assert_eq!(table_art.cell_ref.as_deref(), Some("cell:3:0"));
+    assert_eq!(table_art.table().as_ref(), Some(&table));
+
+    let listed = screens::list(&project.store(), &project.shelf).unwrap();
+    assert_eq!(listed.len(), 2);
+    assert_eq!(listed[0].kind, screens::ArtifactKind::Diagram);
+    assert_eq!(listed[1].kind, screens::ArtifactKind::Table);
+    assert_eq!(listed[1].table().as_ref(), Some(&table));
+    assert_eq!(listed[1].cell_index(), Some(3));
+}
+
+#[test]
+fn add_visual_rejects_table_kind_for_images() {
+    let project = Project::new("reject-table-image");
+    let png = encoded(&picture(8, 6, RED), ImageFormat::Png);
+    let shot = project.work.join("images/table.png");
+    fs::write(&shot, &png).unwrap();
+
+    let err = screens::add_visual(
+        &project.store(),
+        &project.shelf,
+        &shot,
+        "src/api.ts",
+        screens::AddVisualOptions {
+            kind: screens::ArtifactKind::Table,
+            source: Some(Source::Agent),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(err.downcast_ref::<screens::NotAdded>().is_some(), "{err}");
+
+    let err_bytes = screens::add_visual_bytes(
+        &project.store(),
+        &project.shelf,
+        &png,
+        "src/api.ts",
+        screens::AddVisualOptions {
+            kind: screens::ArtifactKind::Table,
+            source: Some(Source::Agent),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(
+        err_bytes.downcast_ref::<screens::NotAdded>().is_some(),
+        "{err_bytes}"
+    );
+    assert!(screens::list(&project.store(), &project.shelf)
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn sync_notebook_visuals_replaces_atomically_and_gcs_orphaned_shelf_pngs() {
+    let project = Project::new("nb-sync-gc");
+    let store = project.store();
+    let red_png = encoded(&picture(8, 6, RED), ImageFormat::Png);
+    let blue_png = encoded(&picture(8, 6, BLUE), ImageFormat::Png);
+    let green_png = encoded(&picture(8, 6, [40, 200, 80, 255]), ImageFormat::Png);
+
+    // User adds a screenshot using the exact same blue image bytes.
+    let user_shot = screens::add_bytes(
+        &store,
+        &project.shelf,
+        &blue_png,
+        "src/api.ts#createScan",
+        Source::Person,
+        None,
+    )
+    .unwrap();
+    assert!(user_shot.image.is_file());
+
+    // First notebook sync stores red plot (exclusive) + blue plot (shared with user) + table.
+    let v1_items = vec![
+        screens::NotebookVisualInput {
+            target_node: "src/api.ts#createScan".to_string(),
+            kind: screens::ArtifactKind::Plot,
+            caption: Some("Red chart".to_string()),
+            cell_ref: "cell:1:0".to_string(),
+            payload: screens::NotebookVisualPayload::Image(red_png.clone()),
+        },
+        screens::NotebookVisualInput {
+            target_node: "src/api.ts#createScan".to_string(),
+            kind: screens::ArtifactKind::Plot,
+            caption: Some("Blue chart".to_string()),
+            cell_ref: "cell:2:0".to_string(),
+            payload: screens::NotebookVisualPayload::Image(blue_png.clone()),
+        },
+        screens::NotebookVisualInput {
+            target_node: "src/api.ts#createScan".to_string(),
+            kind: screens::ArtifactKind::Table,
+            caption: Some("Metrics".to_string()),
+            cell_ref: "cell:3:0".to_string(),
+            payload: screens::NotebookVisualPayload::Table(screens::TableSnapshot {
+                caption: Some("Metrics".to_string()),
+                headers: vec!["k".to_string()],
+                rows: vec![vec!["1".to_string()]],
+                total_rows: 1,
+                total_cols: 1,
+            }),
+        },
+    ];
+    let stored = screens::sync_notebook_visuals(
+        &store,
+        Some(&project.shelf),
+        "src/api.ts",
+        "hash-v1",
+        &v1_items,
+    )
+    .unwrap();
+    assert_eq!(stored, 3);
+    let listed_v1 = screens::list(&store, &project.shelf).unwrap();
+    let red_path = listed_v1
+        .iter()
+        .find(|s| s.caption.as_deref() == Some("Red chart"))
+        .unwrap()
+        .image
+        .clone();
+    assert!(red_path.is_file());
+
+    // Re-syncing with the same hash is a no-op.
+    assert_eq!(
+        screens::sync_notebook_visuals(
+            &store,
+            Some(&project.shelf),
+            "src/api.ts",
+            "hash-v1",
+            &v1_items
+        )
+        .unwrap(),
+        0
+    );
+
+    // Second sync with a new hash replaces notebook outputs with a green plot only:
+    // red PNG is unlinked, shared blue PNG stays, user screenshot stays.
+    let v2_items = vec![screens::NotebookVisualInput {
+        target_node: "src/api.ts#createScan".to_string(),
+        kind: screens::ArtifactKind::Plot,
+        caption: Some("Green chart".to_string()),
+        cell_ref: "cell:0:0".to_string(),
+        payload: screens::NotebookVisualPayload::Image(green_png),
+    }];
+    assert_eq!(
+        screens::sync_notebook_visuals(
+            &store,
+            Some(&project.shelf),
+            "src/api.ts",
+            "hash-v2",
+            &v2_items
+        )
+        .unwrap(),
+        1
+    );
+    assert!(
+        !red_path.exists(),
+        "orphaned red notebook PNG should be deleted"
+    );
+    assert!(
+        user_shot.image.is_file(),
+        "shared blue PNG still referenced by user screenshot must stay"
+    );
+    let listed_v2 = screens::list(&store, &project.shelf).unwrap();
+    assert_eq!(listed_v2.len(), 2);
+    let green_path = listed_v2
+        .iter()
+        .find(|s| s.caption.as_deref() == Some("Green chart"))
+        .unwrap()
+        .image
+        .clone();
+    assert!(green_path.is_file());
+
+    // Explicit remove_notebook_visuals removes the notebook plot and its shelf PNG,
+    // leaving the user's screenshot intact.
+    let removed = screens::remove_notebook_visuals(&store, &project.shelf, "src/api.ts").unwrap();
+    assert_eq!(removed, 1);
+    assert!(
+        !green_path.exists(),
+        "removed notebook PNG should be deleted"
+    );
+    assert!(user_shot.image.is_file());
+    let listed_after = screens::list(&store, &project.shelf).unwrap();
+    assert_eq!(listed_after.len(), 1);
+    assert_eq!(listed_after[0].id, user_shot.id);
+}
+
+#[test]
+fn artifact_kind_infer_from_path_and_nested_readme_backslash_rejection() {
+    use std::path::Path;
+    use und_core::screens::ArtifactKind;
+
+    assert_eq!(
+        ArtifactKind::infer_from_path(Path::new("plots/rev.png")),
+        ArtifactKind::Plot
+    );
+    assert_eq!(
+        ArtifactKind::infer_from_path(Path::new(r"a\figures\dist.png")),
+        ArtifactKind::Plot
+    );
+    assert_eq!(
+        ArtifactKind::infer_from_path(Path::new("docs/diagrams/arch.png")),
+        ArtifactKind::Diagram
+    );
+    assert_eq!(
+        ArtifactKind::infer_from_path(Path::new("screenshots/home.png")),
+        ArtifactKind::UiScreen
+    );
+    assert_eq!(
+        ArtifactKind::infer_from_path(Path::new("not_plots.png")),
+        ArtifactKind::UiScreen
+    );
+
+    let project = Project::new("nested-readme-backslash");
+    let png = encoded(&picture(4, 4, BLUE), ImageFormat::Png);
+    write_file(&project.root, "sub/local/pic.png", &png);
+    write_file(
+        &project.root,
+        "sub/README.md",
+        b"# Sub\n![Bad](\\local\\pic.png)\n",
+    );
+    let index = GraphIndex::new(project.store().load_graph().unwrap());
+    let found = screens::candidates(&project.root, &index);
+    assert!(
+        rel_paths(&project.root, &found).is_empty(),
+        "nested README leading backslash target must be rejected: {found:?}"
+    );
 }

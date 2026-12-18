@@ -1167,7 +1167,7 @@ pub fn build_ways_in(input: &WaysInput, measure: &dyn Measure) -> WaysFrame {
     };
 
     // The question, word by word.
-    let question = [Piece::plain(QUESTION, colors.text, TITLE_SIZE).bold()];
+    let question = [Piece::plain(QUESTION, colors.text, TITLE_SIZE)];
     let laid = lay_out(&question, input.size.0 - 2.0 * LEFT, TITLE_HEIGHT, measure);
     let count = QUESTION.split_whitespace().count();
     let word = std::cell::Cell::new(0);

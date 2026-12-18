@@ -84,6 +84,7 @@ fn who(screen: &Screen) -> String {
         (Source::Agent, Some(label)) => format!("the agent `{}`", shown(label)),
         (Source::Agent, None) => "an agent".to_string(),
         (Source::Project, _) => "a file of the project".to_string(),
+        (Source::NotebookOutput, _) => "a notebook output".to_string(),
     }
 }
 
@@ -103,16 +104,31 @@ fn list_text(listed: &[Screen], store: &Store, now: i64) -> Result<String> {
         } else {
             ""
         };
+        let kind_tag = if screen.kind == und_core::screens::ArtifactKind::UiScreen {
+            String::new()
+        } else {
+            format!("[{}]  ", screen.kind.as_str())
+        };
+        let cap = screen
+            .display_caption()
+            .map(|c| format!("  \"{}\"", shown(c)))
+            .unwrap_or_default();
         writeln!(
             out,
-            "{}  {}  added by {} {}{changed}",
+            "{}  {}{}{}  added by {} {}{changed}",
             screen.id,
+            kind_tag,
             shown(&screen.function),
+            cap,
             who(screen),
             ago(screen.added_at, now)
         )?;
     }
-    if let Some(folder) = listed[0].image.parent() {
+    if let Some(folder) = listed
+        .iter()
+        .find(|s| !s.image.as_os_str().is_empty())
+        .and_then(|s| s.image.parent())
+    {
         writeln!(
             out,
             "\nThe images are in {}. They never leave your computer.",
@@ -122,48 +138,81 @@ fn list_text(listed: &[Screen], store: &Store, now: i64) -> Result<String> {
     Ok(out)
 }
 
-/// The id of the function or class `given` names: a full id, a name,
-/// or the place `und query def` prints (`src/api.ts:5-9`). A name that
-/// fits none, or more than one, is refused with the nearest real names.
+/// Resolves any attachable node target (`Function`, `Class`, `NotebookSection`,
+/// `File`, `Dataset`, `Document`, `Config`, `Data`) by full id, name, or
+/// `path:start-end`.
+pub fn target_id(store: &Store, given: &str) -> Result<String> {
+    function_id(store, given)
+}
+
+/// The id of the node `given` names: a full id, a name, or the place
+/// `und query def` prints (`src/api.ts:5-9`). Accepts functions, classes,
+/// notebook sections, files, and datasets. A name that fits none, or more
+/// than one, is refused with the nearest real names.
 pub fn function_id(store: &Store, given: &str) -> Result<String> {
     let given = given.trim();
     if given.chars().count() > FUNCTION_LIMIT {
         bail!(
-            "that name is longer than {FUNCTION_LIMIT} characters, so it cannot be a function on the map, and und did not add the screenshot. Give the name as `und query def` prints it."
+            "that name is longer than {FUNCTION_LIMIT} characters, so it cannot be a node on the map, and und did not add the visual. Give the name as `und query def` prints it."
         )
     }
+    let normalized = given.strip_prefix("./").unwrap_or(given);
     let graph = store.load_graph()?;
-    let functions: Vec<_> = graph
+    let targets: Vec<_> = graph
         .nodes
         .iter()
-        .filter(|node| matches!(node.kind, NodeKind::Function | NodeKind::Class))
+        .filter(|node| node.kind != NodeKind::Module)
         .collect();
-    if let Some(node) = functions.iter().find(|node| node.id == given) {
+    if let Some(node) = targets
+        .iter()
+        .find(|node| node.id == given || node.id == normalized)
+    {
         return Ok(node.id.clone());
     }
     let place = given.rsplit_once(':').and_then(|(path, lines)| {
         let (start, end) = lines.split_once('-')?;
         Some((path, start.parse::<u32>().ok()?, end.parse::<u32>().ok()?))
     });
-    let fitting: Vec<_> = functions
+    let primary: Vec<_> = targets
         .iter()
-        .filter(|node| {
-            node.name == given
-                || node.id.ends_with(&format!("#{given}"))
-                || node.id.ends_with(&format!(".{given}"))
-                || place.is_some_and(|(path, start, end)| {
-                    node.path.as_deref() == Some(path)
-                        && node.start_line == Some(start)
-                        && node.end_line == Some(end)
-                })
-        })
+        .copied()
+        .filter(|node| matches!(node.kind, NodeKind::Function | NodeKind::Class))
         .collect();
+    let matches_node = |node: &&und_core::model::Node| {
+        node.name == given
+            || node.id.ends_with(&format!("#{given}"))
+            || node.id.ends_with(&format!(".{given}"))
+            || place.is_some_and(|(path, start, end)| {
+                node.path.as_deref() == Some(path)
+                    && node.start_line == Some(start)
+                    && node.end_line == Some(end)
+            })
+    };
+    let fitting: Vec<_> = primary.iter().copied().filter(matches_node).collect();
+    let fitting = if fitting.is_empty() {
+        targets
+            .iter()
+            .copied()
+            .filter(|node| {
+                let is_file_like = matches!(
+                    node.kind,
+                    NodeKind::File | NodeKind::Document | NodeKind::Config
+                );
+                node.name == given
+                    || (is_file_like
+                        && (node.path.as_deref() == Some(normalized)
+                            || node.id.ends_with(&format!("/{normalized}"))))
+            })
+            .collect()
+    } else {
+        fitting
+    };
     match fitting.as_slice() {
         [one] => Ok(one.id.clone()),
         [] => {
             let near: Vec<String> = nearest(
                 given,
-                functions
+                targets
                     .iter()
                     .map(|node| (node.name.as_str(), node.id.as_str())),
                 3,
@@ -172,7 +221,7 @@ pub fn function_id(store: &Store, given: &str) -> Result<String> {
             .map(|id| format!("`{}`", shown(id)))
             .collect();
             if near.is_empty() {
-                bail!("the map of this project has no functions yet, so und cannot add a screenshot. Run `und scan` first.")
+                bail!("the map of this project has no items yet, so und cannot add a visual. Run `und scan` first.")
             }
             bail!(
                 "nothing on the map is called `{}`. The nearest names are {}. `und query def <name>` shows the full name of one.",
@@ -187,7 +236,7 @@ pub fn function_id(store: &Store, given: &str) -> Result<String> {
                 .map(|node| format!("`{}`", shown(&node.id)))
                 .collect();
             bail!(
-                "{} functions on the map are called `{}`. Add the screenshot again with the full name of one: {}.",
+                "{} items on the map are called `{}`. Add the visual again with the full name of one: {}.",
                 many.len(),
                 shown(given),
                 or_list(&ids)
@@ -326,6 +375,11 @@ mod tests {
             label: label.map(str::to_string),
             added_at: 0,
             image: std::path::PathBuf::new(),
+            kind: und_core::screens::ArtifactKind::UiScreen,
+            caption: None,
+            cell_ref: None,
+            fallback_file: None,
+            table_json: None,
         };
         assert_eq!(who(&screen(Source::Person, None)), "you");
         assert_eq!(who(&screen(Source::Agent, Some("you"))), "the agent `you`");
@@ -381,5 +435,82 @@ mod tests {
         assert_eq!(or_list(&items(&["a"])), "a");
         assert_eq!(or_list(&items(&["a", "b"])), "a or b");
         assert_eq!(or_list(&items(&["a", "b", "c"])), "a, b or c");
+    }
+
+    #[test]
+    fn target_id_resolves_file_without_colliding_with_child_functions_and_suggests_files() {
+        use und_core::model::{Graph, Node};
+
+        let db = std::env::temp_dir().join(format!("und-cli-target-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&db);
+        let mut store = Store::open(&db).unwrap();
+        let graph = Graph {
+            nodes: vec![
+                Node {
+                    id: "src/api.ts".to_string(),
+                    kind: NodeKind::File,
+                    subkind: Some("typescript".to_string()),
+                    name: "api.ts".to_string(),
+                    path: Some("src/api.ts".to_string()),
+                    start_line: Some(1),
+                    end_line: Some(20),
+                    parent: None,
+                    exported: false,
+                    signature: None,
+                    doc: None,
+                    summary: None,
+                    loc: Some(20),
+                    body_hash: None,
+                },
+                Node {
+                    id: "src/api.ts#createScan".to_string(),
+                    kind: NodeKind::Function,
+                    subkind: None,
+                    name: "createScan".to_string(),
+                    path: Some("src/api.ts".to_string()),
+                    start_line: Some(1),
+                    end_line: Some(10),
+                    parent: Some("src/api.ts".to_string()),
+                    exported: true,
+                    signature: None,
+                    doc: None,
+                    summary: None,
+                    loc: Some(10),
+                    body_hash: None,
+                },
+                Node {
+                    id: "data/sales.csv".to_string(),
+                    kind: NodeKind::File,
+                    subkind: Some("dataset".to_string()),
+                    name: "sales.csv".to_string(),
+                    path: Some("data/sales.csv".to_string()),
+                    start_line: None,
+                    end_line: None,
+                    parent: None,
+                    exported: false,
+                    signature: None,
+                    doc: None,
+                    summary: None,
+                    loc: Some(5),
+                    body_hash: None,
+                },
+            ],
+            ..Graph::default()
+        };
+        store.save_scan(&[], &[], &graph).unwrap();
+
+        // `./src/api.ts` and `api.ts` must resolve to the File node without colliding with child functions.
+        assert_eq!(target_id(&store, "./src/api.ts").unwrap(), "src/api.ts");
+        assert_eq!(target_id(&store, "api.ts").unwrap(), "src/api.ts");
+        assert_eq!(target_id(&store, "sales.csv").unwrap(), "data/sales.csv");
+
+        // A typo of a dataset name suggests the dataset even when functions exist.
+        let err = target_id(&store, "saless.csv").unwrap_err().to_string();
+        assert!(err.contains("`data/sales.csv`"), "{err}");
+
+        drop(store);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", db.display()));
+        }
     }
 }

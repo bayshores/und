@@ -189,28 +189,49 @@ pub struct QuizSessionSlot {
 }
 
 impl QuizSessionSlot {
-    /// Ensures a Quiz round has been generated for this project without
-    /// discarding progress if a session already exists.
-    pub fn ensure_started(&mut self, index: &GraphIndex, root: &Path) {
+    /// Ensures a Quiz round has been generated, blending concept/flow/impact
+    /// questions from `explained` when available.
+    pub fn ensure_started_with_explained(
+        &mut self,
+        index: &GraphIndex,
+        root: &Path,
+        explained: Option<&und_core::explain::Explained>,
+    ) {
         if self.initialized {
             return;
         }
         let seed = if self.seed == 0 { 1 } else { self.seed };
-        self.start_with_seed(index, root, seed);
+        self.start_with_seed_and_explained(index, root, seed, explained);
     }
 
-    /// Starts a fresh round with the next deterministic seed.
-    pub fn restart_fresh(&mut self, index: &GraphIndex, root: &Path) {
+    /// Starts a fresh concept-aware round with the next deterministic seed.
+    pub fn restart_fresh_with_explained(
+        &mut self,
+        index: &GraphIndex,
+        root: &Path,
+        explained: Option<&und_core::explain::Explained>,
+    ) {
         let next_seed = self.seed.wrapping_add(1).max(1);
-        self.start_with_seed(index, root, next_seed);
+        self.start_with_seed_and_explained(index, root, next_seed, explained);
     }
 
-    /// Generates a new Quiz round using `rehearse_distinct_files` (4 distinct
-    /// file choices per question, tautology-filtered), prioritizing questions
-    /// whose subject and choices are directly clickable on the same Territory Map.
-    pub fn start_with_seed(&mut self, index: &GraphIndex, root: &Path, seed: u64) {
+    /// Generates a new concept-aware Quiz round using
+    /// `rehearse_distinct_files_with_explained`, blending explained feature/stage/impact
+    /// questions with exact code-map questions while preserving 4 distinct file choices.
+    pub fn start_with_seed_and_explained(
+        &mut self,
+        index: &GraphIndex,
+        root: &Path,
+        seed: u64,
+        explained: Option<&und_core::explain::Explained>,
+    ) {
         let read = |rel: &str| fs::read_to_string(root.join(rel)).ok();
-        let pool = index.rehearse_distinct_files(QUIZ_ROUND_SIZE * 8, seed, &read);
+        let pool = index.rehearse_distinct_files_with_explained(
+            explained,
+            QUIZ_ROUND_SIZE * 8,
+            seed,
+            &read,
+        );
         let selected = prioritize_on_map_questions(index, pool, QUIZ_ROUND_SIZE);
         self.load_questions(index, seed, selected);
     }
@@ -936,7 +957,6 @@ pub struct ProjectState {
     pub hovered_proof_target_id: Option<String>,
     pub label_mode: LabelMode,
     pub camera: CameraState,
-    pub search_open: bool,
     pub search_query: String,
     pub search_selected_idx: usize,
     /// The files found for `search_query`, kept until it changes.
@@ -1053,7 +1073,6 @@ impl ProjectState {
             hovered_proof_target_id: None,
             label_mode,
             camera: CameraState::default(),
-            search_open: false,
             search_query: String::new(),
             search_selected_idx: 0,
             search_results: FindResults::default(),
@@ -1862,8 +1881,10 @@ mod tests {
         state.set_tab(ActiveTab::Map);
         assert_eq!(state.active_tab, ActiveTab::Map);
         state.set_tab(ActiveTab::Quiz);
-        // ensure_started must NOT reset an already-initialized session.
-        state.quiz.ensure_started(&state.index, &state.root);
+        // ensure_started_with_explained must NOT reset an already-initialized session.
+        state
+            .quiz
+            .ensure_started_with_explained(&state.index, &state.root, None);
 
         assert_eq!(state.quiz.question_index, 0);
         assert_eq!(state.quiz.score, 1);

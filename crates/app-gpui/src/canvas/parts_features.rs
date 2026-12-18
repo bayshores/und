@@ -659,35 +659,33 @@ pub fn top_line_pieces(
             "a lit feature is one you walked and explained in your own words",
             colors.text,
             size,
-        )
-        .bold()],
+        )],
         (Progress::Updating { .. }, _) => vec![
-            Piece::plain(agent, colors.accent, size).bold(),
-            Piece::plain("is reading what changed", colors.text, size).bold(),
+            Piece::plain(agent, colors.accent, size),
+            Piece::plain("is reading what changed", colors.text, size),
         ],
         (Progress::OutOfDate(_), _) => vec![
-            Piece::plain("your code changed since", colors.text, size).bold(),
-            Piece::plain(agent, colors.accent, size).bold(),
-            Piece::plain("explained it", colors.text, size).bold(),
+            Piece::plain("your code changed since", colors.text, size),
+            Piece::plain(agent, colors.accent, size),
+            Piece::plain("explained it", colors.text, size),
         ],
         (Progress::Shown, Some(words)) => {
             let summary = words.explained.summary.trim_end_matches('.');
             match summary.strip_prefix(project) {
                 Some(rest) if !project.is_empty() => vec![
-                    Piece::plain(project, colors.accent, size).bold(),
-                    Piece::plain(rest.trim_start(), colors.text, size).bold(),
+                    Piece::plain(project, colors.accent, size),
+                    Piece::plain(rest.trim_start(), colors.text, size),
                 ],
-                _ => vec![Piece::plain(summary, colors.text, size).bold()],
+                _ => vec![Piece::plain(summary, colors.text, size)],
             }
         }
         _ => vec![
-            Piece::plain(agent, colors.accent, size).bold(),
+            Piece::plain(agent, colors.accent, size),
             Piece::plain(
                 "is reading your code to see what this project does",
                 colors.text,
                 size,
-            )
-            .bold(),
+            ),
         ],
     }
 }
@@ -1062,7 +1060,7 @@ pub fn feature_name_ops(
             gpui::Bounds {
                 origin: corner,
                 size: gpui::size(
-                    measure.width(&name, size, FontWeight::BOLD, false),
+                    measure.width(&name, size, FontWeight::MEDIUM, false),
                     name_line(size),
                 ),
             },
@@ -1073,7 +1071,7 @@ pub fn feature_name_ops(
             size,
             line_height: name_line(size),
             color: color.opacity(opacity),
-            weight: FontWeight::BOLD,
+            weight: FontWeight::MEDIUM,
             mono: false,
             halo: None,
             what: Thing::FeatureName(g),
@@ -1677,10 +1675,10 @@ mod tests {
         let line = texts(&frame, |what| what == Thing::TopLine).join(" ");
         assert!(line.starts_with("scan-videos lets you"), "{line}");
         assert_eq!(texts(&frame, |what| what == Thing::Mark).join(" "), "");
-        // With no way to walk, the keys for the exact map and make it yours.
+        // With no way to walk, the keys for the exact map, make it yours, and add visual.
         assert_eq!(
             texts(&frame, |what| matches!(what, Thing::KeyWords(_))),
-            ["Exact map", "Make it yours"]
+            ["Exact map", "Make it yours", "Add visual"]
         );
     }
 

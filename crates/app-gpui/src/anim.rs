@@ -47,6 +47,9 @@ pub mod motion;
 // and its events.
 pub mod button;
 
+// Shared one-shot wake timer for discrete animations (carets, quiet pauses).
+pub mod wake;
+
 /// Fixed width of each tab button inside the centered toolbar capsule so
 /// switching active tabs never shifts surrounding chrome by even 1 pixel.
 pub const TOOLBAR_TAB_WIDTH: f32 = 76.0;

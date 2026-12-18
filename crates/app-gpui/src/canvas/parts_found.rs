@@ -114,9 +114,9 @@ pub fn top_line_pieces(found: &FoundState, colors: &PartsColors, size: f32) -> V
         .map(|word| {
             let bare: String = word.chars().filter(|ch| ch.is_alphanumeric()).collect();
             if matched(&bare) {
-                Piece::plain(word, colors.accent, size).bold()
+                Piece::plain(word, colors.accent, size)
             } else {
-                Piece::plain(word, colors.text, size).bold()
+                Piece::plain(word, colors.text, size)
             }
         })
         .collect();

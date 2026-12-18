@@ -89,7 +89,7 @@ pub fn icon_for_card(icon_kind: &str, file_label: &str) -> Option<&'static str> 
         "html" | "html5" => Some(ICON_HTML5),
         "css" | "scss" => Some(ICON_CSS),
         "rust" | "rs" => Some(ICON_RUST),
-        "python" | "py" => Some(ICON_PYTHON),
+        "python" | "py" | "notebook" | "ipynb" => Some(ICON_PYTHON),
         "shell" | "bash" | "sh" => Some(ICON_GNUBASH),
         "vite" => Some(ICON_VITE),
         _ => None,

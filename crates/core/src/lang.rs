@@ -11,6 +11,7 @@ pub enum Lang {
     Python,
     Rust,
     Go,
+    Notebook,
 }
 
 impl Lang {
@@ -21,6 +22,7 @@ impl Lang {
             Lang::Python => "python",
             Lang::Rust => "rust",
             Lang::Go => "go",
+            Lang::Notebook => "notebook",
         }
     }
 }
@@ -45,6 +47,8 @@ pub enum FileClass {
     /// Source code in a language we do not read the structure of yet. The
     /// file still appears in the graph. The text is the language name.
     OtherCode(&'static str),
+    /// Structured data file (`.csv`, `.tsv`, `.parquet`, `.feather`).
+    Dataset,
     Document,
     Config,
 }
@@ -94,6 +98,7 @@ pub fn classify(path: &str) -> Option<FileClass> {
         "js" | "jsx" | "mjs" | "cjs" => FileClass::Code(Lang::JavaScript, Grammar::Tsx),
 
         "py" => FileClass::Code(Lang::Python, Grammar::Python),
+        "ipynb" => FileClass::Code(Lang::Notebook, Grammar::Python),
         "rs" => FileClass::Code(Lang::Rust, Grammar::Rust),
         "go" => FileClass::Code(Lang::Go, Grammar::Go),
         "java" => FileClass::OtherCode("java"),
@@ -114,11 +119,30 @@ pub fn classify(path: &str) -> Option<FileClass> {
         "css" | "scss" | "less" => FileClass::OtherCode("css"),
         "html" | "htm" => FileClass::OtherCode("html"),
 
+        "csv" | "tsv" | "parquet" | "feather" => FileClass::Dataset,
+
         "md" | "mdx" | "rst" | "txt" => FileClass::Document,
 
         "json" | "jsonc" | "yaml" | "yml" | "toml" | "ini" | "env" => FileClass::Config,
 
         _ => return None,
+    })
+}
+
+/// True when `ext` (case-insensitive, without leading dot) is a structured
+/// dataset file extension recognized by `classify`.
+pub fn is_dataset_ext(ext: &str) -> bool {
+    ext.eq_ignore_ascii_case("csv")
+        || ext.eq_ignore_ascii_case("tsv")
+        || ext.eq_ignore_ascii_case("parquet")
+        || ext.eq_ignore_ascii_case("feather")
+}
+
+/// True when `path` is a binary columnar dataset format whose row count cannot
+/// be estimated by counting line breaks.
+pub fn is_binary_dataset(path: &str) -> bool {
+    path.rsplit_once('.').is_some_and(|(_, ext)| {
+        ext.eq_ignore_ascii_case("parquet") || ext.eq_ignore_ascii_case("feather")
     })
 }
 

@@ -18,7 +18,7 @@
 use gpui::{fill, point, px, size, Background, Bounds, Hsla, Window};
 
 use super::marks::{mark_polygons, MarkId};
-use super::shape::{fill_polygon, Pt};
+use super::shape::{fill_polygon_at, Pt, TriangleBatch};
 use crate::anim::button::{cannot_dip, cannot_shake_dx, ButtonBeat};
 use crate::canvas::parts_frame::mix;
 use crate::theme::ThemeMode;
@@ -67,7 +67,7 @@ impl ButtonLight {
 pub const CHOSEN_TINT: f32 = 0.74;
 
 /// The colors of the buttons, from the screen's own.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ButtonColors {
     pub canvas: Hsla,
     /// The tint of the glass: the color, and how much of it a plain button
@@ -673,6 +673,28 @@ fn background_of(shape: &RoundShape) -> Background {
     )
 }
 
+/// Color-band merge tolerances when batching consecutive glass rim segments
+/// into a single GPU path.
+const RIM_ALPHA_TOL: f32 = 0.025;
+const RIM_HUE_TOL: f32 = 0.01;
+const RIM_SAT_TOL: f32 = 0.01;
+const RIM_LIGHT_TOL: f32 = 0.01;
+
+/// Circular hue distance on the `[0, 1)` color wheel.
+#[inline]
+fn hue_distance(a: f32, b: f32) -> f32 {
+    let diff = (a - b).abs().rem_euclid(1.0);
+    diff.min(1.0 - diff)
+}
+
+#[inline]
+fn rim_same_band(a: Hsla, b: Hsla) -> bool {
+    (a.a - b.a).abs() < RIM_ALPHA_TOL
+        && hue_distance(a.h, b.h) < RIM_HUE_TOL
+        && (a.s - b.s).abs() < RIM_SAT_TOL
+        && (a.l - b.l).abs() < RIM_LIGHT_TOL
+}
+
 /// Paints a button's shapes, moved by `origin`: the body, the rim, the
 /// highlight and shade, and the mark. The lens under the body is painted
 /// before, from its own drawing commands.
@@ -698,19 +720,29 @@ pub fn paint_button(window: &mut Window, origin: Pt, drawing: &ButtonDrawing) {
         };
         window.paint_quad(fill(bounds, shape.top).corner_radii(px(shape.radius)));
     }
-    for (piece, color) in drawing.rim.iter().chain(&drawing.glints) {
-        let moved: Vec<Pt> = piece
-            .iter()
-            .map(|p| point(p.x + origin.x, p.y + origin.y))
-            .collect();
-        fill_polygon(window, &moved, *color);
+    // Batch consecutive rim quads with nearly identical HSLA into one GPU path
+    // via `TriangleBatch::push_polygon` (`triangulate_into` zero-alloc fast
+    // path for convex quads), merging cleanly across hue wraparound.
+    let mut batch = TriangleBatch::new(origin, 16);
+    let mut band_color: Option<Hsla> = None;
+    for (piece, color) in &drawing.rim {
+        let active = match band_color {
+            Some(cur) if rim_same_band(cur, *color) => cur,
+            _ => {
+                batch.flush(window);
+                band_color = Some(*color);
+                *color
+            }
+        };
+        batch.push_polygon(window, piece, active, RIM_ALPHA_TOL);
+    }
+    batch.flush(window);
+
+    for (piece, color) in &drawing.glints {
+        fill_polygon_at(window, origin, piece, *color);
     }
     for piece in &drawing.marks {
-        let moved: Vec<Pt> = piece
-            .iter()
-            .map(|p| point(p.x + origin.x, p.y + origin.y))
-            .collect();
-        fill_polygon(window, &moved, drawing.ink);
+        fill_polygon_at(window, origin, piece, drawing.ink);
     }
 }
 
@@ -1047,5 +1079,18 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn rim_band_merges_across_hue_wraparound_and_respects_alpha_tolerance() {
+        let near_zero = hsla(0.003, 0.5, 0.5, 0.40);
+        let near_one = hsla(0.996, 0.5, 0.5, 0.41);
+        assert!(rim_same_band(near_zero, near_one));
+
+        let far_hue = hsla(0.50, 0.5, 0.5, 0.40);
+        assert!(!rim_same_band(near_zero, far_hue));
+
+        let far_alpha = hsla(0.003, 0.5, 0.5, 0.45);
+        assert!(!rim_same_band(near_zero, far_alpha));
     }
 }

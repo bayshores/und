@@ -229,6 +229,7 @@ pub(in crate::views) struct AgentScreen {
     /// What explaining the open project costs with no agent's own tokens,
     /// and how many calls it makes: worked out off the main thread.
     pub(in crate::views) cost: Option<(usize, usize)>,
+    wake_task: crate::anim::wake::WakeTimer,
 }
 
 impl AgentScreen {
@@ -241,6 +242,7 @@ impl AgentScreen {
             line: None,
             memo: Rc::new(RefCell::new(AgentMemo::default())),
             cost: None,
+            wake_task: crate::anim::wake::WakeTimer::new(),
         }
     }
 
@@ -263,8 +265,7 @@ impl ShellWindow {
     /// Opens the screen.
     pub(in crate::views) fn open_agent_screen(&mut self, cx: &mut Context<Self>) {
         refresh_agents(cx);
-        self.themes_open = false;
-        self.themes_closing = false;
+        self.close_all_overlays_now();
         self.agent_screen = Some(AgentScreen::new());
         self.work_out_cost(cx);
         cx.notify();
@@ -363,13 +364,46 @@ impl ShellWindow {
         let cost = self.agent_screen.as_ref().and_then(|screen| screen.cost);
         let mode = theme.mode;
         let spend = settings.spend;
-        // The keys arrive at first, the caret blinks while the line is
-        // open, and the light travels along the bridges.
-        if buttons_move || !reduce_motion {
-            let handle = cx.entity().downgrade();
-            window.on_next_frame(move |_, cx| {
-                let _ = handle.update(cx, |_, cx| cx.notify());
-            });
+        // Request the next frame only while something actively moves; sleep on
+        // a one-shot timer across quiet bridge-light pauses and caret edges,
+        // and stop completely while the window is inactive or under reduce_motion.
+        let window_active = window.is_window_active();
+        let bridge_count = picture.as_ref().map_or(0, |p| p.scene.bridges.len());
+        let entrance_moving = !reduce_motion && t < 2.2;
+        let bridge_moving =
+            crate::anim::motion::bridge_lights_moving(t, bridge_count, reduce_motion);
+        let needs_frame =
+            window_active && (buttons_move || press.is_some() || entrance_moving || bridge_moving);
+        if needs_frame {
+            if let Some(screen) = self.agent_screen.as_mut() {
+                screen.wake_task.clear();
+            }
+            crate::anim::request_next_frame(window, cx, "agent_pick");
+        } else if window_active && !reduce_motion {
+            let mut next_delay: Option<Duration> =
+                crate::anim::motion::next_bridge_light_delay(t, bridge_count, false);
+            if let Some((_, _, line_since)) = &line {
+                let caret_delay = crate::anim::motion::next_caret_flip_delay(*line_since);
+                if caret_delay > Duration::ZERO {
+                    next_delay = Some(match next_delay {
+                        Some(cur) => cur.min(caret_delay),
+                        None => caret_delay,
+                    });
+                }
+            }
+            if let Some(delay) = next_delay {
+                if let Some(screen) = self.agent_screen.as_mut() {
+                    screen.wake_task.arm_after(delay, cx, |this| {
+                        if let Some(screen) = this.agent_screen.as_mut() {
+                            screen.wake_task.clear();
+                        }
+                    });
+                }
+            } else if let Some(screen) = self.agent_screen.as_mut() {
+                screen.wake_task.clear();
+            }
+        } else if let Some(screen) = self.agent_screen.as_mut() {
+            screen.wake_task.clear();
         }
         let colors = PartsColors::of(theme);
         let paint_memo = memo.clone();

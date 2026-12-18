@@ -1631,17 +1631,17 @@ fn filled(legs: &[Leg], half: f32) -> Vec<Leg> {
     legs.iter()
         .enumerate()
         .map(|(k, leg)| {
-            let towards = |p: P2, q: P2, by: f32| {
+            let toward = |p: P2, q: P2, by: f32| {
                 let d = (sign(q.0 - p.0), sign(q.1 - p.1));
                 (p.0 + d.0 * by, p.1 + d.1 * by)
             };
             let from = if k > 0 {
-                towards(leg.from, leg.to, half.min(leg.length() / 2.0))
+                toward(leg.from, leg.to, half.min(leg.length() / 2.0))
             } else {
                 leg.from
             };
             let to = if k + 1 < n {
-                towards(leg.to, leg.from, -half)
+                toward(leg.to, leg.from, -half)
             } else {
                 leg.to
             };

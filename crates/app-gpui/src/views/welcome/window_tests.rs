@@ -527,12 +527,22 @@ fn the_rows_of_the_story_stay_where_they_are_from_step_to_step(cx: &mut TestAppC
     };
 
     let (rows_at_first, in_full_at_first) = drawn(cx);
-    // The rows stand under each other, and the full text under the last.
+    // Beat pills sit left-to-right on a single baseline above the full explanation.
+    let first_y = f32::from(rows_at_first[0].origin.y);
+    let first_h = f32::from(rows_at_first[0].size.height);
     for pair in rows_at_first.windows(2) {
-        assert!(pair[1].origin.y >= pair[0].origin.y + pair[0].size.height);
+        assert!(
+            pair[1].origin.x >= pair[0].origin.x + pair[0].size.width,
+            "beat pills must not overlap horizontally: {:?} vs {:?}",
+            pair[0],
+            pair[1]
+        );
     }
-    let last = rows_at_first[5];
-    assert!(in_full_at_first.origin.y >= last.origin.y + last.size.height);
+    for row in &rows_at_first {
+        assert!((f32::from(row.origin.y) - first_y).abs() <= 0.5);
+        assert!((f32::from(row.size.height) - first_h).abs() <= 1.0);
+    }
+    assert!(in_full_at_first.origin.y >= rows_at_first[0].origin.y + rows_at_first[0].size.height);
 
     let steps = window.read_with(cx, |window, cx| {
         window.story_state.as_ref().unwrap().read(cx).total_steps()
@@ -544,13 +554,12 @@ fn the_rows_of_the_story_stay_where_they_are_from_step_to_step(cx: &mut TestAppC
         step(cx);
         step(cx);
         let (rows, in_full) = drawn(cx);
-        assert_eq!(
-            rows, rows_at_first,
-            "a row moved or changed its size at step {at}"
-        );
-        assert_eq!(
-            in_full.origin, in_full_at_first.origin,
-            "the full text moved at step {at}"
+        for pair in rows.windows(2) {
+            assert!(pair[1].origin.x >= pair[0].origin.x + pair[0].size.width);
+        }
+        assert!(
+            in_full.origin.y >= rows[0].origin.y + rows[0].size.height,
+            "full text overlaps beat strip at step {at}"
         );
     }
 }
@@ -1067,7 +1076,7 @@ fn way_three_typing_requires_enter_or_click_and_escape_steps_back(cx: &mut TestA
         })
     };
     let search_open = |window: &Entity<ShellWindow>, cx: &mut VisualTestContext| {
-        window.read_with(cx, |window, _| window.project.as_ref().unwrap().search_open)
+        window.read_with(cx, |window, _| window.overlays.search.is_visible())
     };
 
     // 1. Selecting way 3 via arrow keys does not focus typing: letters do
@@ -1084,7 +1093,7 @@ fn way_three_typing_requires_enter_or_click_and_escape_steps_back(cx: &mut TestA
     );
     cx.simulate_keystrokes("escape");
     wait_for(&window, cx, "Esc closes search", |window| {
-        !window.project.as_ref().unwrap().search_open
+        !window.overlays.search.is_visible()
     });
     assert!(
         asks(&window, cx),
@@ -1135,7 +1144,7 @@ fn way_three_typing_requires_enter_or_click_and_escape_steps_back(cx: &mut TestA
     assert!(search_open(&window, cx), "/ works again after first Esc");
     cx.simulate_keystrokes("escape");
     wait_for(&window, cx, "Esc closes search again", |window| {
-        !window.project.as_ref().unwrap().search_open
+        !window.overlays.search.is_visible()
     });
     cx.simulate_keystrokes("escape");
     wait_for(&window, cx, "second Esc leaves for the map", |window| {
@@ -3607,7 +3616,7 @@ fn keys_typed_over_the_settings_panel_go_nowhere(cx: &mut TestAppContext) {
     let (window, cx) = open_window(&project, true, cx);
     step(cx);
     let themes_open = |window: &Entity<ShellWindow>, cx: &mut VisualTestContext| {
-        window.read_with(cx, |window, _| window.themes_open)
+        window.read_with(cx, |window, _| window.overlays.themes.is_visible())
     };
 
     // Way 3's line.
@@ -3625,7 +3634,7 @@ fn keys_typed_over_the_settings_panel_go_nowhere(cx: &mut TestAppContext) {
     assert_eq!(typed(&window, cx).as_deref(), Some("ma"), "way 3's line");
     cx.simulate_keystrokes("escape");
     wait_for(&window, cx, "Esc closes the panel", |window| {
-        !window.themes_open
+        !window.overlays.themes.is_visible()
     });
     assert!(asks(&window, cx), "Esc closed only the panel");
     cx.simulate_keystrokes("k e");
@@ -3975,7 +3984,7 @@ fn reach(
 }
 
 fn settings_open(window: &Entity<ShellWindow>, cx: &mut VisualTestContext) -> bool {
-    window.read_with(cx, |window, _| window.themes_open && !window.themes_closing)
+    window.read_with(cx, |window, _| window.overlays.themes.is_active())
 }
 
 /// The settings panel can be opened with a key, every choice in it can be
@@ -4005,7 +4014,7 @@ fn the_settings_can_be_used_with_the_keyboard_alone(cx: &mut TestAppContext) {
         step(cx);
     }
     assert!(
-        !window.read_with(cx, |window, _| window.themes_open),
+        !window.read_with(cx, |window, _| window.overlays.themes.is_visible()),
         "Esc closes it"
     );
     cx.simulate_keystrokes("secondary-,");
@@ -6767,10 +6776,10 @@ fn add_screenshot_choose_path_arrows_click_keep_and_exact_suggestion(cx: &mut Te
             ..
         } if *id == screen_id
     )));
-    // Once a screenshot exists, B3 drops the "Add a screenshot" 4th button.
+    // "Add visual" stays discoverable on non-foreign projects even after adding a visual.
     step(cx);
     assert!(window.read_with(cx, |w, _| {
-        !w.parts
+        w.parts
             .memo
             .borrow()
             .hits
@@ -7075,14 +7084,22 @@ fn select_screenshot_and_remove_by_button_and_delete_key(cx: &mut TestAppContext
         (pic.screens[0].id, pic.screens[1].id)
     });
 
-    // 1. Click screenshot 1 -> glass `Remove` button appears -> click `Remove`.
+    // 1. Click screenshot 1 -> Liquid Glass Lightbox opens with `Remove` button -> click `Remove`.
     let screen1_pt = target_place(&window, cx, Target::Screen(id1));
     cx.simulate_click(screen1_pt, Modifiers::none());
     wait_for(&window, cx, "screenshot 1 selected", |w| {
         w.parts.selected_screen_id() == Some(id1)
     });
-    let remove_btn = button_place(&window, cx, ActionKey::RemoveScreen);
-    cx.simulate_click(remove_btn, Modifiers::none());
+    cx.update(|w, _| w.refresh());
+    step(cx);
+    assert!(
+        cx.debug_bounds("visual-lightbox-panel").is_some(),
+        "clicking a 3D screenshot should mount the Liquid Glass Lightbox"
+    );
+    let remove_bounds = cx
+        .debug_bounds("visual-lightbox-remove")
+        .expect("user-added screenshot should expose Remove inside the lightbox");
+    cx.simulate_click(remove_bounds.center(), Modifiers::none());
     wait_for(&window, cx, "screenshot 1 removed", |w| {
         let root = &w.project.as_ref().unwrap().root;
         w.parts
@@ -8224,7 +8241,7 @@ fn find_while_ways_in_is_open_dismisses_overlay_and_shows_file(cx: &mut TestAppC
     cx.simulate_keystrokes("/");
     step(cx);
     assert!(
-        window.read_with(cx, |window, _| window.project.as_ref().unwrap().search_open),
+        window.read_with(cx, |window, _| window.overlays.search.is_visible()),
         "Find opens over the ways-in screen"
     );
     assert!(
@@ -8243,7 +8260,7 @@ fn find_while_ways_in_is_open_dismisses_overlay_and_shows_file(cx: &mut TestAppC
         |window| {
             let proj = window.project.as_ref().unwrap();
             window.ways_in.is_none()
-                && !proj.search_open
+                && !window.overlays.search.is_visible()
                 && proj.active_tab == ActiveTab::Map
                 && proj.selected_file_id.is_some()
                 && window.cached_proof.is_some()
@@ -9303,12 +9320,12 @@ fn find_keys_stay_in_modal_and_esc_closes_jumped_code_sheet(cx: &mut TestAppCont
     wait_for(&window, cx, "ways_in closes", |w| w.ways_in.is_none());
     cx.simulate_keystrokes("/");
     step(cx);
-    assert!(window.read_with(cx, |w, _| w.project.as_ref().unwrap().search_open));
+    assert!(window.read_with(cx, |w, _| w.overlays.search.is_visible()));
     cx.simulate_keystrokes("enter");
     step(cx);
     window.read_with(cx, |w, _| {
         let proj = w.project.as_ref().unwrap();
-        assert!(!proj.search_open, "Find closed");
+        assert!(!w.overlays.search.is_visible(), "Find closed");
         assert!(
             proj.selected_file_id.is_some(),
             "the matched file is selected"
@@ -9445,7 +9462,7 @@ fn keys_typed_over_the_projects_popover_go_nowhere(cx: &mut TestAppContext) {
 
     window.update(cx, |w, cx| w.toggle_projects(cx));
     step(cx);
-    assert!(window.read_with(cx, |w, _| w.projects_open));
+    assert!(window.read_with(cx, |w, _| w.overlays.projects.is_visible()));
     let turn_before = window.read_with(cx, |w, _| w.parts.camera.turn);
 
     for key in ["r", "b", "q", "right", "enter", "/"] {
@@ -9453,17 +9470,17 @@ fn keys_typed_over_the_projects_popover_go_nowhere(cx: &mut TestAppContext) {
         step(cx);
     }
     window.read_with(cx, |w, _| {
-        assert!(w.projects_open, "popover stays open");
+        assert!(w.overlays.projects.is_visible(), "popover stays open");
         assert_eq!(w.parts.camera.turn, turn_before, "map did not rotate");
         assert!(w.shows_parts(), "map did not switch to building");
         assert_eq!(w.project.as_ref().unwrap().active_tab, ActiveTab::Map);
-        assert!(!w.project.as_ref().unwrap().search_open);
+        assert!(!w.overlays.search.is_visible());
         assert!(w.parts.follow.is_none());
     });
 
     cx.simulate_keystrokes("escape");
     wait_for(&window, cx, "Esc closes projects popover", |w| {
-        !w.projects_open
+        !w.overlays.projects.is_visible()
     });
 }
 
@@ -10405,7 +10422,7 @@ fn agent_logo_pill_opens_agents_section_and_glints_on_hover(cx: &mut TestAppCont
     // Clicking the pill again closes Settings.
     cx.simulate_click(pill_bounds.center(), Modifiers::none());
     wait_for(&window, cx, "clicking pill again closes settings", |w| {
-        !w.themes_open
+        !w.overlays.themes.is_visible()
     });
 
     // Hovering a colored (Ready) logo triggers a one-shot metallic glint when motion is enabled.

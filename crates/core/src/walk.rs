@@ -7,11 +7,25 @@ use anyhow::Result;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use ignore::WalkBuilder;
 
-use crate::lang::{classify, FileClass};
+use crate::lang::{classify, FileClass, Lang};
 
 /// Files larger than this are skipped. Real source files are almost never
 /// this big; generated bundles and data dumps often are.
 const MAX_FILE_BYTES: u64 = 1_000_000;
+
+/// Jupyter notebooks often embed base64-encoded PNG plots inside JSON and
+/// routinely exceed 1 MB even for short analytical notebooks.
+pub const MAX_NOTEBOOK_BYTES: u64 = 25_000_000;
+
+/// Maximum byte size allowed for `class`, or `None` for dataset files whose
+/// bodies are never loaded into memory during scanning.
+fn max_bytes_for(class: FileClass) -> Option<u64> {
+    match class {
+        FileClass::Code(Lang::Notebook, _) => Some(MAX_NOTEBOOK_BYTES),
+        FileClass::Dataset => None,
+        _ => Some(MAX_FILE_BYTES),
+    }
+}
 
 /// Folders that are never part of the project's own code, even when the
 /// project has no `.gitignore`.
@@ -114,7 +128,8 @@ pub(crate) fn system_time_ns(time: std::time::SystemTime) -> Option<i64> {
 pub struct WalkResult {
     pub files: Vec<FoundFile>,
     /// Files belonging to the project's languages/configs that exceeded
-    /// `MAX_FILE_BYTES` and were left out.
+    /// their per-class size limit (`MAX_FILE_BYTES`, or `MAX_NOTEBOOK_BYTES`
+    /// for `.ipynb`) and were left out.
     pub skipped_large: Vec<String>,
 }
 
@@ -153,7 +168,8 @@ pub(crate) fn project_walker(root: &Path) -> ignore::Walk {
 }
 
 /// Walk `root`, returning both kept files and any classified files left out
-/// because they exceed `MAX_FILE_BYTES`.
+/// because they exceed their per-class size limit (`MAX_FILE_BYTES`, or
+/// `MAX_NOTEBOOK_BYTES` for `.ipynb`).
 pub fn walk_with_skipped(root: &Path) -> Result<WalkResult> {
     let mut found = Vec::new();
     let mut skipped_large = Vec::new();
@@ -177,9 +193,11 @@ pub fn walk_with_skipped(root: &Path) -> Result<WalkResult> {
         };
         let (size, mtime_ns) = match entry.metadata() {
             Ok(metadata) => {
-                if metadata.len() > MAX_FILE_BYTES {
-                    skipped_large.push(path);
-                    continue;
+                if let Some(limit) = max_bytes_for(class) {
+                    if metadata.len() > limit {
+                        skipped_large.push(path);
+                        continue;
+                    }
                 }
                 let mtime_ns = metadata.modified().ok().and_then(system_time_ns);
                 (metadata.len(), mtime_ns)

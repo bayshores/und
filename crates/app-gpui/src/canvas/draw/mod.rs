@@ -20,7 +20,7 @@ pub mod shape;
 pub mod text;
 
 /// The colors of a box's three visible faces and of its edge lines.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Faces {
     pub top: Hsla,
     /// The side across the second ground axis (y = depth): on the left at

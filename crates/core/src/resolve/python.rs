@@ -9,10 +9,10 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use super::tsjs::{dir_of, ImportTarget};
+use super::tsjs::{dir_of, join_dirs, join_normalized, ImportTarget};
 
 /// Folder names that projects commonly use as the place Python looks in.
-const SOURCE_ROOTS: &[&str] = &["src", "lib", "python", "app"];
+const SOURCE_ROOTS: &[&str] = &["src", "lib", "python", "app", "modules"];
 
 pub struct PythonResolver {
     /// Every `.py` file of the project.
@@ -54,6 +54,17 @@ impl PythonResolver {
 
     /// `source` is the module as written: `a.b`, `.sibling`, `..` and so on.
     pub fn resolve(&self, source: &str, importer: &str) -> ImportTarget {
+        self.resolve_with_roots(source, importer, &[])
+    }
+
+    /// Like `resolve`, also checking any local directories dynamically added to
+    /// `sys.path` in the importing file (for example `sys.path.insert(0, "helpers")`).
+    pub fn resolve_with_roots(
+        &self,
+        source: &str,
+        importer: &str,
+        extra_roots: &[String],
+    ) -> ImportTarget {
         let dots = source.chars().take_while(|c| *c == '.').count();
         let parts: Vec<&str> = source[dots..]
             .split('.')
@@ -85,14 +96,22 @@ impl PythonResolver {
         }
 
         // Try the importing file's folder, then each folder above it. At
-        // every level also look inside `src` and its cousins.
+        // every level also look inside `src`, its cousins, and any `sys.path`
+        // directories declared by the importing file.
         let mut folder = dir_of(importer);
         loop {
             if let Some(path) = self.module_file(folder, &parts) {
                 return ImportTarget::File(path);
             }
+            for root in extra_roots {
+                if let Some(path) =
+                    join_normalized(folder, root).and_then(|dir| self.module_file(&dir, &parts))
+                {
+                    return ImportTarget::File(path);
+                }
+            }
             for root in SOURCE_ROOTS {
-                if let Some(path) = self.module_file(&join(folder, root), &parts) {
+                if let Some(path) = self.module_file(&join_dirs(folder, root), &parts) {
                     return ImportTarget::File(path);
                 }
             }
@@ -112,7 +131,7 @@ impl PythonResolver {
     /// The file for module `parts` inside `folder`: either `a/b.py` or the
     /// package file `a/b/__init__.py`.
     fn module_file(&self, folder: &str, parts: &[&str]) -> Option<String> {
-        let module = join(folder, &parts.join("/"));
+        let module = join_dirs(folder, &parts.join("/"));
         let candidates = if module.is_empty() {
             vec!["__init__.py".to_string()]
         } else {
@@ -121,14 +140,6 @@ impl PythonResolver {
         candidates
             .into_iter()
             .find(|path| self.files.contains(path))
-    }
-}
-
-fn join(a: &str, b: &str) -> String {
-    match (a.is_empty(), b.is_empty()) {
-        (true, _) => b.to_string(),
-        (_, true) => a.to_string(),
-        _ => format!("{a}/{b}"),
     }
 }
 
@@ -222,5 +233,39 @@ mod tests {
         assert_eq!(r.resolve("shop.pay.card", "cart.py"), file("pay/card.py"));
         assert_eq!(r.resolve("shop", "cart.py"), file("__init__.py"));
         assert_eq!(r.resolve("shop.nothing", "cart.py"), ImportTarget::Missing);
+    }
+
+    #[test]
+    fn resolves_extra_sys_path_roots_including_parent_dirs() {
+        let paths: Vec<String> = [
+            "notebooks/analysis.ipynb",
+            "helpers/charts.py",
+            "modules/metrics.py",
+            "utils.py",
+        ]
+        .iter()
+        .map(|p| p.to_string())
+        .collect();
+        let r = PythonResolver::load(Path::new("/code/ds"), &paths);
+        assert_eq!(
+            r.resolve_with_roots("charts", "notebooks/analysis.ipynb", &["../helpers".into()]),
+            file("helpers/charts.py")
+        );
+        assert_eq!(
+            r.resolve_with_roots("utils", "notebooks/analysis.ipynb", &["..".into()]),
+            file("utils.py")
+        );
+        assert_eq!(
+            r.resolve("metrics", "notebooks/analysis.ipynb"),
+            file("modules/metrics.py")
+        );
+        assert_eq!(
+            r.resolve_with_roots(
+                "missing_pkg",
+                "notebooks/analysis.ipynb",
+                &["../../outside".into()],
+            ),
+            ImportTarget::External
+        );
     }
 }

@@ -10,7 +10,7 @@ use super::*;
 use crate::canvas::parts::FeatureKey;
 use crate::canvas::parts_explain::{
     agent_id, continue_estimate_for, should_auto_update, start_for, update_estimate_for, Ended,
-    ExplainRun, Start, Step,
+    ExplainRun, Polled, Start, Step,
 };
 use crate::canvas::parts_frame::{with_commas, ActionKey};
 use crate::sound::{self, Moment};
@@ -40,31 +40,114 @@ fn explain_run_snapshot(run: &ExplainRun) -> ExplainRunSnapshot {
     }
 }
 
+fn running_agent_id(run: Option<&ExplainRun>) -> Option<String> {
+    run.filter(|run| run.step == Step::Running)
+        .map(|run| agent_id(&run.agent))
+}
+
+fn poll_has_changes(
+    before: &Option<ExplainRunSnapshot>,
+    after: &Option<ExplainRunSnapshot>,
+    polled: &Polled,
+) -> bool {
+    polled.stored
+        || polled.ended.is_some()
+        || !polled.gone.is_empty()
+        || polled.said.is_some()
+        || before != after
+}
+
+fn stop_and_clear(slot: &mut Option<ExplainRun>) {
+    if let Some(run) = slot.as_mut() {
+        run.stop();
+    }
+    *slot = None;
+}
+
+fn finish_poll_feedback(polled: &Polled, agent: &str, cx: &mut Context<ShellWindow>) -> bool {
+    match &polled.ended {
+        Some(Ended::Features) | Some(Ended::Lesson(_)) | Some(Ended::Change(_)) => {
+            sound::play(Moment::AgentDone)
+        }
+        Some(Ended::Failed) => sound::play(Moment::Error),
+        Some(Ended::Stopped) => {}
+        None if polled.stored => sound::play(Moment::Answer),
+        None => {}
+    }
+    if let Some(ended) = &polled.ended {
+        if !matches!(ended, Ended::Stopped) {
+            cx.global_mut::<ThemeStore>().set_last_agent(agent);
+        }
+        return false;
+    }
+    true
+}
+
+fn allow_explain_if_ask_once(run: Option<&ExplainRun>, cx: &mut Context<ShellWindow>) {
+    if cx.global::<ThemeStore>().settings.spend == SpendRule::AskOncePerProject {
+        if let Some(run) = run {
+            let (root, agent) = (run.root.clone(), run.agent.clone());
+            cx.global_mut::<ThemeStore>().allow_explain(&root, &agent);
+        }
+    }
+}
+
 impl ShellWindow {
+    /// Returns the open project's root only when its map belongs to this user
+    /// (agents never write into a foreign map someone else made).
+    fn writable_project_root(&self) -> Option<PathBuf> {
+        let proj = self.project.as_ref()?;
+        if proj.foreign
+            || self
+                .parts
+                .picture(&proj.root)
+                .is_some_and(|picture| picture.foreign)
+        {
+            return None;
+        }
+        Some(proj.root.clone())
+    }
+
+    /// Resolves the configured agent and whether to start immediately (vs offer)
+    /// for an Explain run on `root`.
+    fn resolve_explain_start(
+        &self,
+        root: &Path,
+        cx: &Context<Self>,
+    ) -> Option<(und_core::agents::AgentCommand, bool)> {
+        let found = agent_view::found_agents(cx).unwrap_or(&[]).to_vec();
+        match start_for(&cx.global::<ThemeStore>().settings, &found, root) {
+            Start::Nothing => None,
+            Start::Offer(agent) => Some((agent, false)),
+            Start::Run(agent) => Some((agent, true)),
+        }
+    }
+
+    /// Spawns the shared 100 ms background poll loop for an active `ExplainRun`.
+    fn spawn_explain_poll(
+        &self,
+        cx: &mut Context<Self>,
+        poll: fn(&mut Self, &mut Context<Self>) -> bool,
+    ) {
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(POLL_EVERY).await;
+            let going = this.update(cx, poll).unwrap_or(false);
+            if !going {
+                break;
+            }
+        })
+        .detach();
+    }
+
     /// Way 1 on a project with no stored features: the offer, or the run
     /// at once, as the person's settings say. `false` when there is no
     /// agent to run, so way 1 does what it did before.
     pub(super) fn begin_explain(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(proj) = self.project.as_ref() else {
+        let Some(root) = self.writable_project_root() else {
             return false;
         };
-        let root = proj.root.clone();
-        // No agent writes into a map someone else made: the picture offers
-        // to start fresh instead.
-        if proj.foreign
-            || self
-                .parts
-                .picture(&root)
-                .is_some_and(|picture| picture.foreign)
-        {
+        let Some((agent, at_once)) = self.resolve_explain_start(&root, cx) else {
             return false;
-        }
-        let found = agent_view::found_agents(cx).unwrap_or(&[]).to_vec();
-        let start = start_for(&cx.global::<ThemeStore>().settings, &found, &root);
-        let (agent, at_once) = match start {
-            Start::Nothing => return false,
-            Start::Offer(agent) => (agent, false),
-            Start::Run(agent) => (agent, true),
         };
         self.parts
             .begin_explain(ExplainRun::offer(&root, None, agent));
@@ -89,12 +172,8 @@ impl ShellWindow {
         let Some(path) = self.parts.open_block_path().map(str::to_string) else {
             return false;
         };
-        let found = agent_view::found_agents(cx).unwrap_or(&[]).to_vec();
-        let start = start_for(&cx.global::<ThemeStore>().settings, &found, &root);
-        let (agent, at_once) = match start {
-            Start::Nothing => return false,
-            Start::Offer(agent) => (agent, false),
-            Start::Run(agent) => (agent, true),
+        let Some((agent, at_once)) = self.resolve_explain_start(&root, cx) else {
+            return false;
         };
         if !self
             .parts
@@ -138,12 +217,8 @@ impl ShellWindow {
             .diff_hash
             .clone()
             .unwrap_or_else(|| und_core::explain::change_hash(&parts));
-        let found = agent_view::found_agents(cx).unwrap_or(&[]).to_vec();
-        let start = start_for(&cx.global::<ThemeStore>().settings, &found, &root);
-        let (agent, at_once) = match start {
-            Start::Nothing => return false,
-            Start::Offer(agent) => (agent, false),
-            Start::Run(agent) => (agent, true),
+        let Some((agent, at_once)) = self.resolve_explain_start(&root, cx) else {
+            return false;
         };
         self.change_run = Some(ExplainRun::offer_change(&root, None, Some(since), agent));
         self.change_run_hash = Some(diff_hash);
@@ -156,11 +231,7 @@ impl ShellWindow {
 
     /// Accepts the change-explanation offer on the Changes tab ("Explain it").
     pub(super) fn confirm_change_explain(&mut self, cx: &mut Context<Self>) {
-        let allow = cx.global::<ThemeStore>().settings.spend == SpendRule::AskOncePerProject;
-        if let Some(run) = self.change_run.as_ref().filter(|_| allow) {
-            let (root, agent) = (run.root.clone(), run.agent.clone());
-            cx.global_mut::<ThemeStore>().allow_explain(&root, &agent);
-        }
+        allow_explain_if_ask_once(self.change_run.as_ref(), cx);
         self.start_change_explain(cx);
     }
 
@@ -171,10 +242,7 @@ impl ShellWindow {
 
     /// Dismisses a change-explanation offer or failed row ("Not now").
     pub(super) fn dismiss_change_explain(&mut self, cx: &mut Context<Self>) {
-        if let Some(run) = self.change_run.as_mut() {
-            run.stop();
-        }
-        self.change_run = None;
+        stop_and_clear(&mut self.change_run);
         self.change_run_hash = None;
         cx.notify();
     }
@@ -191,21 +259,12 @@ impl ShellWindow {
     /// (`Job::update`). `false` when nothing is out of date, a run is
     /// already going, or the map is foreign.
     pub(super) fn start_update(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(proj) = self.project.as_ref() else {
-            return false;
-        };
         if self.parts.explain.is_some() {
             return false;
         }
-        let root = proj.root.clone();
-        if proj.foreign
-            || self
-                .parts
-                .picture(&root)
-                .is_some_and(|picture| picture.foreign)
-        {
+        let Some(root) = self.writable_project_root() else {
             return false;
-        }
+        };
         let Some(out) = self.parts.active_out_of_date().cloned() else {
             return false;
         };
@@ -240,21 +299,12 @@ impl ShellWindow {
     /// is missing, a run is already going, no agent is chosen, or the map is
     /// foreign.
     pub(super) fn start_continue(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(proj) = self.project.as_ref() else {
-            return false;
-        };
         if self.parts.explain.is_some() {
             return false;
         }
-        let root = proj.root.clone();
-        if proj.foreign
-            || self
-                .parts
-                .picture(&root)
-                .is_some_and(|picture| picture.foreign)
-        {
+        let Some(root) = self.writable_project_root() else {
             return false;
-        }
+        };
         let keys = self.parts.stopped_missing_ways().to_vec();
         if keys.is_empty() {
             return false;
@@ -359,16 +409,7 @@ impl ShellWindow {
             cx.notify();
             return;
         }
-        cx.spawn(async move |this, cx| loop {
-            cx.background_executor().timer(POLL_EVERY).await;
-            let going = this
-                .update(cx, |view, cx| view.poll_explain(cx))
-                .unwrap_or(false);
-            if !going {
-                break;
-            }
-        })
-        .detach();
+        self.spawn_explain_poll(cx, Self::poll_explain);
         cx.notify();
     }
 
@@ -381,16 +422,7 @@ impl ShellWindow {
             cx.notify();
             return;
         }
-        cx.spawn(async move |this, cx| loop {
-            cx.background_executor().timer(POLL_EVERY).await;
-            let going = this
-                .update(cx, |view, cx| view.poll_lesson_explain(cx))
-                .unwrap_or(false);
-            if !going {
-                break;
-            }
-        })
-        .detach();
+        self.spawn_explain_poll(cx, Self::poll_lesson_explain);
         cx.notify();
     }
 
@@ -403,16 +435,7 @@ impl ShellWindow {
             cx.notify();
             return;
         }
-        cx.spawn(async move |this, cx| loop {
-            cx.background_executor().timer(POLL_EVERY).await;
-            let going = this
-                .update(cx, |view, cx| view.poll_change_explain(cx))
-                .unwrap_or(false);
-            if !going {
-                break;
-            }
-        })
-        .detach();
+        self.spawn_explain_poll(cx, Self::poll_change_explain);
         cx.notify();
     }
 
@@ -423,13 +446,7 @@ impl ShellWindow {
             return false;
         };
         let (index, name) = (Arc::clone(&proj.index), proj.name.clone());
-        let Some(agent) = self
-            .parts
-            .explain
-            .as_ref()
-            .filter(|run| run.step == Step::Running)
-            .map(|run| agent_id(&run.agent))
-        else {
+        let Some(agent) = running_agent_id(self.parts.explain.as_ref()) else {
             return false;
         };
         let was_recipe = self
@@ -440,13 +457,25 @@ impl ShellWindow {
         let before = self.parts.explain.as_ref().map(explain_run_snapshot);
         let polled = self.parts.poll_explain(&index, &name);
         let after = self.parts.explain.as_ref().map(explain_run_snapshot);
-        let changed = polled.stored
-            || polled.ended.is_some()
-            || !polled.gone.is_empty()
-            || polled.said.is_some()
-            || before != after;
+        let changed = poll_has_changes(&before, &after, &polled);
         if polled.stored || polled.ended.is_some() {
             self.sync_recent_explain_progress(cx);
+            let on_story = self
+                .project
+                .as_ref()
+                .is_some_and(|p| p.active_tab == ActiveTab::Story);
+            if polled.ended.is_some() || on_story {
+                self.refresh_story_from_store(cx);
+            } else {
+                self.story_dirty = true;
+            }
+            // If Quiz hasn't had any user answers yet, mark it uninitialized so
+            // opening Quiz picks up concept-aware explained questions.
+            if let Some(proj) = self.project.as_mut() {
+                if proj.quiz.outcomes.iter().all(Option::is_none) {
+                    proj.quiz.initialized = false;
+                }
+            }
         }
         let mut recipe_error = None;
         if was_recipe {
@@ -463,22 +492,7 @@ impl ShellWindow {
             self.sync_make_yours_run(&polled, was_recipe, recipe_error, cx);
             cx.notify();
         }
-        match &polled.ended {
-            Some(Ended::Features) | Some(Ended::Lesson(_)) | Some(Ended::Change(_)) => {
-                sound::play(Moment::AgentDone)
-            }
-            Some(Ended::Failed) => sound::play(Moment::Error),
-            Some(Ended::Stopped) => {}
-            None if polled.stored => sound::play(Moment::Answer),
-            None => {}
-        }
-        if let Some(ended) = &polled.ended {
-            if !matches!(ended, Ended::Stopped) {
-                cx.global_mut::<ThemeStore>().set_last_agent(&agent);
-            }
-            return false;
-        }
-        true
+        finish_poll_feedback(&polled, &agent, cx)
     }
 
     /// Reads the file-lesson run's news. `false` once there is nothing more
@@ -488,51 +502,22 @@ impl ShellWindow {
             return false;
         };
         let index = Arc::clone(&proj.index);
-        let Some(agent) = self
-            .parts
-            .lesson_run
-            .as_ref()
-            .filter(|run| run.step == Step::Running)
-            .map(|run| agent_id(&run.agent))
-        else {
+        let Some(agent) = running_agent_id(self.parts.lesson_run.as_ref()) else {
             return false;
         };
         let before = self.parts.lesson_run.as_ref().map(explain_run_snapshot);
         let polled = self.parts.poll_lesson(&index);
         let after = self.parts.lesson_run.as_ref().map(explain_run_snapshot);
-        let changed = polled.stored
-            || polled.ended.is_some()
-            || !polled.gone.is_empty()
-            || polled.said.is_some()
-            || before != after;
-        if changed {
+        if poll_has_changes(&before, &after, &polled) {
             cx.notify();
         }
-        match &polled.ended {
-            Some(Ended::Lesson(_)) => sound::play(Moment::AgentDone),
-            Some(Ended::Failed) => sound::play(Moment::Error),
-            Some(Ended::Stopped) | Some(Ended::Features) | Some(Ended::Change(_)) => {}
-            None if polled.stored => sound::play(Moment::Answer),
-            None => {}
-        }
-        if let Some(ended) = &polled.ended {
-            if !matches!(ended, Ended::Stopped) {
-                cx.global_mut::<ThemeStore>().set_last_agent(&agent);
-            }
-            return false;
-        }
-        true
+        finish_poll_feedback(&polled, &agent, cx)
     }
 
     /// Reads the change-explanation run's news. `false` once there is nothing
     /// more to read.
     fn poll_change_explain(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(agent) = self
-            .change_run
-            .as_ref()
-            .filter(|run| run.step == Step::Running)
-            .map(|run| agent_id(&run.agent))
-        else {
+        let Some(agent) = running_agent_id(self.change_run.as_ref()) else {
             return false;
         };
         let before = self.change_run.as_ref().map(explain_run_snapshot);
@@ -540,18 +525,12 @@ impl ShellWindow {
             return false;
         };
         let after = self.change_run.as_ref().map(explain_run_snapshot);
-        let changed = polled.stored
-            || polled.ended.is_some()
-            || !polled.gone.is_empty()
-            || polled.said.is_some()
-            || before != after;
-        if changed {
+        if poll_has_changes(&before, &after, &polled) {
             cx.notify();
         }
+        let going = finish_poll_feedback(&polled, &agent, cx);
         match polled.ended {
             Some(Ended::Change(explanation)) => {
-                sound::play(Moment::AgentDone);
-                cx.global_mut::<ThemeStore>().set_last_agent(&agent);
                 if let Some(proj) = self.project.as_mut() {
                     if proj.changes.diff_hash == self.change_run_hash {
                         proj.changes.explanation = Some(explanation);
@@ -559,27 +538,14 @@ impl ShellWindow {
                 }
                 self.change_run = None;
                 self.change_run_hash = None;
-                return false;
             }
-            Some(Ended::Stopped) => {
+            Some(Ended::Stopped | Ended::Features | Ended::Lesson(_)) => {
                 self.change_run = None;
                 self.change_run_hash = None;
-                return false;
             }
-            Some(Ended::Failed) => {
-                sound::play(Moment::Error);
-                cx.global_mut::<ThemeStore>().set_last_agent(&agent);
-                return false;
-            }
-            Some(Ended::Features) | Some(Ended::Lesson(_)) => {
-                self.change_run = None;
-                self.change_run_hash = None;
-                return false;
-            }
-            None if polled.stored => sound::play(Moment::Answer),
-            None => {}
+            Some(Ended::Failed) | None => {}
         }
-        true
+        going
     }
 
     /// The window closes: its agent stops, with everything it started,
@@ -587,18 +553,9 @@ impl ShellWindow {
     /// sets its stop flag (`RunThread`), which `und_core::agents::run`
     /// reads.
     pub(super) fn stop_explain(&mut self) {
-        if let Some(run) = self.parts.explain.as_mut() {
-            run.stop();
-        }
-        self.parts.explain = None;
-        if let Some(run) = self.parts.lesson_run.as_mut() {
-            run.stop();
-        }
-        self.parts.lesson_run = None;
-        if let Some(run) = self.change_run.as_mut() {
-            run.stop();
-        }
-        self.change_run = None;
+        stop_and_clear(&mut self.parts.explain);
+        stop_and_clear(&mut self.parts.lesson_run);
+        stop_and_clear(&mut self.change_run);
         self.change_run_hash = None;
     }
 
@@ -607,17 +564,12 @@ impl ShellWindow {
         let is_lesson = self.parts.explain.is_none() && self.parts.lesson_run.is_some();
         match key {
             ActionKey::Explain => {
-                let allow =
-                    cx.global::<ThemeStore>().settings.spend == SpendRule::AskOncePerProject;
                 let active = if is_lesson {
                     self.parts.lesson_run.as_ref()
                 } else {
                     self.parts.explain.as_ref()
                 };
-                if let Some(run) = active.filter(|_| allow) {
-                    let (root, agent) = (run.root.clone(), run.agent.clone());
-                    cx.global_mut::<ThemeStore>().allow_explain(&root, &agent);
-                }
+                allow_explain_if_ask_once(active, cx);
                 if is_lesson {
                     self.start_lesson_explain(cx);
                 } else {

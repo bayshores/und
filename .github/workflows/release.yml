@@ -410,6 +410,39 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+  # Dedicated macOS QA gate running in parallel with release builds/packaging:
+  # keeps `app-gpui-mac-build` clean and within the 6m budget (no `gpui`
+  # `test-support` ThinLTO rebuild or `qa-capture` code inside shipped binaries)
+  # and uses its own `gpui-macos-qa` dev-profile cache.
+  macos-qa:
+    name: GPUI macOS QA gate (arm64)
+    runs-on: macos-latest
+    timeout-minutes: 15
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: gpui-macos-qa
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Run macOS GPUI QA tests (arm64)
+        run: cargo test -p und-app-gpui
+      - name: Offscreen macOS Metal PNG QA gate (arm64)
+        run: |
+          qa_out="$RUNNER_TEMP/macos-qa-pngs"
+          mkdir -p "$qa_out"
+          cargo run -p und-app-gpui --features qa-capture -- --qa-capture "$qa_out" --qa-spike
+          ls -la "$qa_out"
+      - uses: actions/upload-artifact@v4
+        if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
+        with:
+          name: macos-qa-pngs
+          path: ${{ runner.temp }}/macos-qa-pngs/*.png
+          if-no-files-found: error
+          retention-days: 3
+
   app-gpui-mac-package:
     name: GPUI desktop app (macos-package)
     if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
@@ -606,7 +639,7 @@ jobs:
   publish:
     name: Draft release
     if: startsWith(github.ref, 'refs/tags/')
-    needs: [cli, app-gpui-package, app-gpui-mac-package]
+    needs: [cli, app-gpui-package, app-gpui-mac-package, macos-qa]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

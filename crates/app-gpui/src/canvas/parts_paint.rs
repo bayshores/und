@@ -21,7 +21,7 @@ use crate::canvas::draw::button::paint_button;
 use crate::canvas::draw::shape::{
     fill_ellipse_at, fill_polygon_at, stroke_line, stroke_rings_at, Pt,
 };
-use crate::canvas::parts::{ModeNow, PartsMemo, PartsPicture};
+use crate::canvas::parts::{CachedFrameKey, ModeNow, PartsMemo, PartsPicture};
 use crate::canvas::parts_frame::{
     build_frame, ActionKey, DrawOp, FrameInput, Measure, PartsColors,
 };
@@ -396,6 +396,18 @@ pub fn ellipse_points(center: Pt, rx: f32, ry: f32) -> Vec<Pt> {
 
 /// Paints the commands, each moved by `origin`.
 pub fn paint_ops(ops: &[DrawOp], origin: Pt, window: &mut Window, cx: &mut App) {
+    paint_ops_on(ops, origin, gpui::hsla(0.0, 0.0, 0.05, 1.0), window, cx);
+}
+
+/// Paints the commands onto a canvas with background `canvas_bg` (used for
+/// theme-matched image opacity veils on both dark and light themes).
+pub fn paint_ops_on(
+    ops: &[DrawOp],
+    origin: Pt,
+    canvas_bg: Hsla,
+    window: &mut Window,
+    cx: &mut App,
+) {
     let vp_size = window.viewport_size();
     let viewport = Bounds {
         origin: point(0.0, 0.0),
@@ -536,7 +548,7 @@ pub fn paint_ops(ops: &[DrawOp], origin: Pt, window: &mut Window, cx: &mut App) 
                     false,
                 );
                 if *alpha < 0.99 {
-                    let veil = gpui::hsla(0.0, 0.0, 0.05, (1.0 - *alpha).clamp(0.0, 1.0));
+                    let veil = canvas_bg.opacity((1.0 - *alpha).clamp(0.0, 1.0));
                     window.paint_quad(fill(target, veil).corner_radii(px(*radius)));
                 }
             }
@@ -568,6 +580,10 @@ pub struct PartsCanvasProps {
     /// While the picture by feature changes its look: the old picture and
     /// seconds since the change began (`PartsState::fading`).
     pub fading: Option<(Rc<PartsPicture>, f32)>,
+    /// `true` when `PartsState` is completely settled (no active animations or
+    /// entrance/bridge-light motion), so the built `Frame` can be cached and
+    /// reused across non-canvas repaints.
+    pub cache_settled: bool,
     pub memo: Rc<RefCell<PartsMemo>>,
     pub painted_at: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub actions: PartsActions,
@@ -586,6 +602,7 @@ pub fn render_parts_canvas(props: PartsCanvasProps) -> AnyElement {
         over_button,
         mode,
         fading,
+        cache_settled,
         memo,
         painted_at,
         actions,
@@ -640,7 +657,45 @@ pub fn render_parts_canvas(props: PartsCanvasProps) -> AnyElement {
                     painted_at.set(Some(bounds));
                     let origin = point(f32::from(bounds.origin.x), f32::from(bounds.origin.y));
                     let room = (f32::from(bounds.size.width), f32::from(bounds.size.height));
-                    let follow = memo.borrow().follow();
+                    let local_pointer = pointer
+                        .map(|p| point(f32::from(p.x) - origin.x, f32::from(p.y) - origin.y));
+                    let scale = window.scale_factor();
+                    let (follow, memo_following) = {
+                        let m = memo.borrow();
+                        (m.follow(), m.following)
+                    };
+                    let can_cache_inputs = cache_settled
+                        && fading.is_none()
+                        && press.is_none()
+                        && (reduce_motion || t >= crate::anim::motion::BUILD_END)
+                        && mode.is_settled_for_cache(reduce_motion);
+                    if can_cache_inputs && !memo_following {
+                        let hit = {
+                            let m = memo.borrow();
+                            m.cached_frame.as_ref().is_some_and(|(k, _)| {
+                                k.matches(
+                                    &picture,
+                                    camera,
+                                    room,
+                                    scale,
+                                    reduce_motion,
+                                    &colors,
+                                    local_pointer,
+                                    follow,
+                                    &mode,
+                                )
+                            })
+                        };
+                        if hit {
+                            let mut m = memo.borrow_mut();
+                            m.origin = Some(origin);
+                            if let Some((_, ops)) = m.cached_frame.as_ref() {
+                                paint_ops_on(ops, origin, colors.canvas, window, cx);
+                            }
+                            return;
+                        }
+                    }
+
                     let (scene, words) = mode.scene(&picture);
                     let input = FrameInput {
                         scene,
@@ -650,8 +705,7 @@ pub fn render_parts_canvas(props: PartsCanvasProps) -> AnyElement {
                         size: room,
                         t,
                         reduce_motion,
-                        pointer: pointer
-                            .map(|p| point(f32::from(p.x) - origin.x, f32::from(p.y) - origin.y)),
+                        pointer: local_pointer,
                         press,
                         follow,
                         mode: mode.with(&picture, room.0, reduce_motion),
@@ -685,24 +739,46 @@ pub fn render_parts_canvas(props: PartsCanvasProps) -> AnyElement {
                                 &WindowMeasure { window },
                             );
                             let ops = crate::canvas::parts_looks::fading(before.ops, *since);
-                            paint_ops(&ops, origin, window, cx);
+                            paint_ops_on(&ops, origin, colors.canvas, window, cx);
                         }
                     }
-                    paint_ops(&frame.ops, origin, window, cx);
+                    paint_ops_on(&frame.ops, origin, colors.canvas, window, cx);
                     let mut memo = memo.borrow_mut();
                     memo.cannot = frame.cannot;
                     memo.hover_hull = frame.hover_hull;
                     memo.tray = frame.tray;
                     memo.tray_well = frame.tray_well;
                     memo.pointed = frame.pointed;
-                    memo.take(
+                    memo.take_with_screens(
                         frame.view,
                         frame.hits,
                         frame.notes,
+                        &frame.screen_goals,
+                        mode.orbiting,
                         origin,
                         reduce_motion,
                         room,
                     );
+                    if can_cache_inputs && !memo.following {
+                        let post_follow = memo.follow();
+                        let mut cached_mode = mode.clone();
+                        cached_mode.note_sides = memo.note_sides;
+                        cached_mode.screen_anchors = memo.screen_anchors();
+                        let key = CachedFrameKey::new(
+                            Rc::clone(&picture),
+                            camera,
+                            room,
+                            scale,
+                            reduce_motion,
+                            colors,
+                            local_pointer,
+                            post_follow,
+                            cached_mode,
+                        );
+                        memo.cached_frame = Some((key, frame.ops));
+                    } else {
+                        memo.cached_frame = None;
+                    }
                 },
             )
             .absolute()

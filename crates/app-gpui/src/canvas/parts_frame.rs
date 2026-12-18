@@ -28,7 +28,7 @@ use crate::anim::motion::{
 use crate::canvas::draw::button::{
     ButtonColors, ButtonDrawing, EDGE as BUTTON_EDGE, HEIGHT as BUTTON_HEIGHT,
 };
-use crate::canvas::draw::note::{note_backing_bounds, DOT_RADIUS, NOTE_BACKING_RADIUS, TEXT_GAP};
+use crate::canvas::draw::note::{note_backing_bounds, DOT_RADIUS, NOTE_BACKING_RADIUS};
 use crate::canvas::draw::shape::{ring_contains, Pt};
 use crate::canvas::draw::text::{wrap_words, Word};
 use crate::canvas::draw::Faces;
@@ -39,11 +39,30 @@ use crate::canvas::parts_buttons::{
 use crate::canvas::parts_commands::CommandWords;
 use crate::canvas::parts_features::{self as features, ExplainedMode, Progress};
 use crate::canvas::parts_follow::{
-    faces_for, flag_ops, name_color, walk_explain_height, walk_explain_ops, Following, Look,
-    StopOn, WalkExplainView, Way, WALK_EXPLAIN_GAP,
+    faces_for, flag_ops, name_color, walk_explain_box_bounds, walk_explain_height,
+    walk_explain_ops, walk_warning_pill_ops, walk_warning_pill_plan, Following, Look, StopOn,
+    WalkExplainView, Way, WALK_EXPLAIN_GAP, WALK_WARNING_PILL_GAP,
 };
 use crate::canvas::parts_found::FoundState;
+pub(crate) use crate::canvas::parts_geom::{
+    bounds_of, box_outline, contains, overlaps, scene_bounded_hulls, BoundedHull,
+};
+#[cfg(test)]
+pub(crate) use crate::canvas::parts_geom::{length_inside, rect_meets_outline};
+#[cfg(test)]
+use crate::canvas::parts_labels::tag_candidates;
+use crate::canvas::parts_labels::{
+    bridge_point, deoverlap_feature_names, file_name_place, file_name_place_if, ground_name_at,
+    place_ground_name, place_tags, rest_block_names, tag_places_at_rest_with, TagPlace,
+};
 use crate::canvas::parts_looks as looks;
+#[cfg(test)]
+use crate::canvas::parts_notes::leader_end;
+use crate::canvas::parts_notes::{
+    busy_shapes, choose_note_place, ground_dot, keep_inside, leader_end_avoiding, line_is_free,
+    line_meets_box, note_offset, note_origin, rect_hull, Busy, CHANGED_NOTES, LEADER_CLEAR,
+    NOTES_APART, NOTE_ROOM_GAP,
+};
 use crate::canvas::parts_tray;
 use crate::canvas::stack::StackCamera;
 use crate::theme::{ThemeMode, ThemeTokens};
@@ -61,7 +80,7 @@ pub const FIRST_CAMERA: StackCamera = StackCamera {
 /// Where the top line and the key row start from the left edge.
 const LEFT: f32 = 36.0;
 /// The top of the top line.
-const LINE_TOP: f32 = 32.0;
+pub(crate) const LINE_TOP: f32 = 32.0;
 const LINE_SIZE: f32 = 26.0;
 const LINE_HEIGHT: f32 = 32.5;
 /// Smaller headline size used for long sentences (such as file lesson parts
@@ -88,36 +107,36 @@ const NAME_ROOM_SIDE: f32 = 24.0;
 /// The room left at each end of a block's name on its top face.
 const NAME_END_ROOM: f32 = 6.0;
 /// A note keeps this far from the edges and from other text.
-const EDGE: f32 = 16.0;
-const NOTE_PAD: f32 = 8.0;
+pub(crate) const EDGE: f32 = 16.0;
+pub(crate) const NOTE_PAD: f32 = 8.0;
 /// The least room between a note and a part's name, in every direction.
 pub(crate) const PART_NAME_CLEAR: f32 = 48.0;
 const NOTE_SIZE: f32 = 16.0;
-const NOTE_HEIGHT: f32 = 23.2;
+pub(crate) const NOTE_HEIGHT: f32 = 23.2;
 /// The code place under a note's sentence.
 const PLACE_SIZE: f32 = 15.0;
-const NOTE_WIDTH: f32 = 380.0;
-const WARNING_WIDTH: f32 = 300.0;
+pub(crate) const NOTE_WIDTH: f32 = 380.0;
+pub(crate) const WARNING_WIDTH: f32 = 300.0;
 /// Names on blocks, beside slabs and on bridges, in the code font.
 pub(crate) const BLOCK_NAME_SIZE: f32 = 11.0;
 /// How much smaller a block's name may get to fit on its roof.
-const MIN_NAME_SHRINK: f32 = 8.0 / BLOCK_NAME_SIZE;
-const FILE_NAME_SIZE: f32 = 11.0;
-const TAG_SIZE: f32 = 11.5;
-const TAG_HEIGHT: f32 = 19.0;
+pub(crate) const MIN_NAME_SHRINK: f32 = 8.0 / BLOCK_NAME_SIZE;
+pub(crate) const FILE_NAME_SIZE: f32 = 11.0;
+pub(crate) const TAG_SIZE: f32 = 11.5;
+pub(crate) const TAG_HEIGHT: f32 = 19.0;
 /// How much room two bridge tags keep between them, in pixels.
-const TAG_GAP: f32 = 6.0;
+pub(crate) const TAG_GAP: f32 = 6.0;
 /// How far a bridge tag keeps from any block, file, ground or feature name.
-const TAG_NAME_GAP: f32 = 4.0;
+pub(crate) const TAG_NAME_GAP: f32 = 4.0;
 /// How far a bridge tag keeps from any block's outline.
-const TAG_BLOCK_CLEAR: f32 = 2.0;
+pub(crate) const TAG_BLOCK_CLEAR: f32 = 2.0;
 /// How far above its bridge's middle a tag's middle stands.
-const TAG_RISE: f32 = 26.0;
+pub(crate) const TAG_RISE: f32 = 26.0;
 const GROUND_NAME_SIZE: f32 = 18.0;
 /// How strong the signs of the commands not followed are drawn.
 const SIGN_DIM: f32 = 0.3;
 /// The height of a ground's name.
-const GROUND_NAME_HEIGHT: f32 = 26.0;
+pub(crate) const GROUND_NAME_HEIGHT: f32 = 26.0;
 /// The least room between a ground's name and an edge of the window or
 /// the panel.
 pub(crate) const NAME_EDGE: f32 = 24.0;
@@ -187,6 +206,7 @@ pub enum Thing {
     /// The code tray of a followed way: the file's place, the code and
     /// the bar behind the lit line.
     PanelPlace,
+    TrayOpenFile,
     PanelCode,
     PanelBand,
     /// The glass tray of a walked step's code (`parts_tray`).
@@ -220,6 +240,8 @@ pub enum Thing {
     Refused,
     /// The inline typed line at the last stop of a feature's walk.
     WalkExplain,
+    /// Compact clickable warning/note pill for a walk stop.
+    WalkWarningPill,
     /// The paragraph the person can say out loud (board C2).
     Said,
     /// The gold edge of a block whose function went dim (board C2).
@@ -612,7 +634,7 @@ impl ActionKey {
             ActionKey::KeepMap => "Keep this map",
             ActionKey::WalkFile => "Walk this file",
             ActionKey::ExplainFile => "Explain this file",
-            ActionKey::AddScreen => "Add a screenshot",
+            ActionKey::AddScreen => "Add visual",
             ActionKey::PickScreenCandidate => "Use this image",
             ActionKey::ChooseScreenFile => "Choose another file",
             ActionKey::KeepScreen => "Keep",
@@ -781,6 +803,12 @@ pub enum Target {
     ScreenCandidate(usize),
     /// A clickable A/B/C/D choice badge on the Quiz / Catch-Up 3D picture.
     QuizChoice(usize),
+    /// The framed Step 11 input box for typing a feature explanation.
+    WalkExplainInput,
+    /// Clickable warning/note pill in a walkthrough header.
+    WalkWarningPill,
+    /// Clickable `"Open file"` action in the code tray header.
+    TrayOpenFile,
 }
 
 /// A place the pointer can point at. Words of one run share a `group`.
@@ -803,6 +831,8 @@ pub struct NoteOut {
     pub goal: Pt,
     /// The rectangle of the sentence.
     pub bounds: Bounds<f32>,
+    /// Whether the sentence was placed to the left of its leader line.
+    pub on_left: bool,
 }
 
 /// How the scene lands on screen in this frame.
@@ -1185,7 +1215,7 @@ impl PartsWords {
 }
 
 /// The colors of the picture, from the theme.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PartsColors {
     pub canvas: Hsla,
     pub text: Hsla,
@@ -1509,10 +1539,6 @@ pub struct PartsMode<'a> {
     pub walk_explain: Option<WalkExplainView<'a>>,
     /// Screenshots standing in the picture (board B7).
     pub screens: &'a [crate::canvas::screens::LoadedScreen],
-    /// True when the project has a web, phone, or desktop app part, so B3's
-    /// changing fourth button offers `S` ("Add a screenshot") while no
-    /// screenshots are stored yet (#282, #285).
-    pub has_app: bool,
     /// Point-at-code state while adding a screenshot (#285).
     pub pending_screen: Option<crate::canvas::screens::PendingScreenView<'a>>,
     /// Project image picker shown before the file chooser when project
@@ -1535,6 +1561,14 @@ pub struct PartsMode<'a> {
     pub general: bool,
     /// Non-Map workspace tab focus state (Story, Quiz, Changes, Catch-Up).
     pub tab_focus: Option<&'a crate::canvas::parts::TabFocus>,
+    /// True when the walkthrough step's warning/note pill is expanded.
+    pub walk_warning_expanded: bool,
+    /// Previous `on_left` side per note slot (`NoteKind::index`) for side hysteresis.
+    pub note_sides: [Option<bool>; 3],
+    /// True while the user is actively orbiting/dragging the 3D scene.
+    pub orbiting: bool,
+    /// Spring-damped previous resting origins for expanded 3D visual cards.
+    pub screen_anchors: &'a [(i64, Pt)],
 }
 
 /// The selected feature as the frame draws it.
@@ -1598,26 +1632,26 @@ impl RunRow<'_> {
     /// sentence with the file path in monospace.
     fn top_line_pieces(self, colors: &PartsColors, size: f32) -> Option<Vec<Piece>> {
         match self {
-            RunRow::Failed { error } => Some(vec![Piece::plain(error, colors.claim, size).bold()]),
+            RunRow::Failed { error } => Some(vec![Piece::plain(error, colors.claim, size)]),
             RunRow::Offer {
                 agent,
                 target: RunTarget::Lesson(path),
                 ..
             } => Some(vec![
-                Piece::plain(agent, colors.accent, size).bold(),
-                Piece::plain("can read", colors.text, size).bold(),
-                Piece::plain(path, colors.text, size).mono().bold().whole(),
-                Piece::plain("and explain it part by part", colors.text, size).bold(),
+                Piece::plain(agent, colors.accent, size),
+                Piece::plain("can read", colors.text, size),
+                Piece::plain(path, colors.text, size).mono().whole(),
+                Piece::plain("and explain it part by part", colors.text, size),
             ]),
             RunRow::Working {
                 agent,
                 target: RunTarget::Lesson(path),
                 ..
             } => Some(vec![
-                Piece::plain(agent, colors.accent, size).bold(),
-                Piece::plain("is reading", colors.text, size).bold(),
-                Piece::plain(path, colors.text, size).mono().bold().whole(),
-                Piece::plain("to explain it part by part", colors.text, size).bold(),
+                Piece::plain(agent, colors.accent, size),
+                Piece::plain("is reading", colors.text, size),
+                Piece::plain(path, colors.text, size).mono().whole(),
+                Piece::plain("to explain it part by part", colors.text, size),
             ]),
             RunRow::Offer {
                 target: RunTarget::Project | RunTarget::Recipe | RunTarget::Change,
@@ -1696,6 +1730,9 @@ pub struct Frame {
     pub tray: Option<Bounds<f32>>,
     /// The code well inside the tray at rest, for scrollbar dragging.
     pub tray_well: Option<Bounds<f32>>,
+    /// Resting origins of expanded 3D visual cards, fed back into `PartsMemo`
+    /// for smooth spring-damped anchoring across frames.
+    pub screen_goals: Vec<(i64, Pt)>,
 }
 
 /// Where a carried block hovers: `h` px over its footprint and `dx` px to
@@ -1982,20 +2019,6 @@ pub(crate) fn piece_boxes(laid: &Laid) -> Vec<(usize, Bounds<f32>)> {
     boxes
 }
 
-pub(crate) fn overlaps(a: &Bounds<f32>, b: &Bounds<f32>, pad: f32) -> bool {
-    a.origin.x < b.origin.x + b.size.width + pad
-        && b.origin.x < a.origin.x + a.size.width + pad
-        && a.origin.y < b.origin.y + b.size.height + pad
-        && b.origin.y < a.origin.y + a.size.height + pad
-}
-
-fn contains(area: &Bounds<f32>, at: Pt) -> bool {
-    at.x >= area.origin.x
-        && at.x < area.origin.x + area.size.width
-        && at.y >= area.origin.y
-        && at.y < area.origin.y + area.size.height
-}
-
 fn shifted(bounds: Bounds<f32>, origin: Pt) -> Bounds<f32> {
     Bounds {
         origin: point(bounds.origin.x + origin.x, bounds.origin.y + origin.y),
@@ -2061,10 +2084,8 @@ fn top_line_pieces(
             format!("has {count} main parts")
         };
         return vec![
-            Piece::plain(&words.project, colors.accent, LINE_SIZE)
-                .bold()
-                .naming(Names::Project),
-            Piece::plain(&rest, colors.text, LINE_SIZE).bold(),
+            Piece::plain(&words.project, colors.accent, LINE_SIZE).naming(Names::Project),
+            Piece::plain(&rest, colors.text, LINE_SIZE),
         ];
     }
     let sends = scene
@@ -2090,10 +2111,8 @@ fn top_line_pieces(
     };
     let rest = format!("is {} {sends} that talks to {to}", article(&sends));
     vec![
-        Piece::plain(&words.project, colors.accent, LINE_SIZE)
-            .bold()
-            .naming(Names::Project),
-        Piece::plain(&rest, colors.text, LINE_SIZE).bold(),
+        Piece::plain(&words.project, colors.accent, LINE_SIZE).naming(Names::Project),
+        Piece::plain(&rest, colors.text, LINE_SIZE),
     ]
 }
 
@@ -2208,40 +2227,6 @@ impl PartsColors {
 // Where a box is on the screen
 // ---------------------------------------------------------------------------
 
-/// The outline of box `a` on the screen: the convex hull of its eight
-/// corners, in order around it.
-pub(crate) fn box_outline(view: &FrameView, a: &Box3) -> Vec<Pt> {
-    let mut points: Vec<Pt> = Vec::with_capacity(8);
-    for x in [a.x, a.x + a.width] {
-        for y in [a.y, a.y + a.height] {
-            for z in [a.z, a.z + a.depth] {
-                points.push(view.at(x, y, z));
-            }
-        }
-    }
-    points.sort_by(|p, q| p.x.total_cmp(&q.x).then(p.y.total_cmp(&q.y)));
-    let cross = |o: Pt, a: Pt, b: Pt| (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
-    let mut hull: Vec<Pt> = Vec::new();
-    for pass in 0..2 {
-        let start = hull.len();
-        let list: Vec<Pt> = if pass == 0 {
-            points.clone()
-        } else {
-            points.iter().rev().copied().collect()
-        };
-        for p in list {
-            while hull.len() >= start + 2
-                && cross(hull[hull.len() - 2], hull[hull.len() - 1], p) <= 0.0
-            {
-                hull.pop();
-            }
-            hull.push(p);
-        }
-        hull.pop();
-    }
-    hull
-}
-
 /// Where a flag stands on box `a`: near the corner of its roof that is
 /// highest on the screen, as on board A2, so that its disc floats above
 /// the box and clear of the name in the roof's middle.
@@ -2264,114 +2249,8 @@ pub(crate) fn flag_foot(view: &FrameView, a: &Box3) -> Pt {
     )
 }
 
-/// Where a file name of `width` goes beside its slab, whose bottom
-/// corners on the screen are `corners`: below the corner farthest left,
-/// else below another corner, else nudged outward from one, wherever no
-/// block or bridge in `outlines` covers it, and between the window's sides
-/// `sides` (the left and right x a name keeps within). A name with no
-/// such place gets none: it is left out rather than cut by the window's
-/// edge (#506) or drawn over a block it does not belong to (#507), as a
-/// name that would cover another name is; its blocks still say what they
-/// are.
-fn file_name_place(
-    corners: &[Pt; 4],
-    width: f32,
-    outlines: &[Vec<Pt>],
-    sides: (f32, f32),
-) -> Option<Pt> {
-    file_name_place_if(corners, width, outlines, sides, |_| true)
-}
-
-/// Like `file_name_place`, also requiring `extra_free` to hold for the
-/// full name box (so a file name moved off a tray's leader stays off the
-/// leader and off every other name, #512).
-fn file_name_place_if(
-    corners: &[Pt; 4],
-    width: f32,
-    outlines: &[Vec<Pt>],
-    sides: (f32, f32),
-    extra_free: impl Fn(&Bounds<f32>) -> bool,
-) -> Option<Pt> {
-    let place = |corner: Pt| point(corner.x - width / 2.0, corner.y + 14.0 - 9.0);
-    let free = |at: Pt| {
-        let r = Bounds {
-            origin: point(at.x, at.y + 3.0),
-            size: size(width, 12.0),
-        };
-        let full = Bounds {
-            origin: at,
-            size: size(width, 18.0),
-        };
-        at.x >= sides.0
-            && at.x + width <= sides.1
-            && !outlines
-                .iter()
-                .any(|outline| rect_meets_outline(&r, outline))
-            && extra_free(&full)
-    };
-    let mut order: Vec<Pt> = corners.to_vec();
-    // The corner farthest left first, the lower one of two alike.
-    order.sort_by(|p, q| {
-        p.x.round()
-            .total_cmp(&q.x.round())
-            .then(q.y.total_cmp(&p.y))
-    });
-    let center = point(
-        corners.iter().map(|p| p.x).sum::<f32>() / 4.0,
-        corners.iter().map(|p| p.y).sum::<f32>() / 4.0,
-    );
-    // Below each corner, then a little farther out from the slab's middle
-    // each time, then sideways of that.
-    for step in 0..=8 {
-        for corner in &order {
-            let (dx, dy) = (corner.x - center.x, corner.y - center.y);
-            let length = (dx * dx + dy * dy).sqrt().max(1.0);
-            let out = 8.0 * step as f32;
-            let nudged = point(corner.x + dx / length * out, corner.y + dy / length * out);
-            for side in [0.0, -1.0, 1.0] {
-                let at = place(point(nudged.x + side * (width / 2.0 + 4.0), nudged.y));
-                if free(at) {
-                    return Some(at);
-                }
-            }
-        }
-    }
-    None
-}
-
-/// `true` when the rectangle `r` and the convex outline `outline` share
-/// more than an edge.
-pub(crate) fn rect_meets_outline(r: &Bounds<f32>, outline: &[Pt]) -> bool {
-    if outline.len() < 3 {
-        return false;
-    }
-    let corners = [
-        r.origin,
-        point(r.origin.x + r.size.width, r.origin.y),
-        point(r.origin.x + r.size.width, r.origin.y + r.size.height),
-        point(r.origin.x, r.origin.y + r.size.height),
-    ];
-    let mut axes: Vec<Pt> = vec![point(1.0, 0.0), point(0.0, 1.0)];
-    for (k, p) in outline.iter().enumerate() {
-        let q = outline[(k + 1) % outline.len()];
-        axes.push(point(q.y - p.y, p.x - q.x));
-    }
-    for axis in axes {
-        let span = |list: &[Pt]| {
-            list.iter()
-                .map(|p| p.x * axis.x + p.y * axis.y)
-                .fold((f32::MAX, f32::MIN), |(lo, hi), v| (lo.min(v), hi.max(v)))
-        };
-        let (a0, a1) = span(&corners);
-        let (b0, b1) = span(outline);
-        if a1 <= b0 + 0.01 || b1 <= a0 + 0.01 {
-            return false;
-        }
-    }
-    true
-}
-
 /// The outlines of every block and bridge of `scene` at rest.
+#[cfg(test)]
 pub(crate) fn box_outlines(scene: &PartsScene, view: &FrameView) -> Vec<Vec<Pt>> {
     let blocks = scene
         .grounds
@@ -2389,705 +2268,6 @@ pub(crate) fn box_outlines(scene: &PartsScene, view: &FrameView) -> Vec<Vec<Pt>>
 // ---------------------------------------------------------------------------
 // The frame
 // ---------------------------------------------------------------------------
-
-/// Which side of its line a note's sentence is on, and where the line
-/// ends at rest, from the dot, in pixels. From board A1.
-fn note_offset(kind: NoteKind) -> (bool, Pt, f32) {
-    match kind {
-        NoteKind::Start => (true, point(-110.0, -31.0), NOTE_WIDTH),
-        NoteKind::Bridge => (false, point(105.0, -93.0), NOTE_WIDTH),
-        NoteKind::Warning => (true, point(-92.0, 183.0), WARNING_WIDTH),
-        NoteKind::Match(n) if n % 2 == 0 => (true, point(-110.0, -60.0), WARNING_WIDTH),
-        NoteKind::Match(_) => (false, point(105.0, -60.0), WARNING_WIDTH),
-        NoteKind::Said(_) => (true, point(-92.0, 183.0), WARNING_WIDTH),
-        NoteKind::Reading => (false, point(170.0, 220.0), NOTE_WIDTH),
-        NoteKind::Finished => (false, point(260.0, -170.0), NOTE_WIDTH),
-        NoteKind::Changed(n) if n % 2 == 0 => (true, point(-120.0, -70.0), WARNING_WIDTH),
-        NoteKind::Changed(_) => (false, point(120.0, 70.0), WARNING_WIDTH),
-        NoteKind::Dimmed(n) if n % 2 == 0 => (true, point(-140.0, 150.0), WARNING_WIDTH),
-        NoteKind::Dimmed(_) => (false, point(140.0, 150.0), WARNING_WIDTH),
-        NoteKind::Unchanged => (false, point(150.0, -90.0), NOTE_WIDTH),
-        NoteKind::Shared => (false, point(150.0, 90.0), WARNING_WIDTH),
-        NoteKind::Odd => (true, point(-150.0, 90.0), WARNING_WIDTH),
-    }
-}
-
-/// The corners of `b`, as an outline.
-fn rect_hull(b: &Bounds<f32>) -> Vec<Pt> {
-    hull_of(vec![
-        b.origin,
-        point(b.origin.x + b.size.width, b.origin.y),
-        point(b.origin.x + b.size.width, b.origin.y + b.size.height),
-        point(b.origin.x, b.origin.y + b.size.height),
-    ])
-}
-
-/// `true` when a note's line from `from` to `to` crosses no block,
-/// bridge, tag or name. The thing its dot stands on does not count.
-fn line_is_free(from: Pt, to: Pt, busy: &[Busy], names: &[Vec<Pt>]) -> bool {
-    let crosses = |hull: &[Pt]| !ring_contains(hull, from) && length_inside(hull, from, to) > 0.5;
-    !busy
-        .iter()
-        .filter(|shape| shape.no_line)
-        .any(|shape| crosses(&shape.hull))
-        && !names.iter().any(|hull| crosses(hull))
-}
-
-/// What a note's place pays when the line from its dot runs across a
-/// block, a bridge, a tag or a name: more than any other place costs.
-const LINE_BLOCKED: f32 = 1.0e6;
-
-/// Between a building's right side and a gold note of board B6 beside it.
-const NOTE_ROOM_GAP: f32 = 60.0;
-
-/// What a note's line pays for crossing the line of another note.
-const LINE_CROSSING: f32 = 400.0;
-
-/// `true` when the segments `a`-`b` and `c`-`d` cross, not at an end.
-fn segments_cross(a: Pt, b: Pt, c: Pt, d: Pt) -> bool {
-    let cross = |o: Pt, p: Pt, q: Pt| (p.x - o.x) * (q.y - o.y) - (p.y - o.y) * (q.x - o.x);
-    let (d1, d2) = (cross(c, d, a), cross(c, d, b));
-    let (d3, d4) = (cross(a, b, c), cross(a, b, d));
-    d1 * d2 < 0.0 && d3 * d4 < 0.0
-}
-
-/// How far apart, side to side, the notes of board B6 keep.
-const NOTES_APART: f32 = 60.0;
-
-/// At most this many features of board B6 get a gold note; the others
-/// keep the gold edge alone, so the notes do not crowd the picture.
-const CHANGED_NOTES: usize = 3;
-
-/// Where a note's dot stands on ground `g`: on its top, as near its far
-/// end as it can, where it is clear of every block, bridge and feature
-/// name, so the dot reads as on the ground itself.
-fn ground_dot(scene: &PartsScene, view: &FrameView, g: usize, names: &[Bounds<f32>]) -> Pt {
-    let a = scene.grounds[g].area;
-    // A floor of the building shows no top but the floor above's: the dot
-    // stands on its right corner, half way up, so the note stands beside
-    // the building, across from the floor names.
-    if looks::is_building(scene) {
-        return looks::floor_dot(view, &a);
-    }
-    let top = a.y + a.height;
-    let hulls: Vec<Vec<Pt>> = scene
-        .items()
-        .into_iter()
-        .filter(|item| matches!(item, PartsItem::Block(_) | PartsItem::Bridge(_)))
-        .map(|item| {
-            hull_of(
-                scene
-                    .area(item)
-                    .corners()
-                    .iter()
-                    .map(|&(x, y, z)| view.at(x, y, z))
-                    .collect(),
-            )
-        })
-        .collect();
-    let clear = |p: Pt| {
-        let near = [
-            p,
-            point(p.x - 10.0, p.y),
-            point(p.x + 10.0, p.y),
-            point(p.x, p.y - 10.0),
-            point(p.x, p.y + 10.0),
-        ];
-        near.iter()
-            .all(|q| !hulls.iter().any(|hull| in_hull(hull, *q)))
-            && !names.iter().any(|name| {
-                overlaps(
-                    name,
-                    &Bounds {
-                        origin: p,
-                        size: size(0.0, 0.0),
-                    },
-                    8.0,
-                )
-            })
-    };
-    let steps = 24;
-    for k in 1..steps {
-        let z = a.z + a.depth * (1.0 - k as f32 / steps as f32);
-        for share in [0.5, 0.3, 0.7, 0.15, 0.85] {
-            let p = view.at(a.x + a.width * share, top, z);
-            if clear(p) {
-                return p;
-            }
-        }
-    }
-    view.at(a.x + a.width / 2.0, top, a.z + a.depth / 2.0)
-}
-
-/// `true` when `p` is inside the counterclockwise outline `hull`.
-fn in_hull(hull: &[Pt], p: Pt) -> bool {
-    if hull.len() < 3 {
-        return false;
-    }
-    let cross = |o: Pt, a: Pt, b: Pt| (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
-    let signs: Vec<f32> = (0..hull.len())
-        .map(|i| cross(hull[i], hull[(i + 1) % hull.len()], p))
-        .collect();
-    signs.iter().all(|s| *s >= 0.0) || signs.iter().all(|s| *s <= 0.0)
-}
-
-/// The top left of a note's sentence of `width` whose line ends at
-/// `text_at`.
-fn note_origin(text_at: Pt, on_left: bool, width: f32) -> Pt {
-    let x = if on_left {
-        text_at.x - TEXT_GAP - width
-    } else {
-        text_at.x + TEXT_GAP
-    };
-    point(x, text_at.y - NOTE_HEIGHT / 2.0)
-}
-
-/// Keeps a note's sentence inside the window: moves the end of its line
-/// as little as that takes.
-fn keep_inside(text_at: Pt, on_left: bool, laid: (f32, f32), room: (f32, f32)) -> Pt {
-    let (width, height) = laid;
-    let origin = note_origin(text_at, on_left, width);
-    let max_x = (room.0 - EDGE - width).max(EDGE);
-    let max_y = (room.1 - EDGE - height).max(EDGE);
-    point(
-        text_at.x + origin.x.clamp(EDGE, max_x) - origin.x,
-        text_at.y + origin.y.clamp(EDGE, max_y) - origin.y,
-    )
-}
-
-/// A shape of the picture on screen that a note's sentence should not
-/// cover: a block or a bridge with its tag (`hard`), or a ground.
-struct Busy {
-    hull: Vec<Pt>,
-    bounds: Bounds<f32>,
-    hard: bool,
-    /// What a note's line pays for each pixel it runs across this shape.
-    line_cost: f32,
-    /// A note's line never runs across it: a block, a bridge or a tag.
-    no_line: bool,
-}
-
-/// The outline around points (Andrew's monotone chain), counterclockwise
-/// on screen.
-fn hull_of(mut points: Vec<Pt>) -> Vec<Pt> {
-    points.sort_by(|a, b| a.x.total_cmp(&b.x).then(a.y.total_cmp(&b.y)));
-    let cross = |o: Pt, a: Pt, b: Pt| (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
-    let mut hull: Vec<Pt> = Vec::with_capacity(points.len() + 1);
-    for pass in 0..2 {
-        let start = hull.len();
-        let ordered: Box<dyn Iterator<Item = &Pt>> = if pass == 0 {
-            Box::new(points.iter())
-        } else {
-            Box::new(points.iter().rev())
-        };
-        for &p in ordered {
-            while hull.len() >= start + 2
-                && cross(hull[hull.len() - 2], hull[hull.len() - 1], p) <= 0.0
-            {
-                hull.pop();
-            }
-            hull.push(p);
-        }
-        hull.pop();
-    }
-    hull
-}
-
-pub(crate) fn bounds_of(points: &[Pt]) -> Bounds<f32> {
-    let (mut low, mut high) = (point(f32::MAX, f32::MAX), point(f32::MIN, f32::MIN));
-    for p in points {
-        low = point(low.x.min(p.x), low.y.min(p.y));
-        high = point(high.x.max(p.x), high.y.max(p.y));
-    }
-    Bounds {
-        origin: low,
-        size: size(high.x - low.x, high.y - low.y),
-    }
-}
-
-/// How many square pixels of `rect` the convex `hull` covers.
-fn covered_area(hull: &[Pt], rect: &Bounds<f32>) -> f32 {
-    let (x0, y0) = (rect.origin.x, rect.origin.y);
-    let (x1, y1) = (x0 + rect.size.width, y0 + rect.size.height);
-    let mut poly: Vec<Pt> = hull.to_vec();
-    // Cut the outline by each side of the rectangle in turn: a side is
-    // across x or y, which way is inside, and where it is.
-    for (across_x, way, value) in [
-        (true, 1.0, x0),
-        (true, -1.0, x1),
-        (false, 1.0, y0),
-        (false, -1.0, y1),
-    ] {
-        let inside = |p: Pt, value: f32| way * (if across_x { p.x } else { p.y } - value);
-        if poly.is_empty() {
-            return 0.0;
-        }
-        let mut next = Vec::with_capacity(poly.len() + 2);
-        for k in 0..poly.len() {
-            let (a, b) = (poly[k], poly[(k + 1) % poly.len()]);
-            let (da, db) = (inside(a, value), inside(b, value));
-            if da >= 0.0 {
-                next.push(a);
-            }
-            if (da >= 0.0) != (db >= 0.0) {
-                let t = da / (da - db);
-                next.push(point(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t));
-            }
-        }
-        poly = next;
-    }
-    if poly.len() < 3 {
-        return 0.0;
-    }
-    (0..poly.len())
-        .map(|k| {
-            let (a, b) = (poly[k], poly[(k + 1) % poly.len()]);
-            a.x * b.y - b.x * a.y
-        })
-        .sum::<f32>()
-        .abs()
-        / 2.0
-}
-
-/// How long a stretch of the line from `from` to `to` runs inside the
-/// convex `hull`, in pixels.
-pub(crate) fn length_inside(hull: &[Pt], from: Pt, to: Pt) -> f32 {
-    if hull.len() < 3 {
-        return 0.0;
-    }
-    let n = hull.len() as f32;
-    let middle = hull.iter().fold(point(0.0, 0.0), |sum, p| {
-        point(sum.x + p.x / n, sum.y + p.y / n)
-    });
-    let cross = |a: Pt, b: Pt, p: Pt| (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x);
-    let (mut low, mut high) = (0.0f32, 1.0f32);
-    for k in 0..hull.len() {
-        let (a, b) = (hull[k], hull[(k + 1) % hull.len()]);
-        let side = cross(a, b, middle).signum();
-        // Inside where `side * cross` is not below 0; it changes linearly
-        // along the line.
-        let start = side * cross(a, b, from);
-        let end = side * cross(a, b, to);
-        if start < 0.0 && end < 0.0 {
-            return 0.0;
-        }
-        if start < 0.0 {
-            low = low.max(start / (start - end));
-        } else if end < 0.0 {
-            high = high.min(start / (start - end));
-        }
-    }
-    (high - low).max(0.0) * (to.x - from.x).hypot(to.y - from.y)
-}
-
-/// How far a block's leader to the tray keeps from a name it passes.
-const LEADER_CLEAR: f32 = 6.0;
-
-fn padded_hull(b: &Bounds<f32>, clear: f32) -> Vec<Pt> {
-    rect_hull(&Bounds {
-        origin: point(b.origin.x - clear, b.origin.y - clear),
-        size: size(b.size.width + 2.0 * clear, b.size.height + 2.0 * clear),
-    })
-}
-
-fn line_meets_box(from: Pt, to: Pt, b: &Bounds<f32>, clear: f32) -> bool {
-    length_inside(&padded_hull(b, clear), from, to) > 0.0
-}
-
-/// Where the leader from a chosen block's dot at `from` meets the tray's
-/// top edge, at height `y` between `edge.0` and `edge.1`: straight down
-/// when that line crosses none of `names` (with `LEADER_CLEAR` room),
-/// else the nearest place along the edge from which it passes them all
-/// (#507). `None` when no place does.
-fn leader_end(from: Pt, y: f32, edge: (f32, f32), names: &[Bounds<f32>]) -> Option<Pt> {
-    let straight = from.x.clamp(edge.0, edge.1);
-    let hulls: Vec<Vec<Pt>> = names.iter().map(|b| padded_hull(b, LEADER_CLEAR)).collect();
-    let free = |x: f32| {
-        (edge.0..=edge.1).contains(&x)
-            && !hulls
-                .iter()
-                .any(|hull| length_inside(hull, from, point(x, y)) > 0.0)
-    };
-    let mut step = 0.0;
-    while step <= edge.1 - edge.0 {
-        for x in [straight - step, straight + step] {
-            if free(x) {
-                return Some(point(x, y));
-            }
-        }
-        step += 4.0;
-    }
-    None
-}
-
-/// Like `leader_end`, clearing every box in `must_clear` (ground names)
-/// and as many in `prefer_clear` (file names) as one straight line can
-/// (#512): prefers zero crossings, else the place clearing `must_clear`
-/// with the fewest `prefer_clear` crossings, nearest straight down.
-fn leader_end_avoiding(
-    from: Pt,
-    y: f32,
-    edge: (f32, f32),
-    must_clear: &[Bounds<f32>],
-    prefer_clear: &[Bounds<f32>],
-) -> Option<Pt> {
-    let mut all = Vec::with_capacity(must_clear.len() + prefer_clear.len());
-    all.extend_from_slice(must_clear);
-    all.extend_from_slice(prefer_clear);
-    if let Some(to) = leader_end(from, y, edge, &all) {
-        return Some(to);
-    }
-    let straight = from.x.clamp(edge.0, edge.1);
-    let must_hulls: Vec<Vec<Pt>> = must_clear
-        .iter()
-        .map(|b| padded_hull(b, LEADER_CLEAR))
-        .collect();
-    let prefer_hulls: Vec<Vec<Pt>> = prefer_clear
-        .iter()
-        .map(|b| padded_hull(b, LEADER_CLEAR))
-        .collect();
-    let mut best: Option<(usize, Pt)> = None;
-    let mut step = 0.0;
-    while step <= edge.1 - edge.0 {
-        for x in [straight - step, straight + step] {
-            if !(edge.0..=edge.1).contains(&x) {
-                continue;
-            }
-            let to = point(x, y);
-            if must_hulls
-                .iter()
-                .any(|hull| length_inside(hull, from, to) > 0.0)
-            {
-                continue;
-            }
-            let hits = prefer_hulls
-                .iter()
-                .filter(|hull| length_inside(hull, from, to) > 0.0)
-                .count();
-            if best.is_none_or(|(prev, _)| hits < prev) {
-                best = Some((hits, to));
-                if hits == 0 {
-                    return Some(to);
-                }
-            }
-        }
-        step += 4.0;
-    }
-    best.map(|(_, to)| to)
-}
-
-/// The shapes of the picture at rest, as the first view puts them.
-fn busy_shapes(
-    scene: &PartsScene,
-    view: &FrameView,
-    words: &PartsWords,
-    measure: &dyn Measure,
-    sides: (f32, f32),
-) -> Vec<Busy> {
-    let mut busy = Vec::new();
-    // Each bridge's tag, where it lies at rest.
-    for place in tag_places_at_rest(scene, view, words, &[], Some(sides), measure)
-        .into_iter()
-        .flatten()
-    {
-        let tag = place.bounds;
-        let (o, z) = (tag.origin, tag.size);
-        let hull = hull_of(vec![
-            o,
-            point(o.x + z.width, o.y),
-            point(o.x + z.width, o.y + z.height),
-            point(o.x, o.y + z.height),
-        ]);
-        // A line through a tag's words reads as crossed out.
-        busy.push(Busy {
-            bounds: tag,
-            hull,
-            hard: true,
-            line_cost: 60.0,
-            no_line: true,
-        });
-    }
-    // On the picture by feature, a note's line through the name of a
-    // block or a file reads as crossing it out, as through a tag.
-    if features::by_feature(scene) {
-        let mut names = rest_block_names(scene, view, words, measure);
-        let outlines = box_outlines(scene, view);
-        for (g, ground) in scene.grounds.iter().enumerate() {
-            for (s, slab) in ground.slabs.iter().enumerate() {
-                if matches!(slab.blocks.as_slice(), [only] if only.node == slab.file) || !slab.drawn
-                {
-                    continue;
-                }
-                let a = slab.area;
-                let corners = [
-                    view.at(a.x, a.y, a.z),
-                    view.at(a.x + a.width, a.y, a.z),
-                    view.at(a.x + a.width, a.y, a.z + a.depth),
-                    view.at(a.x, a.y, a.z + a.depth),
-                ];
-                let name = &words.files[g][s];
-                let width = measure.width(name, FILE_NAME_SIZE, FontWeight::NORMAL, true);
-                if let Some(origin) = file_name_place(&corners, width, &outlines, sides) {
-                    names.push(Bounds {
-                        origin,
-                        size: size(width, 18.0),
-                    });
-                }
-            }
-        }
-        for bounds in names {
-            busy.push(Busy {
-                bounds,
-                hull: rect_hull(&bounds),
-                hard: true,
-                line_cost: 400.0,
-                no_line: true,
-            });
-        }
-    }
-    // On the picture by feature the grounds are full of names and lanes: a
-    // note keeps off them as off a block, in the free room around them.
-    let grounds_count = features::by_feature(scene);
-    for item in scene.items() {
-        let hard = match item {
-            PartsItem::Block(_) | PartsItem::Bridge(_) => true,
-            PartsItem::Ground(_) => grounds_count,
-            PartsItem::Slab(_) => continue,
-        };
-        let points: Vec<Pt> = scene
-            .area(item)
-            .corners()
-            .iter()
-            .map(|&(x, y, z)| view.at(x, y, z))
-            .collect();
-        let hull = hull_of(points);
-        busy.push(Busy {
-            bounds: bounds_of(&hull),
-            hull,
-            hard,
-            line_cost: 12.0,
-            no_line: !matches!(item, PartsItem::Ground(_)),
-        });
-    }
-    busy
-}
-
-/// Where a note's sentence goes: near the place of board A1, but where it
-/// covers as little of the picture as it can, never another note or the
-/// top line, and inside the window. Near where it was in the last frame
-/// (`was`), so it does not jump while the picture turns. When `cluster` is
-/// provided (for warning notes), strongly prefers placing the text outside
-/// the projected block cluster hull so warning copy never blends into block
-/// labels behind it. Returns the end of its line and whether the sentence is
-/// left of it.
-#[allow(clippy::too_many_arguments)]
-fn choose_note_place(
-    (anchor, more): (Pt, &[Pt]),
-    lines: &[(Pt, Pt)],
-    preferred: (bool, Pt),
-    laid: (f32, f32),
-    room: (f32, f32),
-    taken: &[Bounds<f32>],
-    busy: &[Busy],
-    cluster: Option<Bounds<f32>>,
-    (was, stay): (Option<Pt>, f32),
-    strict: bool,
-) -> (Pt, bool) {
-    let (width, height) = laid;
-    let (preferred_left, offset) = preferred;
-    let score = |text_at: Pt, on_left: bool| -> Option<f32> {
-        let origin = note_origin(text_at, on_left, width);
-        let mine = Bounds {
-            origin,
-            size: size(width, height),
-        };
-        if origin.x < EDGE
-            || origin.y < EDGE
-            || origin.x + width > room.0 - EDGE
-            || origin.y + height > room.1 - EDGE
-            || taken.iter().any(|other| overlaps(&mine, other, NOTE_PAD))
-        {
-            return None;
-        }
-        let padded = Bounds {
-            origin: point(origin.x - NOTE_PAD, origin.y - NOTE_PAD),
-            size: size(width + 2.0 * NOTE_PAD, height + 2.0 * NOTE_PAD),
-        };
-        let mut cost = 0.0;
-        if let Some(cluster_rect) = cluster {
-            if overlaps(&padded, &cluster_rect, 6.0) {
-                let x0 = padded.origin.x.max(cluster_rect.origin.x - 6.0);
-                let y0 = padded.origin.y.max(cluster_rect.origin.y - 6.0);
-                let x1 = (padded.origin.x + padded.size.width)
-                    .min(cluster_rect.origin.x + cluster_rect.size.width + 6.0);
-                let y1 = (padded.origin.y + padded.size.height)
-                    .min(cluster_rect.origin.y + cluster_rect.size.height + 6.0);
-                let overlap_area = (x1 - x0).max(0.0) * (y1 - y0).max(0.0);
-                cost += overlap_area * 4.0;
-            }
-        }
-        for shape in busy {
-            if overlaps(&padded, &shape.bounds, 0.0) {
-                let area = covered_area(&shape.hull, &padded);
-                cost += if shape.hard { area } else { area * 0.15 };
-            }
-            // The line should not run across other blocks and bridges
-            // either; it starts on its own thing. So for each line of a
-            // note with more than one dot.
-            for &from in std::iter::once(&anchor).chain(more) {
-                if shape.hard && !ring_contains(&shape.hull, from) {
-                    cost += shape.line_cost * length_inside(&shape.hull, from, text_at);
-                }
-            }
-            // On board B6 the line from its own dot never runs across a
-            // block, a bridge, a tag or a name, where any place is free.
-            if strict
-                && shape.no_line
-                && !ring_contains(&shape.hull, anchor)
-                && length_inside(&shape.hull, anchor, text_at) > 0.5
-            {
-                cost += LINE_BLOCKED;
-            }
-        }
-        // Nor across the lines of the notes placed before it.
-        for &from in std::iter::once(&anchor).chain(more) {
-            for &(a, b) in lines {
-                if segments_cross(from, text_at, a, b) {
-                    cost += LINE_CROSSING;
-                }
-            }
-        }
-        let wanted = point(anchor.x + offset.x, anchor.y + offset.y);
-        cost += 0.6 * (text_at.x - wanted.x).hypot(text_at.y - wanted.y);
-        if let Some(was) = was {
-            cost += stay * (text_at.x - was.x).hypot(text_at.y - was.y);
-        }
-        Some(cost)
-    };
-    let mut best: Option<(f32, Pt, bool)> = None;
-    let consider = |best: &mut Option<(f32, Pt, bool)>, text_at: Pt, on_left: bool| {
-        if let Some(cost) = score(text_at, on_left) {
-            if best.is_none_or(|(least, _, _)| cost < least) {
-                *best = Some((cost, text_at, on_left));
-            }
-        }
-    };
-    consider(
-        &mut best,
-        point(anchor.x + offset.x, anchor.y + offset.y),
-        preferred_left,
-    );
-    for radius in [110.0, 160.0, 220.0, 290.0, 370.0] {
-        for step in 0..16 {
-            let angle = step as f32 / 16.0 * std::f32::consts::TAU;
-            let (dx, dy) = (radius * angle.cos(), radius * 0.75 * angle.sin());
-            // The sentence is on the far side of its line from the dot.
-            consider(&mut best, point(anchor.x + dx, anchor.y + dy), dx < 0.0);
-        }
-    }
-    // For warning notes, also probe clean spots directly outside the projected
-    // block cluster hull (left, right, above, below) so red text sits on open canvas.
-    if let Some(c) = cluster {
-        let gap = 24.0;
-        let left_edge = c.origin.x - gap;
-        let right_edge = c.origin.x + c.size.width + gap;
-        let top_edge = c.origin.y - gap - height / 2.0;
-        let bottom_edge = c.origin.y + c.size.height + gap + height / 2.0;
-        for &dy in &[0.0_f32, -48.0, 48.0, -96.0, 96.0] {
-            consider(&mut best, point(left_edge, anchor.y + dy), true);
-            consider(&mut best, point(right_edge, anchor.y + dy), false);
-        }
-        for &dx in &[0.0_f32, -80.0, 80.0, -160.0, 160.0] {
-            let tx = anchor.x + dx;
-            consider(
-                &mut best,
-                point(tx, top_edge),
-                tx < c.origin.x + c.size.width / 2.0,
-            );
-            consider(
-                &mut best,
-                point(tx, bottom_edge),
-                tx < c.origin.x + c.size.width / 2.0,
-            );
-        }
-    }
-    // Then near the best place, in finer steps, so a line can pass beside
-    // a tag instead of through it.
-    if let Some((_, at, on_left)) = best {
-        for kx in -6..=6 {
-            for ky in -2..=2 {
-                let moved = point(at.x + kx as f32 * 12.0, at.y + ky as f32 * 12.0);
-                consider(&mut best, moved, on_left);
-            }
-        }
-    }
-    match best {
-        Some((_, text_at, on_left)) => (text_at, on_left),
-        // Nowhere free: as before, moved past what it covers.
-        None => (
-            place_note(
-                point(anchor.x + offset.x, anchor.y + offset.y),
-                preferred_left,
-                laid,
-                room,
-                taken,
-            ),
-            preferred_left,
-        ),
-    }
-}
-
-/// Moves a note's sentence into the picture and off the other text:
-/// first inside the edges, then up or down past what it covers, the
-/// shorter way that stays inside. Returns the moved line end.
-fn place_note(
-    text_at: Pt,
-    on_left: bool,
-    laid: (f32, f32),
-    room: (f32, f32),
-    taken: &[Bounds<f32>],
-) -> Pt {
-    let (width, height) = laid;
-    let mut at = text_at;
-    let clamp = |at: &mut Pt| {
-        let origin = note_origin(*at, on_left, width);
-        let min_x = EDGE;
-        let max_x = (room.0 - EDGE - width).max(min_x);
-        let min_y = EDGE;
-        let max_y = (room.1 - EDGE - height).max(min_y);
-        at.x += origin.x.clamp(min_x, max_x) - origin.x;
-        at.y += origin.y.clamp(min_y, max_y) - origin.y;
-    };
-    clamp(&mut at);
-    for _ in 0..8 {
-        let origin = note_origin(at, on_left, width);
-        let mine = Bounds {
-            origin,
-            size: size(width, height),
-        };
-        let Some(other) = taken.iter().find(|other| overlaps(&mine, other, NOTE_PAD)) else {
-            break;
-        };
-        let down = other.origin.y + other.size.height + NOTE_PAD - origin.y;
-        let up = other.origin.y - NOTE_PAD - (origin.y + height);
-        let fits = |dy: f32| origin.y + dy >= EDGE && origin.y + dy + height <= room.1 - EDGE;
-        let dy = match (fits(down), fits(up)) {
-            (true, true) if down.abs() <= up.abs() => down,
-            (true, true) | (false, true) => up,
-            (true, false) => down,
-            // No room above or below: beside it instead.
-            (false, false) => {
-                let right = other.origin.x + other.size.width + NOTE_PAD - origin.x;
-                at.x += right;
-                clamp(&mut at);
-                continue;
-            }
-        };
-        at.y += dy;
-        clamp(&mut at);
-    }
-    at
-}
 
 /// The state of one box in this frame.
 struct Shown {
@@ -3250,359 +2430,6 @@ struct KeyPlace {
     tail_at: Pt,
 }
 
-/// Where each block's name lies on the screen when the picture is at
-/// rest: the names `build_frame` draws there, a little smaller when a
-/// roof is narrow.
-fn rest_block_names(
-    scene: &PartsScene,
-    view: &FrameView,
-    words: &PartsWords,
-    measure: &dyn Measure,
-) -> Vec<Bounds<f32>> {
-    let by_feature = features::by_feature(scene);
-    let mut names = Vec::new();
-    for (g, ground) in scene.grounds.iter().enumerate() {
-        for (s, slab) in ground.slabs.iter().enumerate() {
-            for (b, block) in slab.blocks.iter().enumerate() {
-                let name = &words.blocks[g][s][b];
-                if name.is_empty() {
-                    continue;
-                }
-                let width = measure.width(name, BLOCK_NAME_SIZE, FontWeight::NORMAL, true);
-                let a = block.area;
-                let top = slab.area.y + slab.area.height + a.height;
-                let Some(roof) = looks::name_face(view, &a, top) else {
-                    continue;
-                };
-                let (k, middle) = match name_fit(&roof, width) {
-                    Some(fit) => fit,
-                    None if by_feature => (MIN_NAME_SHRINK, roof_middle(&roof)),
-                    None => continue,
-                };
-                names.push(Bounds {
-                    origin: point(middle.x - width * k / 2.0, middle.y - 9.0 * k),
-                    size: size(width * k, 18.0 * k),
-                });
-            }
-        }
-    }
-    names
-}
-
-/// A bridge tag placed on the screen: its text (full, or shortened with
-/// `…` when a long path only fits shorter) and its pill box.
-#[derive(Clone)]
-struct TagPlace {
-    bounds: Bounds<f32>,
-    text: String,
-}
-
-/// Full text of a bridge tag, then progressively shorter forms ending in
-/// `…` for long paths so a wide route like `POST /password-recovery-html-content/*`
-/// can fit cleanly in the gap between grounds (#512). Prefers natural
-/// separator boundaries (`/`, `-`, `_`, `.`) before mid-word cuts and only
-/// shortens when doing so meaningfully trims the tag (at least 3 chars).
-fn tag_candidates(tag: &str) -> Vec<String> {
-    let mut out = vec![tag.to_string()];
-    let (head, path) = match tag.split_once(' ') {
-        Some((method, rest)) => (format!("{method} "), rest),
-        None => (String::new(), tag),
-    };
-    let chars: Vec<char> = path.chars().collect();
-    const MIN_PATH: usize = 6;
-    const MIN_SAVED: usize = 3;
-    if chars.len() < MIN_PATH + MIN_SAVED + 1 {
-        return out;
-    }
-    let full_len = tag.chars().count();
-    let mut push_cut = |cut: usize| {
-        let prefix: String = chars[..cut].iter().collect();
-        let trimmed = prefix.trim_end_matches(['/', '-', '_', '.']);
-        if trimmed.chars().count() < MIN_PATH {
-            return;
-        }
-        let candidate = format!("{head}{trimmed}…");
-        if candidate.chars().count() + MIN_SAVED <= full_len && !out.contains(&candidate) {
-            out.push(candidate);
-        }
-    };
-    // Natural word/segment boundaries first, longest to shortest.
-    let mut boundaries: Vec<usize> = chars
-        .iter()
-        .enumerate()
-        .filter(|&(i, ch)| matches!(ch, '/' | '-' | '_' | '.') && i >= MIN_PATH)
-        .map(|(i, _)| i)
-        .collect();
-    boundaries.reverse();
-    for cut in boundaries {
-        push_cut(cut);
-    }
-    // Fallback steady character cuts for long unsegmented paths.
-    let mut len = chars.len().saturating_sub(MIN_SAVED + 1);
-    while len >= MIN_PATH {
-        push_cut(len);
-        len = len.saturating_sub(3);
-    }
-    out
-}
-
-/// Where each bridge's tag sits on the screen: clear of other tags (by
-/// `TAG_GAP`), clear of all names in `avoid` (by `TAG_NAME_GAP`), and off
-/// every block's outline (by `TAG_BLOCK_CLEAR`), trying the full name
-/// first and shorter forms of long paths next (#512). A non-lit bridge
-/// with no free place gets `None` (its full tag still shows while hovered,
-/// chosen or followed).
-#[allow(clippy::too_many_arguments)]
-fn place_tags(
-    scene: &PartsScene,
-    view: &FrameView,
-    words: &PartsWords,
-    avoid: &[Bounds<f32>],
-    sides: Option<(f32, f32)>,
-    order: &[usize],
-    lit: impl Fn(usize) -> bool,
-    lift_of: impl Fn(usize) -> f32,
-    measure: &dyn Measure,
-) -> Vec<Option<TagPlace>> {
-    let block_hulls: Vec<Vec<Pt>> = scene
-        .grounds
-        .iter()
-        .flat_map(|ground| &ground.slabs)
-        .flat_map(|slab| &slab.blocks)
-        .map(|block| box_outline(view, &block.area))
-        .collect();
-    let island = features::by_feature(scene) && !looks::shows_part_names(scene);
-    let mut placed: Vec<Option<TagPlace>> = vec![None; scene.bridges.len()];
-    let mut kept: Vec<Bounds<f32>> = Vec::new();
-    for &b in order {
-        let bridge = &scene.bridges[b];
-        let is_lit = lit(b);
-        let lift = lift_of(b);
-        let shares = tag_shares(scene, bridge.area);
-        let texts = if is_lit {
-            vec![words.tags[b].clone()]
-        } else {
-            tag_candidates(&words.tags[b])
-        };
-        let bounds_for = |width: f32, share: f32, by: Pt| {
-            let (x, y, z) = bridge_point(bridge.area, share);
-            let middle = view.at(x, y, z);
-            Bounds {
-                origin: point(
-                    middle.x - width / 2.0 + by.x,
-                    middle.y - lift - TAG_RISE + by.y,
-                ),
-                size: size(width, TAG_HEIGHT),
-            }
-        };
-        let inside = |mine: &Bounds<f32>| {
-            sides
-                .is_none_or(|(lo, hi)| mine.origin.x >= lo && mine.origin.x + mine.size.width <= hi)
-        };
-        let free_of_tags =
-            |mine: &Bounds<f32>| !kept.iter().any(|other| overlaps(mine, other, TAG_GAP));
-        let free_of_names = |mine: &Bounds<f32>| {
-            !avoid
-                .iter()
-                .any(|other| overlaps(mine, other, TAG_NAME_GAP))
-        };
-        let off_blocks = |mine: &Bounds<f32>| {
-            let padded = Bounds {
-                origin: point(
-                    mine.origin.x - TAG_BLOCK_CLEAR,
-                    mine.origin.y - TAG_BLOCK_CLEAR,
-                ),
-                size: size(
-                    mine.size.width + 2.0 * TAG_BLOCK_CLEAR,
-                    mine.size.height + 2.0 * TAG_BLOCK_CLEAR,
-                ),
-            };
-            !block_hulls
-                .iter()
-                .any(|hull| rect_meets_outline(&padded, hull))
-        };
-        let offsets_for = |width: f32| -> Vec<Pt> {
-            if island {
-                let (row, side) = (TAG_HEIGHT + TAG_GAP, width / 2.0 + 8.0);
-                vec![
-                    point(0.0, 0.0),
-                    point(0.0, -row),
-                    point(0.0, row),
-                    point(-side, 0.0),
-                    point(side, 0.0),
-                    point(0.0, -2.0 * row),
-                    point(0.0, 2.0 * row),
-                    point(-side, -row),
-                    point(side, row),
-                ]
-            } else {
-                // Keep each tag centered on its own bridge; when zoomed out
-                // and blocks above crowd the usual TAG_RISE, allow sitting a
-                // little closer down toward the bridge centerline.
-                vec![point(0.0, 0.0), point(0.0, 8.0), point(0.0, 16.0)]
-            }
-        };
-        let mut chosen: Option<TagPlace> = None;
-        // First pass: free of tags, free of names, and off all blocks.
-        for text in &texts {
-            let width = measure.width(text, TAG_SIZE, FontWeight::NORMAL, true) + 18.0;
-            let offsets = offsets_for(width);
-            'search: for by in &offsets {
-                for &share in &shares {
-                    let mine = bounds_for(width, share, *by);
-                    if inside(&mine)
-                        && free_of_tags(&mine)
-                        && free_of_names(&mine)
-                        && off_blocks(&mine)
-                    {
-                        chosen = Some(TagPlace {
-                            bounds: mine,
-                            text: text.clone(),
-                        });
-                        break 'search;
-                    }
-                }
-            }
-            if chosen.is_some() {
-                break;
-            }
-        }
-        // On islands a bridge can be too short to sit completely off its
-        // own island's blocks; allow a spot off all tags and names.
-        if chosen.is_none() && island {
-            for text in &texts {
-                let width = measure.width(text, TAG_SIZE, FontWeight::NORMAL, true) + 18.0;
-                let offsets = offsets_for(width);
-                'island_search: for by in &offsets {
-                    for &share in &shares {
-                        let mine = bounds_for(width, share, *by);
-                        if inside(&mine) && free_of_tags(&mine) && free_of_names(&mine) {
-                            chosen = Some(TagPlace {
-                                bounds: mine,
-                                text: text.clone(),
-                            });
-                            break 'island_search;
-                        }
-                    }
-                }
-                if chosen.is_some() {
-                    break;
-                }
-            }
-        }
-        // A hovered, chosen or followed bridge always shows its full tag,
-        // picking the spot on it that covers the least.
-        if chosen.is_none() && is_lit {
-            let text = &words.tags[b];
-            let width = measure.width(text, TAG_SIZE, FontWeight::NORMAL, true) + 18.0;
-            let overlap_area = |mine: &Bounds<f32>, list: &[Bounds<f32>]| -> f32 {
-                list.iter()
-                    .map(|other| {
-                        let w = (mine.origin.x + mine.size.width)
-                            .min(other.origin.x + other.size.width)
-                            - mine.origin.x.max(other.origin.x);
-                        let h = (mine.origin.y + mine.size.height)
-                            .min(other.origin.y + other.size.height)
-                            - mine.origin.y.max(other.origin.y);
-                        w.max(0.0) * h.max(0.0)
-                    })
-                    .sum()
-            };
-            let score = |mine: &Bounds<f32>| -> (u8, f32) {
-                let tier = if free_of_names(mine) && off_blocks(mine) {
-                    0
-                } else if free_of_names(mine) {
-                    1
-                } else {
-                    2
-                };
-                let area = overlap_area(mine, avoid) + overlap_area(mine, &kept);
-                (tier, area)
-            };
-            let best = shares
-                .iter()
-                .map(|&share| bounds_for(width, share, point(0.0, 0.0)))
-                .min_by(|a, b| {
-                    let (ta, aa) = score(a);
-                    let (tb, ab) = score(b);
-                    ta.cmp(&tb).then_with(|| aa.total_cmp(&ab))
-                })
-                .unwrap_or_else(|| {
-                    bounds_for(width, gap_share(scene, bridge.area), point(0.0, 0.0))
-                });
-            chosen = Some(TagPlace {
-                bounds: best,
-                text: text.clone(),
-            });
-        }
-        if let Some(place) = chosen {
-            kept.push(place.bounds);
-            placed[b] = Some(place);
-        }
-    }
-    placed
-}
-
-/// Where each bridge's tag sits when the picture is at rest.
-fn tag_places_at_rest(
-    scene: &PartsScene,
-    view: &FrameView,
-    words: &PartsWords,
-    avoid: &[Bounds<f32>],
-    sides: Option<(f32, f32)>,
-    measure: &dyn Measure,
-) -> Vec<Option<TagPlace>> {
-    let mut names = rest_block_names(scene, view, words, measure);
-    names.extend_from_slice(avoid);
-    let order: Vec<usize> = (0..scene.bridges.len()).collect();
-    place_tags(
-        scene,
-        view,
-        words,
-        &names,
-        sides,
-        &order,
-        |_| false,
-        |_| 0.0,
-        measure,
-    )
-}
-
-/// Where ground `g`'s name starts on the screen: below the ground's
-/// front left edge. On a picture by feature, each part's name once, below
-/// the front left edge of all its strips (board B2). `None` when the
-/// ground has no name of its own.
-fn ground_name_at(scene: &PartsScene, view: &FrameView, g: usize) -> Option<Pt> {
-    if !looks::shows_part_names(scene) {
-        return None;
-    }
-    let a = if features::by_feature(scene) {
-        features::names_side(scene, g)?
-    } else {
-        scene.grounds.get(g)?.area
-    };
-    let corners = [
-        view.at(a.x, a.y, a.z),
-        view.at(a.x + a.width, a.y, a.z),
-        view.at(a.x + a.width, a.y, a.z + a.depth),
-        view.at(a.x, a.y, a.z + a.depth),
-    ];
-    let leftmost = (0..4)
-        .min_by(|&p, &q| corners[p].x.total_cmp(&corners[q].x))
-        .unwrap_or(0);
-    // Of the two edges at the leftmost corner, the one toward the viewer
-    // (the lower one on screen).
-    let next = [(leftmost + 1) % 4, (leftmost + 3) % 4]
-        .into_iter()
-        .max_by(|&p, &q| corners[p].y.total_cmp(&corners[q].y))
-        .unwrap_or(0);
-    let middle = point(
-        (corners[leftmost].x + corners[next].x) / 2.0,
-        (corners[leftmost].y + corners[next].y) / 2.0,
-    );
-    Some(point(middle.x - 150.0, middle.y + 25.0 - 13.0))
-}
-
 /// How long a call line takes to draw itself when the reader comes to its
 /// stop, in seconds.
 const CALL_DRAW: f32 = 0.45;
@@ -3675,7 +2502,7 @@ fn call_line_ops(
 }
 
 /// The middle of a block's top face on the screen.
-fn roof_middle(roof: &[Pt; 4]) -> Pt {
+pub(crate) fn roof_middle(roof: &[Pt; 4]) -> Pt {
     point(
         roof.iter().map(|p| p.x).sum::<f32>() / 4.0,
         roof.iter().map(|p| p.y).sum::<f32>() / 4.0,
@@ -3687,7 +2514,7 @@ fn roof_middle(roof: &[Pt; 4]) -> Pt {
 /// block's top face on the screen, with a little room at both ends, and
 /// the middle of its line: the middle of the face. `None` when it is wider
 /// even at the smallest size.
-fn name_fit(roof: &[Pt; 4], width: f32) -> Option<(f32, Pt)> {
+pub(crate) fn name_fit(roof: &[Pt; 4], width: f32) -> Option<(f32, Pt)> {
     let left = roof.iter().map(|p| p.x).fold(f32::MAX, f32::min);
     let right = roof.iter().map(|p| p.x).fold(f32::MIN, f32::max);
     let k = ((right - left - 2.0 * NAME_END_ROOM) / width).min(1.0);
@@ -3966,44 +2793,6 @@ fn names_need(
     need
 }
 
-/// The point at `share` (0 to 1) along a bridge's length, on its top.
-fn bridge_point(a: Box3, share: f32) -> (f32, f32, f32) {
-    if a.depth >= a.width {
-        (a.x + a.width / 2.0, a.y + a.height, a.z + a.depth * share)
-    } else {
-        (a.x + a.width * share, a.y + a.height, a.z + a.depth / 2.0)
-    }
-}
-
-/// Where along a bridge the gap between the grounds is: the middle of its
-/// stretch that lies on no ground, else its middle.
-fn gap_share(scene: &PartsScene, bridge: Box3) -> f32 {
-    let free: Vec<f32> = (0..=40)
-        .map(|k| k as f32 / 40.0)
-        .filter(|&share| {
-            let (x, _, z) = bridge_point(bridge, share);
-            !scene.grounds.iter().any(|ground| {
-                let a = ground.area;
-                x >= a.x && x <= a.x + a.width && z >= a.z && z <= a.z + a.depth
-            })
-        })
-        .collect();
-    match (free.first(), free.last()) {
-        (Some(first), Some(last)) => (first + last) / 2.0,
-        _ => 0.5,
-    }
-}
-
-/// The places along a bridge to try for its tag, nearest the gap between
-/// the grounds first.
-fn tag_shares(scene: &PartsScene, bridge: Box3) -> Vec<f32> {
-    let gap = gap_share(scene, bridge);
-    let mut shares: Vec<f32> = (2..=38).map(|k| k as f32 / 40.0).collect();
-    shares.sort_by(|a, b| (a - gap).abs().total_cmp(&(b - gap).abs()));
-    shares.insert(0, gap);
-    shares
-}
-
 /// The tray of a walked step's code as it is now (`parts_tray`).
 /// Where a tray comes from and goes back to.
 #[derive(Clone, Copy)]
@@ -4095,6 +2884,9 @@ fn tray_now<'a>(
     if following.is_none() && mode.leaving.is_none() {
         return block_tray(mode, room, row_top, rm, colors, measure);
     }
+    if mode.hide_walk_tray && following.is_some() {
+        return None;
+    }
     let (way, stop, leaving, since) = match (following, mode.leaving) {
         (Some(f), _) => (f.way, f.stop, false, mode.since_begin.unwrap_or(f32::MAX)),
         (None, Some((way, stop, since))) => (way, stop, true, since),
@@ -4120,6 +2912,18 @@ fn tray_now<'a>(
             + BUTTON_GAP
             + ButtonPlan::plain(ActionKey::Done, measure).width;
         buttons.max(done_row)
+    } else if matches!(
+        way.source,
+        crate::canvas::parts_follow::WaySource::Feature(_)
+    ) {
+        let last_row = ButtonPlan::plain(ActionKey::Back, measure).width
+            + BUTTON_GAP
+            + ButtonPlan::plain(ActionKey::Next, measure).width
+            + BUTTON_GAP
+            + ButtonPlan::plain(ActionKey::KeepSaid, measure).width
+            + BUTTON_GAP
+            + ButtonPlan::plain(ActionKey::GotIt, measure).width;
+        buttons.max(last_row)
     } else {
         buttons
     };
@@ -4382,6 +3186,8 @@ impl Measure for FrameMeasureCache<'_> {
 
 /// Builds the whole frame.
 pub fn build_frame(input: &FrameInput, measure: &dyn Measure) -> Frame {
+    #[cfg(test)]
+    crate::perf_counters::record_build_frame();
     let cached = FrameMeasureCache::new(measure);
     build_frame_inner(input, &cached)
 }
@@ -4523,11 +3329,8 @@ fn build_frame_inner(input: &FrameInput, measure: &dyn Measure) -> Frame {
     let run = mode.run.filter(|_| following.is_none() && found.is_none());
     let run_top_line = run.and_then(|run| run.top_line_pieces(colors, LINE_SIZE));
     let screens_allowed = !bare
-        && !has_tab_focus
-        && following.is_none()
         && found.is_none()
         && mode.run.is_none()
-        && commands.is_none()
         && lights.is_none()
         && candidate_picker.is_none()
         && explained.is_none_or(|ex| ex.progress == Progress::Shown);
@@ -4536,6 +3339,8 @@ fn build_frame_inner(input: &FrameInput, measure: &dyn Measure) -> Frame {
     } else {
         Vec::new()
     };
+    let emphasized_screen_ids =
+        collect_screen_emphasis(&active_screens, following.as_ref(), tab_focus);
     let mut title_size = LINE_SIZE;
     let mut title_height = LINE_HEIGHT;
     let mut title_width = LINE_WIDTH.min(room.0 - 2.0 * LEFT);
@@ -4549,19 +3354,24 @@ fn build_frame_inner(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 crate::canvas::screens::PENDING_HEADLINE,
                 colors.text,
                 LINE_SIZE,
-            )
-            .bold()]
+            )]
         }
         None if candidate_picker.is_some() => {
             vec![Piece::plain(
                 crate::canvas::screens::CANDIDATES_HEADLINE,
                 colors.text,
                 LINE_SIZE,
-            )
-            .bold()]
+            )]
         }
-        None if !active_screens.is_empty() => {
-            vec![Piece::plain(crate::canvas::screens::HEADLINE, colors.text, LINE_SIZE).bold()]
+        None if active_screens
+            .iter()
+            .any(|(s, _)| s.kind == und_core::screens::ArtifactKind::UiScreen) =>
+        {
+            vec![Piece::plain(
+                crate::canvas::screens::HEADLINE,
+                colors.text,
+                LINE_SIZE,
+            )]
         }
         None if explained.is_some() => {
             features::top_line_pieces(&explained.unwrap(), &words.project, colors, LINE_SIZE)
@@ -4663,15 +3473,36 @@ fn build_frame_inner(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 && mode.run.is_none()
         })
         .map(|_| features::just_saved_pieces(colors));
-    // Under an agent's sentence for a step: its notes.
+    // Under an agent's sentence for a step: collapse per-step warnings/notes
+    // into a compact clickable pill so they never push the walkthrough layout
+    // down on every step; clicking expands the full warning/note lines.
+    let walk_warning_pill = following.as_ref().and_then(|following| {
+        walk_warning_pill_plan(
+            following,
+            mode.walk_warning_expanded,
+            LEFT,
+            line_origin.y + line_h,
+            measure,
+        )
+    });
+    if let Some(pill) = &walk_warning_pill {
+        line_w = line_w.max(pill.bounds.size.width);
+        line_h += WALK_WARNING_PILL_GAP + pill.bounds.size.height;
+        hits.push(Hit {
+            target: Target::WalkWarningPill,
+            area: pill.bounds,
+            group: 0,
+        });
+    }
     let said_mark = following.as_ref().and_then(|following| {
         let stop = following.way.stops.get(following.stop)?;
         let changed = mode
             .walk_changed
             .map(|said| Piece::plain(said, colors.text_quiet, NOTE_SIZE));
+        let expanded_notes = mode.walk_warning_expanded.then_some(stop.notes.as_slice());
         let pieces: Vec<Piece> = changed
             .into_iter()
-            .chain(stop.notes.iter().map(|note| {
+            .chain(expanded_notes.into_iter().flatten().map(|note| {
                 let color = match note.kind {
                     und_core::explain::NoteKind::Warning => colors.claim,
                     und_core::explain::NoteKind::Fact => colors.text_quiet,
@@ -4764,12 +3595,18 @@ fn build_frame_inner(input: &FrameInput, measure: &dyn Measure) -> Frame {
     if let Some((_, laid, _)) = &left_out {
         line_h += 4.0 + laid.size().1;
     }
-    // At the last stop of a feature's walk: the inline typed line.
+    // At the last stop of a feature's walk: the framed clickable input box.
     let walk_explain = mode
         .walk_explain
         .filter(|_| walking && following.as_ref().is_some_and(|f| f.at_last()) && !bare)
         .map(|explain| {
             let origin = point(LEFT, line_origin.y + line_h + WALK_EXPLAIN_GAP);
+            let box_bounds = walk_explain_box_bounds(origin, LINE_WIDTH.min(room.0 - 2.0 * LEFT));
+            hits.push(Hit {
+                target: Target::WalkExplainInput,
+                area: box_bounds,
+                group: 0,
+            });
             line_h += WALK_EXPLAIN_GAP + walk_explain_height(explain);
             (explain, origin)
         });
@@ -4805,7 +3642,14 @@ fn build_frame_inner(input: &FrameInput, measure: &dyn Measure) -> Frame {
             ]);
         }
         (None, _) if selected_screen.is_some() => {
-            keys.push(ActionKey::RemoveScreen);
+            let can_remove = selected_screen.is_some_and(|id| {
+                active_screens
+                    .iter()
+                    .any(|(screen, _)| screen.id == id && screen.can_remove())
+            });
+            if can_remove {
+                keys.push(ActionKey::RemoveScreen);
+            }
         }
         (None, _) if run.is_some() => keys.extend_from_slice(run.unwrap().keys()),
         (None, _) if found.is_some() => {
@@ -4865,10 +3709,11 @@ fn build_frame_inner(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 keys.push(ActionKey::MakeYours);
             }
             if mode.edit.is_none() {
-                if !foreign && mode.has_app && mode.screens.is_empty() {
-                    keys.push(ActionKey::AddScreen);
-                } else if mode.has_lit {
+                if mode.has_lit {
                     keys.push(ActionKey::Lights);
+                }
+                if !foreign {
+                    keys.push(ActionKey::AddScreen);
                 }
             }
         }
@@ -4909,6 +3754,19 @@ fn build_frame_inner(input: &FrameInput, measure: &dyn Measure) -> Frame {
         && selected_screen.is_none()
     {
         keys.push(ActionKey::Quiz);
+    }
+    if !foreign
+        && following.is_none()
+        && found.is_none()
+        && explained.is_none()
+        && run.is_none()
+        && lights.is_none()
+        && pending_screen.is_none()
+        && candidate_picker.is_none()
+        && selected_screen.is_none()
+        && mode.selected.is_none()
+    {
+        keys.push(ActionKey::AddScreen);
     }
     if foreign && mode.fresh_asked {
         // The yes stands alone, so it is not pressed by habit.
@@ -5041,6 +3899,19 @@ fn build_frame_inner(input: &FrameInput, measure: &dyn Measure) -> Frame {
     for place in &key_places {
         hits.push(place.plan.hit(place.left, row_y));
     }
+    if let Some(tray) = &tray {
+        if !tray.leaving && tray.code > 0.5 {
+            if let Some(open_box) =
+                parts_tray::open_file_bounds(tray.drawn, tray.buttons, &tray.content, measure)
+            {
+                hits.push(Hit {
+                    target: Target::TrayOpenFile,
+                    area: open_box,
+                    group: 0,
+                });
+            }
+        }
+    }
     // Plain warning sentence next to the action row when a screenshot was refused (#275, #285).
     let screen_warning_plan = mode
         .screen_warning
@@ -5118,9 +3989,11 @@ fn build_frame_inner(input: &FrameInput, measure: &dyn Measure) -> Frame {
     };
 
     // A headline of two lines and the mark push the picture down. When
-    // screenshots stand in the picture, reserve clean sky above the scene
-    // so screenshots above top blocks stay clear of the headline.
-    let picture_top = if !active_screens.is_empty() {
+    // visuals stand in the picture, reserve clean sky above the scene
+    // so cards above top blocks stay clear of the headline and tab overlays.
+    let picture_top = if !active_screens.is_empty() && has_tab_focus {
+        Some(156.0)
+    } else if !active_screens.is_empty() {
         Some(
             (line_origin.y + line_h + crate::canvas::screens::SKY_HEADROOM).max(PICTURE_TOP + 64.0),
         )
@@ -5435,6 +4308,32 @@ fn build_frame_inner(input: &FrameInput, measure: &dyn Measure) -> Frame {
         (pieces, laid, point(x, y))
     });
 
+    // Precompute projected convex hulls (with AABBs & centroids) once per frame
+    // and reuse them across note placement, file names, bridge tags, and visuals.
+    let (block_hulls, bridge_hulls) = match &view {
+        Some(v) => scene_bounded_hulls(scene, v),
+        None => (Vec::new(), Vec::new()),
+    };
+    let rest_names: Vec<Bounds<f32>> = match &view {
+        Some(v) if !scene.bridges.is_empty() || features::by_feature(scene) => {
+            rest_block_names(scene, v, words, measure)
+        }
+        _ => Vec::new(),
+    };
+    let rest_tags: Vec<Option<TagPlace>> = match &view {
+        Some(v) if !scene.bridges.is_empty() => tag_places_at_rest_with(
+            scene,
+            v,
+            words,
+            &rest_names,
+            &[],
+            Some(name_sides),
+            &block_hulls,
+            measure,
+        ),
+        _ => Vec::new(),
+    };
+
     // The notes: their dots, sentences and places. While a request is
     // followed the reading panel speaks instead.
     struct NotePlan {
@@ -5545,7 +4444,17 @@ fn build_frame_inner(input: &FrameInput, measure: &dyn Measure) -> Frame {
                     .map(|place| place.bounds),
             );
         }
-        let mut busy = busy_shapes(scene, view, words, measure, name_sides);
+        let mut busy = busy_shapes(
+            scene,
+            view,
+            words,
+            measure,
+            name_sides,
+            &rest_names,
+            &rest_tags,
+            &block_hulls,
+            &bridge_hulls,
+        );
         let kinds: Vec<NoteKind> = match (found, explained) {
             // While a feature is walked, the panel speaks.
             (None, Some(_)) if walking => Vec::new(),
@@ -5634,13 +4543,7 @@ fn build_frame_inner(input: &FrameInput, measure: &dyn Measure) -> Frame {
         // as off a block.
         if explained.is_some_and(|ex| ex.out_of_date().is_some()) {
             for hull in &name_rects {
-                busy.push(Busy {
-                    bounds: bounds_of(hull),
-                    hull: hull.clone(),
-                    hard: true,
-                    line_cost: 60.0,
-                    no_line: true,
-                });
+                busy.push(Busy::new(BoundedHull::of(hull.clone()), true, 60.0, true));
             }
         }
         let unchanged: Vec<Pt> = explained
@@ -5791,6 +4694,7 @@ fn build_frame_inner(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 } else {
                     &taken
                 };
+            let prev_on_left = mode.note_sides[kind.index()];
             let (goal, on_left) = choose_note_place(
                 (anchor, &more),
                 &drawn_lines,
@@ -5800,15 +4704,19 @@ fn build_frame_inner(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 taken_for_note,
                 &busy,
                 is_warning_note.then_some(block_cluster).flatten(),
-                // While a block is carried, a note stays where it is
-                // unless its place is taken.
+                // While orbiting or carrying a block, keep notes anchored on
+                // their current side so callouts never snap across blocks.
                 (
                     was,
                     if mode.edit.is_some_and(|edit| edit.block.is_some()) {
                         3.0
+                    } else if mode.orbiting {
+                        2.2
                     } else {
                         0.3
                     },
+                    prev_on_left,
+                    mode.orbiting,
                 ),
                 matches!(kind, NoteKind::Changed(_) | NoteKind::Unchanged),
             );
@@ -5848,8 +4756,15 @@ fn build_frame_inner(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 drawn_lines.push((from, goal));
             }
             // The sentence follows its place with a spring
-            // (`PartsMemo::take`), inside the window.
-            let text_at = was.map_or(goal, |was| keep_inside(was, on_left, (w, h), room));
+            // (`PartsMemo::take`), inside the window. If the side just flipped,
+            // do not pair the old `was` with the opposite `on_left` (which
+            // would jump horizontally by `width`).
+            let side_flipped = prev_on_left.is_some_and(|prev| prev != on_left);
+            let text_at = if side_flipped {
+                goal
+            } else {
+                was.map_or(goal, |was| keep_inside(was, on_left, (w, h), room))
+            };
             plans.push(NotePlan {
                 kind,
                 anchor,
@@ -5880,11 +4795,11 @@ fn build_frame_inner(input: &FrameInput, measure: &dyn Measure) -> Frame {
             // pointing at it lights its bridge as pointing at the bridge
             // does.
             let at = pointer?;
-            let view = view.as_ref()?;
+            let _view = view.as_ref()?;
             if signed.is_some() {
                 return None;
             }
-            tag_places_at_rest(scene, view, words, &[], Some(name_sides), measure)
+            rest_tags
                 .iter()
                 .position(|place| place.as_ref().is_some_and(|p| contains(&p.bounds, at)))
                 .map(Target::Bridge)
@@ -5994,6 +4909,7 @@ fn build_frame_inner(input: &FrameInput, measure: &dyn Measure) -> Frame {
             hover_hull: None,
             tray: None,
             tray_well: None,
+            screen_goals: Vec::new(),
         };
     };
 
@@ -6036,6 +4952,25 @@ fn build_frame_inner(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 .collect()
         })
         .unwrap_or_default();
+
+    let mut lit_screen_blocks: std::collections::HashMap<BlockRef, f32> =
+        std::collections::HashMap::new();
+    for &(screen, at) in &active_screens {
+        let strength = if selected_screen == Some(screen.id) {
+            1.0
+        } else {
+            item_lit(
+                Target::Screen(screen.id),
+                pointed == Some(Target::Screen(screen.id)),
+            )
+        };
+        if strength > 0.01 {
+            lit_screen_blocks
+                .entry(at)
+                .and_modify(|s| *s = s.max(strength))
+                .or_insert(strength);
+        }
+    }
 
     // The boxes, farthest first.
     for item in scene.paint_order(&view.projection) {
@@ -6171,10 +5106,11 @@ fn build_frame_inner(input: &FrameInput, measure: &dyn Measure) -> Frame {
                     || pending_screen.is_some_and(|p| p.block == at)
                     || (picked(at.ground)
                         && edit.is_none_or(|edit| !edit.carrying || edit.block == Some(at)));
+                let screen_lit = lit_screen_blocks.get(&at).copied().unwrap_or(0.0);
                 let hover_lit = if selected_here {
                     1.0
                 } else {
-                    item_lit(Target::Block(at), pointed == Some(Target::Block(at)))
+                    item_lit(Target::Block(at), pointed == Some(Target::Block(at))).max(screen_lit)
                 };
                 let dip = beat.cannot_since.map_or(0.0, cannot_dip);
                 let faces = brighten(faces, LIT_BRIGHTEN * hover_lit);
@@ -6262,6 +5198,21 @@ fn build_frame_inner(input: &FrameInput, measure: &dyn Measure) -> Frame {
                     for op in &mut ops[before_box..] {
                         *op = shift_op(op.clone(), point(block_shake_dx, 0.0));
                     }
+                }
+                // Bidirectional hover: hovering or selecting a 3D visual anchor
+                // outlines its connected 3D block with a crisp accent ring.
+                if screen_lit > 0.05 && pending_screen.is_none_or(|p| p.block != at) {
+                    let outline: Vec<Pt> = box_outline(&view, &area)
+                        .into_iter()
+                        .map(|p| point(p.x, p.y - block_lift_px))
+                        .collect();
+                    let alpha = shown.alpha * screen_lit;
+                    ops.push(DrawOp::Ring {
+                        points: outline,
+                        width: 1.8,
+                        color: colors.accent.opacity(0.92 * alpha),
+                        what: Thing::FocusRing,
+                    });
                 }
                 // While pointing at the code behind a new screenshot, draw a
                 // crisp accent outline around the suggested block (#285).
@@ -6416,6 +5367,7 @@ fn build_frame_inner(input: &FrameInput, measure: &dyn Measure) -> Frame {
             hover_hull: None,
             tray: None,
             tray_well: None,
+            screen_goals: Vec::new(),
         };
     }
 
@@ -6654,7 +5606,6 @@ fn build_frame_inner(input: &FrameInput, measure: &dyn Measure) -> Frame {
     // where no block or bridge covers them. On a crowded ground a name
     // that would cover a name already there, or the ground's own name, is
     // left out (its blocks still say what they are).
-    let outlines = box_outlines(scene, &view);
     let mut name_room: Vec<Bounds<f32>> = ops
         .iter()
         .filter(|op| matches!(op.what(), Thing::BlockName(_)))
@@ -6668,14 +5619,28 @@ fn build_frame_inner(input: &FrameInput, measure: &dyn Measure) -> Frame {
             size: size(w, h),
         });
     }
+    let mut placed_ground_names: Vec<Option<Pt>> = Vec::with_capacity(words.grounds.len());
+    let mut ground_name_rects: Vec<Bounds<f32>> = Vec::with_capacity(words.grounds.len());
     for (g, name) in words.grounds.iter().enumerate() {
-        if let Some(at) = ground_name_at(scene, &view, g) {
-            let width = measure.width(name, GROUND_NAME_SIZE, FontWeight::BOLD, false);
-            name_room.push(Bounds {
+        let width = measure.width(name, GROUND_NAME_SIZE, FontWeight::BOLD, false);
+        let placed = place_ground_name(
+            scene,
+            &view,
+            g,
+            width,
+            &block_hulls,
+            &ground_name_rects,
+            room,
+        );
+        if let Some(at) = placed {
+            let rect = Bounds {
                 origin: at,
                 size: size(width, GROUND_NAME_HEIGHT),
-            });
+            };
+            ground_name_rects.push(rect);
+            name_room.push(rect);
         }
+        placed_ground_names.push(placed);
     }
     let mut file_names: Vec<Bounds<f32>> = Vec::new();
     for (g, ground) in scene.grounds.iter().enumerate() {
@@ -6700,7 +5665,9 @@ fn build_frame_inner(input: &FrameInput, measure: &dyn Measure) -> Frame {
             ];
             let name = &words.files[g][s];
             let width = measure.width(name, FILE_NAME_SIZE, FontWeight::NORMAL, true);
-            let Some(place) = file_name_place(&corners, width, &outlines, name_sides) else {
+            let Some(place) =
+                file_name_place(&corners, width, &block_hulls, &bridge_hulls, name_sides)
+            else {
                 continue;
             };
             let bounds = Bounds {
@@ -6748,7 +5715,7 @@ fn build_frame_inner(input: &FrameInput, measure: &dyn Measure) -> Frame {
     // left edge of all its strips (board B2); the features' names lie on
     // the strips.
     for (g, ground) in scene.grounds.iter().enumerate() {
-        let Some(at) = ground_name_at(scene, &view, g) else {
+        let Some(at) = placed_ground_names.get(g).copied().flatten() else {
             continue;
         };
         // While the view frames a walked feature's stops, a name that
@@ -7048,6 +6015,7 @@ fn build_frame_inner(input: &FrameInput, measure: &dyn Measure) -> Frame {
         &tag_order,
         must_show_tag,
         |b| if lit_bridge(b) { BRIDGE_LIFT_PX } else { 0.0 },
+        &block_hulls,
         measure,
     );
     for b in tag_order {
@@ -7299,6 +6267,16 @@ fn build_frame_inner(input: &FrameInput, measure: &dyn Measure) -> Frame {
         }
     }
 
+    // Compact clickable warning/note pill for a walk stop.
+    if let Some(pill) = &walk_warning_pill {
+        walk_warning_pill_ops(
+            &mut ops,
+            pill,
+            pointed == Some(Target::WalkWarningPill),
+            colors,
+        );
+    }
+
     // The mark under the agent's words.
     if let Some((pieces, laid, origin)) = &mark {
         let alpha = if rm {
@@ -7458,12 +6436,37 @@ fn build_frame_inner(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 origin,
                 size: size(w, h),
             },
+            on_left: plan.on_left,
         });
     }
 
-    // Screenshots standing on thin posts above their blocks (board B7).
+    // Visual anchors standing on thin posts above their blocks (Map, Story,
+    // Walkthroughs, Quiz, CLI, and Notebooks).
+    let mut screen_goals: Vec<(i64, Pt)> = Vec::new();
     if !active_screens.is_empty() {
-        if let Some(screen_hit) = crate::canvas::screens::emit_screens(
+        let hovered_block = match pointed.or(mode.selected).or(coded) {
+            Some(Target::Block(at)) => Some(at),
+            _ => None,
+        };
+        let screen_row_bounds = if let Some(tray) = &tray {
+            Bounds {
+                origin: point(0.0, tray.drawn.origin.y.min(row_bounds.origin.y)),
+                size: size(
+                    room.0,
+                    (room.1 - tray.drawn.origin.y).max(row_bounds.size.height),
+                ),
+            }
+        } else if has_tab_focus {
+            Bounds {
+                origin: point(0.0, (room.1 - 104.0).max(0.0)),
+                size: size(room.0, 104.0),
+            }
+        } else {
+            row_bounds
+        };
+        let story_exclusion = matches!(tab_focus, Some(crate::canvas::parts::TabFocus::Story(_)))
+            .then(|| crate::canvas::screens::story_exclusion_bounds(room));
+        let screen_out = crate::canvas::screens::emit_screens(
             &mut ops,
             &mut hits,
             &crate::canvas::screens::ScreenEmit {
@@ -7472,18 +6475,31 @@ fn build_frame_inner(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 colors,
                 room,
                 line_bounds,
-                row_bounds,
+                row_bounds: screen_row_bounds,
                 t,
                 reduce_motion: rm,
                 pointer,
                 pointed,
                 selected: selected_screen,
+                hovered_block,
+                items: mode.items,
+                orbiting: mode.orbiting,
+                story_exclusion,
+                screen_anchors: mode.screen_anchors,
+                emphasized_ids: (!emphasized_screen_ids.is_empty())
+                    .then_some(emphasized_screen_ids.as_slice()),
+                suppress_callouts: has_tab_focus || following.is_some(),
+                suppress_local_note: has_tab_focus || following.is_some(),
                 active: &active_screens,
+                block_hulls: Some(&block_hulls),
+                bridge_hulls: Some(&bridge_hulls),
             },
             measure,
-        ) {
+        );
+        if let Some(screen_hit) = screen_out.hovered {
             pointed = Some(screen_hit);
         }
+        screen_goals = screen_out.goals;
     }
 
     // Point-at-code callout while adding a screenshot (#285).
@@ -7599,13 +6615,14 @@ fn build_frame_inner(input: &FrameInput, measure: &dyn Measure) -> Frame {
         Thing::TopLine,
     );
 
-    // At the last stop of a feature's walk: the inline typed line.
+    // At the last stop of a feature's walk: the framed clickable input box.
     if let Some((explain, origin)) = walk_explain {
         walk_explain_ops(
             &mut ops,
             explain,
             origin,
             LINE_WIDTH.min(room.0 - 2.0 * LEFT),
+            pointed == Some(Target::WalkExplainInput),
             colors,
             t,
             rm,
@@ -7716,7 +6733,8 @@ fn build_frame_inner(input: &FrameInput, measure: &dyn Measure) -> Frame {
                             let moved = file_name_place_if(
                                 &corners,
                                 width,
-                                &outlines,
+                                &block_hulls,
+                                &bridge_hulls,
                                 name_sides,
                                 |cand| {
                                     !line_meets_box(origin, to, cand, LEADER_CLEAR)
@@ -7783,12 +6801,23 @@ fn build_frame_inner(input: &FrameInput, measure: &dyn Measure) -> Frame {
         None => 1.0,
     };
 
+    // Visually dim `Keep` while the Step 11 input is still empty, while
+    // keeping `frame.cannot` open so clicking it still triggers inline refusal.
+    let mut visual_cannot = cannot.clone();
+    if mode
+        .walk_explain
+        .is_some_and(|we| we.typing.trim().is_empty())
+        && keys.contains(&ActionKey::KeepSaid)
+        && !visual_cannot.contains(&ActionKey::KeepSaid)
+    {
+        visual_cannot.push(ActionKey::KeepSaid);
+    }
     // The key row. Inside the walk tray, keep the glass light reactive to
     // the pointer while anchoring the buttons to the tray (no parallax drift).
     let buttons_now = ButtonsNow {
         colors: &colors.buttons,
         beats: mode.buttons,
-        cannot: &cannot,
+        cannot: &visual_cannot,
         press,
         reduce_motion: rm,
         glass: if following.is_some() {
@@ -8554,6 +7583,7 @@ fn build_frame_inner(input: &FrameInput, measure: &dyn Measure) -> Frame {
         tray_well: tray
             .as_ref()
             .map(|tray| parts_tray::places(tray.target, tray.buttons).well),
+        screen_goals,
     }
 }
 
@@ -8769,107 +7799,73 @@ fn hint_ops(
     }
 }
 
-/// Separates projected feature labels vertically in screen space so orbited
-/// feature names never pile onto each other or overlap the top-left headline
-/// safe zone. Updates both the hit boxes and the matching `FeatureName` text
-/// drawing ops by the same delta.
-fn deoverlap_feature_names(
-    boxes: &mut [(usize, Bounds<f32>)],
-    ops: &mut [DrawOp],
-    headline: Bounds<f32>,
-    bottom_limit: f32,
-) {
-    if boxes.is_empty() {
-        return;
+/// Returns the IDs of visual anchors attached to stops/targets emphasized by
+/// the active walkthrough or workspace tab focus (Story, Quiz, Changes, Catch-Up).
+fn collect_screen_emphasis(
+    active_screens: &[(&crate::canvas::screens::LoadedScreen, BlockRef)],
+    following: Option<&Following<'_>>,
+    tab_focus: Option<&crate::canvas::parts::TabFocus>,
+) -> Vec<i64> {
+    if active_screens.is_empty() {
+        return Vec::new();
     }
-    const GAP_Y: f32 = 4.0;
-    const PAD_X: f32 = 6.0;
-    let headline_bottom = headline.origin.y + headline.size.height + 6.0;
-    let headline_right = headline.origin.x + headline.size.width + 6.0;
-    let mut order: Vec<usize> = (0..boxes.len()).collect();
-    order.sort_by(|&a, &b| {
-        boxes[a]
-            .1
-            .origin
-            .y
-            .total_cmp(&boxes[b].1.origin.y)
-            .then_with(|| boxes[a].0.cmp(&boxes[b].0))
-    });
-    let orig_ys: Vec<f32> = boxes.iter().map(|(_, area)| area.origin.y).collect();
-    let mut placed: Vec<Bounds<f32>> = Vec::with_capacity(boxes.len());
-    for &idx in &order {
-        let mut area = boxes[idx].1;
-        if area.origin.x < headline_right && area.origin.y < headline_bottom {
-            area.origin.y = headline_bottom;
-        }
-        loop {
-            let push_to = placed
-                .iter()
-                .filter(|prev| {
-                    area.origin.x < prev.origin.x + prev.size.width + PAD_X
-                        && prev.origin.x < area.origin.x + area.size.width + PAD_X
-                        && area.origin.y < prev.origin.y + prev.size.height + GAP_Y
-                        && prev.origin.y < area.origin.y + area.size.height + GAP_Y
+    if let Some(following) = following {
+        return active_screens
+            .iter()
+            .filter(|(_, at)| {
+                following.way.stops.iter().any(|stop| match stop.on {
+                    StopOn::Block(b) => b == *at,
+                    StopOn::Slab(s) => s.ground == at.ground && s.slab == at.slab,
+                    StopOn::Nowhere => false,
                 })
-                .map(|prev| prev.origin.y + prev.size.height + GAP_Y)
-                .fold(None, |acc: Option<f32>, y| {
-                    Some(acc.map_or(y, |cur| cur.max(y)))
-                });
-            match push_to {
-                Some(next_y) if next_y > area.origin.y + 0.01 => area.origin.y = next_y,
-                _ => break,
-            }
-        }
-        boxes[idx].1 = area;
-        placed.push(area);
+            })
+            .map(|(s, _)| s.id)
+            .collect();
     }
-    // If pushing down ran past the bottom margin, gently compact upward from
-    // the bottom where room exists above without colliding.
-    if let Some(&last_idx) = order.last() {
-        let last = boxes[last_idx].1;
-        let overflow = last.origin.y + last.size.height - bottom_limit;
-        if overflow > 0.0 {
-            for pos in (0..order.len()).rev() {
-                let idx = order[pos];
-                let area = boxes[idx].1;
-                let min_y = if area.origin.x < headline_right {
-                    headline_bottom
-                } else {
-                    LINE_TOP
-                };
-                let floor_above = order[..pos]
-                    .iter()
-                    .map(|&other_idx| boxes[other_idx].1)
-                    .filter(|prev| {
-                        area.origin.x < prev.origin.x + prev.size.width + PAD_X
-                            && prev.origin.x < area.origin.x + area.size.width + PAD_X
-                    })
-                    .map(|prev| prev.origin.y + prev.size.height + GAP_Y)
-                    .fold(min_y, f32::max);
-                let target_y = (area.origin.y - overflow).max(floor_above);
-                if target_y < area.origin.y {
-                    boxes[idx].1.origin.y = target_y;
-                }
+    let Some(focus) = tab_focus else {
+        return Vec::new();
+    };
+    use crate::canvas::parts::{CatchUpFocus, FocusTarget, TabFocus};
+    let matches_target = |target: FocusTarget, at: BlockRef| match target {
+        FocusTarget::Block(b) => b == at,
+        FocusTarget::Slab(s) => s.ground == at.ground && s.slab == at.slab,
+        FocusTarget::Ground(g) => g == at.ground,
+    };
+    active_screens
+        .iter()
+        .filter(|(_, at)| match focus {
+            TabFocus::Story(story) => {
+                story.blocks.contains(at)
+                    || story
+                        .slabs
+                        .iter()
+                        .any(|s| s.ground == at.ground && s.slab == at.slab)
+                    || story.grounds.contains(&at.ground)
             }
-        }
-    }
-    for (idx, &(g, area)) in boxes.iter().enumerate() {
-        let dy = area.origin.y - orig_ys[idx];
-        if dy.abs() > 1e-4 {
-            for op in ops.iter_mut() {
-                if let DrawOp::Text {
-                    at,
-                    what: Thing::FeatureName(ground),
-                    ..
-                } = op
-                {
-                    if *ground == g {
-                        at.y += dy;
-                    }
-                }
+            TabFocus::Quiz(quiz) | TabFocus::CatchUp(CatchUpFocus::Question(quiz)) => {
+                quiz.subject.is_some_and(|t| matches_target(t, *at))
+                    || quiz.choices.iter().any(|c| matches_target(c.target, *at))
             }
-        }
-    }
+            TabFocus::Changes(changes) => {
+                changes.marks.iter().any(|m| matches_target(m.target, *at))
+            }
+            TabFocus::CatchUp(CatchUpFocus::Stop { target }) => {
+                target.is_some_and(|t| matches_target(t, *at))
+            }
+            TabFocus::CatchUp(CatchUpFocus::End {
+                known_blocks,
+                known_slabs,
+                known_grounds,
+            }) => {
+                known_blocks.contains(at)
+                    || known_slabs
+                        .iter()
+                        .any(|s| s.ground == at.ground && s.slab == at.slab)
+                    || known_grounds.contains(&at.ground)
+            }
+        })
+        .map(|(s, _)| s.id)
+        .collect()
 }
 
 /// Clamps floating feature/block action button positions inside the visible
@@ -10979,15 +9975,15 @@ mod tests {
             point(30.0, 310.0),
         ];
         let sides = (NAME_EDGE, 300.0);
-        assert_eq!(file_name_place(&corners, 400.0, &[], sides), None);
+        assert_eq!(file_name_place(&corners, 400.0, &[], &[], sides), None);
         // A short name finds a place beside the corner, inside.
-        let at = file_name_place(&corners, 60.0, &[], sides).expect("a place");
+        let at = file_name_place(&corners, 60.0, &[], &[], sides).expect("a place");
         assert!(at.x >= NAME_EDGE && at.x + 60.0 <= sides.1, "{at:?}");
         // Far from the edges the first place, under the corner farthest
         // left, stays where it was.
         let middle = corners.map(|p| point(p.x + 400.0, p.y));
         assert_eq!(
-            file_name_place(&middle, 60.0, &[], (NAME_EDGE, 1000.0 - NAME_EDGE)),
+            file_name_place(&middle, 60.0, &[], &[], (NAME_EDGE, 1000.0 - NAME_EDGE)),
             Some(point(410.0 - 30.0, 300.0 + 14.0 - 9.0))
         );
     }
@@ -11456,10 +10452,17 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(buttons, [(ActionKey::Main, true), (ActionKey::Quiz, false)]);
+        assert_eq!(
+            buttons,
+            [
+                (ActionKey::Main, true),
+                (ActionKey::Quiz, false),
+                (ActionKey::AddScreen, false),
+            ]
+        );
         assert_eq!(
             texts(&frame, |what| matches!(what, Thing::KeyWords(_))),
-            ["See what happens", "Quiz me"]
+            ["See what happens", "Quiz me", "Add visual"]
         );
         // The words are plain, not bold, and sit in the middle of their
         // button.
@@ -11824,7 +10827,6 @@ mod tests {
                 lights_since: None,
                 walk_explain: None,
                 screens: &[],
-                has_app: false,
                 pending_screen: None,
                 candidate_picker: None,
                 screen_warning: None,
@@ -11833,6 +10835,10 @@ mod tests {
                 just_saved: false,
                 general: false,
                 tab_focus: None,
+                walk_warning_expanded: false,
+                note_sides: [None; 3],
+                orbiting: false,
+                screen_anchors: &[],
             },
         };
         build_frame(&input, &CharMeasure)
@@ -13000,8 +12006,11 @@ mod tests {
             point(0.0, 800.0),
         ];
         let sides = (NAME_EDGE, 1000.0 - NAME_EDGE);
-        assert_eq!(file_name_place(&corners, 60.0, &[block], sides), None);
-        assert!(file_name_place(&corners, 60.0, &[], sides).is_some());
+        assert_eq!(
+            file_name_place(&corners, 60.0, &[BoundedHull::of(block)], &[], sides),
+            None
+        );
+        assert!(file_name_place(&corners, 60.0, &[], &[], sides).is_some());
     }
 
     #[test]
@@ -14659,5 +13668,74 @@ def delete_item():
                 .is_some_and(|s| s.contains("small helpers")),
             "hovering LeftOut should explain why functions are hidden: {explained_left_out:?}"
         );
+    }
+
+    #[test]
+    fn ground_labels_never_overlap_3d_blocks_during_orbit_rotation() {
+        let picture = picture();
+        let colors = colors();
+        let room = (1424.0_f32, 838.0_f32);
+
+        for step in 0..24 {
+            let camera = StackCamera {
+                turn: FIRST_CAMERA.turn + step as f32 * 15.0,
+                ..FIRST_CAMERA
+            };
+            let frame = build_frame(
+                &FrameInput {
+                    scene: &picture.scene,
+                    words: &picture.words,
+                    camera,
+                    colors: &colors,
+                    size: room,
+                    t: 30.0,
+                    reduce_motion: true,
+                    pointer: None,
+                    press: None,
+                    follow: [None; 3],
+                    mode: PartsMode {
+                        orbiting: true,
+                        ..PartsMode::default()
+                    },
+                },
+                &CharMeasure,
+            );
+            let view = frame.view.expect("frame has view");
+            let block_hulls: Vec<BoundedHull> = picture
+                .scene
+                .grounds
+                .iter()
+                .flat_map(|g| g.slabs.iter())
+                .flat_map(|s| s.blocks.iter())
+                .map(|b| BoundedHull::of(box_outline(&view, &b.area)))
+                .collect();
+            let ground_labels: Vec<(usize, String, Bounds<f32>)> = frame
+                .ops
+                .iter()
+                .filter_map(|op| match op {
+                    DrawOp::Text {
+                        text,
+                        what: Thing::GroundName(g),
+                        ..
+                    } => Some((*g, text.clone(), op_bounds(op, &CharMeasure)?)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                ground_labels.len(),
+                picture.scene.grounds.len(),
+                "angle {}: every ground must still emit its label",
+                camera.turn
+            );
+            for (g, text, rect) in &ground_labels {
+                for hull in &block_hulls {
+                    assert!(
+                        !hull.meets_rect(rect),
+                        "angle {}: ground label `{text}` (g={g}) at {rect:?} overlaps a 3D block polygon",
+                        camera.turn
+                    );
+                }
+            }
+        }
     }
 }

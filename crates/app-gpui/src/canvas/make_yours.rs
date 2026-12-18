@@ -1239,7 +1239,7 @@ pub fn build_make_yours(input: &MakeYoursInput, measure: &dyn Measure) -> MakeYo
     if let Some(hidden) = &hidden {
         lines += rows(hidden) + LINE_GAP;
     }
-    let headline = [Piece::plain(HEADLINE, colors.text, TITLE_SIZE).bold()];
+    let headline = [Piece::plain(HEADLINE, colors.text, TITLE_SIZE)];
     let laid_headline = lay_out(&headline, text_width, TITLE_HEIGHT, measure);
     let headline_height = laid_headline.size().1.max(TITLE_HEIGHT);
     let layout = Layout::of(input.size, headline_height, lines);

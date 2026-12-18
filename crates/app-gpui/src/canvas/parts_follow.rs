@@ -106,21 +106,63 @@ pub enum WaySource {
     Change,
 }
 
+/// One conceptual stage of a layered feature walkthrough (`How it works`),
+/// mapped onto its stop range inside `Way::stops`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WalkStage {
+    pub title: String,
+    pub summary: String,
+    pub functions: Vec<String>,
+    /// Inclusive `(first_stop, last_stop)` indices into `Way::stops`.
+    pub stop_range: (usize, usize),
+}
+
 /// The way of the request of one bridge, or through one feature.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Way {
     pub source: WaySource,
     /// "POST /scans", or the feature's name: "uploading a video".
     pub title: String,
+    /// Plain lowercase `feature.about` sentence explaining what this feature does.
+    pub about: Option<String>,
     /// `false` when no calls lead from where the web app starts to the
     /// sender: the way begins at the sender.
     pub from_start: bool,
     pub stops: Vec<WayStop>,
+    /// Layered conceptual stages (`feature.effective_stages()`), empty for non-feature ways.
+    pub stages: Vec<WalkStage>,
     /// The agent that wrote the sentences, for the mark line.
     pub agent: Option<String>,
 }
 
 impl Way {
+    /// Returns `(stage_index, stage)` owning `stop`, if layered stages exist.
+    pub fn stage_for_stop(&self, stop: usize) -> Option<(usize, &WalkStage)> {
+        if self.stages.is_empty() {
+            return None;
+        }
+        if let Some(found) = self
+            .stages
+            .iter()
+            .enumerate()
+            .find(|(_, s)| stop >= s.stop_range.0 && stop <= s.stop_range.1)
+        {
+            return Some(found);
+        }
+        if stop < self.stages[0].stop_range.0 {
+            return Some((0, &self.stages[0]));
+        }
+        self.stages
+            .iter()
+            .enumerate()
+            .rfind(|(_, s)| s.stop_range.0 <= stop)
+            .or_else(|| self.stages.first().map(|s| (0, s)))
+    }
+
+    /// `true` when this walk has conceptual stages (`How it works` layered view).
+    pub fn has_stages(&self) -> bool {
+        !self.stages.is_empty()
+    }
     /// The bridge of a request's way.
     pub fn bridge(&self) -> Option<usize> {
         match self.source {
@@ -302,8 +344,10 @@ pub fn ways_of(
             Some(Way {
                 source: WaySource::Request(b),
                 title: request_words(bridge.method.as_deref(), &bridge.path),
+                about: None,
                 from_start: chain.from_start,
                 stops,
+                stages: Vec::new(),
                 agent: None,
             })
         })
@@ -390,8 +434,10 @@ pub fn command_ways(
                     .get(slab)
                     .cloned()
                     .unwrap_or_else(|| command.name.clone()),
+                about: None,
                 from_start: true,
                 stops,
+                stages: Vec::new(),
                 agent: None,
             })
         })
@@ -468,22 +514,27 @@ pub fn walks_of(
                     })
                     .collect()
             };
-            let mut stops: Vec<WayStop> = feature
-                .body
-                .way
-                .iter()
-                .filter(|stop| fresh(&stop.at))
-                .filter_map(|stop| {
-                    let node = index.node_index(&stop.at)?;
-                    Some(stop_at(
-                        node,
-                        stop.line,
-                        stop.text.clone(),
-                        notes_at(&stop.at),
-                    ))
-                })
-                .collect();
-            if stops.is_empty() {
+            let mut way_to_stop: Vec<Option<usize>> = Vec::with_capacity(feature.body.way.len());
+            let mut stops: Vec<WayStop> = Vec::with_capacity(feature.body.way.len());
+            for stop in &feature.body.way {
+                if !fresh(&stop.at) {
+                    way_to_stop.push(None);
+                    continue;
+                }
+                let Some(node) = index.node_index(&stop.at) else {
+                    way_to_stop.push(None);
+                    continue;
+                };
+                way_to_stop.push(Some(stops.len()));
+                stops.push(stop_at(
+                    node,
+                    stop.line,
+                    stop.text.clone(),
+                    notes_at(&stop.at),
+                ));
+            }
+            let from_way = !stops.is_empty();
+            if !from_way {
                 // Its blocks in the order of the agent's functions.
                 stops = feature
                     .body
@@ -497,15 +548,80 @@ pub fn walks_of(
                     .filter(|stop| stop.on != StopOn::Nowhere)
                     .collect();
             }
+            let max_stop = stops.len().saturating_sub(1);
+            let way_map = from_way.then_some(way_to_stop.as_slice());
+            let stages: Vec<WalkStage> = if stops.is_empty() {
+                Vec::new()
+            } else {
+                feature
+                    .effective_stages()
+                    .into_iter()
+                    .map(|stage| {
+                        let stop_range = remap_stage_range(stage.stop_range, way_map, max_stop);
+                        WalkStage {
+                            title: stage.title,
+                            summary: stage.summary,
+                            functions: stage.functions,
+                            stop_range,
+                        }
+                    })
+                    .collect()
+            };
+            let about = (!feature.about.trim().is_empty()).then(|| feature.about.clone());
             Way {
                 source: WaySource::Feature(feature.key.clone()),
                 title: feature.name.to_lowercase(),
+                about,
                 from_start: true,
                 stops,
+                stages,
                 agent: Some(feature.agent.clone()),
             }
         })
         .collect()
+}
+
+/// Remaps a half-open `FeatureStage::stop_range` (`start..end` into
+/// `feature.body.way`) into an inclusive `(first, last)` stop range into the
+/// surviving `Way::stops`, compensating for stale or unresolved stops dropped
+/// while building the walk.
+fn remap_stage_range(
+    raw: (usize, usize),
+    way_to_stop: Option<&[Option<usize>]>,
+    max_stop: usize,
+) -> (usize, usize) {
+    if let Some(map) = way_to_stop {
+        let len = map.len();
+        let lo = raw.0.min(len);
+        let hi = raw.1.clamp(lo, len);
+        if hi > lo {
+            let mut first: Option<usize> = None;
+            let mut last: Option<usize> = None;
+            for &mapped in map[lo..hi].iter().flatten() {
+                first.get_or_insert(mapped);
+                last = Some(mapped);
+            }
+            if let (Some(a), Some(b)) = (first, last) {
+                return (a, b);
+            }
+        }
+        let fallback = map[lo..]
+            .iter()
+            .flatten()
+            .copied()
+            .next()
+            .or_else(|| map[..lo].iter().rev().flatten().copied().next())
+            .unwrap_or(0)
+            .min(max_stop);
+        return (fallback, fallback);
+    }
+    let start = raw.0.min(max_stop);
+    let end = if raw.1 > raw.0 {
+        (raw.1 - 1).min(max_stop).max(start)
+    } else {
+        start
+    };
+    (start, end)
 }
 
 /// The lines `from..=to` of `text`, counted from 1.
@@ -606,8 +722,10 @@ pub fn lesson_way(
     Way {
         source: WaySource::Lesson(path.to_string()),
         title: path.to_string(),
+        about: None,
         from_start: true,
         stops,
+        stages: Vec::new(),
         agent: None,
     }
 }
@@ -739,8 +857,10 @@ pub fn change_way(
     Way {
         source: WaySource::Change,
         title: "this change".to_string(),
+        about: None,
         from_start: true,
         stops,
+        stages: Vec::new(),
         agent: None,
     }
 }
@@ -1061,13 +1181,12 @@ fn side_color(side: Option<GroundSide>, colors: &PartsColors) -> Hsla {
 /// A code name in a sentence: the code font, in its part's color.
 fn name_piece(name: &str, side: Option<GroundSide>, colors: &PartsColors) -> Piece {
     Piece::plain(name, side_color(side, colors), SENTENCE_SIZE)
-        .bold()
         .mono()
         .whole()
 }
 
 fn words_piece(text: &str, colors: &PartsColors) -> Piece {
-    Piece::plain(text, colors.text, SENTENCE_SIZE).bold()
+    Piece::plain(text, colors.text, SENTENCE_SIZE)
 }
 
 /// The sentence of stop `number` of `way`, made from the code's own names.
@@ -1085,16 +1204,8 @@ pub(crate) fn sentence(way: &Way, number: usize, colors: &PartsColors) -> Vec<Pi
         return change_sentence(stop, colors);
     }
     let this = name_piece(&stop.name, stop.side, colors);
-    let request = || {
-        Piece::plain("request", colors.bridge_word, SENTENCE_SIZE)
-            .bold()
-            .whole()
-    };
-    let asked = || {
-        Piece::plain(&way.title, colors.bridge_word, SENTENCE_SIZE)
-            .bold()
-            .whole()
-    };
+    let request = || Piece::plain("request", colors.bridge_word, SENTENCE_SIZE).whole();
+    let asked = || Piece::plain(&way.title, colors.bridge_word, SENTENCE_SIZE).whole();
     let next = way.stops.get(number + 1);
     let before = number.checked_sub(1).and_then(|n| way.stops.get(n));
     match stop.leads {
@@ -1143,15 +1254,10 @@ fn command_sentence(way: &Way, number: usize, colors: &PartsColors) -> Vec<Piece
     let this = name_piece(&stop.name, stop.side, colors);
     let command = || {
         Piece::plain(&way.title, colors.bridge_word, SENTENCE_SIZE)
-            .bold()
             .mono()
             .whole()
     };
-    let library = || {
-        Piece::plain("library", colors.server, SENTENCE_SIZE)
-            .bold()
-            .whole()
-    };
+    let library = || Piece::plain("library", colors.server, SENTENCE_SIZE).whole();
     let next = way.stops.get(number + 1);
     let last = number + 1 == way.stops.len();
     let mut pieces = Vec::new();
@@ -1213,12 +1319,8 @@ fn change_sentence(stop: &WayStop, colors: &PartsColors) -> Vec<Piece> {
         added_lines: 0,
         deleted_lines: 0,
     });
-    let path_piece = |path: &str, color: Hsla| {
-        Piece::plain(path, color, SENTENCE_SIZE)
-            .bold()
-            .mono()
-            .whole()
-    };
+    let path_piece =
+        |path: &str, color: Hsla| Piece::plain(path, color, SENTENCE_SIZE).mono().whole();
     let mut pieces = if info.has_function {
         vec![
             name_piece(&stop.name, stop.side, colors),
@@ -1270,11 +1372,7 @@ fn said_pieces(said: &str, way: &Way, colors: &PartsColors) -> Vec<Piece> {
             .find(|stop| stop.name == bare)
             .map(|stop| name_piece(bare, stop.side, colors));
         let named = named.or_else(|| match bare {
-            "server" => Some(
-                Piece::plain(bare, colors.server, SENTENCE_SIZE)
-                    .bold()
-                    .whole(),
-            ),
+            "server" => Some(Piece::plain(bare, colors.server, SENTENCE_SIZE).whole()),
             _ => None,
         });
         match named {
@@ -1307,14 +1405,17 @@ pub fn glide_width(from: f32, to: f32, k: f32) -> f32 {
 
 /// The prompt at the last stop of a feature's walk, asking the person to
 /// say what the feature does in their own words.
-pub const WALK_EXPLAIN_PROMPT: &str = "now say what it does in your own words";
+pub const WALK_EXPLAIN_PROMPT: &str = "type what this does in your own words…";
 
-const WALK_EXPLAIN_SIZE: f32 = 18.0;
-const WALK_EXPLAIN_LINE: f32 = 26.0;
+const WALK_EXPLAIN_SIZE: f32 = 15.0;
+const WALK_EXPLAIN_LINE: f32 = 22.0;
+const WALK_EXPLAIN_BOX_HEIGHT: f32 = 38.0;
+const WALK_EXPLAIN_BOX_RADIUS: f32 = 10.0;
+const WALK_EXPLAIN_PAD_X: f32 = 12.0;
 const WALK_EXPLAIN_CARET_HEIGHT: f32 = 18.0;
-const WALK_REFUSED_SIZE: f32 = 16.0;
-const WALK_REFUSED_LINE: f32 = 22.0;
-const WALK_REFUSED_GAP: f32 = 4.0;
+const WALK_REFUSED_SIZE: f32 = 14.0;
+const WALK_REFUSED_LINE: f32 = 20.0;
+const WALK_REFUSED_GAP: f32 = 6.0;
 pub(crate) const WALK_EXPLAIN_GAP: f32 = 10.0;
 
 /// What the person is typing at the last stop of a feature's walk.
@@ -1326,7 +1427,7 @@ pub struct WalkExplainView<'a> {
 
 /// Height reserved under the top line for the inline typed explanation.
 pub(crate) fn walk_explain_height(view: WalkExplainView<'_>) -> f32 {
-    WALK_EXPLAIN_LINE
+    WALK_EXPLAIN_BOX_HEIGHT
         + if view.refused.is_some() {
             WALK_REFUSED_GAP + WALK_REFUSED_LINE
         } else {
@@ -1334,43 +1435,83 @@ pub(crate) fn walk_explain_height(view: WalkExplainView<'_>) -> f32 {
         }
 }
 
-/// Draws the inline typed explanation line at `origin` (left, top), with
-/// a blinking caret, subtle underline, and any refusal sentence beneath.
-#[allow(clippy::too_many_arguments, reason = "what the typed line needs")]
+/// Clickable bounds of the framed Liquid Glass input box on Step 11.
+pub(crate) fn walk_explain_box_bounds(origin: Pt, max_width: f32) -> Bounds<f32> {
+    let box_w = max_width.clamp(240.0, 520.0).min(max_width.max(160.0));
+    Bounds {
+        origin,
+        size: size(box_w, WALK_EXPLAIN_BOX_HEIGHT),
+    }
+}
+
+/// Draws the framed Liquid Glass input box at `origin` (left, top), with
+/// a clear placeholder, blinking caret, crisp top highlight, and any refusal
+/// sentence beneath.
+#[allow(clippy::too_many_arguments, reason = "what the typed box needs")]
 pub(crate) fn walk_explain_ops(
     ops: &mut Vec<DrawOp>,
     view: WalkExplainView<'_>,
     origin: Pt,
     max_width: f32,
+    hovered: bool,
     colors: &PartsColors,
     t: f32,
     rm: bool,
     measure: &dyn Measure,
 ) {
+    let box_bounds = walk_explain_box_bounds(origin, max_width);
+    let inner_w = (box_bounds.size.width - 2.0 * WALK_EXPLAIN_PAD_X).max(40.0);
+    let text_x = box_bounds.origin.x + WALK_EXPLAIN_PAD_X;
+    let text_y = box_bounds.origin.y + (WALK_EXPLAIN_BOX_HEIGHT - WALK_EXPLAIN_LINE) / 2.0;
+
+    // Liquid Glass input well: subtle translucent backdrop + crisp accent rim
+    // + top specular catchlight so the field unmistakably reads as clickable.
+    let border_color = if view.refused.is_some() {
+        colors.claim.opacity(0.85)
+    } else if hovered {
+        colors.accent.opacity(0.9)
+    } else {
+        colors.accent.opacity(0.58)
+    };
+    ops.push(DrawOp::Rect {
+        bounds: box_bounds,
+        radius: WALK_EXPLAIN_BOX_RADIUS,
+        fill: colors.canvas.opacity(if hovered { 0.88 } else { 0.80 }),
+        border: Some(border_color),
+        what: Thing::WalkExplain,
+    });
+    ops.push(DrawOp::Line {
+        from: point(
+            box_bounds.origin.x + WALK_EXPLAIN_BOX_RADIUS,
+            box_bounds.origin.y + 1.0,
+        ),
+        to: point(
+            box_bounds.origin.x + box_bounds.size.width - WALK_EXPLAIN_BOX_RADIUS,
+            box_bounds.origin.y + 1.0,
+        ),
+        width: 1.0,
+        color: colors.white.opacity(0.16),
+        what: Thing::WalkExplain,
+    });
+
     let caret_on = rm || (t * 1.1).fract() < 0.6;
-    let (caret_x, line_w) = if view.typing.is_empty() {
-        let prompt_w = measure.width(
-            WALK_EXPLAIN_PROMPT,
-            WALK_EXPLAIN_SIZE,
-            FontWeight::NORMAL,
-            false,
-        );
+    let caret_x = if view.typing.is_empty() {
         ops.push(DrawOp::Text {
             text: WALK_EXPLAIN_PROMPT.to_string(),
-            at: point(origin.x + 6.0, origin.y),
+            at: point(text_x + 6.0, text_y),
             size: WALK_EXPLAIN_SIZE,
             line_height: WALK_EXPLAIN_LINE,
-            color: colors.text_quiet,
+            color: colors.text_quiet.opacity(0.85),
             weight: FontWeight::NORMAL,
             mono: false,
             halo: None,
             what: Thing::WalkExplain,
         });
-        (origin.x, (prompt_w + 6.0).clamp(180.0, max_width))
+        text_x
     } else {
         let mut shown = view.typing;
         let width = |text: &str| measure.width(text, WALK_EXPLAIN_SIZE, FontWeight::NORMAL, false);
-        while !shown.is_empty() && width(shown) > (max_width - 10.0).max(40.0) {
+        while !shown.is_empty() && width(shown) > (inner_w - 8.0).max(40.0) {
             let mut chars = shown.chars();
             chars.next();
             shown = chars.as_str();
@@ -1378,7 +1519,7 @@ pub(crate) fn walk_explain_ops(
         let text_w = width(shown);
         ops.push(DrawOp::Text {
             text: shown.to_string(),
-            at: origin,
+            at: point(text_x, text_y),
             size: WALK_EXPLAIN_SIZE,
             line_height: WALK_EXPLAIN_LINE,
             color: colors.text,
@@ -1387,10 +1528,7 @@ pub(crate) fn walk_explain_ops(
             halo: None,
             what: Thing::WalkExplain,
         });
-        (
-            origin.x + text_w + 3.0,
-            (text_w + 10.0).clamp(180.0, max_width),
-        )
+        text_x + text_w + 2.0
     };
 
     if caret_on {
@@ -1398,38 +1536,134 @@ pub(crate) fn walk_explain_ops(
             bounds: Bounds {
                 origin: point(
                     caret_x,
-                    origin.y + (WALK_EXPLAIN_LINE - WALK_EXPLAIN_CARET_HEIGHT) / 2.0,
+                    box_bounds.origin.y
+                        + (WALK_EXPLAIN_BOX_HEIGHT - WALK_EXPLAIN_CARET_HEIGHT) / 2.0,
                 ),
                 size: size(2.0, WALK_EXPLAIN_CARET_HEIGHT),
             },
-            radius: 0.0,
+            radius: 1.0,
             fill: colors.accent,
             border: None,
             what: Thing::Caret,
         });
     }
 
-    ops.push(DrawOp::Line {
-        from: point(origin.x, origin.y + WALK_EXPLAIN_LINE),
-        to: point(origin.x + line_w, origin.y + WALK_EXPLAIN_LINE),
-        width: 1.0,
-        color: colors.accent.opacity(0.45),
-        what: Thing::WalkExplain,
-    });
-
     if let Some(refused) = view.refused {
         ops.push(DrawOp::Text {
             text: refused.to_string(),
-            at: point(origin.x, origin.y + WALK_EXPLAIN_LINE + WALK_REFUSED_GAP),
+            at: point(
+                origin.x + 2.0,
+                origin.y + WALK_EXPLAIN_BOX_HEIGHT + WALK_REFUSED_GAP,
+            ),
             size: WALK_REFUSED_SIZE,
             line_height: WALK_REFUSED_LINE,
-            color: colors.text,
+            color: colors.claim,
             weight: FontWeight::NORMAL,
             mono: false,
             halo: None,
             what: Thing::Refused,
         });
     }
+}
+
+/// Vertical gap above the compact walkthrough warning/note pill.
+pub(crate) const WALK_WARNING_PILL_GAP: f32 = 6.0;
+const WALK_WARNING_PILL_HEIGHT: f32 = 24.0;
+const WALK_WARNING_PILL_FONT: f32 = 12.0;
+const WALK_WARNING_PILL_LINE: f32 = 16.0;
+const WALK_WARNING_PILL_PAD_X: f32 = 11.0;
+
+/// Layout plan for the compact clickable warning/note pill shown under a
+/// walkthrough step's sentence.
+pub(crate) struct WalkWarningPill {
+    pub label: String,
+    pub has_warning: bool,
+    pub bounds: Bounds<f32>,
+}
+
+/// Computes the compact clickable warning/note pill under `following`'s active
+/// stop, or `None` when the stop has no notes.
+pub(crate) fn walk_warning_pill_plan(
+    following: &Following<'_>,
+    expanded: bool,
+    left: f32,
+    top: f32,
+    measure: &dyn Measure,
+) -> Option<WalkWarningPill> {
+    let stop = following.way.stops.get(following.stop)?;
+    if stop.notes.is_empty() {
+        return None;
+    }
+    let warn_count = stop
+        .notes
+        .iter()
+        .filter(|n| n.kind == und_core::explain::NoteKind::Warning)
+        .count();
+    let has_warning = warn_count > 0;
+    let total = stop.notes.len();
+    let label = if expanded {
+        if has_warning {
+            "Hide warning".to_string()
+        } else {
+            "Hide note".to_string()
+        }
+    } else if has_warning {
+        if warn_count == 1 {
+            "1 warning".to_string()
+        } else {
+            format!("{warn_count} warnings")
+        }
+    } else if total == 1 {
+        "1 note".to_string()
+    } else {
+        format!("{total} notes")
+    };
+    let text_w = measure.width(&label, WALK_WARNING_PILL_FONT, FontWeight::MEDIUM, false);
+    let pill_w = text_w + 2.0 * WALK_WARNING_PILL_PAD_X;
+    let bounds = Bounds {
+        origin: point(left, top + WALK_WARNING_PILL_GAP),
+        size: size(pill_w, WALK_WARNING_PILL_HEIGHT),
+    };
+    Some(WalkWarningPill {
+        label,
+        has_warning,
+        bounds,
+    })
+}
+
+/// Emits the draw ops for the compact walkthrough warning/note pill.
+pub(crate) fn walk_warning_pill_ops(
+    ops: &mut Vec<DrawOp>,
+    pill: &WalkWarningPill,
+    hovered: bool,
+    colors: &PartsColors,
+) {
+    let accent = if pill.has_warning {
+        colors.claim
+    } else {
+        colors.text_quiet
+    };
+    ops.push(DrawOp::Rect {
+        bounds: pill.bounds,
+        radius: pill.bounds.size.height / 2.0,
+        fill: accent.opacity(if hovered { 0.22 } else { 0.14 }),
+        border: Some(accent.opacity(if hovered { 0.72 } else { 0.45 })),
+        what: Thing::WalkWarningPill,
+    });
+    ops.push(DrawOp::Text {
+        text: pill.label.clone(),
+        at: point(
+            pill.bounds.origin.x + WALK_WARNING_PILL_PAD_X,
+            pill.bounds.origin.y + (pill.bounds.size.height - WALK_WARNING_PILL_LINE) / 2.0,
+        ),
+        size: WALK_WARNING_PILL_FONT,
+        line_height: WALK_WARNING_PILL_LINE,
+        color: accent,
+        weight: FontWeight::MEDIUM,
+        mono: false,
+        halo: None,
+        what: Thing::WalkWarningPill,
+    });
 }
 
 #[cfg(test)]
@@ -1640,5 +1874,49 @@ mod tests {
         assert!(exact.stops.last().unwrap().notes.is_empty());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stage_ranges_remap_half_open_and_filtered_stops() {
+        // Half-open [0, 1) and [1, 2) become disjoint inclusive (0, 0) and (1, 1).
+        let full = [Some(0), Some(1)];
+        assert_eq!(remap_stage_range((0, 1), Some(&full), 1), (0, 0));
+        assert_eq!(remap_stage_range((1, 2), Some(&full), 1), (1, 1));
+
+        // Dropping stale stop 0 shifts remaining stops down cleanly.
+        let filtered = [None, Some(0), Some(1), Some(2)];
+        assert_eq!(remap_stage_range((0, 2), Some(&filtered), 2), (0, 0));
+        assert_eq!(remap_stage_range((2, 4), Some(&filtered), 2), (1, 2));
+        // A stage whose stops were all dropped anchors to the nearest surviving stop.
+        assert_eq!(remap_stage_range((0, 1), Some(&filtered), 2), (0, 0));
+
+        // stage_for_stop handles exact ranges, leading offsets, gaps, and trailing stops.
+        let way = Way {
+            source: WaySource::Feature("demo".to_string()),
+            title: "demo".to_string(),
+            about: None,
+            from_start: true,
+            stops: Vec::new(),
+            stages: vec![
+                WalkStage {
+                    title: "first".to_string(),
+                    summary: "s1".to_string(),
+                    functions: Vec::new(),
+                    stop_range: (1, 1),
+                },
+                WalkStage {
+                    title: "second".to_string(),
+                    summary: "s2".to_string(),
+                    functions: Vec::new(),
+                    stop_range: (3, 4),
+                },
+            ],
+            agent: None,
+        };
+        assert_eq!(way.stage_for_stop(0).map(|(i, _)| i), Some(0));
+        assert_eq!(way.stage_for_stop(1).map(|(i, _)| i), Some(0));
+        assert_eq!(way.stage_for_stop(2).map(|(i, _)| i), Some(0));
+        assert_eq!(way.stage_for_stop(3).map(|(i, _)| i), Some(1));
+        assert_eq!(way.stage_for_stop(9).map(|(i, _)| i), Some(1));
     }
 }

@@ -19,6 +19,7 @@ use und_core::view::GraphIndex;
 
 use crate::anim::button::{ButtonBeat, ButtonTracker, ItemBeat, ItemTracker, Ms};
 use crate::anim::motion::{Spring, LIGHT_TRIP, SPRING_NOTE_FOLLOW};
+use crate::anim::wake::WakeTimer;
 use crate::anim::{
     ease_out_cubic, lerp, spring_settle, CAMERA_GLIDE_MS, HOVER_GRACE_MS, LIGHT_TRAIL_SECS,
     PARALLAX_TRAIL_SECS, SINK_OUT_MS, VIEW_TRANSITION_SECS,
@@ -26,6 +27,7 @@ use crate::anim::{
 pub use crate::anim::{CLOSE_LEN, HIDE_LEN, LAND_LEN, LIFT_LEN, PRESS_DOWN};
 use crate::canvas::draw::shape::Pt;
 use crate::canvas::parts_buttons::Glass;
+pub(crate) use crate::canvas::parts_cache::CachedFrameKey;
 use crate::canvas::parts_commands::{
     command_code_spans, parts_words, program_name, CommandCodeSpan, CommandWords,
 };
@@ -48,9 +50,13 @@ const CLICK_SLACK: f32 = 3.0;
 /// Slightly wider slack on buttons (`Target::Key(_)`) so tiny pointer jitter
 /// while clicking never turns a button click into a camera drag.
 const BUTTON_CLICK_SLACK: f32 = 8.0;
-/// Minimum pointer travel (Manhattan px) before triggering a glass-parallax
-/// redraw over empty canvas while buttons or a code tray are visible.
-const GLASS_POINTER_THRESHOLD_PX: f32 = 3.0;
+/// Minimum pointer travel (Manhattan px) near a visible glass button/tray
+/// before triggering a directional specular lighting update.
+const GLASS_POINTER_NEAR_THRESHOLD_PX: f32 = 8.0;
+/// Minimum pointer travel (Manhattan px) far from any glass button/tray
+/// before updating subtle foreground parallax (at 18px across 1440px, parallax
+/// shifts by ~0.1px — smooth without 120Hz full-tree rebuild storms).
+const GLASS_POINTER_THRESHOLD_PX: f32 = 18.0;
 
 /// The picture of one project: its layout, its words, and the way of
 /// each bridge's request.
@@ -82,6 +88,7 @@ pub struct PartsPicture {
     /// person's shelf when this map is theirs.
     pub screens: Vec<crate::canvas::screens::LoadedScreen>,
     /// True when the project has a web, phone, or desktop app part.
+    #[allow(dead_code)]
     pub has_app: bool,
     /// Keys of shown features still missing a way after the last explain run
     /// stopped early (`und_core::explain::stopped_missing_ways`, issue #427).
@@ -503,7 +510,7 @@ impl PartsPicture {
 
 /// Which way is followed: a request's, by bridge, a feature's, by its
 /// place in `Explained::features`, a file's stored lesson, or a git change.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum WayAt {
     Request(usize),
     Feature(usize),
@@ -755,6 +762,9 @@ pub struct ModeNow {
     /// How far the followed stop's code is scrolled in rows (for long lesson
     /// parts).
     pub follow_scroll: usize,
+    /// Hides the bottom walk code tray during conceptual feature walkthroughs
+    /// until `"Show code"` is toggled on.
+    pub hide_walk_tray: bool,
     /// The file lesson way being walked (`WayAt::Lesson`), when active.
     pub lesson_way: Option<Rc<Way>>,
     /// The change way being walked (`WayAt::Change`), when active.
@@ -860,6 +870,14 @@ pub struct ModeNow {
     pub just_saved: bool,
     /// Non-Map workspace tab focus state (Story, Quiz, Changes, Catch-Up).
     pub tab_focus: Option<Rc<TabFocus>>,
+    /// True when the active walkthrough stop's warning/note pill is expanded.
+    pub walk_warning_expanded: bool,
+    /// Previous `on_left` side per note slot (`NoteKind::index`) for side hysteresis.
+    pub note_sides: [Option<bool>; 3],
+    /// True while the user is actively orbiting/dragging the 3D scene.
+    pub orbiting: bool,
+    /// Spring-damped previous resting origins for expanded 3D visual cards.
+    pub screen_anchors: Vec<(i64, Pt)>,
 }
 
 /// How high a selected block stands, as a share of a lifted one's
@@ -1093,6 +1111,7 @@ impl ModeNow {
                     }),
                 sequence: if self.in_sequence { &picture.ways } else { &[] },
                 scroll: self.follow_scroll,
+                hide_walk_tray: self.hide_walk_tray,
             },
             has_lit: self
                 .lights
@@ -1109,7 +1128,6 @@ impl ModeNow {
                     })
                 }),
             screens: &picture.screens,
-            has_app: picture.has_app,
             pending_screen: self
                 .pending_screen
                 .as_ref()
@@ -1128,6 +1146,10 @@ impl ModeNow {
             just_saved: !picture.foreign && self.just_saved,
             general: picture.general,
             tab_focus: self.tab_focus.as_deref(),
+            walk_warning_expanded: self.walk_warning_expanded,
+            note_sides: self.note_sides,
+            orbiting: self.orbiting,
+            screen_anchors: &self.screen_anchors,
         }
     }
 
@@ -1211,6 +1233,8 @@ pub struct FollowState {
     /// The sentence that says the way changed with a saved file, until
     /// the next step (or for the rest of a lesson walk).
     pub(crate) changed: Option<&'static str>,
+    /// True when the active stop's warning/note pill is expanded.
+    pub(crate) warning_expanded: bool,
 }
 
 /// A file's lesson being walked (`WayAt::Lesson`), together with the code
@@ -1468,7 +1492,6 @@ struct ViewTransition {
     began: Instant,
 }
 
-/// What the last painted frame left for the next one and for the mouse.
 #[derive(Default)]
 pub struct PartsMemo {
     pub view: Option<FrameView>,
@@ -1477,6 +1500,8 @@ pub struct PartsMemo {
     /// Where in the window the picture was painted.
     pub origin: Option<Pt>,
     follow: [Option<Follow>; 3],
+    screen_follow: Vec<(i64, Follow)>,
+    pub(crate) note_sides: [Option<bool>; 3],
     last_paint: Option<Instant>,
     /// The notes still move toward their dots.
     pub following: bool,
@@ -1493,6 +1518,8 @@ pub struct PartsMemo {
     pub tray_well: Option<Bounds<f32>>,
     /// What the last frame lit as pointed at.
     pub pointed: Option<Target>,
+    /// Cached `DrawOp`s from the last settled `build_frame` + `ways_lines` pass.
+    pub(crate) cached_frame: Option<(CachedFrameKey, Vec<crate::canvas::parts_frame::DrawOp>)>,
 }
 
 impl PartsMemo {
@@ -1502,13 +1529,25 @@ impl PartsMemo {
             .map(|follow| follow.map(|f| point(f.x.value, f.y.value)))
     }
 
-    /// Takes in the new frame and moves each note's spring toward the
-    /// place of its sentence.
-    pub fn take(
+    /// Spring-damped resting origins for expanded 3D visual cards.
+    pub fn screen_anchors(&self) -> Vec<(i64, Pt)> {
+        self.screen_follow
+            .iter()
+            .map(|&(id, f)| (id, point(f.x.value, f.y.value)))
+            .collect()
+    }
+
+    /// Takes in the new frame along with expanded 3D visual card goals,
+    /// spring-damping card transitions after drag release (or snapping 1:1
+    /// during active drag / Motion: Less).
+    #[allow(clippy::too_many_arguments)]
+    pub fn take_with_screens(
         &mut self,
         view: Option<FrameView>,
         hits: Vec<Hit>,
         notes: Vec<NoteOut>,
+        screen_goals: &[(i64, Pt)],
+        snap_screens: bool,
         origin: Pt,
         reduce_motion: bool,
         room: (f32, f32),
@@ -1518,11 +1557,22 @@ impl PartsMemo {
             .last_paint
             .map_or(0.0, |last| now.duration_since(last).as_secs_f32().min(0.1));
         self.last_paint = Some(now);
-        self.take_dt(view, hits, notes, origin, reduce_motion, room, dt);
+        self.take_dt_with_screens(
+            view,
+            hits,
+            notes,
+            screen_goals,
+            snap_screens,
+            origin,
+            reduce_motion,
+            room,
+            dt,
+        );
     }
 
     /// `take` with a given time since the last frame: the clip test steps
     /// the springs at a fixed rate.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn take_dt(
         &mut self,
@@ -1534,9 +1584,38 @@ impl PartsMemo {
         room: (f32, f32),
         dt: f32,
     ) {
+        self.take_dt_with_screens(
+            view,
+            hits,
+            notes,
+            &[],
+            false,
+            origin,
+            reduce_motion,
+            room,
+            dt,
+        );
+    }
+
+    /// Unified spring-stepping entry point for both note callout leaders and
+    /// expanded 3D visual card anchors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn take_dt_with_screens(
+        &mut self,
+        view: Option<FrameView>,
+        hits: Vec<Hit>,
+        notes: Vec<NoteOut>,
+        screen_goals: &[(i64, Pt)],
+        snap_screens: bool,
+        origin: Pt,
+        reduce_motion: bool,
+        room: (f32, f32),
+        dt: f32,
+    ) {
         self.room = Some(room);
         let mut following = false;
         let mut follow = [None; 3];
+        let mut note_sides = [None; 3];
         for note in &notes {
             let slot = note.kind.index();
             let goal = note.goal;
@@ -1548,8 +1627,39 @@ impl PartsMemo {
             spring.y.step(goal.y, dt, SPRING_NOTE_FOLLOW, reduce_motion);
             following |= !spring.x.is_settled(goal.x, 0.05) || !spring.y.is_settled(goal.y, 0.05);
             follow[slot] = Some(spring);
+            note_sides[slot] = Some(note.on_left);
+        }
+        let mut next_screens: Vec<(i64, Follow)> = Vec::with_capacity(screen_goals.len());
+        for &(id, goal) in screen_goals {
+            let mut spring = self
+                .screen_follow
+                .iter()
+                .find(|&&(prev_id, _)| prev_id == id)
+                .map(|&(_, f)| f)
+                .unwrap_or(Follow {
+                    x: Spring::new(goal.x),
+                    y: Spring::new(goal.y),
+                });
+            if reduce_motion || snap_screens {
+                spring.x = Spring::new(goal.x);
+                spring.y = Spring::new(goal.y);
+            } else {
+                spring.x.step(goal.x, dt, SPRING_NOTE_FOLLOW, false);
+                spring.y.step(goal.y, dt, SPRING_NOTE_FOLLOW, false);
+                let settled =
+                    spring.x.is_settled(goal.x, 0.25) && spring.y.is_settled(goal.y, 0.25);
+                if settled {
+                    spring.x = Spring::new(goal.x);
+                    spring.y = Spring::new(goal.y);
+                } else {
+                    following = true;
+                }
+            }
+            next_screens.push((id, spring));
         }
         self.follow = follow;
+        self.note_sides = note_sides;
+        self.screen_follow = next_screens;
         self.following = following;
         self.view = view;
         self.hits = hits;
@@ -1635,7 +1745,7 @@ pub struct PartsState {
     last_glass_pointer: Option<Point<Pixels>>,
     /// One-shot background timer waking the picture at the end of a bridge-light
     /// pause or on the next blinking caret edge.
-    wake_task: Option<(Instant, gpui::Task<()>)>,
+    wake_timer: WakeTimer,
     /// Last observed `window.is_window_active()` value so reactivation refreshes
     /// cached OS settings and deactivation cancels stale presses/timers.
     was_window_active: Cell<bool>,
@@ -1760,6 +1870,10 @@ pub struct PartsState {
     pub just_saved: bool,
     /// Bumped each time `open` loads a project, so delayed timers from an
     /// earlier project or session cancel cleanly.
+    /// When `true`, hides the bottom canvas code tray during a staged feature
+    /// walk so conceptual stages appear first and `"Show code"` reveals the
+    /// single full wrapped code tray on demand.
+    pub hide_walk_tray: bool,
     generation: u64,
 }
 
@@ -1794,7 +1908,7 @@ impl PartsState {
             morph_state: RefCell::new(MorphState::default()),
             glass_moves: Cell::new(false),
             last_glass_pointer: None,
-            wake_task: None,
+            wake_timer: WakeTimer::new(),
             was_window_active: Cell::new(false),
             hover_out: Cell::new(None),
             memo: Rc::new(RefCell::new(PartsMemo::default())),
@@ -1838,6 +1952,7 @@ impl PartsState {
             candidate_picker: None,
             screen_warning: None,
             just_saved: false,
+            hide_walk_tray: false,
             generation: 0,
         }
     }
@@ -1878,7 +1993,7 @@ impl PartsState {
         *self.morph_state.borrow_mut() = MorphState::default();
         self.glass_moves.set(false);
         self.last_glass_pointer = None;
-        self.wake_task = None;
+        self.wake_timer.clear();
         self.press = None;
         self.buttons = ButtonTracker::new();
         self.items = ItemTracker::new();
@@ -2010,6 +2125,9 @@ impl PartsState {
                         } else {
                             follow.changed
                         },
+                        warning_expanded: follow.warning_expanded
+                            && !changed
+                            && stop == follow.stop,
                         ..follow
                     })
                 }),
@@ -2405,7 +2523,9 @@ impl PartsState {
                 self.move_camera(FIRST_CAMERA, glides);
             }
         }
-        self.tab_focus = focus.map(Rc::new);
+        if self.tab_focus.as_deref() != focus.as_ref() {
+            self.tab_focus = focus.map(Rc::new);
+        }
     }
 
     /// Returns the active scene and words currently rendered by `Parts`.
@@ -2740,6 +2860,34 @@ impl PartsState {
         }
     }
 
+    /// `true` when `canvas_pt` (in canvas-local coords) is within `LIGHT_REACH`
+    /// of any currently drawn glass button or code tray.
+    fn pointer_near_glass(&self, canvas_pt: Pt) -> bool {
+        let reach = crate::canvas::parts_buttons::LIGHT_REACH + 32.0;
+        let memo = self.memo.borrow();
+        if let Some(tray) = memo.tray {
+            let dx = (tray.origin.x - canvas_pt.x)
+                .max(0.0)
+                .max(canvas_pt.x - (tray.origin.x + tray.size.width));
+            let dy = (tray.origin.y - canvas_pt.y)
+                .max(0.0)
+                .max(canvas_pt.y - (tray.origin.y + tray.size.height));
+            if dx.hypot(dy) <= reach {
+                return true;
+            }
+        }
+        for h in &memo.hits {
+            if matches!(h.target, Target::Key(_)) {
+                let cx = h.area.origin.x + h.area.size.width * 0.5;
+                let cy = h.area.origin.y + h.area.size.height * 0.5;
+                if (canvas_pt.x - cx).hypot(canvas_pt.y - cy) <= reach {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// `true` when glass buttons or a code tray are currently visible on the
     /// canvas and react to pointer light/parallax.
     fn has_visible_glass(&self) -> bool {
@@ -2767,24 +2915,17 @@ impl PartsState {
 
     /// `true` if a one-shot wake timer is already armed close to `target`.
     pub fn has_wake_near(&self, target: Instant) -> bool {
-        self.wake_task.as_ref().is_some_and(|(at, _)| {
-            let diff = if *at >= target {
-                at.saturating_duration_since(target)
-            } else {
-                target.saturating_duration_since(*at)
-            };
-            diff < Duration::from_millis(20)
-        })
+        self.wake_timer.has_near(target)
     }
 
     /// Arms (or replaces) the one-shot wake timer for quiet pauses and carets.
     pub fn set_wake(&mut self, target: Instant, task: gpui::Task<()>) {
-        self.wake_task = Some((target, task));
+        self.wake_timer.set(target, task);
     }
 
     /// Cancels any pending one-shot wake timer.
     pub fn clear_wake(&mut self) {
-        self.wake_task = None;
+        self.wake_timer.clear();
     }
 
     /// Time until the next discrete wake event (a bridge light starting after
@@ -2953,12 +3094,42 @@ impl PartsState {
             camera_before,
             began,
             changed: None,
+            warning_expanded: false,
         });
         self.selected = None;
         if !was_following {
             self.pointed = None;
         }
         self.walk_explain = WalkExplain::default();
+    }
+
+    /// Toggles whether the active walkthrough stop's warning/note pill is expanded.
+    pub fn toggle_walk_warning_expanded(&mut self) {
+        if let Some(follow) = self.follow.as_mut() {
+            follow.warning_expanded = !follow.warning_expanded;
+        }
+    }
+
+    /// `true` when a walkthrough is active and its stop's warning/note pill is expanded.
+    pub fn walk_warning_expanded(&self) -> bool {
+        self.follow.is_some_and(|f| f.warning_expanded)
+    }
+
+    /// Returns the active code tray's `(relative_path, line)` when a walk step
+    /// or block code tray is open, for the `"Open file"` tray header action.
+    pub fn active_tray_file(&self) -> Option<(String, u32)> {
+        if let (Some(way), Some(follow)) = (self.way(), self.follow) {
+            if let Some(stop) = way.stops.get(follow.stop) {
+                return Some((stop.path.clone(), stop.line.max(1)));
+            }
+        }
+        if let Some((code, _, _, closing)) = &self.block_code {
+            if !*closing {
+                let line = code.code.first().map_or(1, |(n, _)| (*n).max(1));
+                return Some((code.path.clone(), line));
+            }
+        }
+        None
     }
 
     // -----------------------------------------------------------------
@@ -3605,6 +3776,7 @@ impl PartsState {
         if follow.way != WayAt::Lesson {
             follow.changed = None;
         }
+        follow.warning_expanded = false;
         self.walk_explain.refused = None;
         true
     }
@@ -4546,7 +4718,7 @@ impl PartsState {
     pub fn mode_now(&self) -> ModeNow {
         // The light first: it says whether anything still moves.
         let glass = self.glass_now();
-        // The feature the pointer is on, or travelling to the buttons of.
+        // The feature the pointer is on, or traveling to the buttons of.
         let on = self.hover_active();
         let (hover_feature, hover_morph) = self.morph_now(on);
         let has_tab_focus = self.tab_focus.is_some();
@@ -4561,7 +4733,9 @@ impl PartsState {
                         .or_else(|| self.active_out_of_date().cloned().map(RunNow::out_of_date))
                 })
                 .flatten(),
-            selected: (!has_tab_focus).then_some(self.selected).flatten(),
+            selected: self
+                .selected
+                .filter(|t| !has_tab_focus || matches!(t, Target::Screen(_))),
             by_feature: self.by_feature,
             follow: (!has_tab_focus)
                 .then(|| {
@@ -4580,6 +4754,7 @@ impl PartsState {
             } else {
                 self.follow.map_or(0, |follow| follow.scroll)
             },
+            hide_walk_tray: !has_tab_focus && self.hide_walk_tray,
             lesson_way: (!has_tab_focus)
                 .then(|| self.lesson.as_ref().map(|walk| walk.way.clone()))
                 .flatten(),
@@ -4679,6 +4854,10 @@ impl PartsState {
             can_continue: !has_tab_focus && self.can_continue(),
             just_saved: !has_tab_focus && self.just_saved,
             tab_focus: self.tab_focus.clone(),
+            walk_warning_expanded: !has_tab_focus && self.walk_warning_expanded(),
+            note_sides: self.memo.borrow().note_sides,
+            orbiting: self.drag.is_some(),
+            screen_anchors: self.memo.borrow().screen_anchors(),
             tray: if has_tab_focus {
                 (None, None)
             } else {
@@ -4746,6 +4925,9 @@ impl PartsState {
             };
         }
         st.presence += (want - st.presence) * k(LIGHT_TRAIL_SECS);
+        if (st.presence - want).abs() <= 0.03 {
+            st.presence = want;
+        }
         let aim = match target {
             Some(t) if !reduce => point(
                 -((t.x - room.0 / 2.0) / (room.0 / 2.0)).clamp(-1.0, 1.0),
@@ -4757,12 +4939,28 @@ impl PartsState {
             st.parallax.x + (aim.x - st.parallax.x) * k(PARALLAX_TRAIL_SECS),
             st.parallax.y + (aim.y - st.parallax.y) * k(PARALLAX_TRAIL_SECS),
         );
+        // Converge cleanly once sub-0.12px of parallax remains (avoids 100-frame tails).
+        if (st.parallax.x - aim.x).abs() <= 0.03 {
+            st.parallax.x = aim.x;
+        }
+        if (st.parallax.y - aim.y).abs() <= 0.03 {
+            st.parallax.y = aim.y;
+        }
+        let near_glass =
+            target.is_some_and(|t| self.pointer_near_glass(t)) || self.pointer_near_glass(st.at);
+        if let Some(t) = target {
+            if !near_glass || (t.x - st.at.x).abs() + (t.y - st.at.y).abs() <= 4.0 {
+                st.at = t;
+            }
+        }
         let moving = !reduce
             && self.has_visible_glass()
-            && ((st.presence - want).abs() > 0.01
-                || (st.parallax.x - aim.x).abs() > 0.002
-                || (st.parallax.y - aim.y).abs() > 0.002
-                || target.is_some_and(|t| (t.x - st.at.x).abs() + (t.y - st.at.y).abs() > 0.3));
+            && ((st.presence - want).abs() > 0.03
+                || (st.parallax.x - aim.x).abs() > 0.03
+                || (st.parallax.y - aim.y).abs() > 0.03
+                || (near_glass
+                    && target
+                        .is_some_and(|t| (t.x - st.at.x).abs() + (t.y - st.at.y).abs() > 4.0)));
         self.glass_moves.set(moving);
         Glass {
             at: st.at,
@@ -4982,6 +5180,9 @@ impl PartsState {
     /// lights the thing it names.
     pub fn click_answers(&self, target: Target) -> bool {
         if let Some(focus) = self.tab_focus.as_deref() {
+            if matches!(target, Target::Screen(_)) {
+                return true;
+            }
             return match (focus, target) {
                 (
                     TabFocus::Quiz(quiz) | TabFocus::CatchUp(CatchUpFocus::Question(quiz)),
@@ -5007,6 +5208,7 @@ impl PartsState {
                         FocusTarget::Ground(g) => g == block.ground,
                     })
                 }
+                (TabFocus::Story(_), Target::Block(_) | Target::Feature(_)) => true,
                 _ => false,
             };
         }
@@ -5037,7 +5239,12 @@ impl PartsState {
             };
         }
         match target {
-            Target::Key(_) | Target::Screen(_) | Target::QuizChoice(_) => true,
+            Target::Key(_)
+            | Target::Screen(_)
+            | Target::QuizChoice(_)
+            | Target::WalkExplainInput
+            | Target::WalkWarningPill
+            | Target::TrayOpenFile => true,
             Target::Word(_) | Target::ScreenCandidate(_) => false,
             Target::Feature(_) => by_feature,
             Target::Bridge(bridge) => self
@@ -5342,11 +5549,22 @@ impl PartsState {
             });
             let item_lights = !self.items.pointer_moved(item_over, now, rm).is_empty();
             // Only redraw for glass light/parallax when glass buttons or tray
-            // are visible and the pointer has moved past a tiny threshold.
+            // are visible and the pointer has moved past a meaningful threshold
+            // (finer near buttons within LIGHT_REACH, coarser over open sky).
             let glass_moved = if !rm && self.has_visible_glass() {
+                let origin = self.memo.borrow().origin.unwrap_or(point(0.0, 0.0));
+                let local = point(
+                    f32::from(position.x) - origin.x,
+                    f32::from(position.y) - origin.y,
+                );
+                let threshold = if self.pointer_near_glass(local) {
+                    GLASS_POINTER_NEAR_THRESHOLD_PX
+                } else {
+                    GLASS_POINTER_THRESHOLD_PX
+                };
                 let moved_far = self.last_glass_pointer.is_none_or(|last| {
                     f32::from(position.x - last.x).abs() + f32::from(position.y - last.y).abs()
-                        >= GLASS_POINTER_THRESHOLD_PX
+                        >= threshold
                 });
                 if moved_far {
                     self.last_glass_pointer = Some(position);
@@ -6314,7 +6532,7 @@ mod feature_screens {
         );
         assert_eq!(
             texts(&frame.ops, |what| matches!(what, Thing::KeyWords(_))),
-            "How it works Exact map Make it yours Add a screenshot"
+            "How it works Exact map Make it yours Add visual"
         );
         assert!(frame
             .ops
@@ -6447,7 +6665,29 @@ mod feature_screens {
             )),
             "the stop's line is lit"
         );
-        let warning = ops.iter().find_map(|op| match op {
+        // Per-step warnings collapse into a compact clickable pill by default
+        // so they never push the walkthrough layout down on every step.
+        let pill = ops.iter().find_map(|op| match op {
+            DrawOp::Text {
+                text,
+                color,
+                what: Thing::WalkWarningPill,
+                ..
+            } if text.contains("warning") => Some(color),
+            _ => None,
+        });
+        assert_eq!(pill, Some(&colors.claim));
+        assert!(
+            server_stop
+                .hits
+                .iter()
+                .any(|h| h.target == Target::WalkWarningPill),
+            "warning pill has a clickable hit target"
+        );
+        // Expanding the pill reveals the full warning sentence in `colors.claim`.
+        state.toggle_walk_warning_expanded();
+        let expanded = self::frame(&state, picture);
+        let warning = expanded.ops.iter().find_map(|op| match op {
             DrawOp::Text {
                 text,
                 color,

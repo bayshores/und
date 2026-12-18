@@ -54,7 +54,7 @@ pub(in crate::views) struct WaysIn {
     typing_hovered: bool,
     pub(in crate::views) found: Vec<Found>,
     /// One-shot timer waking the blinking caret on way 3's typing line.
-    caret_wake: Option<(Instant, gpui::Task<()>)>,
+    caret_wake: crate::anim::wake::WakeTimer,
     /// Last observed window activation state.
     was_window_active: Cell<bool>,
 }
@@ -73,7 +73,7 @@ impl WaysIn {
             typing: false,
             typing_hovered: false,
             found: Vec::new(),
-            caret_wake: None,
+            caret_wake: crate::anim::wake::WakeTimer::new(),
             was_window_active: Cell::new(false),
         }
     }
@@ -85,19 +85,8 @@ impl WaysIn {
         } else if !active && was {
             let now = self.now_ms();
             self.tracker.cancel_press(now);
-            self.caret_wake = None;
+            self.caret_wake.clear();
         }
-    }
-
-    fn has_caret_wake_near(&self, target: Instant) -> bool {
-        self.caret_wake.as_ref().is_some_and(|(at, _)| {
-            let diff = if *at >= target {
-                at.saturating_duration_since(target)
-            } else {
-                target.saturating_duration_since(*at)
-            };
-            diff < Duration::from_millis(20)
-        })
     }
 
     /// Something was typed and nothing in the code matches it.
@@ -357,33 +346,20 @@ impl ShellWindow {
             window_active && (buttons_move || entrance_moving || was_moving || press_moving);
         if needs_frame {
             if let Some(ways) = self.ways_in.as_mut() {
-                ways.caret_wake = None;
+                ways.caret_wake.clear();
             }
             crate::anim::request_next_frame(window, cx, "ways_in");
         } else if window_active && !reduce_motion && typing {
             let delay = crate::anim::motion::next_caret_flip_delay(t);
-            let target = crate::clock::now() + delay;
-            if self
-                .ways_in
-                .as_ref()
-                .is_some_and(|ways| !ways.has_caret_wake_near(target))
-            {
-                let handle = cx.entity().downgrade();
-                let task = cx.spawn(async move |_, cx| {
-                    cx.background_executor().timer(delay).await;
-                    let _ = handle.update(cx, |this, cx| {
-                        if let Some(ways) = this.ways_in.as_mut() {
-                            ways.caret_wake = None;
-                        }
-                        cx.notify();
-                    });
+            if let Some(ways) = self.ways_in.as_mut() {
+                ways.caret_wake.arm_after(delay, cx, |this| {
+                    if let Some(ways) = this.ways_in.as_mut() {
+                        ways.caret_wake.clear();
+                    }
                 });
-                if let Some(ways) = self.ways_in.as_mut() {
-                    ways.caret_wake = Some((target, task));
-                }
             }
         } else if let Some(ways) = self.ways_in.as_mut() {
-            ways.caret_wake = None;
+            ways.caret_wake.clear();
         }
 
         let colors = PartsColors::of(theme);
@@ -809,7 +785,8 @@ impl ShellWindow {
         let on_map = self
             .project
             .as_ref()
-            .is_some_and(|proj| proj.active_tab == ActiveTab::Map && !proj.search_open);
+            .is_some_and(|proj| proj.active_tab == ActiveTab::Map)
+            && !self.overlays.search.is_visible();
         let Some(ways) = self.ways_in.as_mut().filter(|ways| on_map && ways.typing) else {
             return false;
         };

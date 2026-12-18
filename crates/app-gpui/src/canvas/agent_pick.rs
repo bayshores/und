@@ -325,7 +325,7 @@ impl Layout {
         // widest words.
         let widest = [HEADLINE]
             .iter()
-            .map(|words| measure.width(words, TITLE_SIZE, FontWeight::BOLD, false))
+            .map(|words| measure.width(words, TITLE_SIZE, FontWeight::NORMAL, false))
             .chain([button_width(NO_AGENT, measure)])
             .chain([measure.width(NONE_FOUND, NAME_SIZE, FontWeight::NORMAL, false)])
             .fold(0.0, f32::max);
@@ -380,7 +380,7 @@ pub fn build_agent_pick(input: &AgentInput, measure: &dyn Measure) -> AgentFrame
             },
         ),
     ] {
-        let pieces = [Piece::plain(question, question_color, TITLE_SIZE).bold()];
+        let pieces = [Piece::plain(question, question_color, TITLE_SIZE)];
         let laid = lay_out(&pieces, input.size.0 - x - LEFT, TITLE_HEIGHT, measure);
         text_ops(
             &mut ops,

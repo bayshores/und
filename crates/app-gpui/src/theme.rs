@@ -853,7 +853,11 @@ impl AppSettings {
         let Some(path) = Self::default_path() else {
             return Self::default();
         };
-        Self::load_from(&path).unwrap_or_default()
+        #[cfg_attr(test, allow(unused_mut))]
+        let mut settings = Self::load_from(&path).unwrap_or_default();
+        #[cfg(not(test))]
+        settings.prune_recent_projects();
+        settings
     }
 
     pub fn load_from(path: &Path) -> Result<Self> {
@@ -998,6 +1002,13 @@ impl AppSettings {
         self.select_theme(id, mode);
     }
 
+    /// Removes temporary scratch directories (such as `/private/var/folders/...`
+    /// or `/tmp/...`) and folders that no longer exist from `recent_projects`.
+    pub fn prune_recent_projects(&mut self) {
+        self.recent_projects
+            .retain(|item| !is_temporary_project_path(&item.path) && item.path.is_dir());
+    }
+
     /// Records a project at the top of `recent_projects` (keeping at most 5 entries).
     pub fn record_recent_project(&mut self, entry: RecentProject) {
         self.recent_projects.retain(|item| item.path != entry.path);
@@ -1116,6 +1127,10 @@ impl ThemeStore {
     }
 
     pub fn record_recent_project(&mut self, entry: RecentProject) {
+        #[cfg(not(test))]
+        if is_temporary_project_path(&entry.path) {
+            return;
+        }
         self.settings.record_recent_project(entry);
         self.settings.save_background();
     }
@@ -1156,6 +1171,22 @@ impl ThemeStore {
         self.settings.allow_explain(root, agent);
         self.settings.save_background();
     }
+}
+
+/// Returns `true` when `path` lives inside an OS temporary/scratch directory
+/// that should never appear in the user's recent-projects list.
+pub fn is_temporary_project_path(path: &Path) -> bool {
+    let temp_dir = std::env::temp_dir();
+    if !temp_dir.as_os_str().is_empty() && path.starts_with(&temp_dir) {
+        return true;
+    }
+    let raw = path.to_string_lossy();
+    let lower = raw.to_ascii_lowercase();
+    lower.starts_with("/private/var/folders/")
+        || lower.starts_with("/var/folders/")
+        || lower.starts_with("/tmp/")
+        || lower.starts_with("/private/tmp/")
+        || lower.contains("\\appdata\\local\\temp\\")
 }
 
 #[cfg(test)]
@@ -1756,5 +1787,32 @@ mod tests {
             reloaded.recent_projects[0].explain_progress,
             ExplainProgress::Saved
         );
+    }
+
+    #[test]
+    fn temporary_project_paths_are_detected_and_pruned() {
+        assert!(is_temporary_project_path(Path::new(
+            "/private/var/folders/ab/cd/T/und-qa-capture-1/webapp"
+        )));
+        assert!(is_temporary_project_path(Path::new(
+            "/var/folders/ab/cd/T/scratch"
+        )));
+        assert!(is_temporary_project_path(Path::new("/tmp/ephemeral-repo")));
+        assert!(!is_temporary_project_path(Path::new(
+            "/Users/someone/Code/godspeed"
+        )));
+
+        let mut settings = AppSettings::default();
+        settings.record_recent_project(RecentProject {
+            path: PathBuf::from("/private/var/folders/ab/cd/T/und-qa-capture/webapp"),
+            name: "webapp".to_string(),
+            summary: String::new(),
+            file_count: 4,
+            code_file_count: 4,
+            opened_at: None,
+            explain_progress: ExplainProgress::None,
+        });
+        settings.prune_recent_projects();
+        assert!(settings.recent_projects.is_empty());
     }
 }
