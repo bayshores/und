@@ -705,8 +705,8 @@ fn a_store_made_by_the_released_version_opens_and_keeps_its_data() {
 fn project_story_two_tier_stages_and_ask_pins_round_trip_with_validation() {
     use und_core::explain::{
         apply_features, apply_way, ask_answers_of, ask_task, parse_and_check_ask, project_story_of,
-        save_ask_answer, stored_project_story, ASK_HISTORY_LIMIT, ASK_TASK, FEATURES_TASK,
-        LESSON_TASK, UPDATE_TASK, WAY_TASK,
+        save_ask_answer, stored_project_story, ASK_HISTORY_LIMIT, ASK_TASK, CHANGE_TASK,
+        FEATURES_TASK, LESSON_TASK, UPDATE_TASK, WAY_TASK,
     };
 
     // Every explain prompt explicitly enforces American English and avoids British "tick off".
@@ -715,6 +715,7 @@ fn project_story_two_tier_stages_and_ask_pins_round_trip_with_validation() {
         ("WAY_TASK", WAY_TASK),
         ("UPDATE_TASK", UPDATE_TASK),
         ("LESSON_TASK", LESSON_TASK),
+        ("CHANGE_TASK", CHANGE_TASK),
         ("ASK_TASK", ASK_TASK),
     ] {
         assert!(

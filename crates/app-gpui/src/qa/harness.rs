@@ -28,10 +28,8 @@ impl TempDir {
     pub(crate) fn new(prefix: &str, tag: &str) -> Self {
         static NEXT_ID: AtomicU64 = AtomicU64::new(0);
         let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "und-{prefix}-{tag}-{}-{seq}",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("und-{prefix}-{tag}-{}-{seq}", std::process::id()));
         let _ = std::fs::remove_dir_all(&path);
         std::fs::create_dir_all(&path).expect("create QA scratch directory");
         Self(path)
@@ -128,8 +126,7 @@ impl QaFixtureProject {
                 img.write_to(&mut cursor, image::ImageFormat::Png)
                     .expect("encode test screenshot PNG");
             }
-            let shelf =
-                crate::canvas::screens::app_shelf().expect("app shelf in TestConfigFolder");
+            let shelf = crate::canvas::screens::app_shelf().expect("app shelf in TestConfigFolder");
             let graph = store.load_graph().expect("load graph");
             let index = und_core::view::GraphIndex::new(graph);
             let target = index
@@ -227,7 +224,10 @@ pub(crate) fn tick(cx: &mut VisualTestContext) {
     tick_ms(cx, 40);
 }
 
-pub(crate) fn wait_for_selector(cx: &mut VisualTestContext, selector: &'static str) -> Bounds<Pixels> {
+pub(crate) fn wait_for_selector(
+    cx: &mut VisualTestContext,
+    selector: &'static str,
+) -> Bounds<Pixels> {
     for _ in 0..250 {
         if let Some(bounds) = cx.debug_bounds(selector) {
             return bounds;

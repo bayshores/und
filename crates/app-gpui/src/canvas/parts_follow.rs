@@ -1566,6 +1566,106 @@ pub(crate) fn walk_explain_ops(
     }
 }
 
+/// Vertical gap above the compact walkthrough warning/note pill.
+pub(crate) const WALK_WARNING_PILL_GAP: f32 = 6.0;
+const WALK_WARNING_PILL_HEIGHT: f32 = 24.0;
+const WALK_WARNING_PILL_FONT: f32 = 12.0;
+const WALK_WARNING_PILL_LINE: f32 = 16.0;
+const WALK_WARNING_PILL_PAD_X: f32 = 11.0;
+
+/// Layout plan for the compact clickable warning/note pill shown under a
+/// walkthrough step's sentence.
+pub(crate) struct WalkWarningPill {
+    pub label: String,
+    pub has_warning: bool,
+    pub bounds: Bounds<f32>,
+}
+
+/// Computes the compact clickable warning/note pill under `following`'s active
+/// stop, or `None` when the stop has no notes.
+pub(crate) fn walk_warning_pill_plan(
+    following: &Following<'_>,
+    expanded: bool,
+    left: f32,
+    top: f32,
+    measure: &dyn Measure,
+) -> Option<WalkWarningPill> {
+    let stop = following.way.stops.get(following.stop)?;
+    if stop.notes.is_empty() {
+        return None;
+    }
+    let warn_count = stop
+        .notes
+        .iter()
+        .filter(|n| n.kind == und_core::explain::NoteKind::Warning)
+        .count();
+    let has_warning = warn_count > 0;
+    let total = stop.notes.len();
+    let label = if expanded {
+        if has_warning {
+            "Hide warning".to_string()
+        } else {
+            "Hide note".to_string()
+        }
+    } else if has_warning {
+        if warn_count == 1 {
+            "1 warning".to_string()
+        } else {
+            format!("{warn_count} warnings")
+        }
+    } else if total == 1 {
+        "1 note".to_string()
+    } else {
+        format!("{total} notes")
+    };
+    let text_w = measure.width(&label, WALK_WARNING_PILL_FONT, FontWeight::MEDIUM, false);
+    let pill_w = text_w + 2.0 * WALK_WARNING_PILL_PAD_X;
+    let bounds = Bounds {
+        origin: point(left, top + WALK_WARNING_PILL_GAP),
+        size: size(pill_w, WALK_WARNING_PILL_HEIGHT),
+    };
+    Some(WalkWarningPill {
+        label,
+        has_warning,
+        bounds,
+    })
+}
+
+/// Emits the draw ops for the compact walkthrough warning/note pill.
+pub(crate) fn walk_warning_pill_ops(
+    ops: &mut Vec<DrawOp>,
+    pill: &WalkWarningPill,
+    hovered: bool,
+    colors: &PartsColors,
+) {
+    let accent = if pill.has_warning {
+        colors.claim
+    } else {
+        colors.text_quiet
+    };
+    ops.push(DrawOp::Rect {
+        bounds: pill.bounds,
+        radius: pill.bounds.size.height / 2.0,
+        fill: accent.opacity(if hovered { 0.22 } else { 0.14 }),
+        border: Some(accent.opacity(if hovered { 0.72 } else { 0.45 })),
+        what: Thing::WalkWarningPill,
+    });
+    ops.push(DrawOp::Text {
+        text: pill.label.clone(),
+        at: point(
+            pill.bounds.origin.x + WALK_WARNING_PILL_PAD_X,
+            pill.bounds.origin.y + (pill.bounds.size.height - WALK_WARNING_PILL_LINE) / 2.0,
+        ),
+        size: WALK_WARNING_PILL_FONT,
+        line_height: WALK_WARNING_PILL_LINE,
+        color: accent,
+        weight: FontWeight::MEDIUM,
+        mono: false,
+        halo: None,
+        what: Thing::WalkWarningPill,
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

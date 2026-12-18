@@ -1,21 +1,20 @@
-//! The Story panel: the six stops of the guided story, with the stop you
-//! are at told in full.
+//! Floating full-canvas Liquid Glass Story bar anchored at the bottom of the
+//! bespoke 3D scene.
 //!
-//! Shows `Step N of 6`, the `Jump to Map` button that leaves the story, the
-//! list of stops (a click goes to that stop), the `Back to Step N` banner
-//! after the picture was moved away, the key files of the stop, the three
-//! lines of "Explain it in 30 seconds" with `Copy summary` at the last stop,
-//! and `Next stop` / `Back` at the bottom.
+//! Shows the gliding beat selector, `"Just the map"` escape hatch on non-final
+//! beats, the stop explanation, clickable key-file chips, the three-line
+//! `"explain it in 30 seconds"` summary on the final stop, and fixed-width
+//! `Back` / `Next` (`Quiz me`) navigation paired with contextual right actions.
 
-use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
-    div, px, rgb, rgba, svg, AnimationExt, AnyElement, BoxShadow, ClickEvent, ClipboardItem,
-    Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement, Render,
-    SharedString, StatefulInteractiveElement, Styled, Subscription, Window,
+    div, px, rgb, rgba, svg, AnimationExt, AnyElement, ClickEvent, ClipboardItem, Context, Entity,
+    FontWeight, InteractiveElement, IntoElement, ParentElement, Render, SharedString,
+    StatefulInteractiveElement, Styled, Subscription, Window,
 };
+use und_core::plain::{disambiguate_labels_with_hints, truncate_ellipsis};
 
 use crate::anim::{ease_out_anim, lerp};
 use crate::assets::FONT_UI_FAMILY;
@@ -28,8 +27,9 @@ use crate::theme::{ThemeStore, ThemeTokens};
 use crate::views::ask_bar::smart_story_ask_seed;
 use crate::views::frame::{idle_pill, main_pill, quiet_pill};
 use crate::views::glass::{
-    animated_glass_switch, glass_pill, glass_surface_layer, AnimatedSwitchOption, GlassPillStyle,
-    GlassSurfaceTone, SwitchGlideState, PILL_HEIGHT_ACTION,
+    animated_glass_switch, glass_chip, glass_floating_sheet, glass_pill, glass_surface_layer,
+    AnimatedSwitchOption, GlassPillStyle, GlassSurfaceTone, SwitchGlideState, PILL_HEIGHT_ACTION,
+    PILL_HEIGHT_SWITCH, POPOVER_RADIUS,
 };
 
 const MAX_KEY_FILE_CHIP_CHARS: usize = 28;
@@ -301,50 +301,41 @@ impl StorySheet {
                 let on_open_file = self.on_open_file.clone();
                 let chip_id = SharedString::from(format!("story-key-file-{idx}"));
 
-                div()
-                    .id(chip_id)
-                    .relative()
-                    .overflow_hidden()
-                    .h(px(26.0))
-                    .max_w(px(230.0))
-                    .px(px(9.0))
-                    .rounded_full()
-                    .bg(rgb(theme.surface_primary))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(rgb(theme.surface_elevated)))
-                    .active(|s| s.opacity(0.84))
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .on_click(cx.listener(move |_, _: &ClickEvent, window, cx| {
-                        if let Some(cb) = &on_open_file {
-                            cb(file_id.clone(), window, cx);
-                        }
-                    }))
-                    .child(glass_surface_layer(
-                        999.0,
-                        theme.mode,
-                        GlassSurfaceTone::ToolbarCapsule,
-                    ))
-                    .children(file.icon_path.map(|icon| {
-                        svg()
-                            .path(icon)
-                            .w(px(13.0))
-                            .h(px(13.0))
-                            .flex_shrink_0()
-                            .text_color(rgb(theme.accent_outgoing))
-                    }))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .font_family(FONT_UI_FAMILY)
-                            .text_size(px(12.0))
-                            .font_weight(FontWeight::NORMAL)
-                            .text_color(rgb(theme.text_primary))
-                            .child(label),
-                    )
-                    .into_any_element()
+                glass_chip(
+                    chip_id,
+                    PILL_HEIGHT_SWITCH,
+                    9.0,
+                    rgb(theme.surface_primary).into(),
+                    rgb(theme.surface_elevated).into(),
+                    None,
+                    theme,
+                )
+                .max_w(px(230.0))
+                .gap(px(6.0))
+                .on_click(cx.listener(move |_, _: &ClickEvent, window, cx| {
+                    if let Some(cb) = &on_open_file {
+                        cb(file_id.clone(), window, cx);
+                    }
+                }))
+                .children(file.icon_path.map(|icon| {
+                    svg()
+                        .path(icon)
+                        .w(px(13.0))
+                        .h(px(13.0))
+                        .flex_shrink_0()
+                        .text_color(rgb(theme.accent_outgoing))
+                }))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .font_family(FONT_UI_FAMILY)
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::NORMAL)
+                        .text_color(rgb(theme.text_primary))
+                        .child(label),
+                )
+                .into_any_element()
             })
             .collect();
 
@@ -595,40 +586,26 @@ impl Render for StorySheet {
             stop_body.into_any_element()
         };
 
-        div()
-            .id("story-sheet-panel")
-            .debug_selector(|| "story-floating-bar".to_string())
-            .relative()
-            .occlude()
-            .w(px(760.0))
-            .max_w_full()
-            .rounded(px(16.0))
-            .overflow_hidden()
-            .bg(rgb(theme.surface_sheet))
-            .shadow(vec![BoxShadow {
-                color: rgba(0x0000_0048).into(),
-                offset: gpui::point(px(0.0), px(12.0)),
-                blur_radius: px(28.0),
-                spread_radius: px(-4.0),
-            }])
-            .child(glass_surface_layer(
-                16.0,
-                theme.mode,
-                GlassSurfaceTone::Card,
-            ))
-            .child(
-                div()
-                    .relative()
-                    .w_full()
-                    .px(px(18.0))
-                    .py(px(14.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(10.0))
-                    .child(beat_strip)
-                    .child(stop_in_full)
-                    .child(self.render_footer(&state, &stop, &theme, cx)),
-            )
+        glass_floating_sheet(
+            "story-sheet-panel",
+            "story-floating-bar",
+            760.0,
+            POPOVER_RADIUS,
+            &theme,
+        )
+        .child(
+            div()
+                .relative()
+                .w_full()
+                .px(px(18.0))
+                .py(px(14.0))
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .child(beat_strip)
+                .child(stop_in_full)
+                .child(self.render_footer(&state, &stop, &theme, cx)),
+        )
     }
 }
 
@@ -653,38 +630,19 @@ pub(crate) fn story_key_file_labels(files: &[StoryKeyFile]) -> Vec<String> {
         .iter()
         .map(|file| normalize_base_role(&file.plain_role))
         .collect();
+    let items: Vec<(&str, &str, Option<&str>)> = files
+        .iter()
+        .zip(&base_roles)
+        .map(|(file, base)| {
+            let part = file.part_name.trim();
+            let hint = (!part.is_empty() && part.chars().count() <= 18).then_some(part);
+            (base.as_str(), file.id.as_str(), hint)
+        })
+        .collect();
 
-    let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-    for (idx, base) in base_roles.iter().enumerate() {
-        groups
-            .entry(base.to_ascii_lowercase())
-            .or_default()
-            .push(idx);
-    }
-
-    let mut labels: Vec<String> = base_roles.clone();
-    for indices in groups.values() {
-        if indices.len() < 2 {
-            continue;
-        }
-        let qualifiers = shortest_unique_file_qualifiers(
-            &indices
-                .iter()
-                .map(|&idx| (files[idx].id.as_str(), files[idx].part_name.as_str()))
-                .collect::<Vec<_>>(),
-        );
-        for (&idx, qualifier) in indices.iter().zip(qualifiers) {
-            if qualifier.is_empty() {
-                labels[idx] = base_roles[idx].clone();
-            } else {
-                labels[idx] = format!("{} · {}", base_roles[idx], qualifier);
-            }
-        }
-    }
-
-    labels
+    disambiguate_labels_with_hints(&items)
         .into_iter()
-        .map(|label| truncate_chip_label(&label, MAX_KEY_FILE_CHIP_CHARS))
+        .map(|label| truncate_ellipsis(&label, MAX_KEY_FILE_CHIP_CHARS))
         .collect()
 }
 
@@ -699,126 +657,6 @@ fn normalize_base_role(plain_role: &str) -> String {
         }
     }
     trimmed.to_string()
-}
-
-/// Picks the shortest unique human-readable qualifier for each `(file_id, part_name)`
-/// in a colliding group.
-fn shortest_unique_file_qualifiers(items: &[(&str, &str)]) -> Vec<String> {
-    // 1. Distinct non-empty part names if they are short enough to read cleanly.
-    let parts: Vec<&str> = items.iter().map(|(_, part)| part.trim()).collect();
-    if parts
-        .iter()
-        .all(|p| !p.is_empty() && p.chars().count() <= 18)
-        && all_unique_ci(&parts)
-    {
-        return parts.into_iter().map(str::to_string).collect();
-    }
-
-    // 2. Distinct filenames (e.g. `main.tsx` vs `index.tsx`).
-    let file_names: Vec<&str> = items
-        .iter()
-        .map(|(id, _)| id.rsplit('/').next().unwrap_or(*id))
-        .collect();
-    if all_unique_ci(&file_names) {
-        return file_names.into_iter().map(str::to_string).collect();
-    }
-
-    // 3. Shortest differentiating ancestor folder walking right-to-left.
-    //    Try meaningful folders first (skipping generic directories like `src` or `lib`)
-    //    so `crates/core/src/view.rs` resolves to `core` rather than `src`.
-    let segments: Vec<Vec<&str>> = items
-        .iter()
-        .map(|(id, _)| id.split('/').filter(|s| !s.is_empty()).collect())
-        .collect();
-    let meaningful_dirs: Vec<Vec<&str>> = segments
-        .iter()
-        .map(|segs| {
-            let dirs = &segs[..segs.len().saturating_sub(1)];
-            let filtered: Vec<&str> = dirs
-                .iter()
-                .copied()
-                .filter(|d| !matches!(d.to_ascii_lowercase().as_str(), "src" | "lib"))
-                .collect();
-            if filtered.is_empty() {
-                dirs.to_vec()
-            } else {
-                filtered
-            }
-        })
-        .collect();
-    let max_meaningful = meaningful_dirs.iter().map(|s| s.len()).max().unwrap_or(0);
-    for up in 0..max_meaningful {
-        let candidates: Vec<&str> = meaningful_dirs
-            .iter()
-            .map(|dirs| {
-                if dirs.len() > up {
-                    dirs[dirs.len() - 1 - up]
-                } else {
-                    dirs.first().copied().unwrap_or("")
-                }
-            })
-            .collect();
-        if candidates.iter().all(|c| !c.is_empty()) && all_unique_ci(&candidates) {
-            return candidates.into_iter().map(str::to_string).collect();
-        }
-    }
-
-    let max_depth = segments.iter().map(|s| s.len()).max().unwrap_or(1);
-
-    // Try a single raw parent folder at distance `up` from the filename.
-    for up in 1..max_depth {
-        let candidates: Vec<&str> = segments
-            .iter()
-            .map(|segs| {
-                if segs.len() > up {
-                    segs[segs.len() - 1 - up]
-                } else {
-                    segs.first().copied().unwrap_or("")
-                }
-            })
-            .collect();
-        if candidates.iter().all(|c| !c.is_empty()) && all_unique_ci(&candidates) {
-            return candidates.into_iter().map(str::to_string).collect();
-        }
-    }
-
-    // 4. Shortest unique trailing `parent/file` suffix.
-    for take in 2..=max_depth {
-        let candidates: Vec<String> = segments
-            .iter()
-            .map(|segs| {
-                let start = segs.len().saturating_sub(take);
-                segs[start..].join("/")
-            })
-            .collect();
-        let refs: Vec<&str> = candidates.iter().map(String::as_str).collect();
-        if all_unique_ci(&refs) {
-            return candidates;
-        }
-    }
-
-    items.iter().map(|(id, _)| (*id).to_string()).collect()
-}
-
-fn all_unique_ci(values: &[&str]) -> bool {
-    let mut seen: Vec<String> = values.iter().map(|v| v.to_ascii_lowercase()).collect();
-    seen.sort();
-    seen.dedup();
-    seen.len() == values.len()
-}
-
-/// Truncates a long chip label cleanly on char boundaries with a single `…`.
-pub(crate) fn truncate_chip_label(label: &str, max_chars: usize) -> String {
-    if label.chars().count() <= max_chars {
-        return label.to_string();
-    }
-    let keep = max_chars.saturating_sub(1);
-    let cut = label
-        .char_indices()
-        .nth(keep)
-        .map(|(idx, _)| idx)
-        .unwrap_or(label.len());
-    format!("{}…", label[..cut].trim_end())
 }
 
 /// Left navigation buttons shown in the Story footer, in fixed left-to-right slot order.
@@ -979,10 +817,10 @@ mod tests {
 
     #[test]
     fn truncates_long_chip_labels_with_ellipsis() {
-        let short = truncate_chip_label("view · app-gpui", 28);
+        let short = truncate_ellipsis("view · app-gpui", 28);
         assert_eq!(short, "view · app-gpui");
 
-        let long = truncate_chip_label("super-long-module-name · another-folder", 20);
+        let long = truncate_ellipsis("super-long-module-name · another-folder", 20);
         assert!(long.ends_with('…'));
         assert!(long.chars().count() <= 20);
     }

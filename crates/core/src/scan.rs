@@ -14,7 +14,7 @@ use crate::extract::{
     notebook::{extract_notebook, stitch_python_source},
     EXTRACTOR_VERSION,
 };
-use crate::lang::{FileClass, Lang};
+use crate::lang::{classify, FileClass, Lang};
 use crate::manifest::{read_manifests, read_readmes};
 use crate::model::FileFacts;
 use crate::resolve::{build_graph, Linked, ProjectFile, ResolveStats, UnlinkedRef};
@@ -858,21 +858,37 @@ fn scan_inner(
 
     // Sync automatically extracted Jupyter notebook plots & DataFrame tables
     // into the local visual store (preserving any user/agent-added visuals).
-    if store.is_mine() && (!notebook_visual_sync.is_empty() || !removed.is_empty()) {
-        for gone in &removed {
-            if gone.to_ascii_lowercase().ends_with(".ipynb") {
-                let _ = store.remove_notebook_visuals_for_file(gone);
+    let removed_notebooks: Vec<&String> = removed
+        .iter()
+        .filter(|path| matches!(classify(path), Some(FileClass::Code(Lang::Notebook, _))))
+        .collect();
+    if store.is_mine() && (!notebook_visual_sync.is_empty() || !removed_notebooks.is_empty()) {
+        let owned_shelf = if shelf_override.is_none() {
+            Shelf::person().ok()
+        } else {
+            None
+        };
+        let shelf = shelf_override.or(owned_shelf.as_ref());
+        for gone in removed_notebooks {
+            let res = match shelf {
+                Some(shelf) => screens::remove_notebook_visuals(&store, shelf, gone).map(|_| ()),
+                None => store.remove_notebook_visuals_for_file(gone).map(|_| ()),
+            };
+            if let Err(err) = res {
+                problems.push((
+                    gone.clone(),
+                    format!("could not remove notebook visuals: {err}"),
+                ));
             }
         }
-        if !notebook_visual_sync.is_empty() {
-            let owned_shelf = if shelf_override.is_none() {
-                Shelf::person().ok()
-            } else {
-                None
-            };
-            let shelf = shelf_override.or(owned_shelf.as_ref());
-            for (path, file_hash, visuals) in &notebook_visual_sync {
-                let _ = screens::sync_notebook_visuals(&store, shelf, path, file_hash, visuals);
+        for (path, file_hash, visuals) in &notebook_visual_sync {
+            if let Err(err) =
+                screens::sync_notebook_visuals(&store, shelf, path, file_hash, visuals)
+            {
+                problems.push((
+                    path.clone(),
+                    format!("could not sync notebook visuals: {err}"),
+                ));
             }
         }
     }

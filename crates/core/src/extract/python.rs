@@ -257,12 +257,7 @@ fn visit_python_refs(
                     }
                     let arg_access = call_data_access(func_node, bytes).or(call_access);
                     visit_python_refs(
-                        args_node,
-                        bytes,
-                        arg_access,
-                        data_files,
-                        seen_data,
-                        sys_paths,
+                        args_node, bytes, arg_access, data_files, seen_data, sys_paths,
                     );
                 }
             }

@@ -8,6 +8,7 @@ pub mod make_yours;
 pub mod overview;
 pub mod parts;
 pub mod parts_buttons;
+pub(crate) mod parts_cache;
 pub mod parts_commands;
 #[cfg(test)]
 mod parts_commands_follow;
@@ -18,7 +19,9 @@ pub mod parts_follow;
 pub mod parts_found;
 pub mod parts_frame;
 pub(crate) mod parts_geom;
+pub(crate) mod parts_labels;
 pub mod parts_looks;
+pub(crate) mod parts_notes;
 pub mod parts_paint;
 #[cfg(test)]
 mod parts_svg;

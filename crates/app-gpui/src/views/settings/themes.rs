@@ -10,11 +10,9 @@ use gpui::{
 
 use crate::assets::{FONT_MONO_FAMILY, FONT_UI_FAMILY};
 use crate::theme::{ThemeId, ThemeMode, ThemeStore, ThemeTokens};
-use crate::views::glass::{
-    glass_surface_layer, AnimatedSwitchOption, GlassSurfaceTone, SETTING_ROW_PX,
-};
+use crate::views::glass::{glass_surface_layer, GlassSurfaceTone, SETTING_ROW_PX};
 
-use super::{Pick, SettingsPopover, SWATCHES_PER_ROW};
+use super::{inline_note, section_header, Pick, SettingsPopover, SWATCHES_PER_ROW};
 
 pub(super) fn render_themes_section(
     popover: &mut SettingsPopover,
@@ -57,35 +55,20 @@ pub(super) fn render_themes_section(
         );
     }
 
+    let mode_switch = render_mode_switch(popover, theme, follows_system, window, cx);
+    let status = popover.status_message.as_ref().map(|(is_err, msg)| {
+        let color_hex = if *is_err {
+            theme.accent_danger
+        } else {
+            theme.accent_success
+        };
+        inline_note(msg.clone(), color_hex, 12.0)
+    });
+
     div()
         .flex()
         .flex_col()
-        .child(
-            div()
-                .flex_shrink_0()
-                .px(px(SETTING_ROW_PX))
-                .pt(px(14.0))
-                .pb(px(12.0))
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(8.0))
-                .child(
-                    div()
-                        .font_family(FONT_UI_FAMILY)
-                        .text_size(px(14.5))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(rgb(theme.text_primary))
-                        .child("appearance"),
-                )
-                .child(render_mode_switch(
-                    popover,
-                    theme,
-                    follows_system,
-                    window,
-                    cx,
-                )),
-        )
+        .child(section_header("appearance", mode_switch, theme))
         .child(
             div()
                 .flex_shrink_0()
@@ -96,20 +79,7 @@ pub(super) fn render_themes_section(
                 .gap(px(10.0))
                 .children(rows),
         )
-        .children(popover.status_message.as_ref().map(|(is_err, msg)| {
-            div()
-                .flex_shrink_0()
-                .px(px(SETTING_ROW_PX))
-                .pb(px(10.0))
-                .font_family(FONT_UI_FAMILY)
-                .text_size(px(12.0))
-                .text_color(if *is_err {
-                    rgb(theme.accent_danger)
-                } else {
-                    rgb(theme.accent_success)
-                })
-                .child(msg.clone())
-        }))
+        .children(status)
         .child(render_motion_switch(popover, theme, window, cx))
         .into_any_element()
 }
@@ -132,17 +102,16 @@ fn render_mode_switch(
     });
     let options = choices
         .into_iter()
-        .map(|(label, mode)| AnimatedSwitchOption {
-            id: SharedString::from(format!("theme-mode-{label}")),
-            label: SharedString::from(label),
-            locked: false,
-            debug_selector: None,
-            focus_ring: popover.ring(&Pick::Mode(mode), theme),
-            on_click: Some(Box::new(cx.listener(
-                move |this, _: &ClickEvent, window, cx| {
-                    this.pick(Pick::Mode(mode), window, cx);
-                },
-            ))),
+        .map(|(label, mode)| {
+            popover.switch_option(
+                format!("theme-mode-{label}"),
+                label,
+                Pick::Mode(mode),
+                false,
+                None,
+                theme,
+                cx,
+            )
         })
         .collect();
     popover
@@ -386,18 +355,15 @@ fn render_motion_switch(
         .into_iter()
         .map(|(label, wants_less)| {
             let locked = by_system && !wants_less;
-            AnimatedSwitchOption {
-                id: SharedString::from(format!("motion-{label}")),
-                label: SharedString::from(label),
+            popover.switch_option(
+                format!("motion-{label}"),
+                label,
+                Pick::Motion(wants_less),
                 locked,
-                debug_selector: None,
-                focus_ring: popover.ring(&Pick::Motion(wants_less), theme),
-                on_click: (!locked).then(|| {
-                    Box::new(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        this.pick(Pick::Motion(wants_less), window, cx);
-                    })) as Box<dyn Fn(&ClickEvent, &mut Window, &mut gpui::App)>
-                }),
-            }
+                None,
+                theme,
+                cx,
+            )
         })
         .collect();
 

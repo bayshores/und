@@ -16,6 +16,7 @@ use gpui::{
     StatefulInteractiveElement, Styled, Window,
 };
 use und_core::explain::{AskAnchor, AskAnswer, Explained};
+use und_core::plain::truncate_ellipsis;
 use und_core::view::GraphIndex;
 
 use crate::anim::{ease_out_anim, lerp, POPOVER_CLOSE_MS, POPOVER_TRANSITION_MS};
@@ -308,21 +309,67 @@ pub fn format_anchor_label(
     "code".to_string()
 }
 
-fn truncate_question(raw: &str, max_chars: usize) -> String {
-    if raw.chars().count() <= max_chars {
-        return raw.to_string();
-    }
-    let keep = max_chars.saturating_sub(1);
-    let cut = raw
-        .char_indices()
-        .nth(keep)
-        .map(|(i, _)| i)
-        .unwrap_or(raw.len());
-    format!("{}…", raw[..cut].trim_end())
-}
-
 /// Renders the floating Liquid Glass Ask bar and verified answer card.
 pub fn render_ask_bar(props: AskBarProps<'_>, actions: AskBarActions) -> AnyElement {
+    let theme = props.theme;
+    let state = props.state;
+
+    let input_row = render_input_row(&props, &actions);
+    let quick_chips_row = render_quick_chips_row(state, &actions.on_pick_suggestion, theme);
+    let thinking_row = render_thinking_row(state, theme);
+    let no_agent_row = render_no_agent_row(state, &actions.on_open_agent_settings, theme);
+    let error_row = render_error_row(state, theme);
+    let answer_section = state
+        .active_answer
+        .as_ref()
+        .map(|answer| render_answer_section(answer, &props, &actions));
+    let history_strip = render_history_strip(state, &actions.on_select_history, theme);
+
+    let card = glass_floating_sheet("ask-bar-card", "ask-bar-card", 460.0, 14.0, theme)
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+        })
+        .child(
+            div()
+                .relative()
+                .w_full()
+                .p(px(12.0))
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(input_row)
+                .children(quick_chips_row)
+                .children(thinking_row)
+                .children(no_agent_row)
+                .children(error_row)
+                .children(answer_section)
+                .children(history_strip),
+        );
+
+    if platform::reduce_motion_enabled() {
+        return card.into_any_element();
+    }
+
+    if props.closing {
+        let anim_id = SharedString::from(format!("ask-bar-close-{}", props.open_gen));
+        card.with_animation(anim_id, ease_out_anim(POPOVER_CLOSE_MS), |el, t| {
+            el.left(px(lerp(0.0, 14.0, t)))
+                .top(px(lerp(0.0, -6.0, t)))
+                .opacity((1.0 - t).max(0.0))
+        })
+        .into_any_element()
+    } else {
+        let anim_id = SharedString::from(format!("ask-bar-open-{}", props.open_gen));
+        card.with_animation(anim_id, ease_out_anim(POPOVER_TRANSITION_MS), |el, t| {
+            el.left(px(lerp(14.0, 0.0, t)))
+                .top(px(lerp(-6.0, 0.0, t)))
+                .opacity(t)
+        })
+        .into_any_element()
+    }
+}
+
+fn render_input_row(props: &AskBarProps<'_>, actions: &AskBarActions) -> gpui::Div {
     let theme = props.theme;
     let state = props.state;
     let on_close = actions.on_close.clone();
@@ -429,16 +476,18 @@ pub fn render_ask_bar(props: AskBarProps<'_>, actions: AskBarActions) -> AnyElem
         on_close(window, cx);
     });
 
-    let input_row = div()
+    div()
         .w_full()
         .flex()
         .items_center()
         .gap(px(6.0))
         .child(input_box)
         .child(primary_btn)
-        .child(close_btn);
+        .child(close_btn)
+}
 
-    let thinking_row = state.is_loading().then(|| {
+fn render_thinking_row(state: &AskBarState, theme: &ThemeTokens) -> Option<gpui::Div> {
+    state.is_loading().then(|| {
         let label = match state.loading_agent_name() {
             Some(name) => format!("checking the code with {name}…"),
             None => "checking the code…".to_string(),
@@ -451,10 +500,16 @@ pub fn render_ask_bar(props: AskBarProps<'_>, actions: AskBarActions) -> AnyElem
             .text_size(px(12.5))
             .text_color(rgb(theme.accent_outgoing))
             .child(label)
-    });
+    })
+}
 
-    let no_agent_row = state.is_no_agent().then(|| {
-        let on_settings = actions.on_open_agent_settings.clone();
+fn render_no_agent_row(
+    state: &AskBarState,
+    on_open_agent_settings: &AskSimpleAction,
+    theme: &ThemeTokens,
+) -> Option<gpui::Div> {
+    state.is_no_agent().then(|| {
+        let on_settings = on_open_agent_settings.clone();
         div()
             .debug_selector(|| "ask-bar-no-agent".to_string())
             .w_full()
@@ -490,9 +545,11 @@ pub fn render_ask_bar(props: AskBarProps<'_>, actions: AskBarActions) -> AnyElem
                     }),
                 ),
             )
-    });
+    })
+}
 
-    let error_row = state.error().map(|err| {
+fn render_error_row(state: &AskBarState, theme: &ThemeTokens) -> Option<gpui::Div> {
+    state.error().map(|err| {
         div()
             .debug_selector(|| "ask-bar-error".to_string())
             .w_full()
@@ -502,184 +559,195 @@ pub fn render_ask_bar(props: AskBarProps<'_>, actions: AskBarActions) -> AnyElem
             .line_height(px(17.0))
             .text_color(rgb(theme.accent_claim))
             .child(err.to_string())
-    });
+    })
+}
 
-    let answer_section = state.active_answer.as_ref().map(|answer| {
-        let anchor_chips: Vec<AnyElement> = answer
-            .anchors
-            .iter()
-            .take(5)
-            .enumerate()
-            .map(|(idx, anchor)| {
-                let label = format_anchor_label(anchor, props.index, props.explained);
-                let anchor_clone = anchor.clone();
-                let on_click = actions.on_click_anchor.clone();
-                glass_chip(
-                    SharedString::from(format!("ask-anchor-chip-{idx}")),
-                    24.0,
-                    8.0,
-                    rgb(theme.surface_primary).into(),
-                    rgb(theme.surface_elevated).into(),
-                    None,
-                    theme,
-                )
-                .debug_selector(move || format!("ask-anchor-chip-{idx}"))
-                .child(
-                    div()
-                        .relative()
-                        .font_family(FONT_MONO_FAMILY)
-                        .text_size(px(11.0))
-                        .text_color(rgb(theme.accent_outgoing))
-                        .child(label),
-                )
-                .on_click(move |_: &ClickEvent, window, cx| {
-                    on_click(anchor_clone.clone(), window, cx);
-                })
-                .into_any_element()
-            })
-            .collect();
-
-        let has_walkable =
-            !answer.stages.is_empty() || answer.anchors.iter().any(|a| a.feature.is_some());
-        let has_code_anchor = answer.anchors.iter().any(|a| a.node.is_some());
-
-        let mut footer_btns: Vec<AnyElement> = Vec::new();
-        if has_walkable {
-            let on_walk = actions.on_walk_answer.clone();
-            footer_btns.push(
-                glass_pill(
-                    "ask-walk-btn",
-                    "Walk this",
-                    GlassPillStyle::Chosen,
-                    28.0,
-                    theme.surface_sheet,
-                    theme,
-                )
-                .debug_selector(|| "ask-walk-btn".to_string())
-                .px(px(11.0))
-                .font_weight(FontWeight::MEDIUM)
-                .on_click(move |_: &ClickEvent, window, cx| {
-                    on_walk(window, cx);
-                })
-                .into_any_element(),
-            );
-        }
-        if has_code_anchor {
-            let on_code = actions.on_show_code.clone();
-            footer_btns.push(
-                glass_pill(
-                    "ask-show-code-btn",
-                    "Show code",
-                    GlassPillStyle::Quiet,
-                    28.0,
-                    theme.surface_sheet,
-                    theme,
-                )
-                .debug_selector(|| "ask-show-code-btn".to_string())
-                .px(px(11.0))
-                .on_click(move |_: &ClickEvent, window, cx| {
-                    on_code(window, cx);
-                })
-                .into_any_element(),
-            );
-        }
-
-        let stages_preview = (!answer.stages.is_empty()).then(|| {
-            let rows: Vec<AnyElement> = answer
-                .stages
-                .iter()
-                .take(4)
-                .enumerate()
-                .map(|(i, stage)| {
-                    div()
-                        .w_full()
-                        .flex()
-                        .items_start()
-                        .gap(px(6.0))
-                        .child(
-                            div()
-                                .font_family(FONT_MONO_FAMILY)
-                                .text_size(px(11.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(theme.accent_outgoing))
-                                .child(format!("{}.", i + 1)),
-                        )
-                        .child(
-                            div()
-                                .min_w_0()
-                                .flex_1()
-                                .font_family(FONT_UI_FAMILY)
-                                .text_size(px(12.0))
-                                .line_height(px(17.0))
-                                .text_color(rgb(theme.text_secondary))
-                                .child(format!("{}: {}", stage.title, stage.summary)),
-                        )
-                        .into_any_element()
-                })
-                .collect();
-            div()
-                .w_full()
-                .pt(px(4.0))
-                .flex()
-                .flex_col()
-                .gap(px(4.0))
-                .children(rows)
-        });
-
-        div()
-            .debug_selector(|| "ask-bar-answer".to_string())
-            .w_full()
-            .pt(px(8.0))
-            .border_t_1()
-            .border_color(rgba(theme.border_subtle))
-            .flex()
-            .flex_col()
-            .gap(px(8.0))
+fn render_answer_section(
+    answer: &AskAnswer,
+    props: &AskBarProps<'_>,
+    actions: &AskBarActions,
+) -> gpui::Div {
+    let theme = props.theme;
+    let anchor_chips: Vec<AnyElement> = answer
+        .anchors
+        .iter()
+        .take(5)
+        .enumerate()
+        .map(|(idx, anchor)| {
+            let label = format_anchor_label(anchor, props.index, props.explained);
+            let anchor_clone = anchor.clone();
+            let on_click = actions.on_click_anchor.clone();
+            glass_chip(
+                SharedString::from(format!("ask-anchor-chip-{idx}")),
+                24.0,
+                8.0,
+                rgb(theme.surface_primary).into(),
+                rgb(theme.surface_elevated).into(),
+                None,
+                theme,
+            )
+            .debug_selector(move || format!("ask-anchor-chip-{idx}"))
             .child(
                 div()
-                    .font_family(FONT_UI_FAMILY)
-                    .text_size(px(13.0))
-                    .line_height(px(19.0))
-                    .text_color(rgb(theme.text_primary))
-                    .child(answer.answer.clone()),
+                    .relative()
+                    .font_family(FONT_MONO_FAMILY)
+                    .text_size(px(11.0))
+                    .text_color(rgb(theme.accent_outgoing))
+                    .child(label),
             )
-            .children(stages_preview)
-            .when(!anchor_chips.is_empty(), |el| {
-                el.child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(px(5.0))
-                        .children(anchor_chips),
-                )
+            .on_click(move |_: &ClickEvent, window, cx| {
+                on_click(anchor_clone.clone(), window, cx);
             })
-            .when(!footer_btns.is_empty(), |el| {
-                el.child(
-                    div()
-                        .w_full()
-                        .pt(px(2.0))
-                        .flex()
-                        .items_center()
-                        .gap(px(6.0))
-                        .children(footer_btns),
-                )
+            .into_any_element()
+        })
+        .collect();
+
+    let has_walkable =
+        !answer.stages.is_empty() || answer.anchors.iter().any(|a| a.feature.is_some());
+    let has_code_anchor = answer.anchors.iter().any(|a| a.node.is_some());
+
+    let mut footer_btns: Vec<AnyElement> = Vec::new();
+    if has_walkable {
+        let on_walk = actions.on_walk_answer.clone();
+        footer_btns.push(
+            glass_pill(
+                "ask-walk-btn",
+                "Walk this",
+                GlassPillStyle::Chosen,
+                28.0,
+                theme.surface_sheet,
+                theme,
+            )
+            .debug_selector(|| "ask-walk-btn".to_string())
+            .px(px(11.0))
+            .font_weight(FontWeight::MEDIUM)
+            .on_click(move |_: &ClickEvent, window, cx| {
+                on_walk(window, cx);
             })
+            .into_any_element(),
+        );
+    }
+    if has_code_anchor {
+        let on_code = actions.on_show_code.clone();
+        footer_btns.push(
+            glass_pill(
+                "ask-show-code-btn",
+                "Show code",
+                GlassPillStyle::Quiet,
+                28.0,
+                theme.surface_sheet,
+                theme,
+            )
+            .debug_selector(|| "ask-show-code-btn".to_string())
+            .px(px(11.0))
+            .on_click(move |_: &ClickEvent, window, cx| {
+                on_code(window, cx);
+            })
+            .into_any_element(),
+        );
+    }
+
+    let stages_preview = (!answer.stages.is_empty()).then(|| {
+        let rows: Vec<AnyElement> = answer
+            .stages
+            .iter()
+            .take(4)
+            .enumerate()
+            .map(|(i, stage)| {
+                div()
+                    .w_full()
+                    .flex()
+                    .items_start()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .font_family(FONT_MONO_FAMILY)
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(theme.accent_outgoing))
+                            .child(format!("{}.", i + 1)),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .font_family(FONT_UI_FAMILY)
+                            .text_size(px(12.0))
+                            .line_height(px(17.0))
+                            .text_color(rgb(theme.text_secondary))
+                            .child(format!("{}: {}", stage.title, stage.summary)),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+        div()
+            .w_full()
+            .pt(px(4.0))
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .children(rows)
     });
 
-    let history_strip = (!state.history.is_empty()).then(|| {
+    div()
+        .debug_selector(|| "ask-bar-answer".to_string())
+        .w_full()
+        .pt(px(8.0))
+        .border_t_1()
+        .border_color(rgba(theme.border_subtle))
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .child(
+            div()
+                .font_family(FONT_UI_FAMILY)
+                .text_size(px(13.0))
+                .line_height(px(19.0))
+                .text_color(rgb(theme.text_primary))
+                .child(answer.answer.clone()),
+        )
+        .children(stages_preview)
+        .when(!anchor_chips.is_empty(), |el| {
+            el.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(5.0))
+                    .children(anchor_chips),
+            )
+        })
+        .when(!footer_btns.is_empty(), |el| {
+            el.child(
+                div()
+                    .w_full()
+                    .pt(px(2.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .children(footer_btns),
+            )
+        })
+}
+
+fn render_history_strip(
+    state: &AskBarState,
+    on_select_history: &AskIndexAction,
+    theme: &ThemeTokens,
+) -> Option<gpui::Div> {
+    (!state.history.is_empty()).then(|| {
         let chips: Vec<AnyElement> = state
             .history
             .iter()
             .take(4)
             .enumerate()
             .map(|(idx, item)| {
-                let on_pick = actions.on_select_history.clone();
-                let label = truncate_question(&item.question, 30);
+                let on_pick = on_select_history.clone();
+                let label = truncate_ellipsis(&item.question, 30);
                 div()
                     .id(SharedString::from(format!("ask-history-{idx}")))
-                    .debug_selector(|| format!("ask-history-{idx}"))
+                    .debug_selector(move || format!("ask-history-{idx}"))
                     .h(px(22.0))
                     .px(px(8.0))
                     .rounded_full()
@@ -708,90 +776,53 @@ pub fn render_ask_bar(props: AskBarProps<'_>, actions: AskBarActions) -> AnyElem
             .items_center()
             .gap(px(5.0))
             .children(chips)
-    });
+    })
+}
 
-    let quick_chips_row = (state.query.is_empty()
+fn render_quick_chips_row(
+    state: &AskBarState,
+    on_pick_suggestion: &AskStringAction,
+    theme: &ThemeTokens,
+) -> Option<gpui::Div> {
+    (state.query.is_empty()
         && state.active_answer.is_none()
         && !state.is_loading()
         && !state.is_no_agent())
-        .then(|| {
-            let chips: Vec<AnyElement> = ASK_QUICK_SUGGESTIONS
-                .iter()
-                .enumerate()
-                .map(|(idx, &prompt)| {
-                    let on_pick = actions.on_pick_suggestion.clone();
-                    glass_chip(
-                        SharedString::from(format!("ask-quick-chip-{idx}")),
-                        PILL_HEIGHT_SWITCH,
-                        10.0,
-                        rgba(theme.control_bg).into(),
-                        rgba(theme.control_hover_bg).into(),
-                        Some(theme.text_primary),
-                        theme,
-                    )
-                    .debug_selector(move || format!("ask-quick-chip-{idx}"))
-                    .font_family(FONT_UI_FAMILY)
-                    .text_size(px(11.5))
-                    .text_color(rgb(theme.text_secondary))
-                    .child(div().relative().whitespace_nowrap().child(prompt))
-                    .on_click(move |_: &ClickEvent, window, cx| {
-                        on_pick(prompt.to_string(), window, cx);
-                    })
-                    .into_any_element()
+    .then(|| {
+        let chips: Vec<AnyElement> = ASK_QUICK_SUGGESTIONS
+            .iter()
+            .enumerate()
+            .map(|(idx, &prompt)| {
+                let on_pick = on_pick_suggestion.clone();
+                glass_chip(
+                    SharedString::from(format!("ask-quick-chip-{idx}")),
+                    PILL_HEIGHT_SWITCH,
+                    10.0,
+                    rgba(theme.control_bg).into(),
+                    rgba(theme.control_hover_bg).into(),
+                    Some(theme.text_primary),
+                    theme,
+                )
+                .debug_selector(move || format!("ask-quick-chip-{idx}"))
+                .font_family(FONT_UI_FAMILY)
+                .text_size(px(11.5))
+                .text_color(rgb(theme.text_secondary))
+                .child(div().relative().whitespace_nowrap().child(prompt))
+                .on_click(move |_: &ClickEvent, window, cx| {
+                    on_pick(prompt.to_string(), window, cx);
                 })
-                .collect();
-            div()
-                .debug_selector(|| "ask-quick-chips".to_string())
-                .w_full()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap(px(6.0))
-                .children(chips)
-        });
-
-    let card = glass_floating_sheet("ask-bar-card", "ask-bar-card", 460.0, 14.0, theme)
-        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-            cx.stop_propagation();
-        })
-        .child(
-            div()
-                .relative()
-                .w_full()
-                .p(px(12.0))
-                .flex()
-                .flex_col()
-                .gap(px(8.0))
-                .child(input_row)
-                .children(quick_chips_row)
-                .children(thinking_row)
-                .children(no_agent_row)
-                .children(error_row)
-                .children(answer_section)
-                .children(history_strip),
-        );
-
-    if platform::reduce_motion_enabled() {
-        return card.into_any_element();
-    }
-
-    if props.closing {
-        let anim_id = SharedString::from(format!("ask-bar-close-{}", props.open_gen));
-        card.with_animation(anim_id, ease_out_anim(POPOVER_CLOSE_MS), |el, t| {
-            el.left(px(lerp(0.0, 14.0, t)))
-                .top(px(lerp(0.0, -6.0, t)))
-                .opacity((1.0 - t).max(0.0))
-        })
-        .into_any_element()
-    } else {
-        let anim_id = SharedString::from(format!("ask-bar-open-{}", props.open_gen));
-        card.with_animation(anim_id, ease_out_anim(POPOVER_TRANSITION_MS), |el, t| {
-            el.left(px(lerp(14.0, 0.0, t)))
-                .top(px(lerp(-6.0, 0.0, t)))
-                .opacity(t)
-        })
-        .into_any_element()
-    }
+                .into_any_element()
+            })
+            .collect();
+        div()
+            .debug_selector(|| "ask-quick-chips".to_string())
+            .w_full()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.0))
+            .children(chips)
+    })
 }
 
 #[cfg(test)]
@@ -936,7 +967,13 @@ mod tests {
         // Unexplained structural beats open empty.
         assert_eq!(
             smart_story_ask_seed(
-                &make_stop(1, StoryBeatKind::Structural, "what it's made of", false, &[]),
+                &make_stop(
+                    1,
+                    StoryBeatKind::Structural,
+                    "what it's made of",
+                    false,
+                    &[]
+                ),
                 false,
             ),
             None

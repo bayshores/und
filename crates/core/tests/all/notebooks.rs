@@ -2,10 +2,10 @@ use std::path::{Path, PathBuf};
 
 use und_core::lang::{classify, FileClass, Lang};
 use und_core::layout_parts::{layout_general, layout_notebook};
-use und_core::model::EdgeKind;
+use und_core::model::{Confidence, EdgeKind};
 use und_core::parts::PartKind;
 use und_core::scan::scan_with_shelf;
-use und_core::screens::{self, ArtifactKind, Shelf, Source};
+use und_core::screens::{self, ArtifactKind, Shelf, Source, MAX_TABLE_ROWS};
 use und_core::store::Store;
 use und_core::view::GraphIndex;
 use und_core::walk::{walk_with_skipped, MAX_NOTEBOOK_BYTES};
@@ -102,6 +102,7 @@ fn scans_notebook_ds_fixture_end_to_end_with_sections_edges_visuals_and_pipeline
         .find(|n| n.id == "analysis.ipynb")
         .expect("analysis.ipynb node");
     assert_eq!(nb_node.subkind.as_deref(), Some("notebook"));
+    assert!(nb_node.is_notebook());
     assert!(nb_node
         .doc
         .as_deref()
@@ -250,6 +251,303 @@ fn single_standalone_notebook_without_helpers_or_datasets_builds_clean_layout() 
     assert_eq!(scene.grounds.len(), 1);
     assert_eq!(scene.grounds[0].kind, PartKind::Notebook);
     assert_eq!(scene.grounds[0].slabs[0].blocks.len(), 2);
+
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+#[test]
+fn notebook_body_hashes_track_stitched_python_not_raw_json() {
+    let work = temp_work("body-hashes");
+    let root = work.join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    let db = work.join("graph.db");
+    let shelf = Shelf::at(&work.join("settings"));
+
+    let make_nb = |md_note: &str, analyze_line: &str| {
+        serde_json::json!({
+            "nbformat": 4,
+            "nbformat_minor": 4,
+            "metadata": {},
+            "cells": [
+                { "cell_type": "markdown", "source": ["# Study\n", md_note] },
+                { "cell_type": "markdown", "source": ["## Load\n"] },
+                { "cell_type": "code", "source": ["xs = [1, 2, 3]\n"], "outputs": [] },
+                { "cell_type": "markdown", "source": ["## Analyze\n"] },
+                { "cell_type": "code", "source": [analyze_line], "outputs": [] }
+            ]
+        })
+        // Compact single-line JSON proves hashing is NOT reading raw JSON lines.
+        .to_string()
+    };
+
+    let nb_path = root.join("study.ipynb");
+    let scan_hashes = |db_path: &Path| -> (Option<String>, Option<String>) {
+        scan_with_shelf(
+            &ScanOptions {
+                root: root.clone(),
+                db_path: Some(db_path.to_path_buf()),
+                force: true,
+            },
+            &shelf,
+        )
+        .unwrap();
+        let graph = Store::open(db_path).unwrap().load_graph().unwrap();
+        let load = graph
+            .nodes
+            .iter()
+            .find(|n| n.id == "study.ipynb#Load")
+            .and_then(|n| n.body_hash.clone());
+        let analyze = graph
+            .nodes
+            .iter()
+            .find(|n| n.id == "study.ipynb#Analyze")
+            .and_then(|n| n.body_hash.clone());
+        (load, analyze)
+    };
+
+    std::fs::write(&nb_path, make_nb("Original intro.\n", "total = sum(xs)\n")).unwrap();
+    let (load_1, analyze_1) = scan_hashes(&db);
+    assert!(load_1.is_some(), "Load section must have a body_hash");
+    assert!(analyze_1.is_some(), "Analyze section must have a body_hash");
+    assert_ne!(load_1, analyze_1);
+
+    // Editing only Markdown prose must keep both section code body_hashes unchanged.
+    std::fs::write(
+        &nb_path,
+        make_nb("Edited intro text.\n", "total = sum(xs)\n"),
+    )
+    .unwrap();
+    let (load_2, analyze_2) = scan_hashes(&db);
+    assert_eq!(load_1, load_2);
+    assert_eq!(analyze_1, analyze_2);
+
+    // Editing only Analyze's Python code must change only Analyze's body_hash.
+    std::fs::write(
+        &nb_path,
+        make_nb("Edited intro text.\n", "total = sum(xs) * 2\n"),
+    )
+    .unwrap();
+    let (load_3, analyze_3) = scan_hashes(&db);
+    assert_eq!(load_1, load_3);
+    assert_ne!(analyze_1, analyze_3);
+
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+#[test]
+fn nested_notebook_resolves_parent_sys_path_multiline_io_and_python_methods() {
+    let work = temp_work("nested-nb");
+    let root = work.join("repo");
+    std::fs::create_dir_all(root.join("notebooks")).unwrap();
+    std::fs::create_dir_all(root.join("helpers")).unwrap();
+    std::fs::create_dir_all(root.join("data")).unwrap();
+    // Duplicate basenames in `other/` ensure resolution uses normalized `../data/...`
+    // rather than an ambiguous basename fallback.
+    std::fs::create_dir_all(root.join("other")).unwrap();
+
+    std::fs::write(root.join("data/raw.csv"), "a,b\n1,2\n").unwrap();
+    std::fs::write(root.join("data/clean.csv"), "a,b\n1,2\n").unwrap();
+    std::fs::write(root.join("other/raw.csv"), "a,b\n9,9\n").unwrap();
+    std::fs::write(root.join("other/clean.csv"), "a,b\n9,9\n").unwrap();
+    std::fs::write(
+        root.join("helpers/analyzer.py"),
+        "class SalesAnalyzer:\n    def compute_margin(self):\n        return 42\n",
+    )
+    .unwrap();
+
+    let nb = serde_json::json!({
+        "nbformat": 4,
+        "nbformat_minor": 4,
+        "metadata": {},
+        "cells": [
+            { "cell_type": "markdown", "source": ["## HelperBox\n"] },
+            {
+                "cell_type": "code",
+                "source": [
+                    "import sys\n",
+                    "sys.path.insert(0, \"..\")\n",
+                    "from helpers.analyzer import SalesAnalyzer\n",
+                    "df = pd.read_csv(\n",
+                    "    \"../data/raw.csv\"\n",
+                    ")\n",
+                    "df.to_csv(\n",
+                    "    \"../data/clean.csv\",\n",
+                    "    index=False,\n",
+                    ")\n"
+                ],
+                "outputs": []
+            },
+            { "cell_type": "markdown", "source": ["## Modeling\n"] },
+            {
+                "cell_type": "code",
+                "source": [
+                    "obj = unknown_factory()\n",
+                    "obj.compute_margin()\n",
+                    "HelperBox().compute_margin()\n"
+                ],
+                "outputs": []
+            }
+        ]
+    });
+    std::fs::write(root.join("notebooks/analysis.ipynb"), nb.to_string()).unwrap();
+
+    let db = work.join("graph.db");
+    let shelf = Shelf::at(&work.join("settings"));
+    let report = scan_with_shelf(
+        &ScanOptions {
+            root: root.clone(),
+            db_path: Some(db.clone()),
+            force: true,
+        },
+        &shelf,
+    )
+    .unwrap();
+    assert!(report.problems.is_empty(), "{:?}", report.problems);
+
+    let graph = Store::open(&db).unwrap().load_graph().unwrap();
+    assert!(
+        graph.edges.iter().any(|e| {
+            e.src == "notebooks/analysis.ipynb"
+                && e.dst == "helpers/analyzer.py"
+                && e.kind == EdgeKind::Imports
+        }),
+        "sys.path.insert(0, \"..\") must resolve helpers/analyzer.py"
+    );
+    assert!(
+        graph.edges.iter().any(|e| {
+            e.src == "notebooks/analysis.ipynb#HelperBox"
+                && e.dst == "data/raw.csv"
+                && e.kind == EdgeKind::Reads
+                && e.confidence == Confidence::Exact
+        }),
+        "multi-line read_csv(\"../data/raw.csv\") must link exactly to data/raw.csv"
+    );
+    assert!(
+        graph.edges.iter().any(|e| {
+            e.src == "notebooks/analysis.ipynb#HelperBox"
+                && e.dst == "data/clean.csv"
+                && e.kind == EdgeKind::Writes
+                && e.confidence == Confidence::Exact
+        }),
+        "multi-line to_csv(\"../data/clean.csv\") must link as Writes with Exact confidence"
+    );
+    assert!(
+        graph.edges.iter().any(|e| {
+            e.src == "notebooks/analysis.ipynb#Modeling"
+                && e.dst == "helpers/analyzer.py#SalesAnalyzer.compute_margin"
+                && e.kind == EdgeKind::Calls
+        }),
+        "Notebook must share Python language family for unique_method linking"
+    );
+    // `holds_methods(DefKind::NotebookSection)` must be false: `HelperBox()` must not
+    // resolve as a class holding `compute_margin` with Exact confidence.
+    let call_edge = graph
+        .edges
+        .iter()
+        .find(|e| {
+            e.src == "notebooks/analysis.ipynb#Modeling"
+                && e.dst == "helpers/analyzer.py#SalesAnalyzer.compute_margin"
+                && e.kind == EdgeKind::Calls
+        })
+        .unwrap();
+    assert_eq!(call_edge.confidence, Confidence::Inferred);
+
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+#[test]
+fn notebook_section_collision_thead_without_tbody_and_delete_visual_gc() {
+    let work = temp_work("collision-gc");
+    let root = work.join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    let db = work.join("graph.db");
+    let shelf = Shelf::at(&work.join("settings"));
+
+    let tiny_png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+    let mut rows_html = String::new();
+    for i in 0..(MAX_TABLE_ROWS + 5) {
+        rows_html.push_str(&format!("<tr><td>{i}</td><td>v{i}</td></tr>"));
+    }
+    let table_html = format!(
+        "<table><track src=\"ignored\"/><thead><tr><th>ID</th><th>Score</th></tr></thead>{rows_html}</table>"
+    );
+    let nb = serde_json::json!({
+        "nbformat": 4,
+        "nbformat_minor": 4,
+        "metadata": {},
+        "cells": [
+            {
+                "cell_type": "code",
+                "source": ["def Setup():\n", "    return 1\n"],
+                "outputs": [
+                    {
+                        "output_type": "display_data",
+                        "data": { "image/png": tiny_png_b64 }
+                    },
+                    {
+                        "output_type": "display_data",
+                        "data": { "text/html": table_html }
+                    }
+                ]
+            }
+        ]
+    });
+    let nb_path = root.join("nb.ipynb");
+    std::fs::write(&nb_path, nb.to_string()).unwrap();
+
+    let report = scan_with_shelf(
+        &ScanOptions {
+            root: root.clone(),
+            db_path: Some(db.clone()),
+            force: true,
+        },
+        &shelf,
+    )
+    .unwrap();
+    assert!(report.problems.is_empty(), "{:?}", report.problems);
+
+    let store = Store::open(&db).unwrap();
+    let visuals = screens::list(&store, &shelf).unwrap();
+    assert_eq!(visuals.len(), 2);
+
+    let plot = visuals
+        .iter()
+        .find(|v| v.kind == ArtifactKind::Plot)
+        .expect("plot visual");
+    assert_eq!(plot.function, "nb.ipynb#Setup~2");
+    assert!(plot.image.is_file());
+    let plot_file = plot.image.clone();
+
+    let table_v = visuals
+        .iter()
+        .find(|v| v.kind == ArtifactKind::Table)
+        .expect("table visual");
+    assert_eq!(table_v.function, "nb.ipynb#Setup~2");
+    let snap = table_v.table().expect("table snapshot");
+    assert_eq!(snap.headers, vec!["ID", "Score"]);
+    assert_eq!(snap.rows.len(), MAX_TABLE_ROWS);
+    assert_eq!(snap.rows[0], vec!["0", "v0"]);
+    assert_eq!(snap.total_rows, MAX_TABLE_ROWS + 5);
+    drop(store);
+
+    // Removing the notebook and rescanning must delete DB rows and GC the orphan shelf PNG.
+    std::fs::remove_file(&nb_path).unwrap();
+    let rescan = scan_with_shelf(
+        &ScanOptions {
+            root,
+            db_path: Some(db.clone()),
+            force: false,
+        },
+        &shelf,
+    )
+    .unwrap();
+    assert!(rescan.problems.is_empty(), "{:?}", rescan.problems);
+    let visuals_after = screens::list(&Store::open(&db).unwrap(), &shelf).unwrap();
+    assert!(visuals_after.is_empty());
+    assert!(
+        !plot_file.exists(),
+        "orphan shelf PNG should be deleted when notebook is removed"
+    );
 
     let _ = std::fs::remove_dir_all(&work);
 }

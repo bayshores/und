@@ -50,25 +50,6 @@ fn refusal_sentence(err: &anyhow::Error) -> String {
     }
 }
 
-/// Infers a sensible `ArtifactKind` from a project image file path (e.g. files
-/// in `plots/`, `figures/`, or `charts/` become `ArtifactKind::Plot`).
-fn infer_artifact_kind(path: &Path) -> ArtifactKind {
-    let lower = path.to_string_lossy().to_ascii_lowercase();
-    if lower.contains("/plots/")
-        || lower.contains("/figures/")
-        || lower.contains("/charts/")
-        || lower.starts_with("plots/")
-        || lower.starts_with("figures/")
-        || lower.starts_with("charts/")
-    {
-        ArtifactKind::Plot
-    } else if lower.contains("/diagrams/") || lower.starts_with("diagrams/") {
-        ArtifactKind::Diagram
-    } else {
-        ArtifactKind::UiScreen
-    }
-}
-
 impl ShellWindow {
     /// True when the picture is currently front-and-center and ready to accept
     /// a chosen, pasted, or dropped screenshot.
@@ -327,7 +308,7 @@ impl ShellWindow {
                 path,
                 &cand.function_id,
                 AddVisualOptions {
-                    kind: infer_artifact_kind(path),
+                    kind: ArtifactKind::infer_from_path(path),
                     source: Some(Source::Person),
                     ..Default::default()
                 },
@@ -338,7 +319,7 @@ impl ShellWindow {
                 path,
                 &cand.function_id,
                 AddVisualOptions {
-                    kind: infer_artifact_kind(path),
+                    kind: ArtifactKind::infer_from_path(path),
                     source: Some(Source::Project),
                     ..Default::default()
                 },

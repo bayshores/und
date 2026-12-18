@@ -15,8 +15,8 @@ use serde_json::Value;
 
 use super::task::{data_line, finish_task, Task, DATA_END, DATA_START};
 use super::{
-    agent_name, cut, find_answer, Arrangement, Dropped, ExplainReport, Explained, Refused, Ways,
-    QUOTE_LIMIT,
+    agent_name, cut, find_answer, Arrangement, Dropped, ExplainReport, Explained, Feature, Recipe,
+    Refused, Ways, QUOTE_LIMIT,
 };
 use crate::store::{RunOutcome, Store};
 use crate::view::GraphIndex;
@@ -321,6 +321,9 @@ fn said_sentence(explained: &Explained, changed: &[String]) -> String {
     }
 }
 
+/// The most functions a recipe may ask to show.
+const SHOW_LIMIT: usize = 6;
+
 /// "a", "a and b", "a, b and c".
 fn and_list(items: &[String]) -> String {
     match items {
@@ -328,4 +331,273 @@ fn and_list(items: &[String]) -> String {
         [one] => one.clone(),
         [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Checking and completing recipes
+// ---------------------------------------------------------------------------
+
+/// The recipe used when an answer has none: features with more requests
+/// first, then by name (here, by key); the first leads; a shared function
+/// stands on the first feature that covers it. `features` are (key,
+/// functions, number of requests).
+fn default_order(features: &[(&str, &[String], usize)]) -> Vec<String> {
+    let mut order: Vec<(&str, usize)> = features
+        .iter()
+        .map(|&(key, _, requests)| (key, requests))
+        .collect();
+    order.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    order.into_iter().map(|(key, _)| key.to_string()).collect()
+}
+
+/// The default recipe for stored features (`Store::features`).
+pub fn default_recipe(features: &[Feature]) -> Recipe {
+    let covers: Vec<(&str, &[String], usize)> = features
+        .iter()
+        .map(|f| {
+            (
+                f.key.as_str(),
+                f.body.functions.as_slice(),
+                f.body.requests.len(),
+            )
+        })
+        .collect();
+    let order = default_order(&covers);
+    finish_recipe(
+        Arrangement::Strips,
+        order,
+        None,
+        BTreeMap::new(),
+        Vec::new(),
+        &covers,
+    )
+}
+
+/// The recipe of stored features: the stored one checked again, or the
+/// default when it is missing or does not fit.
+pub(crate) fn stored_recipe(stored: Option<&Value>, features: &[Feature]) -> Recipe {
+    let covers: Vec<(&str, &[String], usize)> = features
+        .iter()
+        .map(|f| {
+            (
+                f.key.as_str(),
+                f.body.functions.as_slice(),
+                f.body.requests.len(),
+            )
+        })
+        .collect();
+    let resolve = |id: &str| Some(id.to_string());
+    check_recipe(stored, &covers, &resolve).0
+}
+
+/// Fill in what a recipe misses: keys `order` lacks are added at the end
+/// in und's order, `lead` falls back to the first, and every function two
+/// features cover gets a `home`.
+fn finish_recipe(
+    arrangement: Arrangement,
+    mut order: Vec<String>,
+    lead: Option<String>,
+    mut home: BTreeMap<String, String>,
+    show: Vec<String>,
+    features: &[(&str, &[String], usize)],
+) -> Recipe {
+    for key in default_order(features) {
+        if !order.contains(&key) {
+            order.push(key);
+        }
+    }
+    let lead = lead.unwrap_or_else(|| order.first().cloned().unwrap_or_default());
+    let mut covered_by: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for key in &order {
+        if let Some((_, functions, _)) = features.iter().find(|(k, _, _)| k == key) {
+            for function in functions.iter() {
+                covered_by.entry(function).or_default().push(key);
+            }
+        }
+    }
+    for (function, keys) in covered_by {
+        if keys.len() > 1 && !home.contains_key(function) {
+            home.insert(function.to_string(), keys[0].to_string());
+        }
+    }
+    Recipe {
+        arrangement,
+        order,
+        lead,
+        home,
+        show,
+        ways: Ways::Off,
+    }
+}
+
+/// Check a recipe against the features (key, functions, number of
+/// requests). Each unknown key or id is dropped by itself; a missing or
+/// broken recipe gives the default. Returns the recipe, what was dropped,
+/// and whether the default was used.
+pub(super) fn check_recipe(
+    raw: Option<&Value>,
+    features: &[(&str, &[String], usize)],
+    resolve: &dyn Fn(&str) -> Option<String>,
+) -> (Recipe, Vec<Dropped>, bool) {
+    let mut dropped = Vec::new();
+    let mut leave_out = |what: String, reason: &str| {
+        dropped.push(Dropped {
+            what: cut(&what, QUOTE_LIMIT),
+            reason: reason.to_string(),
+        })
+    };
+    let fallback = |dropped| {
+        let order = default_order(features);
+        let recipe = finish_recipe(
+            Arrangement::Strips,
+            order,
+            None,
+            BTreeMap::new(),
+            Vec::new(),
+            features,
+        );
+        (recipe, dropped, true)
+    };
+    let raw = match raw {
+        None | Some(Value::Null) => return fallback(dropped),
+        Some(Value::Object(raw)) => raw,
+        Some(_) => {
+            leave_out(
+                "recipe".to_string(),
+                "it is not an object; und's own is used",
+            );
+            return fallback(dropped);
+        }
+    };
+    let is_feature = |key: &str| features.iter().any(|(k, _, _)| *k == key);
+    let covers = |key: &str, id: &str| {
+        features
+            .iter()
+            .any(|(k, functions, _)| *k == key && functions.iter().any(|f| f == id))
+    };
+
+    for field in crate::json_order::keys(raw) {
+        if !matches!(
+            field.as_str(),
+            "arrangement" | "order" | "lead" | "home" | "show" | "ways"
+        ) {
+            leave_out(
+                format!("recipe {field}"),
+                "a recipe has only arrangement, order, lead, home, show and ways",
+            );
+        }
+    }
+
+    let arrangement = match raw.get("arrangement") {
+        None | Some(Value::Null) => Arrangement::Strips,
+        Some(value) => match value.as_str().and_then(Arrangement::from_str) {
+            Some(arrangement) => arrangement,
+            None => {
+                leave_out(
+                    format!("recipe arrangement {value}"),
+                    "it is one of strips, islands or building; strips is used",
+                );
+                Arrangement::Strips
+            }
+        },
+    };
+
+    let mut order: Vec<String> = Vec::new();
+    match raw.get("order") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(keys)) => {
+            for key in keys {
+                match key.as_str().map(str::trim) {
+                    Some(key) if is_feature(key) && !order.iter().any(|k| k == key) => {
+                        order.push(key.to_string())
+                    }
+                    Some(key) if is_feature(key) => {
+                        leave_out(format!("recipe order {key}"), "it is in the order twice")
+                    }
+                    _ => leave_out(format!("recipe order {key}"), "no feature has this key"),
+                }
+            }
+        }
+        Some(_) => leave_out("recipe order".to_string(), "it is not a list of keys"),
+    }
+
+    let lead = match raw.get("lead") {
+        None | Some(Value::Null) => None,
+        Some(value) => match value.as_str().map(str::trim) {
+            Some(key) if is_feature(key) => Some(key.to_string()),
+            _ => {
+                leave_out(format!("recipe lead {value}"), "no feature has this key");
+                None
+            }
+        },
+    };
+
+    let mut home = BTreeMap::new();
+    match raw.get("home") {
+        None | Some(Value::Null) => {}
+        Some(Value::Object(entries)) => {
+            for (function, key) in crate::json_order::entries(entries) {
+                let what = format!("recipe home {function}");
+                let Some(id) = resolve(function) else {
+                    leave_out(what, "no function of the project has this id");
+                    continue;
+                };
+                match key.as_str().map(str::trim) {
+                    Some(key) if covers(key, &id) => {
+                        home.insert(id, key.to_string());
+                    }
+                    Some(key) if is_feature(key) => {
+                        leave_out(what, "that feature does not cover this function")
+                    }
+                    _ => leave_out(what, "no feature has this key"),
+                }
+            }
+        }
+        Some(_) => leave_out(
+            "recipe home".to_string(),
+            "it is not a map of function ids to keys",
+        ),
+    }
+
+    let mut show: Vec<String> = Vec::new();
+    match raw.get("show") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(ids)) => {
+            for raw_id in ids {
+                let what = format!("recipe show {}", raw_id.as_str().unwrap_or("?"));
+                let Some(id) = raw_id.as_str().and_then(resolve) else {
+                    leave_out(what, "no function of the project has this id");
+                    continue;
+                };
+                if !features.iter().any(|(key, _, _)| covers(key, &id)) {
+                    leave_out(what, "no feature covers this function");
+                } else if show.contains(&id) {
+                    leave_out(what, "it is listed twice");
+                } else if show.len() >= SHOW_LIMIT {
+                    leave_out(what, "at most 6 functions are shown this way");
+                } else {
+                    show.push(id);
+                }
+            }
+        }
+        Some(_) => leave_out("recipe show".to_string(), "it is not a list of ids"),
+    }
+
+    let ways = match raw.get("ways") {
+        None | Some(Value::Null) => Ways::Off,
+        Some(value) => match value.as_str().and_then(Ways::from_name) {
+            Some(ways) => ways,
+            None => {
+                leave_out(
+                    format!("recipe ways {value}"),
+                    "it is \"off\" or \"lines\"; off is used",
+                );
+                Ways::Off
+            }
+        },
+    };
+
+    let mut recipe = finish_recipe(arrangement, order, lead, home, show, features);
+    recipe.ways = ways;
+    (recipe, dropped, false)
 }

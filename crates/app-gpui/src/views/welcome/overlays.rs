@@ -686,10 +686,12 @@ impl ShellWindow {
                                     theme.popover_bg,
                                     theme,
                                 )
-                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                    this.overlays.projects.close_now();
-                                    this.return_to_welcome(cx);
-                                })),
+                                .on_click(cx.listener(
+                                    |this, _: &ClickEvent, _, cx| {
+                                        this.overlays.projects.close_now();
+                                        this.return_to_welcome(cx);
+                                    },
+                                )),
                             ),
                     )
                     .child(
@@ -702,10 +704,12 @@ impl ShellWindow {
                             theme,
                         )
                         .w_full()
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.overlays.projects.close_now();
-                            this.prompt_open_folder(cx);
-                        })),
+                        .on_click(cx.listener(
+                            |this, _: &ClickEvent, _, cx| {
+                                this.overlays.projects.close_now();
+                                this.prompt_open_folder(cx);
+                            },
+                        )),
                     )
                     .child(div().flex().flex_col().gap(px(6.0)).children(recent_rows))
                     .with_animation(

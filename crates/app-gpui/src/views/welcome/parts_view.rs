@@ -336,24 +336,30 @@ impl ShellWindow {
             }
             return;
         }
+        match target {
+            Some(Target::WalkExplainInput) => {
+                window.focus(&self.root_focus);
+                sound::play(Moment::Select);
+                cx.notify();
+                return;
+            }
+            Some(Target::WalkWarningPill) => {
+                self.parts.toggle_walk_warning_expanded();
+                sound::play(Moment::Select);
+                cx.notify();
+                return;
+            }
+            Some(Target::TrayOpenFile) => {
+                if let Some((rel_path, line)) = self.parts.active_tray_file() {
+                    self.open_project_file(&rel_path, line, cx);
+                }
+                return;
+            }
+            _ => {}
+        }
         if self.parts.edit.carrying() {
             match target {
                 Some(Target::Key(key)) => self.click_action(key, cx),
-                Some(Target::WalkExplainInput) => {
-                    window.focus(&self.root_focus);
-                    sound::play(Moment::Select);
-                    cx.notify();
-                }
-                Some(Target::WalkWarningPill) => {
-                    self.parts.toggle_walk_warning_expanded();
-                    sound::play(Moment::Select);
-                    cx.notify();
-                }
-                Some(Target::TrayOpenFile) => {
-                    if let Some((rel_path, line)) = self.parts.active_tray_file() {
-                        self.open_project_file(&rel_path, line, cx);
-                    }
-                }
                 Some(Target::Feature(g)) => {
                     if let Answer::Change(change) = self.parts.carry_to_ground(g) {
                         self.edit_change(change, cx);
@@ -427,21 +433,6 @@ impl ShellWindow {
                 cx.notify();
             }
             Some(Target::Key(key)) => self.click_action(key, cx),
-            Some(Target::WalkExplainInput) => {
-                window.focus(&self.root_focus);
-                sound::play(Moment::Select);
-                cx.notify();
-            }
-            Some(Target::WalkWarningPill) => {
-                self.parts.toggle_walk_warning_expanded();
-                sound::play(Moment::Select);
-                cx.notify();
-            }
-            Some(Target::TrayOpenFile) => {
-                if let Some((rel_path, line)) = self.parts.active_tray_file() {
-                    self.open_project_file(&rel_path, line, cx);
-                }
-            }
             // A click on empty canvas while renaming cancels typing cleanly.
             None if self.parts.edit.typing() => {
                 if self.parts.edit_key(EditKey::Esc) != Answer::Pass {

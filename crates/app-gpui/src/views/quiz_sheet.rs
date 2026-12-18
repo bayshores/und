@@ -10,7 +10,7 @@
 //! between "Try again" (the wrong choice is left out) and "Show the answer".
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -21,7 +21,10 @@ use gpui::{
     InteractiveElement, IntoElement, ParentElement, PathBuilder, SharedString,
     StatefulInteractiveElement, Styled, Window,
 };
-use und_core::plain::{line_glosses, plain_role_for_file, LineGloss};
+use und_core::plain::{
+    disambiguate_labels_with_hints, line_glosses, middle_truncate_path, plain_role_for_file,
+    LineGloss,
+};
 use und_core::rehearse::{Choice, Question};
 use und_core::view::GraphIndex;
 
@@ -37,6 +40,7 @@ use crate::views::glass::{
     glass_card, glass_code_well, glass_pill, glass_surface_layer, GlassPillStyle, GlassSurfaceTone,
     CARD_RADIUS, PILL_HEIGHT_ACTION, PILL_HEIGHT_SWITCH,
 };
+use crate::views::small_cache::SmallCache;
 
 pub type QuizUnitAction = Rc<dyn Fn(&mut Window, &mut gpui::App)>;
 pub type QuizChoiceAction = Rc<dyn Fn(usize, &mut Window, &mut gpui::App)>;
@@ -1195,8 +1199,8 @@ pub fn build_quiz_code_proof(
 
     const MAX_CACHED_PROOFS: usize = 16;
     thread_local! {
-        static QUIZ_PROOF_CACHE: RefCell<HashMap<QuizProofKey, Option<QuizCodeProof>>> =
-            RefCell::new(HashMap::new());
+        static QUIZ_PROOF_CACHE: RefCell<SmallCache<QuizProofKey, Option<QuizCodeProof>>> =
+            RefCell::new(SmallCache::new(MAX_CACHED_PROOFS));
     }
 
     let key = QuizProofKey {
@@ -1206,19 +1210,11 @@ pub fn build_quiz_code_proof(
         answer: question.answer,
         explanation: question.explanation.clone(),
     };
-    if let Some(hit) = QUIZ_PROOF_CACHE.with(|cache| cache.borrow().get(&key).cloned()) {
-        return hit;
-    }
-
-    let computed = build_quiz_code_proof_uncached(project_root, index, question);
     QUIZ_PROOF_CACHE.with(|cache| {
-        let mut c = cache.borrow_mut();
-        if c.len() >= MAX_CACHED_PROOFS {
-            c.clear();
-        }
-        c.insert(key, computed.clone());
-    });
-    computed
+        cache.borrow_mut().get_or_insert_with(key, || {
+            build_quiz_code_proof_uncached(project_root, index, question)
+        })
+    })
 }
 
 fn build_quiz_code_proof_uncached(
@@ -1379,201 +1375,11 @@ pub(crate) fn disambiguated_choice_roles(index: &GraphIndex, choices: &[Choice])
 pub(crate) fn disambiguate_choice_roles_from_parts(
     entries: &[(String, String, String)],
 ) -> Vec<String> {
-    let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-    for (idx, (base_role, _, _)) in entries.iter().enumerate() {
-        groups
-            .entry(base_role.trim().to_ascii_lowercase())
-            .or_default()
-            .push(idx);
-    }
-
-    let mut out: Vec<String> = entries.iter().map(|(role, _, _)| role.clone()).collect();
-    for indices in groups.values() {
-        if indices.len() < 2 {
-            continue;
-        }
-
-        // 1. Prefer distinct symbol/choice labels when every colliding choice has a
-        //    meaningful non-path symbol name different from the base role.
-        let sym_candidates: Vec<&str> = indices
-            .iter()
-            .map(|&idx| {
-                let (role, label, file_id) = &entries[idx];
-                let trimmed = label.trim();
-                if !trimmed.is_empty()
-                    && trimmed != file_id
-                    && !trimmed.eq_ignore_ascii_case(role.trim())
-                    && !trimmed.contains('/')
-                {
-                    trimmed
-                } else {
-                    ""
-                }
-            })
-            .collect();
-        if sym_candidates.iter().all(|s| !s.is_empty()) && all_unique_ci(&sym_candidates) {
-            for (&idx, sym) in indices.iter().zip(sym_candidates) {
-                out[idx] = format!("{} · {}", entries[idx].0, sym);
-            }
-            continue;
-        }
-
-        // 2. Otherwise use the shortest unique filename or parent folder segment.
-        let file_ids: Vec<&str> = indices.iter().map(|&idx| entries[idx].2.as_str()).collect();
-        let qualifiers = shortest_unique_path_qualifiers(&file_ids);
-        for (&idx, qualifier) in indices.iter().zip(qualifiers) {
-            if !qualifier.is_empty() {
-                out[idx] = format!("{} · {}", entries[idx].0, qualifier);
-            }
-        }
-    }
-
-    out
-}
-
-fn shortest_unique_path_qualifiers(paths: &[&str]) -> Vec<String> {
-    let file_names: Vec<&str> = paths
+    let items: Vec<(&str, &str, Option<&str>)> = entries
         .iter()
-        .map(|p| p.rsplit('/').next().unwrap_or(*p))
+        .map(|(role, label, file_id)| (role.as_str(), file_id.as_str(), Some(label.as_str())))
         .collect();
-    if file_names.iter().all(|n| !n.is_empty()) && all_unique_ci(&file_names) {
-        return file_names.into_iter().map(str::to_string).collect();
-    }
-
-    let segments: Vec<Vec<&str>> = paths
-        .iter()
-        .map(|p| p.split('/').filter(|s| !s.is_empty()).collect())
-        .collect();
-    let meaningful_dirs: Vec<Vec<&str>> = segments
-        .iter()
-        .map(|segs| {
-            let dirs = &segs[..segs.len().saturating_sub(1)];
-            let filtered: Vec<&str> = dirs
-                .iter()
-                .copied()
-                .filter(|d| !matches!(d.to_ascii_lowercase().as_str(), "src" | "lib"))
-                .collect();
-            if filtered.is_empty() {
-                dirs.to_vec()
-            } else {
-                filtered
-            }
-        })
-        .collect();
-    let max_meaningful = meaningful_dirs.iter().map(|s| s.len()).max().unwrap_or(0);
-    for up in 0..max_meaningful {
-        let candidates: Vec<&str> = meaningful_dirs
-            .iter()
-            .map(|dirs| {
-                if dirs.len() > up {
-                    dirs[dirs.len() - 1 - up]
-                } else {
-                    dirs.first().copied().unwrap_or("")
-                }
-            })
-            .collect();
-        if candidates.iter().all(|c| !c.is_empty()) && all_unique_ci(&candidates) {
-            return candidates.into_iter().map(str::to_string).collect();
-        }
-    }
-
-    let max_depth = segments.iter().map(|s| s.len()).max().unwrap_or(1);
-
-    // Try a single differentiating raw ancestor folder walking right-to-left.
-    for up in 1..max_depth {
-        let candidates: Vec<&str> = segments
-            .iter()
-            .map(|segs| {
-                if segs.len() > up {
-                    segs[segs.len() - 1 - up]
-                } else {
-                    segs.first().copied().unwrap_or("")
-                }
-            })
-            .collect();
-        if candidates.iter().all(|c| !c.is_empty()) && all_unique_ci(&candidates) {
-            return candidates.into_iter().map(str::to_string).collect();
-        }
-    }
-
-    // Fall back to the shortest unique trailing path suffix.
-    for take in 2..=max_depth {
-        let candidates: Vec<String> = segments
-            .iter()
-            .map(|segs| {
-                let start = segs.len().saturating_sub(take);
-                segs[start..].join("/")
-            })
-            .collect();
-        let refs: Vec<&str> = candidates.iter().map(String::as_str).collect();
-        if all_unique_ci(&refs) {
-            return candidates;
-        }
-    }
-
-    paths.iter().map(|p| (*p).to_string()).collect()
-}
-
-fn all_unique_ci(values: &[&str]) -> bool {
-    let mut seen: Vec<String> = values.iter().map(|v| v.to_ascii_lowercase()).collect();
-    seen.sort();
-    seen.dedup();
-    seen.len() == values.len()
-}
-
-/// Middle-truncates a long file path so the filename and immediate parent folder
-/// stay readable instead of chopping the end off.
-pub(crate) fn middle_truncate_path(path: &str, max_chars: usize) -> String {
-    let total_chars = path.chars().count();
-    if total_chars <= max_chars || max_chars < 5 {
-        return path.to_string();
-    }
-
-    let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-    if segments.len() >= 3 {
-        let tail_two = format!(
-            "{}/{}",
-            segments[segments.len() - 2],
-            segments[segments.len() - 1]
-        );
-        let tail_two_len = tail_two.chars().count();
-        if tail_two_len + 2 <= max_chars {
-            let prefix_budget = max_chars.saturating_sub(tail_two_len + 2);
-            let first = segments[0];
-            if prefix_budget > first.chars().count() {
-                return format!("{first}/…/{tail_two}");
-            }
-            return format!("…/{tail_two}");
-        }
-    }
-
-    if segments.len() >= 2 {
-        let file_name = segments[segments.len() - 1];
-        let file_len = file_name.chars().count();
-        if file_len + 2 <= max_chars {
-            let prefix_budget = max_chars.saturating_sub(file_len + 2);
-            let first = segments[0];
-            if prefix_budget > first.chars().count() {
-                return format!("{first}/…/{file_name}");
-            }
-            return format!("…/{file_name}");
-        }
-    }
-
-    // Even a single filename is longer than `max_chars`: keep both ends readable.
-    let tail_keep = (max_chars - 1) / 2;
-    let head_keep = (max_chars - 1).saturating_sub(tail_keep);
-    let head_end = path
-        .char_indices()
-        .nth(head_keep)
-        .map(|(idx, _)| idx)
-        .unwrap_or(path.len());
-    let tail_start = path
-        .char_indices()
-        .nth(total_chars.saturating_sub(tail_keep))
-        .map(|(idx, _)| idx)
-        .unwrap_or(0);
-    format!("{}…{}", &path[..head_end], &path[tail_start..])
+    disambiguate_labels_with_hints(&items)
 }
 
 /// Buttons shown in the Quiz footer and inline retry card across question states.

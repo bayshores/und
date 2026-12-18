@@ -55,6 +55,8 @@ const OPEN_FILE_LABEL: &str = "Open file";
 const OPEN_FILE_SIZE: f32 = 12.5;
 const OPEN_FILE_GAP: f32 = 14.0;
 const WRAP_HANG_PX: f32 = 14.0;
+/// Maximum preferred code column width before lines soft-wrap inside the well.
+const MAX_CODE_WIDTH: f32 = 760.0;
 /// The lines other than the step's are drawn at this share.
 const OTHER_LINES: f32 = 0.55;
 /// The tray is never less than this many rows tall, so it does not jump
@@ -599,24 +601,23 @@ fn wrap_runs(
         // Binary-search how many characters fit on this row (O(log L) probes
         // instead of O(L) prefix shaping).
         let base_byte = byte_starts[cursor];
-        let mut fit_end = if measure.width(&full_text[base_byte..], CODE_SIZE, weight, true)
-            <= avail + 0.01
-        {
-            chars.len()
-        } else {
-            let mut lo = 0usize;
-            let mut hi = (chars.len() - cursor).saturating_sub(1);
-            while lo < hi {
-                let mid = (lo + hi).div_ceil(2);
-                let candidate = &full_text[base_byte..byte_starts[cursor + mid]];
-                if measure.width(candidate, CODE_SIZE, weight, true) <= avail + 0.01 {
-                    lo = mid;
-                } else {
-                    hi = mid - 1;
+        let mut fit_end =
+            if measure.width(&full_text[base_byte..], CODE_SIZE, weight, true) <= avail + 0.01 {
+                chars.len()
+            } else {
+                let mut lo = 0usize;
+                let mut hi = (chars.len() - cursor).saturating_sub(1);
+                while lo < hi {
+                    let mid = (lo + hi).div_ceil(2);
+                    let candidate = &full_text[base_byte..byte_starts[cursor + mid]];
+                    if measure.width(candidate, CODE_SIZE, weight, true) <= avail + 0.01 {
+                        lo = mid;
+                    } else {
+                        hi = mid - 1;
+                    }
                 }
-            }
-            cursor + lo
-        };
+                cursor + lo
+            };
 
         if fit_end == cursor {
             // Even one char didn't fit; emit at least one char so we make progress.
@@ -645,6 +646,11 @@ fn wrap_runs(
     rows
 }
 
+/// Measured width of the `"Open file"` header action.
+fn open_file_width(measure: &dyn Measure) -> f32 {
+    measure.width(OPEN_FILE_LABEL, OPEN_FILE_SIZE, FontWeight::MEDIUM, false)
+}
+
 /// Clickable bounds of the `"Open file"` action in the top-left of the code
 /// tray header, or `None` when the tray has no file path or is too narrow.
 pub fn open_file_bounds(
@@ -657,7 +663,7 @@ pub fn open_file_bounds(
         return None;
     }
     let well = places(r, buttons).well;
-    let open_w = measure.width(OPEN_FILE_LABEL, OPEN_FILE_SIZE, FontWeight::MEDIUM, false);
+    let open_w = open_file_width(measure);
     if well.size.width < 2.0 * WELL_PAD + open_w + OPEN_FILE_GAP + 80.0 {
         return None;
     }
@@ -701,6 +707,22 @@ fn number_width(measure: &dyn Measure) -> f32 {
     measure.width("0000", CODE_SIZE, FontWeight::NORMAL, true)
 }
 
+/// Width of the inner code well, wide enough for both the code column and the
+/// `"Open file"` + `path:line` header row (plus scrollbar room when scrolling).
+fn tray_well_width(code_w: f32, place_w: f32, scrolls: bool, measure: &dyn Measure) -> f32 {
+    let open_w = open_file_width(measure);
+    (2.0 * WELL_PAD + number_width(measure) + 14.0 + code_w)
+        .max(2.0 * WELL_PAD + open_w + 4.0 + OPEN_FILE_GAP + place_w)
+        + 8.0
+        + if scrolls { BAR_ROOM } else { 0.0 }
+}
+
+/// Total tray height for `visual_rows` lines of code (never shorter than
+/// `LEAST_ROWS`).
+fn tray_height(visual_rows: usize) -> f32 {
+    2.0 * PAD + 2.0 * WELL_PAD + PLACE_ROW + visual_rows.max(LEAST_ROWS) as f32 * CODE_ROW
+}
+
 /// What the tray shows for stop `stop` of `way`, and its size.
 pub fn content(
     way: &Way,
@@ -712,37 +734,23 @@ pub fn content(
     let s = &way.stops[stop];
     let lines = code_lines(&s.path, &s.code, s.line);
     let place = format!("{}:{}", s.path, s.line);
-    let open_w = measure.width(OPEN_FILE_LABEL, OPEN_FILE_SIZE, FontWeight::MEDIUM, false);
     let place_w = measure.width(&place, PLACE_SIZE, FontWeight::NORMAL, true);
-    let code_w = lines
-        .iter()
-        .map(|l| measure.width(&l.text(), CODE_SIZE, FontWeight::BOLD, true))
-        .fold(0.0, f32::max)
-        .min(760.0);
-    let extra_wrap_rows: usize = lines
-        .iter()
-        .map(|l| {
-            let chars = l.text().chars().count();
-            if chars > 150 {
-                2
-            } else if chars > 86 {
-                1
-            } else {
-                0
-            }
-        })
-        .sum::<usize>()
-        .min(3);
-    let well_w = (2.0 * WELL_PAD + number_width(measure) + 14.0 + code_w)
-        .max(2.0 * WELL_PAD + open_w + 4.0 + OPEN_FILE_GAP + place_w)
-        + 8.0;
+    let mut raw_max_w = 0.0_f32;
+    let mut extra_wrap = 0usize;
+    for line in &lines {
+        let w = measure.width(&line.text(), CODE_SIZE, FontWeight::BOLD, true);
+        raw_max_w = raw_max_w.max(w);
+        if w > MAX_CODE_WIDTH + 0.01 {
+            let rows_needed = (w / MAX_CODE_WIDTH).ceil() as usize;
+            extra_wrap += rows_needed.saturating_sub(1).min(2);
+        }
+    }
+    let code_w = raw_max_w.min(MAX_CODE_WIDTH);
+    let well_w = tray_well_width(code_w, place_w, false, measure);
     TrayContent {
         side: s.side.map_or(colors.accent, |side| colors.part_color(side)),
         width: 2.0 * PAD + buttons + COLUMN_GAP + well_w,
-        height: 2.0 * PAD
-            + 2.0 * WELL_PAD
-            + PLACE_ROW
-            + (lines.len() + extra_wrap_rows).max(LEAST_ROWS) as f32 * CODE_ROW,
+        height: tray_height(lines.len() + extra_wrap.min(3)),
         lines,
         place,
         numbers: false,
@@ -823,18 +831,14 @@ pub fn stop_content(
     } else {
         s.path.clone()
     };
-    let open_w = measure.width(OPEN_FILE_LABEL, OPEN_FILE_SIZE, FontWeight::MEDIUM, false);
     let place_w = measure.width(&place, PLACE_SIZE, FontWeight::NORMAL, true);
     let code_w = max_code_width(&cached.width_probes, FontWeight::NORMAL, measure);
     let scrolls = total > rows;
-    let well_w = (2.0 * WELL_PAD + number_width(measure) + 14.0 + code_w)
-        .max(2.0 * WELL_PAD + open_w + 4.0 + OPEN_FILE_GAP + place_w)
-        + 8.0
-        + if scrolls { BAR_ROOM } else { 0.0 };
+    let well_w = tray_well_width(code_w, place_w, scrolls, measure);
     TrayContent {
         side: s.side.map_or(colors.accent, |side| colors.part_color(side)),
         width: 2.0 * PAD + buttons + COLUMN_GAP + well_w,
-        height: 2.0 * PAD + 2.0 * WELL_PAD + PLACE_ROW + rows.max(LEAST_ROWS) as f32 * CODE_ROW,
+        height: tray_height(rows),
         lines: all.iter().skip(scroll).take(rows).cloned().collect(),
         place,
         numbers: true,
@@ -946,14 +950,10 @@ pub fn block_content(
         (Some((first, _)), _) => format!("{}:{first}", code.path),
         _ => code.path.clone(),
     };
-    let open_w = measure.width(OPEN_FILE_LABEL, OPEN_FILE_SIZE, FontWeight::MEDIUM, false);
     let place_w = measure.width(&place, PLACE_SIZE, FontWeight::NORMAL, true);
     let code_w = max_code_width(&cached.width_probes, FontWeight::NORMAL, measure);
     let scrolls = all.len() > rows;
-    let well_w = (2.0 * WELL_PAD + number_width(measure) + 14.0 + code_w)
-        .max(2.0 * WELL_PAD + open_w + 4.0 + OPEN_FILE_GAP + place_w)
-        + 8.0
-        + if scrolls { BAR_ROOM } else { 0.0 };
+    let well_w = tray_well_width(code_w, place_w, scrolls, measure);
     TrayContent {
         scroll: scrolls.then_some(ScrollView {
             total: all.len(),
@@ -964,7 +964,7 @@ pub fn block_content(
         place,
         side: colors.accent,
         width: 2.0 * PAD + well_w,
-        height: 2.0 * PAD + 2.0 * WELL_PAD + PLACE_ROW + rows.max(LEAST_ROWS) as f32 * CODE_ROW,
+        height: tray_height(rows),
         numbers: true,
         part: false,
     }
@@ -1192,22 +1192,16 @@ pub fn steady_size(
     } else {
         measure
             .width(&scan.widest_line, CODE_SIZE, code_weight, true)
-            .min(760.0)
+            .min(MAX_CODE_WIDTH)
     };
-    let open_w = measure.width(OPEN_FILE_LABEL, OPEN_FILE_SIZE, FontWeight::MEDIUM, false);
     let place_w = if scan.widest_place.is_empty() {
         0.0
     } else {
         measure.width(&scan.widest_place, PLACE_SIZE, FontWeight::NORMAL, true)
     };
-    let well_w = (2.0 * WELL_PAD + number_width(measure) + 14.0 + code_w)
-        .max(2.0 * WELL_PAD + open_w + 4.0 + OPEN_FILE_GAP + place_w)
-        + 8.0
-        + if any_scrolls { BAR_ROOM } else { 0.0 };
+    let well_w = tray_well_width(code_w, place_w, any_scrolls, measure);
     let width = (2.0 * PAD + buttons + COLUMN_GAP + well_w).max(current.width);
-    let height =
-        (2.0 * PAD + 2.0 * WELL_PAD + PLACE_ROW + scan.max_lines.max(LEAST_ROWS) as f32 * CODE_ROW)
-            .max(current.height);
+    let height = tray_height(scan.max_lines).max(current.height);
     (width, height)
 }
 

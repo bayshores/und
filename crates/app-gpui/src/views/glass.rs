@@ -29,7 +29,6 @@ use crate::platform;
 use crate::theme::{ThemeMode, ThemeTokens};
 
 /// Cross-platform top titlebar height (matches `toolbar.rs`).
-#[allow(dead_code)] // Consumed in Wave 2 by toolbar, search_modal, visual_lightbox.
 pub const TITLEBAR_HEIGHT: f32 = 52.0;
 /// Standard sidebar action pill height (matches `frame.rs`).
 pub const PILL_HEIGHT_ACTION: f32 = 34.0;
@@ -349,7 +348,6 @@ pub fn glass_code_well(theme: &ThemeTokens, accent_bar: Option<u32>) -> Div {
 /// Dimmed full-window modal backdrop anchored below [`TITLEBAR_HEIGHT`].
 /// Dismisses via `on_close` on left click and swallows scroll wheel events
 /// while open (`!closing`).
-#[allow(dead_code)] // Consumed in Wave 2 by search_modal and visual_lightbox.
 pub fn glass_modal_backdrop(
     id: impl Into<SharedString>,
     scrim: Hsla,
@@ -446,7 +444,6 @@ pub fn glass_chip(
 
 /// Restrained Liquid Glass pill for top toolbar controls (`Find`, `Projects`,
 /// `Settings`) sitting on `theme.window_bg_opaque`.
-#[allow(dead_code)] // Consumed in Wave 2 by toolbar.rs.
 pub fn glass_toolbar_pill(
     id: &'static str,
     label: impl Into<SharedString>,

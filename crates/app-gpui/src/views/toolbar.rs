@@ -7,9 +7,10 @@
 
 use gpui::{
     canvas, div, point, px, rgb, rgba, svg, AnimationExt, AnyElement, ClickEvent, FontWeight,
-    InteractiveElement, IntoElement, ParentElement, PathBuilder, SharedString,
+    InteractiveElement, IntoElement, ParentElement, PathBuilder, SharedString, Stateful,
     StatefulInteractiveElement, Styled, Window, WindowControlArea,
 };
+use und_core::plain::truncate_ellipsis;
 
 use crate::anim::{
     ease_out_anim, lerp, tab_pill_left, TAB_PILL_MS, TOOLBAR_CAPSULE_PAD_X, TOOLBAR_TAB_GAP,
@@ -21,8 +22,8 @@ use crate::state::ActiveTab;
 use crate::theme::ThemeTokens;
 use crate::views::agent_logo::{render_agent_logo_animated, AgentSnapshot};
 use crate::views::glass::{
-    glass_pill_ink, glass_pill_surface, glass_surface_layer, GlassPillStyle, GlassSurfaceTone,
-    PILL_HEIGHT_TOOLBAR,
+    glass_pill_ink, glass_pill_surface, glass_surface_layer, glass_toolbar_pill, GlassPillStyle,
+    GlassSurfaceTone, PILL_HEIGHT_TOOLBAR, TITLEBAR_HEIGHT,
 };
 
 pub type ToolbarCallback = Box<dyn Fn(&mut Window, &mut gpui::App)>;
@@ -88,436 +89,67 @@ pub fn render_toolbar(
         on_agent_hover,
     } = actions;
 
-    // Rex-style back/forward history capsule shown when a project is open.
     let history_capsule = has_project.then(|| {
-        let back_color = if props.can_go_back {
-            theme.text_primary
-        } else {
-            theme.text_muted
-        };
-        let fwd_color = if props.can_go_forward {
-            theme.text_primary
-        } else {
-            theme.text_muted
-        };
-        let mut back_btn = div()
-            .id("toolbar-history-back")
-            .w(px(26.0))
-            .h(px(26.0))
-            .rounded_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(render_chevron(true, back_color));
-        if props.can_go_back {
-            back_btn = back_btn
-                .cursor_pointer()
-                .hover(|s| s.bg(rgba(theme.control_hover_bg)))
-                .active(|s| s.opacity(0.76))
-                .on_click(move |_: &ClickEvent, window, cx| on_back(window, cx));
-        }
-
-        let mut fwd_btn = div()
-            .id("toolbar-history-forward")
-            .w(px(26.0))
-            .h(px(26.0))
-            .rounded_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(render_chevron(false, fwd_color));
-        if props.can_go_forward {
-            fwd_btn = fwd_btn
-                .cursor_pointer()
-                .hover(|s| s.bg(rgba(theme.control_hover_bg)))
-                .active(|s| s.opacity(0.76))
-                .on_click(move |_: &ClickEvent, window, cx| on_forward(window, cx));
-        }
-
-        div()
-            .debug_selector(|| "toolbar-history".to_string())
-            .relative()
-            .flex_shrink_0()
-            .overflow_hidden()
-            .h(px(PILL_HEIGHT_TOOLBAR))
-            .px(px(3.0))
-            .mr(px(10.0))
-            .rounded_full()
-            .bg(rgba(theme.control_bg))
-            .flex()
-            .items_center()
-            .gap(px(2.0))
-            .child(glass_surface_layer(
-                999.0,
-                theme.mode,
-                GlassSurfaceTone::ToolbarCapsule,
-            ))
-            .child(back_btn)
-            .child(fwd_btn)
+        render_history_capsule(
+            props.can_go_back,
+            props.can_go_forward,
+            on_back,
+            on_forward,
+            theme,
+        )
     });
-
-    // Lone broad-pen `u` mark plus repo name and active folder path (never duplicate "und" text).
-    // Generous non-compact budget (`280px`) plus explicit `…` truncation so long repo
-    // names never clip abruptly mid-letter.
-    let (brand_max_w, max_title_chars, max_sub_chars) = if props.compact_width {
-        (px(165.0), 19usize, 22usize)
-    } else {
-        (px(280.0), 32usize, 36usize)
-    };
-    let brand_block = match props.project_name {
-        Some(name) => {
-            let display_name = truncate_with_ellipsis(name, max_title_chars);
-            let display_sub = props
-                .folder_subtitle
-                .map(|sub| truncate_with_ellipsis(sub, max_sub_chars));
-            div()
-                .flex_1()
-                .min_w_0()
-                .overflow_hidden()
-                .h_full()
-                .pr(px(8.0))
-                .flex()
-                .items_center()
-                .gap(px(12.0))
-                .window_control_area(WindowControlArea::Drag)
-                .child(und_mark(theme))
-                .child(
-                    div()
-                        .debug_selector(|| "toolbar-brand-text".to_string())
-                        .flex_1()
-                        .min_w_0()
-                        .max_w(brand_max_w)
-                        .overflow_hidden()
-                        .flex()
-                        .flex_col()
-                        .justify_center()
-                        .child(
-                            div()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .font_family(FONT_UI_FAMILY)
-                                .text_size(px(13.0))
-                                .font_weight(FontWeight::BOLD)
-                                .line_height(px(16.0))
-                                .text_color(rgb(theme.text_primary))
-                                .child(display_name),
-                        )
-                        .children(display_sub.map(|sub| {
-                            div()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .font_family(FONT_MONO_FAMILY)
-                                .text_size(px(11.0))
-                                .line_height(px(14.0))
-                                .text_color(rgb(theme.text_muted))
-                                .child(sub)
-                        })),
-                )
-        }
-        None => div()
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .flex()
-            .items_center()
-            .window_control_area(WindowControlArea::Drag)
-            .child(und_mark(theme)),
-    };
-
-    // Mathematically centered 4-tab capsule: Map | Story | Quiz | Changes.
-    // Every tab has a fixed width and a smoothly gliding background pill so
-    // switching tabs never shifts a single pixel of the nav bar.
-    let on_select_tab = std::rc::Rc::new(on_select_tab);
-    let tabs_capsule = has_project.then(|| {
-        let from_x = tab_pill_left(props.prev_tab);
-        let to_x = tab_pill_left(props.active_tab);
-        let pill_anim_id = SharedString::from(format!("toolbar-tab-pill-{}", props.tab_change_gen));
-        let gliding_pill = div()
-            .absolute()
-            .top(px(4.0))
-            .left(px(to_x))
-            .w(px(TOOLBAR_TAB_WIDTH))
-            .h(px(26.0))
-            .overflow_hidden()
-            .rounded_full()
-            .child(glass_pill_surface(
-                theme.window_bg_opaque,
-                GlassPillStyle::ToolbarActive,
-                theme,
-                false,
-            ))
-            .with_animation(pill_anim_id, ease_out_anim(TAB_PILL_MS), move |el, t| {
-                el.left(px(lerp(from_x, to_x, t)))
-            });
-
-        let active_tab_ink =
-            glass_pill_ink(theme.window_bg_opaque, GlassPillStyle::ToolbarActive, theme);
-        let tab_items = ActiveTab::ALL
-            .into_iter()
-            .map(|tab| {
-                let selected = tab == props.active_tab;
-                let id = SharedString::from(format!("toolbar-tab-{}", tab.label()));
-                let callback = std::rc::Rc::clone(&on_select_tab);
-                let mut btn = div()
-                    .id(id)
-                    .w(px(TOOLBAR_TAB_WIDTH))
-                    .h(px(26.0))
-                    .rounded_full()
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .font_family(FONT_UI_FAMILY)
-                    .text_size(px(12.5))
-                    .font_weight(if selected {
-                        FontWeight::BOLD
-                    } else {
-                        FontWeight::NORMAL
-                    })
-                    .text_color(if selected {
-                        active_tab_ink
-                    } else {
-                        rgb(theme.text_secondary).into()
-                    })
-                    .active(|s| s.opacity(0.78))
-                    .on_click(move |_: &ClickEvent, window, cx| callback(tab, window, cx))
-                    .child(tab.title());
-                if !selected {
-                    btn = btn.hover(|s| {
-                        s.bg(rgba(theme.control_hover_bg))
-                            .text_color(rgb(theme.text_primary))
-                    });
-                }
-                btn
-            })
-            .collect::<Vec<_>>();
-
-        div()
-            .relative()
-            .debug_selector(|| "toolbar-tabs-capsule".to_string())
-            .overflow_hidden()
-            .h(px(34.0))
-            .px(px(TOOLBAR_CAPSULE_PAD_X))
-            .rounded_full()
-            .bg(rgba(theme.control_bg))
-            .flex()
-            .items_center()
-            .child(glass_surface_layer(
-                999.0,
-                theme.mode,
-                GlassSurfaceTone::SwitchTrack,
-            ))
-            .child(gliding_pill)
-            .child(
-                div()
-                    .relative()
-                    .flex()
-                    .items_center()
-                    .gap(px(TOOLBAR_TAB_GAP))
-                    .children(tab_items),
-            )
-    });
-
-    // Leftmost pill in the right cluster: 1 active Agent Logo Liquid Glass pill.
-    // Expands leftward into the drag spacer on hover so Find / Projects / Settings
-    // never shift by even a single pixel.
+    let brand_block = render_brand_block(&props);
+    let tabs_capsule = has_project.then(|| render_tabs_capsule(&props, on_select_tab));
     let agent_pill = render_agent_pill(&props, on_open_agent_settings, on_agent_hover, window, cx);
 
-    // Right-side Find pill trigger. No printed key hint inside the pill.
     let find_btn = has_project.then(|| {
-        let label = if props.compact_width {
-            "Find"
+        let (label, min_w) = if props.compact_width {
+            ("Find", px(64.0))
         } else {
-            "Find a file"
+            ("Find a file", px(96.0))
         };
-        let min_w = if props.compact_width {
-            px(64.0)
-        } else {
-            px(96.0)
-        };
-        let style = if props.search_open {
-            GlassPillStyle::ToolbarActive
-        } else {
-            GlassPillStyle::ToolbarSubtle
-        };
-        let ink = if props.search_open {
-            glass_pill_ink(theme.window_bg_opaque, style, theme)
-        } else {
-            rgb(theme.text_secondary).into()
-        };
-        div()
-            .id("toolbar-find-btn")
-            .debug_selector(|| "toolbar-find-btn".to_string())
-            .relative()
-            .overflow_hidden()
-            .h(px(PILL_HEIGHT_TOOLBAR))
-            .min_w(min_w)
-            .px(px(13.0))
-            .rounded_full()
-            .cursor_pointer()
-            .flex()
-            .items_center()
-            .justify_center()
-            .font_family(FONT_UI_FAMILY)
-            .text_size(px(12.5))
-            .font_weight(FontWeight::NORMAL)
-            .text_color(ink)
-            .hover(|s| s.text_color(rgb(theme.text_primary)))
-            .active(|s| s.opacity(0.78))
-            .on_hover(|_, window, _| window.refresh())
-            .on_click(move |_: &ClickEvent, window, cx| on_open_search(window, cx))
-            .child(glass_pill_surface(
-                theme.window_bg_opaque,
-                style,
-                theme,
-                true,
-            ))
-            .child(div().relative().whitespace_nowrap().child(label))
+        glass_toolbar_pill(
+            "toolbar-find-btn",
+            label,
+            props.search_open,
+            false,
+            false,
+            13.0,
+            theme,
+        )
+        .min_w(min_w)
+        .on_click(move |_: &ClickEvent, window, cx| on_open_search(window, cx))
     });
 
     let projects_btn = has_project.then(|| {
-        let projects_style = if props.projects_open {
-            GlassPillStyle::ToolbarActive
-        } else {
-            GlassPillStyle::ToolbarSubtle
-        };
-        let projects_ink = if props.projects_open {
-            glass_pill_ink(theme.window_bg_opaque, projects_style, theme)
-        } else {
-            rgb(theme.text_secondary).into()
-        };
-        div()
-            .id("toolbar-projects-btn")
-            .debug_selector(|| "toolbar-projects-btn".to_string())
-            .relative()
-            .overflow_hidden()
-            .h(px(PILL_HEIGHT_TOOLBAR))
-            .px(px(12.0))
-            .rounded_full()
-            .cursor_pointer()
-            .flex()
-            .items_center()
-            .justify_center()
-            .font_family(FONT_UI_FAMILY)
-            .text_size(px(12.5))
-            .font_weight(if props.projects_open {
-                FontWeight::BOLD
-            } else {
-                FontWeight::NORMAL
-            })
-            .text_color(projects_ink)
-            .hover(|s| s.text_color(rgb(theme.text_primary)))
-            .active(|s| s.opacity(0.78))
-            .on_hover(|_, window, _| window.refresh())
-            .on_click(move |_: &ClickEvent, window, cx| on_open_projects(window, cx))
-            .child(glass_pill_surface(
-                theme.window_bg_opaque,
-                projects_style,
-                theme,
-                true,
-            ))
-            .child(div().relative().whitespace_nowrap().child("Projects"))
-    });
-
-    let settings_style = if props.themes_open {
-        GlassPillStyle::ToolbarActive
-    } else {
-        GlassPillStyle::ToolbarSubtle
-    };
-    let settings_ink = glass_pill_ink(theme.window_bg_opaque, settings_style, theme);
-    let settings_btn = div()
-        .id("titlebar-settings-btn")
-        .debug_selector(|| "titlebar-settings-btn".to_string())
-        .relative()
-        .overflow_hidden()
-        .h(px(PILL_HEIGHT_TOOLBAR))
-        .px(px(14.0))
-        .rounded_full()
-        .cursor_pointer()
-        .flex()
-        .items_center()
-        .justify_center()
-        .font_family(FONT_UI_FAMILY)
-        .text_size(px(12.5))
-        .font_weight(FontWeight::BOLD)
-        .text_color(settings_ink)
-        .active(|s| s.opacity(0.78))
-        .on_hover(|_, window, _| window.refresh())
-        .on_click(move |_: &ClickEvent, window, cx| on_toggle_themes(window, cx))
-        .child(glass_pill_surface(
-            theme.window_bg_opaque,
-            settings_style,
+        glass_toolbar_pill(
+            "toolbar-projects-btn",
+            "Projects",
+            props.projects_open,
+            props.projects_open,
+            false,
+            12.0,
             theme,
-            true,
-        ))
-        .child(div().relative().whitespace_nowrap().child("Settings"));
-
-    let custom_controls = platform::uses_custom_window_controls().then(|| {
-        div()
-            .flex()
-            .items_center()
-            .gap(px(6.0))
-            .ml(px(6.0))
-            .child(
-                div()
-                    .id("win-ctrl-min")
-                    .w(px(28.0))
-                    .h(px(28.0))
-                    .rounded(px(8.0))
-                    .cursor_pointer()
-                    .window_control_area(WindowControlArea::Min)
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_size(px(13.0))
-                    .text_color(rgb(theme.text_secondary))
-                    .hover(|s| s.bg(rgba(theme.control_hover_bg)))
-                    .active(|s| s.opacity(0.76))
-                    .on_click(|_, window, _| window.minimize_window())
-                    .child("-"),
-            )
-            .child(
-                div()
-                    .id("win-ctrl-max")
-                    .w(px(28.0))
-                    .h(px(28.0))
-                    .rounded(px(8.0))
-                    .cursor_pointer()
-                    .window_control_area(WindowControlArea::Max)
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_size(px(13.0))
-                    .text_color(rgb(theme.text_secondary))
-                    .hover(|s| s.bg(rgba(theme.control_hover_bg)))
-                    .active(|s| s.opacity(0.76))
-                    .on_click(|_, window, _| window.zoom_window())
-                    .child("+"),
-            )
-            .child(
-                div()
-                    .id("win-ctrl-close")
-                    .w(px(28.0))
-                    .h(px(28.0))
-                    .rounded(px(8.0))
-                    .cursor_pointer()
-                    .window_control_area(WindowControlArea::Close)
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_size(px(13.0))
-                    .text_color(rgb(theme.text_secondary))
-                    .hover(|s| s.bg(rgb(theme.accent_danger)).text_color(rgb(0xFFFFFF)))
-                    .active(|s| s.opacity(0.76))
-                    .on_click(|_, window, _| window.remove_window())
-                    .child("x"),
-            )
+        )
+        .on_click(move |_: &ClickEvent, window, cx| on_open_projects(window, cx))
     });
+
+    let settings_btn = glass_toolbar_pill(
+        "titlebar-settings-btn",
+        "Settings",
+        props.themes_open,
+        true,
+        true,
+        14.0,
+        theme,
+    )
+    .on_click(move |_: &ClickEvent, window, cx| on_toggle_themes(window, cx));
+
+    let custom_controls =
+        platform::uses_custom_window_controls().then(|| render_custom_controls(theme));
 
     div()
-        .h(px(52.0))
+        .h(px(TITLEBAR_HEIGHT))
         .w_full()
         .flex_shrink_0()
         .bg(rgb(theme.window_bg_opaque))
@@ -578,6 +210,307 @@ pub fn render_toolbar(
         .into_any_element()
 }
 
+fn render_history_btn(
+    id: &'static str,
+    pointing_left: bool,
+    enabled: bool,
+    on_click: ToolbarCallback,
+    theme: &ThemeTokens,
+) -> Stateful<gpui::Div> {
+    let color = if enabled {
+        theme.text_primary
+    } else {
+        theme.text_muted
+    };
+    let mut btn = div()
+        .id(id)
+        .w(px(26.0))
+        .h(px(26.0))
+        .rounded_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(render_chevron(pointing_left, color));
+    if enabled {
+        btn = btn
+            .cursor_pointer()
+            .hover(|s| s.bg(rgba(theme.control_hover_bg)))
+            .active(|s| s.opacity(0.76))
+            .on_click(move |_: &ClickEvent, window, cx| on_click(window, cx));
+    }
+    btn
+}
+
+/// Rex-style back/forward history capsule shown when a project is open.
+fn render_history_capsule(
+    can_go_back: bool,
+    can_go_forward: bool,
+    on_back: ToolbarCallback,
+    on_forward: ToolbarCallback,
+    theme: &ThemeTokens,
+) -> gpui::Div {
+    div()
+        .debug_selector(|| "toolbar-history".to_string())
+        .relative()
+        .flex_shrink_0()
+        .overflow_hidden()
+        .h(px(PILL_HEIGHT_TOOLBAR))
+        .px(px(3.0))
+        .mr(px(10.0))
+        .rounded_full()
+        .bg(rgba(theme.control_bg))
+        .flex()
+        .items_center()
+        .gap(px(2.0))
+        .child(glass_surface_layer(
+            999.0,
+            theme.mode,
+            GlassSurfaceTone::ToolbarCapsule,
+        ))
+        .child(render_history_btn(
+            "toolbar-history-back",
+            true,
+            can_go_back,
+            on_back,
+            theme,
+        ))
+        .child(render_history_btn(
+            "toolbar-history-forward",
+            false,
+            can_go_forward,
+            on_forward,
+            theme,
+        ))
+}
+
+/// Lone broad-pen `u` mark plus repo name and active folder path (never duplicate "und" text).
+fn render_brand_block(props: &ToolbarProps<'_>) -> gpui::Div {
+    let theme = props.theme;
+    let (brand_max_w, max_title_chars, max_sub_chars) = if props.compact_width {
+        (px(165.0), 19usize, 22usize)
+    } else {
+        (px(280.0), 32usize, 36usize)
+    };
+    match props.project_name {
+        Some(name) => {
+            let display_name = truncate_ellipsis(name, max_title_chars);
+            let display_sub = props
+                .folder_subtitle
+                .map(|sub| truncate_ellipsis(sub, max_sub_chars));
+            div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .h_full()
+                .pr(px(8.0))
+                .flex()
+                .items_center()
+                .gap(px(12.0))
+                .window_control_area(WindowControlArea::Drag)
+                .child(und_mark(theme))
+                .child(
+                    div()
+                        .debug_selector(|| "toolbar-brand-text".to_string())
+                        .flex_1()
+                        .min_w_0()
+                        .max_w(brand_max_w)
+                        .overflow_hidden()
+                        .flex()
+                        .flex_col()
+                        .justify_center()
+                        .child(
+                            div()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .font_family(FONT_UI_FAMILY)
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::BOLD)
+                                .line_height(px(16.0))
+                                .text_color(rgb(theme.text_primary))
+                                .child(display_name),
+                        )
+                        .children(display_sub.map(|sub| {
+                            div()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .font_family(FONT_MONO_FAMILY)
+                                .text_size(px(11.0))
+                                .line_height(px(14.0))
+                                .text_color(rgb(theme.text_muted))
+                                .child(sub)
+                        })),
+                )
+        }
+        None => div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .items_center()
+            .window_control_area(WindowControlArea::Drag)
+            .child(und_mark(theme)),
+    }
+}
+
+/// Mathematically centered 4-tab capsule: Map | Story | Quiz | Changes.
+fn render_tabs_capsule(props: &ToolbarProps<'_>, on_select_tab: TabSelectCallback) -> gpui::Div {
+    let theme = props.theme;
+    let on_select_tab = std::rc::Rc::new(on_select_tab);
+    let from_x = tab_pill_left(props.prev_tab);
+    let to_x = tab_pill_left(props.active_tab);
+    let pill_anim_id = SharedString::from(format!("toolbar-tab-pill-{}", props.tab_change_gen));
+    let gliding_pill = div()
+        .absolute()
+        .top(px(4.0))
+        .left(px(to_x))
+        .w(px(TOOLBAR_TAB_WIDTH))
+        .h(px(26.0))
+        .overflow_hidden()
+        .rounded_full()
+        .child(glass_pill_surface(
+            theme.window_bg_opaque,
+            GlassPillStyle::ToolbarActive,
+            theme,
+            false,
+        ))
+        .with_animation(pill_anim_id, ease_out_anim(TAB_PILL_MS), move |el, t| {
+            el.left(px(lerp(from_x, to_x, t)))
+        });
+
+    let active_tab_ink =
+        glass_pill_ink(theme.window_bg_opaque, GlassPillStyle::ToolbarActive, theme);
+    let tab_items = ActiveTab::ALL
+        .into_iter()
+        .map(|tab| {
+            let selected = tab == props.active_tab;
+            let id = SharedString::from(format!("toolbar-tab-{}", tab.label()));
+            let callback = std::rc::Rc::clone(&on_select_tab);
+            let mut btn = div()
+                .id(id)
+                .w(px(TOOLBAR_TAB_WIDTH))
+                .h(px(26.0))
+                .rounded_full()
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .justify_center()
+                .font_family(FONT_UI_FAMILY)
+                .text_size(px(12.5))
+                .font_weight(if selected {
+                    FontWeight::BOLD
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(if selected {
+                    active_tab_ink
+                } else {
+                    rgb(theme.text_secondary).into()
+                })
+                .active(|s| s.opacity(0.78))
+                .on_click(move |_: &ClickEvent, window, cx| callback(tab, window, cx))
+                .child(tab.title());
+            if !selected {
+                btn = btn.hover(|s| {
+                    s.bg(rgba(theme.control_hover_bg))
+                        .text_color(rgb(theme.text_primary))
+                });
+            }
+            btn
+        })
+        .collect::<Vec<_>>();
+
+    div()
+        .relative()
+        .debug_selector(|| "toolbar-tabs-capsule".to_string())
+        .overflow_hidden()
+        .h(px(34.0))
+        .px(px(TOOLBAR_CAPSULE_PAD_X))
+        .rounded_full()
+        .bg(rgba(theme.control_bg))
+        .flex()
+        .items_center()
+        .child(glass_surface_layer(
+            999.0,
+            theme.mode,
+            GlassSurfaceTone::SwitchTrack,
+        ))
+        .child(gliding_pill)
+        .child(
+            div()
+                .relative()
+                .flex()
+                .items_center()
+                .gap(px(TOOLBAR_TAB_GAP))
+                .children(tab_items),
+        )
+}
+
+fn render_win_ctrl_btn(
+    id: &'static str,
+    glyph: &'static str,
+    area: WindowControlArea,
+    is_close: bool,
+    theme: &ThemeTokens,
+    on_click: impl Fn(&mut Window) + 'static,
+) -> Stateful<gpui::Div> {
+    let danger = theme.accent_danger;
+    let hover_bg = theme.control_hover_bg;
+    let btn = div()
+        .id(id)
+        .w(px(28.0))
+        .h(px(28.0))
+        .rounded(px(8.0))
+        .cursor_pointer()
+        .window_control_area(area)
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(13.0))
+        .text_color(rgb(theme.text_secondary))
+        .active(|s| s.opacity(0.76))
+        .on_click(move |_, window, _| on_click(window))
+        .child(glyph);
+    if is_close {
+        btn.hover(move |s| s.bg(rgb(danger)).text_color(rgb(0xFFFFFF)))
+    } else {
+        btn.hover(move |s| s.bg(rgba(hover_bg)))
+    }
+}
+
+fn render_custom_controls(theme: &ThemeTokens) -> gpui::Div {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(6.0))
+        .ml(px(6.0))
+        .child(render_win_ctrl_btn(
+            "win-ctrl-min",
+            "-",
+            WindowControlArea::Min,
+            false,
+            theme,
+            |w| w.minimize_window(),
+        ))
+        .child(render_win_ctrl_btn(
+            "win-ctrl-max",
+            "+",
+            WindowControlArea::Max,
+            false,
+            theme,
+            |w| w.zoom_window(),
+        ))
+        .child(render_win_ctrl_btn(
+            "win-ctrl-close",
+            "x",
+            WindowControlArea::Close,
+            true,
+            theme,
+            |w| w.remove_window(),
+        ))
+}
+
 /// Renders the hover-expanding Liquid Glass agent logo pill.
 fn render_agent_pill(
     props: &ToolbarProps<'_>,
@@ -628,50 +561,33 @@ fn render_agent_pill(
         (String::new(), 0.0)
     };
 
-    let label_el: AnyElement = if reduce_motion || props.agent_hover_gen == 0 {
-        let width = if hovered { target_label_w } else { 0.0 };
-        let opacity = if hovered { 1.0 } else { 0.0 };
-        div()
-            .w(px(width))
-            .opacity(opacity)
-            .overflow_hidden()
-            .whitespace_nowrap()
-            .flex()
-            .items_center()
-            .child(
-                div()
-                    .pl(px(7.0))
-                    .pr(px(3.0))
-                    .font_family(FONT_UI_FAMILY)
-                    .text_size(px(11.5))
-                    .text_color(rgb(theme.text_secondary))
-                    .child(label),
-            )
-            .into_any_element()
+    let (from_w, to_w) = if hovered {
+        (0.0, target_label_w)
     } else {
-        let (from_w, to_w) = if hovered {
-            (0.0, target_label_w)
-        } else {
-            (target_label_w, 0.0)
-        };
-        let (from_a, to_a) = if hovered { (0.0, 1.0) } else { (1.0, 0.0) };
+        (target_label_w, 0.0)
+    };
+    let (from_a, to_a) = if hovered { (0.0, 1.0) } else { (1.0, 0.0) };
+    let label_box = div()
+        .w(px(to_w))
+        .opacity(to_a)
+        .overflow_hidden()
+        .whitespace_nowrap()
+        .flex()
+        .items_center()
+        .child(
+            div()
+                .pl(px(7.0))
+                .pr(px(3.0))
+                .font_family(FONT_UI_FAMILY)
+                .text_size(px(11.5))
+                .text_color(rgb(theme.text_secondary))
+                .child(label),
+        );
+    let label_el: AnyElement = if reduce_motion || props.agent_hover_gen == 0 {
+        label_box.into_any_element()
+    } else {
         let anim_id = SharedString::from(format!("toolbar-agent-label-{}", props.agent_hover_gen));
-        div()
-            .w(px(to_w))
-            .opacity(to_a)
-            .overflow_hidden()
-            .whitespace_nowrap()
-            .flex()
-            .items_center()
-            .child(
-                div()
-                    .pl(px(7.0))
-                    .pr(px(3.0))
-                    .font_family(FONT_UI_FAMILY)
-                    .text_size(px(11.5))
-                    .text_color(rgb(theme.text_secondary))
-                    .child(label),
-            )
+        label_box
             .with_animation(anim_id, ease_out_anim(AGENT_PILL_HOVER_MS), move |el, t| {
                 el.w(px(lerp(from_w, to_w, t)))
                     .opacity(lerp(from_a, to_a, t))
@@ -715,18 +631,6 @@ fn render_agent_pill(
                 .child(label_el),
         )
         .into_any_element()
-}
-
-/// Truncates long project or folder names with a crisp trailing `…` ellipsis so
-/// titlebar labels never clip abruptly mid-letter.
-fn truncate_with_ellipsis(text: &str, max_chars: usize) -> String {
-    let count = text.chars().count();
-    if count <= max_chars || max_chars <= 1 {
-        return text.to_string();
-    }
-    let mut out: String = text.chars().take(max_chars - 1).collect();
-    out.push('…');
-    out
 }
 
 /// Paints a crisp 2-segment vector chevron for back/forward history buttons.
@@ -794,13 +698,13 @@ mod tests {
 
     #[test]
     fn truncate_with_ellipsis_keeps_short_names_and_adds_crisp_ellipsis() {
-        assert_eq!(truncate_with_ellipsis("und", 32), "und");
+        assert_eq!(truncate_ellipsis("und", 32), "und");
         assert_eq!(
-            truncate_with_ellipsis("UnderstandAnythingPrototype-work", 32),
+            truncate_ellipsis("UnderstandAnythingPrototype-work", 32),
             "UnderstandAnythingPrototype-work"
         );
         assert_eq!(
-            truncate_with_ellipsis("UnderstandAnythingPrototype-work", 19),
+            truncate_ellipsis("UnderstandAnythingPrototype-work", 19),
             "UnderstandAnything…"
         );
     }

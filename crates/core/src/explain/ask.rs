@@ -132,7 +132,78 @@ pub fn ask_task_with_root(
     text.push_str(&clean_q);
     text.push('\n');
 
-    // High-level project context (README / summary / parts).
+    format_project_context(&mut text, index, explained);
+
+    let mut seed_nodes: Vec<usize> = Vec::new();
+    let push_seed = |seeds: &mut Vec<usize>, node: usize| {
+        if !seeds.contains(&node) {
+            seeds.push(node);
+        }
+    };
+
+    if let Some(exp) = explained {
+        rank_features(&mut text, index, exp, &q_words, &mut seed_nodes);
+    }
+
+    // Seed with keyword matches from `find_words`.
+    for found in matches.iter().take(12) {
+        push_seed(&mut seed_nodes, found.node);
+    }
+
+    // If nothing matched directly (e.g. a broad question like "how does the UI work?"),
+    // seed with program entry files and top connected functions.
+    if seed_nodes.is_empty() {
+        for file in index.program_entry_files().into_iter().take(6) {
+            push_seed(&mut seed_nodes, file);
+            for sym in index.symbols_of_file(file).into_iter().take(4) {
+                push_seed(&mut seed_nodes, sym);
+            }
+        }
+    }
+
+    let (relevant_nodes, edges_summary) = collect_subgraph(index, &seed_nodes);
+
+    let tail = format!("{DATA_END}\n\nAnswer now with the JSON object only.\n");
+    let total_budget = TASK_CHAR_LIMIT.saturating_sub(TASK_HEADER_LEN + tail.len() + 64);
+
+    render_relevant_code(&mut text, index, &relevant_nodes, total_budget);
+
+    if !edges_summary.is_empty() && text.len() + 32 < total_budget {
+        text.push_str("\n# Connections\n");
+        for line in edges_summary {
+            if text.len() + line.len() + 1 > total_budget {
+                break;
+            }
+            text.push_str(&line);
+            text.push('\n');
+        }
+    }
+
+    // Attach bounded code slices when source files and hashes are available.
+    if let (Some(root), Some(store)) = (root, store) {
+        if let Ok(hashes) = store.file_hashes() {
+            let top_fn_ids: Vec<String> = relevant_nodes
+                .iter()
+                .filter(|&&n| matches!(index.nodes()[n].kind, NodeKind::Function | NodeKind::Class))
+                .take(6)
+                .map(|&n| index.nodes()[n].id.clone())
+                .collect();
+            let remaining = total_budget.saturating_sub(text.len());
+            if !top_fn_ids.is_empty() && remaining > 512 {
+                let (code, _) = code_text_within(index, root, &hashes, &top_fn_ids, remaining);
+                if text.len() + code.len() <= total_budget {
+                    text.push_str(&code);
+                }
+            }
+        }
+    }
+
+    text.push_str(&tail);
+    Ok(finish_task(text, ASK_ANSWER_TOKENS))
+}
+
+/// Appends the `# Project` summary, README, and program parts section.
+fn format_project_context(text: &mut String, index: &GraphIndex, explained: Option<&Explained>) {
     text.push_str("\n# Project\n");
     let overview = index.overview();
     if let Some(exp) = explained {
@@ -170,90 +241,79 @@ pub fn ask_task_with_root(
         text.push_str(&parts.join("; "));
         text.push('\n');
     }
+}
 
-    // Relevant features from `Explained`.
-    let mut seed_nodes: Vec<usize> = Vec::new();
-    let push_seed = |seeds: &mut Vec<usize>, node: usize| {
-        if !seeds.contains(&node) {
-            seeds.push(node);
-        }
-    };
-
-    if let Some(exp) = explained {
-        if !exp.features.is_empty() {
-            let mut scored: Vec<(usize, usize)> = exp
-                .features
+/// Scores stored features against question keywords, appends `# Features`, and
+/// seeds `seed_nodes` with top matching feature functions.
+fn rank_features(
+    text: &mut String,
+    index: &GraphIndex,
+    exp: &Explained,
+    q_words: &[String],
+    seed_nodes: &mut Vec<usize>,
+) {
+    if exp.features.is_empty() {
+        return;
+    }
+    let mut scored: Vec<(usize, usize)> = exp
+        .features
+        .iter()
+        .enumerate()
+        .map(|(idx, f)| {
+            let haystack = format!(
+                "{} {} {} {}",
+                f.key,
+                f.name,
+                f.about,
+                f.body.functions.join(" ")
+            )
+            .to_ascii_lowercase();
+            let hits = q_words
                 .iter()
-                .enumerate()
-                .map(|(idx, f)| {
-                    let haystack = format!(
-                        "{} {} {} {}",
-                        f.key,
-                        f.name,
-                        f.about,
-                        f.body.functions.join(" ")
-                    )
-                    .to_ascii_lowercase();
-                    let hits = q_words
-                        .iter()
-                        .filter(|w| haystack.contains(w.as_str()))
-                        .count();
-                    (hits, idx)
-                })
-                .collect();
-            scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                .filter(|w| haystack.contains(w.as_str()))
+                .count();
+            (hits, idx)
+        })
+        .collect();
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
 
-            text.push_str("\n# Features\n");
-            for (rank, (hits, idx)) in scored.into_iter().enumerate() {
-                let feature = &exp.features[idx];
+    text.push_str("\n# Features\n");
+    for (rank, (hits, idx)) in scored.into_iter().enumerate() {
+        let feature = &exp.features[idx];
+        text.push_str(&format!(
+            "- {} ({}): {}\n",
+            data_line(&feature.key, 60),
+            data_line(&feature.name, 60),
+            data_line(&feature.about, 280)
+        ));
+        if hits > 0 || rank < 3 {
+            let fns: Vec<&str> = feature
+                .body
+                .functions
+                .iter()
+                .take(10)
+                .map(String::as_str)
+                .collect();
+            if !fns.is_empty() {
                 text.push_str(&format!(
-                    "- {} ({}): {}\n",
-                    data_line(&feature.key, 60),
-                    data_line(&feature.name, 60),
-                    data_line(&feature.about, 280)
+                    "  functions: {}\n",
+                    data_line(&fns.join(", "), 600)
                 ));
-                if hits > 0 || rank < 3 {
-                    let fns: Vec<&str> = feature
-                        .body
-                        .functions
-                        .iter()
-                        .take(10)
-                        .map(String::as_str)
-                        .collect();
-                    if !fns.is_empty() {
-                        text.push_str(&format!(
-                            "  functions: {}\n",
-                            data_line(&fns.join(", "), 600)
-                        ));
-                    }
-                    for id in feature.body.functions.iter().take(6) {
-                        if let Some(at) = index.node_index(id) {
-                            push_seed(&mut seed_nodes, at);
-                        }
+            }
+            for id in feature.body.functions.iter().take(6) {
+                if let Some(at) = index.node_index(id) {
+                    if !seed_nodes.contains(&at) {
+                        seed_nodes.push(at);
                     }
                 }
             }
         }
     }
+}
 
-    // Seed with keyword matches from `find_words`.
-    for found in matches.iter().take(12) {
-        push_seed(&mut seed_nodes, found.node);
-    }
-
-    // If nothing matched directly (e.g. a broad question like "how does the UI work?"),
-    // seed with program entry files and top connected functions.
-    if seed_nodes.is_empty() {
-        for file in index.program_entry_files().into_iter().take(6) {
-            push_seed(&mut seed_nodes, file);
-            for sym in index.symbols_of_file(file).into_iter().take(4) {
-                push_seed(&mut seed_nodes, sym);
-            }
-        }
-    }
-
-    // Expand 1-hop exact graph neighbors (calls / imports / renders / requests)
-    // using `GraphIndex` adjacency lists and excluding test files on both ends.
+/// Expands 1-hop exact graph neighbors around `seed_nodes` using `GraphIndex`
+/// adjacency lists, excluding test files on both endpoints.
+fn collect_subgraph(index: &GraphIndex, seed_nodes: &[usize]) -> (Vec<usize>, Vec<String>) {
     let is_test_node = |node: usize| -> bool {
         let path = index
             .file_of(node)
@@ -309,96 +369,69 @@ pub fn ask_task_with_root(
             }
         }
     }
+    (relevant_nodes, edges_summary)
+}
 
-    let tail = format!("{DATA_END}\n\nAnswer now with the JSON object only.\n");
-    let total_budget = TASK_CHAR_LIMIT.saturating_sub(TASK_HEADER_LEN + tail.len() + 64);
-
-    // Emit relevant files and functions.
-    if !relevant_nodes.is_empty() && text.len() < total_budget {
-        text.push_str("\n# Relevant code\n");
-        let mut by_file: Vec<(usize, Vec<usize>)> = Vec::new();
-        let mut by_file_idx: HashMap<usize, usize> = HashMap::new();
-        for &node in &relevant_nodes {
-            let Some(file) = index.file_of(node) else {
-                continue;
-            };
-            let pos = *by_file_idx.entry(file).or_insert_with(|| {
-                let idx = by_file.len();
-                by_file.push((file, Vec::new()));
-                idx
-            });
-            let entry = &mut by_file[pos];
-            if node != file
-                && matches!(
-                    index.nodes()[node].kind,
-                    NodeKind::Function | NodeKind::Class
-                )
-                && !entry.1.contains(&node)
-            {
-                entry.1.push(node);
-            }
-        }
-
-        for (file, mut syms) in by_file.into_iter().take(20) {
-            if syms.is_empty() {
-                syms = index
-                    .symbols_of_file(file)
-                    .into_iter()
-                    .filter(|&at| {
-                        matches!(index.nodes()[at].kind, NodeKind::Function | NodeKind::Class)
-                    })
-                    .take(8)
-                    .collect();
-            }
-            let file_node = &index.nodes()[file];
-            let mut block = format!("## {}", data_line(&file_node.id, 200));
-            if let Some(doc) = file_node.doc.as_ref().or(file_node.summary.as_ref()) {
-                block.push_str(&format!("  // {}", data_line(doc, 160)));
-            }
-            block.push('\n');
-            for sym in syms.into_iter().take(12) {
-                block.push_str(&function_line(index, sym));
-                block.push('\n');
-            }
-            if text.len() + block.len() > total_budget {
-                break;
-            }
-            text.push_str(&block);
+/// Emits `# Relevant code` grouped by file within `total_budget`.
+fn render_relevant_code(
+    text: &mut String,
+    index: &GraphIndex,
+    relevant_nodes: &[usize],
+    total_budget: usize,
+) {
+    if relevant_nodes.is_empty() || text.len() >= total_budget {
+        return;
+    }
+    text.push_str("\n# Relevant code\n");
+    let mut by_file: Vec<(usize, Vec<usize>)> = Vec::new();
+    let mut by_file_idx: HashMap<usize, usize> = HashMap::new();
+    for &node in relevant_nodes {
+        let Some(file) = index.file_of(node) else {
+            continue;
+        };
+        let pos = *by_file_idx.entry(file).or_insert_with(|| {
+            let idx = by_file.len();
+            by_file.push((file, Vec::new()));
+            idx
+        });
+        let entry = &mut by_file[pos];
+        if node != file
+            && matches!(
+                index.nodes()[node].kind,
+                NodeKind::Function | NodeKind::Class
+            )
+            && !entry.1.contains(&node)
+        {
+            entry.1.push(node);
         }
     }
 
-    if !edges_summary.is_empty() && text.len() + 32 < total_budget {
-        text.push_str("\n# Connections\n");
-        for line in edges_summary {
-            if text.len() + line.len() + 1 > total_budget {
-                break;
-            }
-            text.push_str(&line);
-            text.push('\n');
-        }
-    }
-
-    // Attach bounded code slices when source files and hashes are available.
-    if let (Some(root), Some(store)) = (root, store) {
-        if let Ok(hashes) = store.file_hashes() {
-            let top_fn_ids: Vec<String> = relevant_nodes
-                .iter()
-                .filter(|&&n| matches!(index.nodes()[n].kind, NodeKind::Function | NodeKind::Class))
-                .take(6)
-                .map(|&n| index.nodes()[n].id.clone())
+    for (file, mut syms) in by_file.into_iter().take(20) {
+        if syms.is_empty() {
+            syms = index
+                .symbols_of_file(file)
+                .into_iter()
+                .filter(|&at| {
+                    matches!(index.nodes()[at].kind, NodeKind::Function | NodeKind::Class)
+                })
+                .take(8)
                 .collect();
-            let remaining = total_budget.saturating_sub(text.len());
-            if !top_fn_ids.is_empty() && remaining > 512 {
-                let (code, _) = code_text_within(index, root, &hashes, &top_fn_ids, remaining);
-                if text.len() + code.len() <= total_budget {
-                    text.push_str(&code);
-                }
-            }
         }
+        let file_node = &index.nodes()[file];
+        let mut block = format!("## {}", data_line(&file_node.id, 200));
+        if let Some(doc) = file_node.doc.as_ref().or(file_node.summary.as_ref()) {
+            block.push_str(&format!("  // {}", data_line(doc, 160)));
+        }
+        block.push('\n');
+        for sym in syms.into_iter().take(12) {
+            block.push_str(&function_line(index, sym));
+            block.push('\n');
+        }
+        if text.len() + block.len() > total_budget {
+            break;
+        }
+        text.push_str(&block);
     }
-
-    text.push_str(&tail);
-    Ok(finish_task(text, ASK_ANSWER_TOKENS))
 }
 
 /// Parses and code-verifies an agent's JSON answer to `ask_task`.
@@ -538,12 +571,9 @@ pub fn clear_ask_answers(store: &Store) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::extract::extract;
-    use crate::lang::{classify, FileClass};
-    use crate::resolve::{build_graph, ProjectFile};
 
     fn sample_index() -> GraphIndex {
-        let sources = [
+        crate::plain::test_index(&[
             (
                 "src/form.ts",
                 "import { saveTodo } from './store';\nexport function submit(text: string) {\n  return saveTodo(text);\n}\n",
@@ -552,24 +582,7 @@ mod tests {
                 "src/store.ts",
                 "export function saveTodo(text: string) {\n  return text.trim();\n}\n",
             ),
-        ];
-        let files: Vec<ProjectFile> = sources
-            .iter()
-            .map(|(path, src)| {
-                let class = classify(path).unwrap();
-                let facts = match class {
-                    FileClass::Code(_, g) => Some(extract(g, src).unwrap()),
-                    _ => None,
-                };
-                ProjectFile {
-                    path: path.to_string(),
-                    class,
-                    facts,
-                    loc: Some(crate::extract::count_lines(src)),
-                }
-            })
-            .collect();
-        GraphIndex::new(build_graph(Path::new("/none"), &files).graph)
+        ])
     }
 
     #[test]
@@ -653,6 +666,31 @@ mod tests {
         assert!(
             checked.stages.is_empty(),
             "stage whose every listed function was hallucinated must be dropped"
+        );
+    }
+
+    #[test]
+    fn ask_task_excludes_test_files_from_connections_section() {
+        let index = crate::plain::test_index(&[
+            (
+                "src/form.ts",
+                "import { saveTodo } from './store';\nexport function submit(text: string) {\n  return saveTodo(text);\n}\n",
+            ),
+            (
+                "src/store.ts",
+                "export function saveTodo(text: string) {\n  return text.trim();\n}\n",
+            ),
+            (
+                "src/form.test.ts",
+                "import { submit } from './form';\nexport function testSubmit() {\n  return submit('hi');\n}\n",
+            ),
+        ]);
+        let task = ask_task(&index, None, "how does submit save a todo?").unwrap();
+        assert!(task.text.contains("src/form.ts#submit"));
+        assert!(
+            !task.text.contains("form.test.ts"),
+            "test file leaked into ask task:\n{}",
+            task.text
         );
     }
 }
