@@ -6494,17 +6494,30 @@ fn build_frame_inner(input: &FrameInput, measure: &dyn Measure) -> Frame {
     }
     if !plans.is_empty() {
         let mut screen_rects: Vec<Bounds<f32>> = Vec::new();
+        let mut screen_box_rects: std::collections::HashMap<i64, Vec<Bounds<f32>>> =
+            std::collections::HashMap::new();
+        let mut screen_text_ops: Vec<(i64, Bounds<f32>)> = Vec::new();
         let mut screen_lines: Vec<(Pt, Pt)> = Vec::new();
         let mut local_rects: Vec<Bounds<f32>> = Vec::new();
         let mut rendered_label_rects: Vec<Bounds<f32>> = Vec::new();
         for op in &ops {
             match op.what() {
-                Thing::Screen(_) => match op {
+                Thing::Screen(id) => match op {
                     DrawOp::Line { from, to, .. } => screen_lines.push((*from, *to)),
                     DrawOp::Ellipse { center, rx, ry, .. } => screen_rects.push(Bounds {
                         origin: point(center.x - rx, center.y - ry),
                         size: size(2.0 * rx, 2.0 * ry),
                     }),
+                    DrawOp::Rect { bounds, .. } | DrawOp::Image { bounds, .. } => {
+                        screen_rects.push(*bounds);
+                        screen_box_rects.entry(id).or_default().push(*bounds);
+                    }
+                    DrawOp::Text { .. } | DrawOp::StyledLine { .. } => {
+                        if let Some(b) = op_bounds(op, measure) {
+                            screen_rects.push(b);
+                            screen_text_ops.push((id, b));
+                        }
+                    }
                     _ => {
                         if let Some(b) = op_bounds(op, measure) {
                             screen_rects.push(b);
@@ -6539,6 +6552,38 @@ fn build_frame_inner(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 _ => {}
             }
         }
+        // Union all callout text words belonging to each screen (text ops
+        // outside that screen's card/badge/pin boxes) into a single paragraph
+        // bounding box so right-aligned multi-line screen callouts cannot have
+        // a callout note tucked into their empty lower-left corner.
+        let mut callout_paragraphs: std::collections::HashMap<i64, Bounds<f32>> =
+            std::collections::HashMap::new();
+        for (id, b) in screen_text_ops {
+            let center = point(
+                b.origin.x + b.size.width * 0.5,
+                b.origin.y + b.size.height * 0.5,
+            );
+            let inside_box = screen_box_rects
+                .get(&id)
+                .is_some_and(|boxes| boxes.iter().any(|box_r| contains(box_r, center)));
+            if inside_box {
+                continue;
+            }
+            callout_paragraphs
+                .entry(id)
+                .and_modify(|acc| {
+                    let x0 = acc.origin.x.min(b.origin.x);
+                    let y0 = acc.origin.y.min(b.origin.y);
+                    let x1 = (acc.origin.x + acc.size.width).max(b.origin.x + b.size.width);
+                    let y1 = (acc.origin.y + acc.size.height).max(b.origin.y + b.size.height);
+                    *acc = Bounds {
+                        origin: point(x0, y0),
+                        size: size(x1 - x0, y1 - y0),
+                    };
+                })
+                .or_insert(b);
+        }
+        screen_rects.extend(callout_paragraphs.into_values());
         let mut post_hard_hulls: Vec<BoundedHull> =
             Vec::with_capacity(block_hulls.len() + bridge_hulls.len());
         post_hard_hulls.extend(block_hulls.iter().cloned());
@@ -14487,6 +14532,58 @@ def delete_item():
                     }
                     _ => {}
                 }
+            }
+            // Also verify NoteKind::Bridge clears the full unioned paragraph
+            // box of every multi-line screen caption callout.
+            let mut box_map: std::collections::HashMap<i64, Vec<Bounds<f32>>> =
+                std::collections::HashMap::new();
+            for op in &frame.ops {
+                if let Thing::Screen(id) = op.what() {
+                    if let DrawOp::Rect { bounds, .. } | DrawOp::Image { bounds, .. } = op {
+                        box_map.entry(id).or_default().push(*bounds);
+                    }
+                }
+            }
+            let mut callout_boxes: std::collections::HashMap<i64, Bounds<f32>> =
+                std::collections::HashMap::new();
+            for op in &frame.ops {
+                if let Thing::Screen(id) = op.what() {
+                    if matches!(op, DrawOp::Text { .. } | DrawOp::StyledLine { .. }) {
+                        if let Some(b) = op_bounds(op, &CharMeasure) {
+                            let c = point(
+                                b.origin.x + b.size.width * 0.5,
+                                b.origin.y + b.size.height * 0.5,
+                            );
+                            if !box_map
+                                .get(&id)
+                                .is_some_and(|v| v.iter().any(|r| contains(r, c)))
+                            {
+                                callout_boxes
+                                    .entry(id)
+                                    .and_modify(|acc| {
+                                        let x0 = acc.origin.x.min(b.origin.x);
+                                        let y0 = acc.origin.y.min(b.origin.y);
+                                        let x1 = (acc.origin.x + acc.size.width)
+                                            .max(b.origin.x + b.size.width);
+                                        let y1 = (acc.origin.y + acc.size.height)
+                                            .max(b.origin.y + b.size.height);
+                                        *acc = Bounds {
+                                            origin: point(x0, y0),
+                                            size: size(x1 - x0, y1 - y0),
+                                        };
+                                    })
+                                    .or_insert(b);
+                            }
+                        }
+                    }
+                }
+            }
+            for (id, para) in callout_boxes {
+                assert!(
+                    !overlaps(&note.bounds, &para, 0.0),
+                    "turn {turn}: NoteKind::Bridge {:?} overlaps callout#{id} paragraph {para:?}",
+                    note.bounds
+                );
             }
         }
     }
