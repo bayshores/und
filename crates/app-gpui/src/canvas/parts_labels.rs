@@ -8,8 +8,8 @@ use crate::canvas::draw::shape::Pt;
 use crate::canvas::parts_features as features;
 use crate::canvas::parts_frame::{
     name_fit, roof_middle, DrawOp, FrameView, Measure, PartsWords, Thing, BLOCK_NAME_SIZE, EDGE,
-    GROUND_NAME_HEIGHT, LINE_TOP, MIN_NAME_SHRINK, PICTURE_BOTTOM, TAG_BLOCK_CLEAR, TAG_GAP,
-    TAG_HEIGHT, TAG_NAME_GAP, TAG_RISE, TAG_SIZE,
+    GROUND_NAME_HEIGHT, LINE_TOP, MIN_NAME_SHRINK, TAG_BLOCK_CLEAR, TAG_GAP, TAG_HEIGHT,
+    TAG_NAME_GAP, TAG_RISE, TAG_SIZE,
 };
 use crate::canvas::parts_geom::{box_outline, overlaps, BoundedHull};
 use crate::canvas::parts_looks as looks;
@@ -299,10 +299,16 @@ pub(crate) fn place_tags(
                     point(side, row),
                 ]
             } else {
-                // Keep each tag centered on its own bridge; when zoomed out
-                // and blocks above crowd the usual TAG_RISE, allow sitting a
-                // little closer down toward the bridge centerline.
-                vec![point(0.0, 0.0), point(0.0, 8.0), point(0.0, 16.0)]
+                // Keep each tag centered on its own bridge; try slightly above
+                // or below the usual TAG_RISE so long function names stay full
+                // length in the open gap instead of prematurely truncating.
+                vec![
+                    point(0.0, 0.0),
+                    point(0.0, -10.0),
+                    point(0.0, 8.0),
+                    point(0.0, -20.0),
+                    point(0.0, 16.0),
+                ]
             }
         };
         let mut chosen: Option<TagPlace> = None;
@@ -479,6 +485,7 @@ pub(crate) fn ground_name_at(scene: &PartsScene, view: &FrameView, g: usize) -> 
 /// [`ground_name_at`] anchor whenever it is already collision-free and inside
 /// the safe canvas bounds; otherwise searches cleanly outward along the
 /// ground's perimeter.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn place_ground_name(
     scene: &PartsScene,
     view: &FrameView,
@@ -487,12 +494,18 @@ pub(crate) fn place_ground_name(
     block_hulls: &[BoundedHull],
     other_grounds: &[Bounds<f32>],
     room: (f32, f32),
+    bottom_pad: f32,
+    headline_exclusion: Option<Bounds<f32>>,
 ) -> Option<Pt> {
     let preferred = ground_name_at(scene, view, g)?;
     let pad = 5.0_f32;
     let ground_gap = 10.0_f32;
-    let top_limit = LINE_TOP + 38.0;
-    let bottom_limit = (room.1 - PICTURE_BOTTOM - 8.0).max(top_limit + GROUND_NAME_HEIGHT);
+    let top_limit = if headline_exclusion.is_some() {
+        EDGE
+    } else {
+        LINE_TOP + 38.0
+    };
+    let bottom_limit = (room.1 - bottom_pad - 8.0).max(top_limit + GROUND_NAME_HEIGHT);
     let rect_at = |at: Pt| Bounds {
         origin: at,
         size: size(width, GROUND_NAME_HEIGHT),
@@ -572,6 +585,7 @@ pub(crate) fn place_ground_name(
             || bridge_hulls.iter().any(|h| h.meets_rect(&bridge_padded))
             || other_grounds.iter().any(|o| overlaps(r, o, ground_gap))
             || note_boxes.iter().any(|nb| overlaps(r, nb, 10.0))
+            || headline_exclusion.is_some_and(|hl| overlaps(r, &hl, 8.0))
     };
 
     let area = if features::by_feature(scene) {
@@ -585,6 +599,36 @@ pub(crate) fn place_ground_name(
         view.at(area.x + area.width, area.y, area.z + area.depth),
         view.at(area.x, area.y, area.z + area.depth),
     ];
+    let g_min_x = corners.iter().map(|p| p.x).fold(f32::MAX, f32::min);
+    let g_max_x = corners.iter().map(|p| p.x).fold(f32::MIN, f32::max);
+    let g_min_y = corners.iter().map(|p| p.y).fold(f32::MAX, f32::min);
+    let g_max_y = corners.iter().map(|p| p.y).fold(f32::MIN, f32::max);
+    // If the entire ground has been panned off-screen, hide its label instead
+    // of leaving it floating detached in empty space.
+    if g_max_x < 0.0 || g_min_x > room.0 || g_max_y < 0.0 || g_min_y > room.1 {
+        return None;
+    }
+    let rect_dist_to_ground = |at: Pt| -> f32 {
+        let rx0 = at.x;
+        let rx1 = at.x + width;
+        let ry0 = at.y;
+        let ry1 = at.y + GROUND_NAME_HEIGHT;
+        let dx = if rx1 < g_min_x {
+            g_min_x - rx1
+        } else if rx0 > g_max_x {
+            rx0 - g_max_x
+        } else {
+            0.0
+        };
+        let dy = if ry1 < g_min_y {
+            g_min_y - ry1
+        } else if ry0 > g_max_y {
+            ry0 - g_max_y
+        } else {
+            0.0
+        };
+        dx.hypot(dy)
+    };
     let center = point(
         corners.iter().map(|p| p.x).sum::<f32>() * 0.25,
         corners.iter().map(|p| p.y).sum::<f32>() * 0.25,
@@ -611,7 +655,10 @@ pub(crate) fn place_ground_name(
 
     let is_clear = |at: Pt| -> bool {
         let r = rect_at(at);
-        in_safe_room(&r) && !hits_blocks_or_grounds(&r) && label_belongs_to_own_ground(at)
+        in_safe_room(&r)
+            && !hits_blocks_or_grounds(&r)
+            && label_belongs_to_own_ground(at)
+            && rect_dist_to_ground(at) <= 135.0
     };
 
     let mut best: Option<(f32, Pt)> = None;
@@ -727,7 +774,7 @@ pub(crate) fn place_ground_name(
 
     // Last-resort fallback: stay strictly inside the safe canvas bounds (never
     // colliding with the bottom-left buttons or top headline) and step clear
-    // of earlier ground labels.
+    // of earlier ground labels — but never float detached >135px from the ground.
     let mut fallback = clamped_pref;
     for _ in 0..8 {
         let r = rect_at(fallback);
@@ -743,6 +790,9 @@ pub(crate) fn place_ground_name(
         } else {
             break;
         }
+    }
+    if rect_dist_to_ground(fallback) > 135.0 {
+        return None;
     }
     Some(fallback)
 }

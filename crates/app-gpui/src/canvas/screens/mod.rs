@@ -15,7 +15,6 @@ mod table_card;
 #[cfg(test)]
 mod tests;
 
-use gpui::{point, size, Bounds};
 use und_core::screens::Shelf;
 
 pub use model::{active_screens, is_numeric_cell, load_screens, LoadedScreen, ScreenImage};
@@ -60,12 +59,6 @@ pub const SKY_HEADROOM: f32 = 138.0;
 /// a project has more than 2 visual stacks. All remaining stacks render as
 /// compact 3D visual pins above their blocks and expand smoothly on hover.
 pub const MAX_EXPANDED_CARDS: usize = 2;
-
-/// Centered bottom exclusion zone reserved for the floating Story bar when
-/// `TabFocus::Story` is active so no 3D visual card or pin ever draws behind
-/// or on top of it.
-pub const STORY_EXCLUSION_W: f32 = 780.0;
-pub const STORY_EXCLUSION_H: f32 = 230.0;
 
 /// Maximum inner image size inside a 3D visual card (`154 x 99` inside a
 /// `160 x 105` frame with a `3 px` bezel) so website screenshots, notebook
@@ -130,15 +123,5 @@ pub fn app_shelf() -> Option<Shelf> {
         Shelf::person()
             .ok()
             .or_else(|| crate::config::folder().map(|dir| Shelf::at(&dir)))
-    }
-}
-
-/// Returns the hard bottom-centered Story bar exclusion rectangle for `room`.
-pub fn story_exclusion_bounds(room: (f32, f32)) -> Bounds<f32> {
-    let w = STORY_EXCLUSION_W.min(room.0);
-    let h = STORY_EXCLUSION_H.min(room.1);
-    Bounds {
-        origin: point(((room.0 - w) * 0.5).max(0.0), (room.1 - h).max(0.0)),
-        size: size(w, h),
     }
 }

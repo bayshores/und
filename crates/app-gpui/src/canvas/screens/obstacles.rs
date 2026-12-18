@@ -30,6 +30,7 @@ pub(super) fn collect_hard_exclusions(
     line_bounds: Bounds<f32>,
     row_bounds: Bounds<f32>,
     story_exclusion: Option<Bounds<f32>>,
+    headline_exclusion: Option<Bounds<f32>>,
     measure: &dyn Measure,
 ) -> Vec<Bounds<f32>> {
     let mut hard_exclusions: Vec<Bounds<f32>> = Vec::new();
@@ -42,6 +43,9 @@ pub(super) fn collect_hard_exclusions(
     if let Some(story_rect) = story_exclusion {
         hard_exclusions.push(inflated(&story_rect, 6.0));
     }
+    if let Some(hl_rect) = headline_exclusion {
+        hard_exclusions.push(inflated(&hl_rect, 8.0));
+    }
     for op in ops {
         if matches!(op.what(), Thing::QuizBadge(_) | Thing::Tray) {
             if let Some(b) = op_bounds(op, measure) {
@@ -50,6 +54,56 @@ pub(super) fn collect_hard_exclusions(
         }
     }
     hard_exclusions
+}
+
+/// Collects screen-space bounds of rendered major scene labels (`GroundName`,
+/// `FileName`, `FeatureName`, and bridge `Tag`s) so orbiting expanded cards
+/// never cover readable labels without jumping around tiny roof block names.
+pub(super) fn collect_major_label_exclusions(
+    ops: &[DrawOp],
+    measure: &dyn Measure,
+) -> Vec<Bounds<f32>> {
+    let mut labels = Vec::new();
+    for op in ops {
+        if matches!(
+            op.what(),
+            Thing::GroundName(_) | Thing::FileName(_) | Thing::FeatureName(_) | Thing::Tag(_)
+        ) {
+            if let Some(b) = op_bounds(op, measure) {
+                labels.push(inflated(&b, 4.0));
+            }
+        }
+    }
+    labels
+}
+
+/// Collects screen-space bounds of every rendered ground, file, block,
+/// feature, bridge-tag, and callout-note label so neither expanded visual cards
+/// nor compact visual pins ever cover text at rest or during 3D orbit.
+pub(super) fn collect_label_exclusions(ops: &[DrawOp], measure: &dyn Measure) -> Vec<Bounds<f32>> {
+    let mut labels = Vec::new();
+    for op in ops {
+        let is_label = matches!(
+            op.what(),
+            Thing::GroundName(_)
+                | Thing::FileName(_)
+                | Thing::BlockName(_)
+                | Thing::FeatureName(_)
+                | Thing::Tag(_)
+                | Thing::Sign(_)
+                | Thing::Note(_)
+                | Thing::Stub(_)
+                | Thing::Flag(_)
+                | Thing::WalkWarningPill
+                | Thing::WalkExplain
+        );
+        if is_label {
+            if let Some(b) = op_bounds(op, measure) {
+                labels.push(inflated(&b, 4.0));
+            }
+        }
+    }
+    labels
 }
 
 pub(super) fn compute_limits(

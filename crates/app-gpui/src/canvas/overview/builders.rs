@@ -45,6 +45,84 @@ fn final_summary_stop(index: usize, explanation: String, is_explained: bool) -> 
     }
 }
 
+/// True when an auto-extracted README opening line is generic course-template
+/// boilerplate rather than a description of what the project actually builds.
+fn is_generic_template_readme(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("this is your group repo")
+        || lower.contains("template notebooks")
+        || lower.contains("this repository is private, and is only visible")
+}
+
+/// Finds the lead `.ipynb` notebook (preferring final/analysis notebooks with
+/// the most sections) and its top non-generic section heading, if any.
+fn lead_notebook_topic(index: &GraphIndex) -> Option<(usize, String, Option<String>)> {
+    let nodes = index.nodes();
+    let mut notebooks: Vec<(usize, usize)> = nodes
+        .iter()
+        .enumerate()
+        .filter(|&(idx, n)| {
+            let path = n.path.as_deref().unwrap_or(&n.id);
+            n.is_notebook()
+                && index.file_of(idx) == Some(idx)
+                && !und_core::lang::is_test_path(path)
+        })
+        .map(|(idx, _)| {
+            let sections = index
+                .symbols_of_file(idx)
+                .iter()
+                .filter(|&&s| nodes[s].is_notebook_section())
+                .count();
+            (idx, sections)
+        })
+        .collect();
+    if notebooks.is_empty() {
+        return None;
+    }
+    notebooks.sort_by(|&(a, sa), &(b, sb)| {
+        let a_final = nodes[a].name.to_ascii_lowercase().contains("final");
+        let b_final = nodes[b].name.to_ascii_lowercase().contains("final");
+        b_final
+            .cmp(&a_final)
+            .then_with(|| sb.cmp(&sa))
+            .then_with(|| nodes[b].id.cmp(&nodes[a].id))
+    });
+    let (nb_idx, _) = notebooks[0];
+    let nb_name = nodes[nb_idx].name.clone();
+    let mut sections: Vec<(u32, &str)> = index
+        .symbols_of_file(nb_idx)
+        .iter()
+        .copied()
+        .filter(|&s| nodes[s].is_notebook_section())
+        .map(|s| {
+            (
+                nodes[s].start_line.unwrap_or(u32::MAX),
+                nodes[s].name.as_str(),
+            )
+        })
+        .collect();
+    sections.sort_by_key(|&(line, _)| line);
+    let topic = sections
+        .into_iter()
+        .map(|(_, title)| title.trim())
+        .find(|title| {
+            let l = title.to_ascii_lowercase();
+            title.len() >= 10
+                && !matches!(
+                    l.as_str(),
+                    "setup"
+                        | "imports"
+                        | "introduction"
+                        | "overview"
+                        | "table of contents"
+                        | "background"
+                        | "ethics"
+                )
+        })
+        .map(sanitize_plain_text);
+    Some((nb_idx, nb_name, topic))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_six_stops(
     project_name: &str,
@@ -69,7 +147,7 @@ pub(super) fn build_six_stops(
     let find_page = |page: &str| tour.steps.iter().find(|s| s.page.as_deref() == Some(page));
 
     // Stop 1: What this project is.
-    let step1_text = find_page("about")
+    let mut step1_text = find_page("about")
         .map(|s| strip_robotic_folder_filler(&sanitize_plain_text(&s.text), project_name, parts))
         .unwrap_or_else(|| {
             strip_robotic_folder_filler(
@@ -78,7 +156,37 @@ pub(super) fn build_six_stops(
                 parts,
             )
         });
-    let step1_files = collect_entry_key_files(index, overview, 2);
+    let lead_nb = lead_notebook_topic(index);
+    if let Some((_, _, Some(ref topic))) = lead_nb {
+        if is_generic_template_readme(&step1_text) {
+            let summary_tail = strip_robotic_folder_filler(
+                &sanitize_plain_text(&index.summary_in(Voice::Spoken)),
+                project_name,
+                parts,
+            );
+            step1_text = format!(
+                "{project_name} studies {}. {summary_tail}",
+                topic.trim_end_matches('.')
+            );
+        }
+    }
+    let mut step1_files = collect_entry_key_files(index, overview, 2);
+    if let Some((nb_idx, nb_name, _)) = lead_nb {
+        let nb_id = index.nodes()[nb_idx].id.clone();
+        if !step1_files.iter().any(|f| f.id == nb_id) {
+            step1_files.insert(
+                0,
+                StoryKeyFile {
+                    id: nb_id.clone(),
+                    plain_role: sanitize_plain_text(&nb_name),
+                    file_name: nb_name,
+                    part_name: "notebook".to_string(),
+                    icon_path: crate::assets::icon_path_for_file(&nb_id),
+                },
+            );
+            step1_files.truncate(3);
+        }
+    }
     let stop1 = StoryStop {
         index: 0,
         title: "what this project is".to_string(),

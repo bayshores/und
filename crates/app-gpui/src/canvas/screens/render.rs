@@ -21,14 +21,14 @@ use super::obstacles::{frame_edge_toward, inflated, point_in_bounds};
 use super::table_card::{emit_table_card, fit_mono_text};
 use super::{
     FOOT_H, FOOT_RX, FOOT_RY, FRAME_BEZEL, FRAME_RADIUS, IMAGE_RADIUS, NOTE_HEIGHT, NOTE_SIZE,
-    PIN_FONT_SIZE, PIN_LINE_HEIGHT, PIN_POST_H, PIN_RADIUS, POST_HEIGHT, POST_WIDTH,
-    SCREEN_RISE_LEN, SCREEN_RISE_PX, SCREEN_RISE_START, SCREEN_RISE_STEP,
+    PIN_FONT_SIZE, PIN_LINE_HEIGHT, PIN_RADIUS, POST_HEIGHT, POST_WIDTH, SCREEN_RISE_LEN,
+    SCREEN_RISE_PX, SCREEN_RISE_START, SCREEN_RISE_STEP,
 };
 
 const DIM_PIN_ALPHA: f32 = 0.58;
 const DIM_CARD_ALPHA: f32 = 0.52;
 const PIN_RISE_PX: f32 = 10.0;
-const MAX_PIN_STEM_DIST: f32 = 44.0;
+const MAX_PIN_STEM_DIST: f32 = 160.0;
 const REVEAL_MIN_SCALE: f32 = 0.78;
 const REVEAL_SCALE_SPAN: f32 = 0.22;
 const REVEAL_MIN_ALPHA: f32 = 0.25;
@@ -67,6 +67,10 @@ pub(crate) struct ScreenEmit<'a> {
     /// Optional hard exclusion rectangle (e.g. centered Story floating bar)
     /// that NO visual card or compact pin may ever overlap.
     pub story_exclusion: Option<Bounds<f32>>,
+    /// Optional top-left overlay headline exclusion (Story/Quiz/Changes) that
+    /// keeps visual cards and pins off the beat title without shrinking the
+    /// center/right sky ceiling.
+    pub headline_exclusion: Option<Bounds<f32>>,
     /// Spring-damped previous origins for expanded visual cards (`PartsMemo`),
     /// preventing abrupt jumps across frames.
     pub screen_anchors: &'a [(i64, Pt)],
@@ -249,43 +253,38 @@ fn emit_compact_pin(
     };
     let pin_alpha = base_alpha * emphasis;
 
-    // Short vertical stem right down onto the block's roof (no spiderweb
-    // lines across the 3D scene, and never penetrating the Story bar).
-    let stem_top = point(
-        drawn.origin.x + drawn.size.width * 0.5,
-        drawn.origin.y + drawn.size.height,
-    );
+    // Crisp leader stem connecting the pin's nearest edge directly to its 3D
+    // block's roof anchor (never drawing a fake detached stub into empty air).
+    let stem_top = frame_edge_toward(drawn, pin.anchor);
     let anchor_in_story = input
         .story_exclusion
         .is_some_and(|sr| point_in_bounds(pin.anchor, sr));
     let anchor_dist = (pin.anchor.x - stem_top.x).hypot(pin.anchor.y - stem_top.y);
-    let stem_bottom = if !anchor_in_story && anchor_dist <= MAX_PIN_STEM_DIST {
-        pin.anchor
-    } else {
-        point(stem_top.x, (stem_top.y + PIN_POST_H).min(bottom_limit))
-    };
-    ops.push(DrawOp::Line {
-        from: stem_top,
-        to: stem_bottom,
-        width: if is_highlighted { 1.8 } else { 1.4 },
-        color: if is_highlighted {
-            input.colors.accent.opacity(0.9 * pin_alpha)
-        } else {
-            input.colors.text_quiet.opacity(0.65 * pin_alpha)
-        },
-        what,
-    });
-    ops.push(DrawOp::Ellipse {
-        center: stem_bottom,
-        rx: 2.2 * pin_alpha,
-        ry: 2.2 * pin_alpha,
-        color: if is_highlighted {
-            input.colors.accent.opacity(pin_alpha)
-        } else {
-            input.colors.accent.opacity(0.72 * pin_alpha)
-        },
-        what,
-    });
+    if !anchor_in_story && anchor_dist <= MAX_PIN_STEM_DIST {
+        let stem_bottom = point(pin.anchor.x, pin.anchor.y.min(bottom_limit + 36.0));
+        ops.push(DrawOp::Line {
+            from: stem_top,
+            to: stem_bottom,
+            width: if is_highlighted { 1.8 } else { 1.3 },
+            color: if is_highlighted {
+                input.colors.accent.opacity(0.9 * pin_alpha)
+            } else {
+                input.colors.text_quiet.opacity(0.62 * pin_alpha)
+            },
+            what,
+        });
+        ops.push(DrawOp::Ellipse {
+            center: stem_bottom,
+            rx: 2.2 * pin_alpha,
+            ry: 2.2 * pin_alpha,
+            color: if is_highlighted {
+                input.colors.accent.opacity(pin_alpha)
+            } else {
+                input.colors.accent.opacity(0.72 * pin_alpha)
+            },
+            what,
+        });
+    }
 
     let chip_fill = mix(input.colors.canvas, input.colors.slab.top, 0.42).opacity(0.92 * pin_alpha);
     emit_glass_bezel(

@@ -324,10 +324,17 @@ pub(crate) fn busy_shapes(
         // A line through a tag's words reads as crossed out.
         busy.push(Busy::from_rect(place.bounds, true, 60.0, true));
     }
-    // On the picture by feature, a note's line through the name of a block or a
-    // file reads as crossing it out, as through a tag.
+    // Every block name (and on feature views, file names too) must stay clear
+    // of callout note text and leader lines so notes never hug or cover names.
+    for &bounds in rest_names {
+        let padded = Bounds {
+            origin: point(bounds.origin.x - 4.0, bounds.origin.y - 4.0),
+            size: size(bounds.size.width + 8.0, bounds.size.height + 8.0),
+        };
+        busy.push(Busy::from_rect(padded, true, 400.0, true));
+    }
     if features::by_feature(scene) {
-        let mut names = rest_names.to_vec();
+        let mut names = Vec::new();
         for (g, ground) in scene.grounds.iter().enumerate() {
             for (s, slab) in ground.slabs.iter().enumerate() {
                 if matches!(slab.blocks.as_slice(), [only] if only.node == slab.file) || !slab.drawn
