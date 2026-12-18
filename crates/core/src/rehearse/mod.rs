@@ -92,9 +92,12 @@ impl Rng {
 pub(super) fn is_boilerplate_file(index: &GraphIndex, file_idx: usize) -> bool {
     let node = &index.nodes[file_idx];
     let name = node.name.to_ascii_lowercase();
-    let has_logic = index.children[file_idx]
-        .iter()
-        .any(|&child| matches!(index.nodes[child].kind, NodeKind::Function | NodeKind::Class));
+    let has_logic = index.children[file_idx].iter().any(|&child| {
+        matches!(
+            index.nodes[child].kind,
+            NodeKind::Function | NodeKind::Class
+        )
+    });
 
     if name == "__init__.py" && !has_logic {
         return true;
@@ -114,8 +117,7 @@ pub(super) fn is_boilerplate_file(index: &GraphIndex, file_idx: usize) -> bool {
         return true;
     }
     if !has_logic
-        && (node.loc.unwrap_or(0) == 0
-            || matches!(node.subkind.as_deref(), Some("html" | "css")))
+        && (node.loc.unwrap_or(0) == 0 || matches!(node.subkind.as_deref(), Some("html" | "css")))
     {
         return true;
     }

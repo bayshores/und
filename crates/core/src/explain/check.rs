@@ -544,9 +544,7 @@ pub(super) fn check_answer(
         &mut report,
     );
     let part_summaries = check_part_summaries(
-        answer
-            .get("part_summaries")
-            .or_else(|| answer.get("parts")),
+        answer.get("part_summaries").or_else(|| answer.get("parts")),
         map,
         &mut report,
     );

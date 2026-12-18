@@ -63,18 +63,9 @@ fn on_import_or_export(role: Role, node: Node, bytes: &[u8], facts: &mut FileFac
         }
         "using_directive" => {
             let raw = text(node, bytes).trim().trim_end_matches(';').trim();
-            let raw = raw
-                .strip_prefix("global")
-                .map(str::trim)
-                .unwrap_or(raw);
-            let raw = raw
-                .strip_prefix("using")
-                .map(str::trim)
-                .unwrap_or(raw);
-            let raw = raw
-                .strip_prefix("static")
-                .map(str::trim)
-                .unwrap_or(raw);
+            let raw = raw.strip_prefix("global").map(str::trim).unwrap_or(raw);
+            let raw = raw.strip_prefix("using").map(str::trim).unwrap_or(raw);
+            let raw = raw.strip_prefix("static").map(str::trim).unwrap_or(raw);
             if raw.is_empty() {
                 return;
             }

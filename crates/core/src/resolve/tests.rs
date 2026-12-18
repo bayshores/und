@@ -1082,7 +1082,13 @@ fn c_and_cpp_includes_and_calls_link_across_headers_and_sources() {
             "#include \"engine.hpp\"\n#include <vector>\nvoid run_app() { Engine *e = new Engine(); }\n",
         ),
     ]);
-    assert!(edge(&graph, "src/main.c", EdgeKind::Imports, "include/math_util.h").is_some());
+    assert!(edge(
+        &graph,
+        "src/main.c",
+        EdgeKind::Imports,
+        "include/math_util.h"
+    )
+    .is_some());
     assert_eq!(
         edge(
             &graph,
@@ -1146,7 +1152,13 @@ fn ruby_require_relative_and_lib_requires_link_across_files() {
             "require 'json'\nrequire_relative 'pricing'\nclass Checkout\n  def run\n    Pricing.total\n  end\nend\n",
         ),
     ]);
-    assert!(edge(&graph, "lib/checkout.rb", EdgeKind::Imports, "lib/pricing.rb").is_some());
+    assert!(edge(
+        &graph,
+        "lib/checkout.rb",
+        EdgeKind::Imports,
+        "lib/pricing.rb"
+    )
+    .is_some());
     assert_eq!(
         edge(
             &graph,
@@ -1374,6 +1386,10 @@ fn modern_extensions_are_classified_and_never_dropped() {
         ("proto/service.proto", "protobuf"),
         ("infra/main.tf", "terraform"),
     ] {
-        assert_eq!(classify(path), Some(FileClass::OtherCode(expected)), "{path}");
+        assert_eq!(
+            classify(path),
+            Some(FileClass::OtherCode(expected)),
+            "{path}"
+        );
     }
 }

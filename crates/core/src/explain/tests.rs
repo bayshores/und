@@ -356,7 +356,11 @@ fn batched_ways_cut_calls_and_enforce_exact_line_verification() {
         "running-gamma".to_string(),
     ];
     let batches = pack_way_batches(&index, &store, &root, &keys).unwrap();
-    assert_eq!(batches.len(), 1, "3 small features should pack into 1 batch");
+    assert_eq!(
+        batches.len(),
+        1,
+        "3 small features should pack into 1 batch"
+    );
     assert_eq!(batches[0].0, keys);
     assert!(batches[0].1.text.len() <= TASK_CHAR_LIMIT);
 

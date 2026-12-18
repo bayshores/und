@@ -273,10 +273,7 @@ fn find_tag_close(bytes: &[u8], mut i: usize) -> Option<usize> {
 fn find_closing_tag(bytes: &[u8], from: usize, tag: &[u8]) -> Option<(usize, usize)> {
     let mut i = from;
     while i + 2 + tag.len() <= bytes.len() {
-        if bytes[i] == b'<'
-            && bytes[i + 1] == b'/'
-            && matches_tag_name(bytes, i + 2, tag)
-        {
+        if bytes[i] == b'<' && bytes[i + 1] == b'/' && matches_tag_name(bytes, i + 2, tag) {
             if let Some(close) = bytes[i + 2 + tag.len()..].iter().position(|&b| b == b'>') {
                 return Some((i, i + 2 + tag.len() + close + 1));
             }
@@ -427,13 +424,14 @@ fn collect_template_components(source: &str, excluded: &[(usize, usize)], refs: 
         if bytes[i] == b'<' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_uppercase() {
             let start = i + 1;
             let mut end = start + 1;
-            while end < bytes.len()
-                && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_')
-            {
+            while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
                 end += 1;
             }
             let boundary_ok = end == bytes.len()
-                || matches!(bytes[end], b' ' | b'\t' | b'\r' | b'\n' | b'>' | b'/' | b'.');
+                || matches!(
+                    bytes[end],
+                    b' ' | b'\t' | b'\r' | b'\n' | b'>' | b'/' | b'.'
+                );
             if boundary_ok {
                 let name = &source[start..end];
                 refs.push(Ref {

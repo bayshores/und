@@ -105,10 +105,7 @@ pub fn apply_ways_batch_in_run(
 ) -> Result<Vec<(String, std::result::Result<ExplainReport, String>)>> {
     let entries: Vec<serde_json::Map<String, Value>> = match find_answer(text, "ways") {
         Ok(object) => match object.get("ways").and_then(Value::as_array) {
-            Some(list) => list
-                .iter()
-                .filter_map(|v| v.as_object().cloned())
-                .collect(),
+            Some(list) => list.iter().filter_map(|v| v.as_object().cloned()).collect(),
             None => {
                 return Ok(keys
                     .iter()
@@ -121,7 +118,12 @@ pub fn apply_ways_batch_in_run(
             Err(_) => {
                 return Ok(keys
                     .iter()
-                    .map(|k| (k.clone(), Err(format!("the answer was refused: {batch_err}"))))
+                    .map(|k| {
+                        (
+                            k.clone(),
+                            Err(format!("the answer was refused: {batch_err}")),
+                        )
+                    })
                     .collect());
             }
         },

@@ -782,7 +782,8 @@ fn format_report(report: &ScanReport) -> String {
         let _ = writeln!(out, "\n{line}");
     }
 
-    if let Some(line) = format_skipped_binary(&report.skipped_binary, &report.skipped_binary_reasons)
+    if let Some(line) =
+        format_skipped_binary(&report.skipped_binary, &report.skipped_binary_reasons)
     {
         let _ = writeln!(out, "\n{line}");
     }

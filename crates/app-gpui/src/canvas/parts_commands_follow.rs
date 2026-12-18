@@ -835,12 +835,11 @@ fn the_line_under_the_headline_comes_after_it() {
     let colors = colors();
     // Build a multi-page CLI tool (> 18 visible commands) so page 1 always
     // carries a "more commands" subtitle independently of `und`'s own CLI count.
-    let root = std::env::temp_dir().join(format!(
-        "und-multipage-cli-{}",
-        std::process::id()
-    ));
+    let root = std::env::temp_dir().join(format!("und-multipage-cli-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
-    let mut main_py = String::from("import click\nfrom lib import core\n\n@click.group()\ndef cli():\n    pass\n\n");
+    let mut main_py = String::from(
+        "import click\nfrom lib import core\n\n@click.group()\ndef cli():\n    pass\n\n",
+    );
     for i in 1..=21 {
         main_py.push_str(&format!(
             "@cli.command(\"cmd{i:02}\")\ndef run_cmd_{i:02}():\n    core.work()\n\n"

@@ -762,8 +762,7 @@ fn aggregated_class_links(
         }
         let key = (cand.id.clone(), cand.edge_kind);
         match map.get(&key) {
-            Some(prev) if rank(prev.confidence, prev.line) <= rank(cand.confidence, cand.line) => {
-            }
+            Some(prev) if rank(prev.confidence, prev.line) <= rank(cand.confidence, cand.line) => {}
             _ => {
                 map.insert(key, cand);
             }
@@ -796,7 +795,10 @@ fn aggregated_class_links(
         }
     }
 
-    (out_map.into_values().collect(), in_map.into_values().collect())
+    (
+        out_map.into_values().collect(),
+        in_map.into_values().collect(),
+    )
 }
 
 /// `a, b, c and 4 more`
@@ -1038,10 +1040,8 @@ mod tests {
 
     #[test]
     fn about_a_class_aggregates_child_method_uses_and_used_by() {
-        let root = std::env::temp_dir().join(format!(
-            "und-answers-class-agg-{}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("und-answers-class-agg-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("src")).unwrap();
         std::fs::write(

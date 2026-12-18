@@ -5765,97 +5765,98 @@ fn build_frame_inner(input: &FrameInput, measure: &dyn Measure) -> Frame {
     let mut picked_name = None;
     if following.is_none() {
         if let Some(said) = explained.and_then(|ex| ex.words) {
-        let names_start = ops.len();
-        let boxes = looks::feature_name_ops(
-            &mut ops,
-            scene,
-            &view,
-            said,
-            colors,
-            measure,
-            typed_name,
-            |g| {
-                // With the lights on, the name of a feature not lit yet is
-                // dim.
-                let dim = match (lights, scene.grounds[g].feature) {
-                    (Some(lights), Some(f)) if !lights.lit_features.contains(&f) => UNLIT_NAME,
-                    _ => 1.0,
-                };
-                dim * if rm || transition_matched.is_some() {
-                    1.0
-                } else {
-                    crate::anim::ease_out_cubic(
-                        ((t - (GROUND_NAME_START + 0.08 * g as f32)) / 0.4).clamp(0.0, 1.0),
-                    )
-                }
-            },
-        );
-        // Apply smooth hover/press/cannot feel to feature names using the
-        // shared `ItemTracker` beats (color-only under Motion: Less).
-        for op in &mut ops[names_start..] {
-            if let DrawOp::Text {
-                at,
-                color,
-                what: Thing::FeatureName(g),
-                ..
-            } = op
-            {
-                let beat = item_beat(Target::Feature(*g)).unwrap_or_default();
-                let lit = item_lit(Target::Feature(*g), pointed == Some(Target::Feature(*g)));
-                if lit > 0.01 {
-                    *color = mix(*color, colors.white, 0.32 * lit);
-                }
-                if !rm {
-                    at.y -= FEATURE_NAME_HOVER_LIFT_PX * beat.lit
-                        - FEATURE_NAME_PRESS_SINK_PX * beat.sink;
-                }
-                if let Some(ms) = beat.cannot_since {
-                    at.x += cannot_shake_dx(ms, rm);
-                    let dip = cannot_dip(ms);
-                    *color = color.opacity((1.0 - 0.45 * dip).clamp(0.25, 1.0));
+            let names_start = ops.len();
+            let boxes = looks::feature_name_ops(
+                &mut ops,
+                scene,
+                &view,
+                said,
+                colors,
+                measure,
+                typed_name,
+                |g| {
+                    // With the lights on, the name of a feature not lit yet is
+                    // dim.
+                    let dim = match (lights, scene.grounds[g].feature) {
+                        (Some(lights), Some(f)) if !lights.lit_features.contains(&f) => UNLIT_NAME,
+                        _ => 1.0,
+                    };
+                    dim * if rm || transition_matched.is_some() {
+                        1.0
+                    } else {
+                        crate::anim::ease_out_cubic(
+                            ((t - (GROUND_NAME_START + 0.08 * g as f32)) / 0.4).clamp(0.0, 1.0),
+                        )
+                    }
+                },
+            );
+            // Apply smooth hover/press/cannot feel to feature names using the
+            // shared `ItemTracker` beats (color-only under Motion: Less).
+            for op in &mut ops[names_start..] {
+                if let DrawOp::Text {
+                    at,
+                    color,
+                    what: Thing::FeatureName(g),
+                    ..
+                } = op
+                {
+                    let beat = item_beat(Target::Feature(*g)).unwrap_or_default();
+                    let lit = item_lit(Target::Feature(*g), pointed == Some(Target::Feature(*g)));
+                    if lit > 0.01 {
+                        *color = mix(*color, colors.white, 0.32 * lit);
+                    }
+                    if !rm {
+                        at.y -= FEATURE_NAME_HOVER_LIFT_PX * beat.lit
+                            - FEATURE_NAME_PRESS_SINK_PX * beat.sink;
+                    }
+                    if let Some(ms) = beat.cannot_since {
+                        at.x += cannot_shake_dx(ms, rm);
+                        let dip = cannot_dip(ms);
+                        *color = color.opacity((1.0 - 0.45 * dip).clamp(0.25, 1.0));
+                    }
                 }
             }
-        }
-        // A name the window would cut (the view frames a walked
-        // feature's stops) is left out whole, and so is one that falls into
-        // the top line or the keys.
-        let width = fit_width.unwrap_or(room.0);
-        let cut: Vec<usize> = boxes
-            .iter()
-            .filter(|(_, area)| {
-                area.origin.x < 0.0
-                    || area.origin.x + area.size.width > width
-                    || (mode.walk_view.is_some() && !inside_picture(area))
-            })
-            .map(|(g, _)| *g)
-            .collect();
-        ops.retain(
+            // A name the window would cut (the view frames a walked
+            // feature's stops) is left out whole, and so is one that falls into
+            // the top line or the keys.
+            let width = fit_width.unwrap_or(room.0);
+            let cut: Vec<usize> = boxes
+                .iter()
+                .filter(|(_, area)| {
+                    area.origin.x < 0.0
+                        || area.origin.x + area.size.width > width
+                        || (mode.walk_view.is_some() && !inside_picture(area))
+                })
+                .map(|(g, _)| *g)
+                .collect();
+            ops.retain(
             |op| !matches!(op, DrawOp::Text { what: Thing::FeatureName(g), .. } if cut.contains(g)),
         );
-        let mut boxes: Vec<(usize, Bounds<f32>)> = boxes
-            .into_iter()
-            .filter(|(g, _)| !cut.contains(g))
-            .collect();
-        // Screen-space vertical de-overlap pass: prevent orbited feature names
-        // from smashing into an unreadable pile or entering the top-left
-        // headline safe zone.
-        if mode.walk_view.is_none() {
-            deoverlap_feature_names(
-                &mut boxes,
-                &mut ops[names_start..],
-                line_bounds,
-                room.1 - PICTURE_BOTTOM,
-            );
-        }
-        picked_name = edit.and_then(|edit| boxes.iter().find(|(g, _)| *g == edit.ground).copied());
-        // A click on a feature's name walks it.
-        for (g, area) in boxes {
-            hits.push(Hit {
-                target: Target::Feature(g),
-                area,
-                group: 0,
-            });
-        }
+            let mut boxes: Vec<(usize, Bounds<f32>)> = boxes
+                .into_iter()
+                .filter(|(g, _)| !cut.contains(g))
+                .collect();
+            // Screen-space vertical de-overlap pass: prevent orbited feature names
+            // from smashing into an unreadable pile or entering the top-left
+            // headline safe zone.
+            if mode.walk_view.is_none() {
+                deoverlap_feature_names(
+                    &mut boxes,
+                    &mut ops[names_start..],
+                    line_bounds,
+                    room.1 - PICTURE_BOTTOM,
+                );
+            }
+            picked_name =
+                edit.and_then(|edit| boxes.iter().find(|(g, _)| *g == edit.ground).copied());
+            // A click on a feature's name walks it.
+            for (g, area) in boxes {
+                hits.push(Hit {
+                    target: Target::Feature(g),
+                    area,
+                    group: 0,
+                });
+            }
         }
     }
 
@@ -13743,10 +13744,7 @@ def delete_item():
     fn walkthrough_hides_unwalked_feature_names_when_code_tray_is_open() {
         let (_, picture) = crate::canvas::parts::sample::explained("walk-no-stray-heading", |_| {});
         let features = picture.features.as_ref().expect("explained features");
-        let way = features
-            .walks
-            .first()
-            .expect("explained feature way");
+        let way = features.walks.first().expect("explained feature way");
         let colors = colors();
 
         let frame = build_frame(
@@ -13798,7 +13796,9 @@ def delete_item():
 
     #[test]
     fn quiz_badges_skip_ground_fallback_targets_and_only_pin_visible_blocks() {
-        use crate::canvas::parts::{ChoiceVisual, FocusTarget, QuizChoiceMark, QuizFocus, TabFocus};
+        use crate::canvas::parts::{
+            ChoiceVisual, FocusTarget, QuizChoiceMark, QuizFocus, TabFocus,
+        };
         let picture = picture();
         let colors = colors();
         let visible_block = BlockRef {

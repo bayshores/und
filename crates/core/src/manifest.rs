@@ -497,18 +497,12 @@ pub fn manifest_description(file_name: &str, text: &str) -> Option<String> {
 ///
 /// Skips shebangs, license/copyright headers, linter pragmas, and blank lines.
 pub fn top_doc_comment(path: &str, text: &str) -> Option<String> {
-    let ext = path
-        .rsplit('.')
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
+    let ext = path.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
     let raw = match ext.as_str() {
         "rs" => extract_rust_module_doc(text),
         "py" => extract_python_docstring(text),
-        "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "go" | "java" | "c" | "h" | "cpp"
-        | "cc" | "cxx" | "hpp" | "hh" | "cs" | "php" | "swift" | "kt" => {
-            extract_c_style_top_doc(text)
-        }
+        "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "go" | "java" | "c" | "h" | "cpp" | "cc"
+        | "cxx" | "hpp" | "hh" | "cs" | "php" | "swift" | "kt" => extract_c_style_top_doc(text),
         _ => None,
     }?;
     let cleaned = plain(&raw);
@@ -1260,8 +1254,11 @@ You build a project with AI coding agents, and the project works.
         );
 
         assert_eq!(
-            top_doc_comment("src/lib.rs", "//! Core indexing and graph search.\n\npub mod a;\n")
-                .as_deref(),
+            top_doc_comment(
+                "src/lib.rs",
+                "//! Core indexing and graph search.\n\npub mod a;\n"
+            )
+            .as_deref(),
             Some("Core indexing and graph search.")
         );
         assert_eq!(
@@ -1297,8 +1294,11 @@ You build a project with AI coding agents, and the project works.
             r#"{"name":"@ua/core","description":"Core graph engine for the workspace."}"#,
         )
         .unwrap();
-        std::fs::write(root.join("packages/viewer/package.json"), r#"{"name":"@ua/viewer"}"#)
-            .unwrap();
+        std::fs::write(
+            root.join("packages/viewer/package.json"),
+            r#"{"name":"@ua/viewer"}"#,
+        )
+        .unwrap();
         std::fs::write(
             root.join("packages/viewer/src/index.ts"),
             "/** Interactive browser map viewer for scanned graphs. */\nexport const start = () => {};\n",

@@ -108,7 +108,9 @@ pub(super) fn symbol_gives_away(question_label: &str, answer_label: &str) -> boo
     if q_full == a_full {
         return true;
     }
-    if q_full.len() >= 4 && a_full.len() >= 4 && (q_full.contains(&a_full) || a_full.contains(&q_full))
+    if q_full.len() >= 4
+        && a_full.len() >= 4
+        && (q_full.contains(&a_full) || a_full.contains(&q_full))
     {
         return true;
     }
@@ -231,7 +233,12 @@ impl Maker<'_> {
         }
         let as_file = matches!(
             kind,
-            "defined_in" | "imports" | "affected" | "entry_point" | "part_bridge" | "hub_dependents"
+            "defined_in"
+                | "imports"
+                | "affected"
+                | "entry_point"
+                | "part_bridge"
+                | "hub_dependents"
         );
         let choice = |node: usize| Choice {
             label: if as_file {
@@ -675,9 +682,7 @@ impl Maker<'_> {
             self.index.layer_of(src_file)?,
             self.index.layer_of(dst_file)?,
         );
-        if !from_part.kind.is_program()
-            || !to_part.kind.is_program()
-            || from_part.id == to_part.id
+        if !from_part.kind.is_program() || !to_part.kind.is_program() || from_part.id == to_part.id
         {
             return None;
         }
@@ -691,9 +696,7 @@ impl Maker<'_> {
         };
         let from_label = part_label(from_part);
         let to_label = part_label(to_part);
-        let on_line = line
-            .map(|l| format!(" on line {l}"))
-            .unwrap_or_default();
+        let on_line = line.map(|l| format!(" on line {l}")).unwrap_or_default();
 
         if is_request {
             let wrong = self.pick_wrong(rng, &self.files, dst_file, Some(src_file), true, |d| {
@@ -1037,7 +1040,12 @@ impl GraphIndex {
             let on_tour = seen(src) || seen(dst);
             let hub_score = self.file_of[dst].map_or(0, |f| self.users[f])
                 + self.file_of[src].map_or(0, |f| self.users[f]);
-            (!cross_part, !on_tour, !cross_file, std::cmp::Reverse(hub_score))
+            (
+                !cross_part,
+                !on_tour,
+                !cross_file,
+                std::cmp::Reverse(hub_score),
+            )
         };
         bridge_facts.sort_by_key(|&(src, dst, is_req, _)| (!is_req, arch_rank(src, dst)));
         for facts in [
@@ -1050,10 +1058,8 @@ impl GraphIndex {
         }
         defined.sort_by_key(|&node| !seen(node));
 
-        let mut entry_pool: Vec<usize> = entry_files_vec
-            .into_iter()
-            .filter(|&f| wanted(f))
-            .collect();
+        let mut entry_pool: Vec<usize> =
+            entry_files_vec.into_iter().filter(|&f| wanted(f)).collect();
         rng.shuffle(&mut entry_pool);
 
         let mut hub_pool: Vec<usize> = substantive_files

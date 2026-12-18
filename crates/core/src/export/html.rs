@@ -359,10 +359,7 @@ impl GraphIndex {
                     .chapters
                     .iter()
                     .map(|ch| {
-                        let part_id = ch
-                            .files
-                            .iter()
-                            .find_map(|f| part_for_node(f));
+                        let part_id = ch.files.iter().find_map(|f| part_for_node(f));
                         HtmlStoryChapter {
                             title: soft_prose(&ch.title),
                             summary: soft_prose(&ch.summary),

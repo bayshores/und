@@ -773,7 +773,8 @@ pub(crate) mod tests {
         let store = Store::open(&db).unwrap();
         let index = GraphIndex::new(store.load_graph().unwrap());
         let picture = if name == "und" {
-            let requests = und_core::requests::requests_in_store(&index, &store).unwrap_or_default();
+            let requests =
+                und_core::requests::requests_in_store(&index, &store).unwrap_or_default();
             PartsPicture::of_commands(&index, &store, &requests, name, root)
         } else {
             PartsPicture::from_store(&index, &store, name, root)

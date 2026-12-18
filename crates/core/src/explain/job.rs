@@ -846,7 +846,8 @@ impl Job {
                                     }
                                     Err(reason)
                                         if any_stored
-                                            && reason == "the batch answer left this feature out" =>
+                                            && reason
+                                                == "the batch answer left this feature out" =>
                                     {
                                         retry_keys.push(key);
                                     }

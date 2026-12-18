@@ -35,14 +35,12 @@ impl CCppResolver {
 
     pub fn resolve(&self, source: &str, importer: &str) -> ImportTarget {
         let trimmed = source.trim();
-        let (is_system, raw) = if let Some(inner) = trimmed
-            .strip_prefix('<')
-            .and_then(|s| s.strip_suffix('>'))
-        {
-            (true, inner.trim())
-        } else {
-            (false, trimmed.trim_matches('"'))
-        };
+        let (is_system, raw) =
+            if let Some(inner) = trimmed.strip_prefix('<').and_then(|s| s.strip_suffix('>')) {
+                (true, inner.trim())
+            } else {
+                (false, trimmed.trim_matches('"'))
+            };
         if raw.is_empty() {
             return ImportTarget::External;
         }
@@ -97,7 +95,9 @@ impl CCppResolver {
 
 fn is_c_cpp_path(path: &str) -> bool {
     matches!(
-        path.rsplit_once('.').map(|(_, ext)| ext.to_ascii_lowercase()).as_deref(),
+        path.rsplit_once('.')
+            .map(|(_, ext)| ext.to_ascii_lowercase())
+            .as_deref(),
         Some("c" | "h" | "cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx")
     )
 }
@@ -164,7 +164,10 @@ impl JvmResolver {
 
         // Standard library prefixes are always external.
         let first = raw.split('.').next().unwrap_or("");
-        if matches!(first, "java" | "javax" | "jakarta" | "kotlin" | "kotlinx" | "android" | "androidx") {
+        if matches!(
+            first,
+            "java" | "javax" | "jakarta" | "kotlin" | "kotlinx" | "android" | "androidx"
+        ) {
             return ImportTarget::External;
         }
         if self.known_roots.contains(first) {
@@ -254,19 +257,19 @@ impl CSharpResolver {
         loop {
             let cs_file = format!("{candidate}.cs");
             let cs_suffix = format!("/{cs_file}");
-            if let Some(found) = self
-                .files
-                .iter()
-                .find(|p| p.eq_ignore_ascii_case(&cs_file) || p.to_ascii_lowercase().ends_with(&cs_suffix.to_ascii_lowercase()))
-            {
+            if let Some(found) = self.files.iter().find(|p| {
+                p.eq_ignore_ascii_case(&cs_file)
+                    || p.to_ascii_lowercase()
+                        .ends_with(&cs_suffix.to_ascii_lowercase())
+            }) {
                 return ImportTarget::File(found.clone());
             }
             let dir_suffix = format!("/{candidate}");
-            if let Some(folder) = self
-                .folders
-                .iter()
-                .find(|d| d.eq_ignore_ascii_case(candidate) || d.to_ascii_lowercase().ends_with(&dir_suffix.to_ascii_lowercase()))
-            {
+            if let Some(folder) = self.folders.iter().find(|d| {
+                d.eq_ignore_ascii_case(candidate)
+                    || d.to_ascii_lowercase()
+                        .ends_with(&dir_suffix.to_ascii_lowercase())
+            }) {
                 return ImportTarget::Folder(folder.clone());
             }
             match candidate.split_once('/') {
@@ -459,11 +462,9 @@ impl PhpResolver {
                 }
             }
             let lower_suffix = format!("/{php_file}").to_ascii_lowercase();
-            if let Some(found) = self
-                .all_php
-                .iter()
-                .find(|p| p.to_ascii_lowercase().ends_with(&lower_suffix) || p.eq_ignore_ascii_case(&php_file))
-            {
+            if let Some(found) = self.all_php.iter().find(|p| {
+                p.to_ascii_lowercase().ends_with(&lower_suffix) || p.eq_ignore_ascii_case(&php_file)
+            }) {
                 return ImportTarget::File(found.clone());
             }
             match candidate.split_once('/') {

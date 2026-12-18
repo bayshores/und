@@ -707,7 +707,11 @@ pub(crate) fn spoken_description(part: &Part) -> String {
         let spoken = lower_first_char(sentence);
         if !spoken.is_empty() {
             return match part.made_with {
-                Some(name) if !spoken.to_ascii_lowercase().contains(&name.to_ascii_lowercase()) => {
+                Some(name)
+                    if !spoken
+                        .to_ascii_lowercase()
+                        .contains(&name.to_ascii_lowercase()) =>
+                {
                     format!("{spoken}, made with {name}")
                 }
                 _ => spoken,

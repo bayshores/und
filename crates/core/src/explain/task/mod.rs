@@ -1035,7 +1035,7 @@ mod tests {
     fn the_estimate_adds_up_its_parts() {
         let task_a = "x".repeat(4000); // 1,000 tokens
         let task_b = "y".repeat(2002); // 501 tokens
-        // 3 features batched into 1 task B call -> 2 calls total (1 task A + 1 task B batch).
+                                       // 3 features batched into 1 task B call -> 2 calls total (1 task A + 1 task B batch).
         let estimate = add_up(tokens(&task_a), 3, &[tokens(&task_b)], 2_000);
         assert_eq!(estimate.task_a, 1_000);
         assert_eq!(estimate.tasks_b, 501);

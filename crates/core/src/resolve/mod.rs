@@ -33,7 +33,9 @@ use crate::model::{
     ImportKind, Node, NodeKind, Ref, RefKind,
 };
 use go::GoResolver;
-use polyglot::{CCppResolver, CSharpResolver, JvmResolver, PhpResolver, RubyResolver, SwiftResolver};
+use polyglot::{
+    CCppResolver, CSharpResolver, JvmResolver, PhpResolver, RubyResolver, SwiftResolver,
+};
 use python::PythonResolver;
 use rust::{RustResolver, Start};
 use tsjs::{dir_of, ImportTarget, TsJsResolver};
@@ -870,8 +872,7 @@ impl<'a> Linker<'a> {
         for (import_index, import) in imports.iter().enumerate() {
             let binds = matches!(import.kind, ImportKind::Import | ImportKind::Require)
                 || (import.kind == ImportKind::ReExport && lang == Some(Lang::Rust));
-            let is_wildcard =
-                binds && import.names.iter().any(|n| n.name == "*" && n.local == "*");
+            let is_wildcard = binds && import.names.iter().any(|n| n.name == "*" && n.local == "*");
             if !is_wildcard {
                 continue;
             }
@@ -1427,7 +1428,8 @@ impl<'a> Linker<'a> {
                 near.extend(target);
                 if let ImportTarget::Folder(dir) = &self.import_targets[file][import_index] {
                     if let Some(lang) = self.lang(file) {
-                        if let Some(&package) = self.package_of_dir.get(&(family(lang), dir.as_str()))
+                        if let Some(&package) =
+                            self.package_of_dir.get(&(family(lang), dir.as_str()))
                         {
                             near.extend(self.packages[package].iter().copied());
                         }

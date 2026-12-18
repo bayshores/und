@@ -46,11 +46,7 @@ fn receiver_type(def_node: Node, bytes: &[u8]) -> Option<String> {
                 let inner = decl.child_by_field_name("declarator")?;
                 if inner.kind() == "qualified_identifier" {
                     let scope = inner.child_by_field_name("scope")?;
-                    let scope_text = text(scope, bytes)
-                        .split('<')
-                        .next()
-                        .unwrap_or("")
-                        .trim();
+                    let scope_text = text(scope, bytes).split('<').next().unwrap_or("").trim();
                     if !scope_text.is_empty() {
                         return Some(scope_text.to_string());
                     }
@@ -66,9 +62,7 @@ fn receiver_type(def_node: Node, bytes: &[u8]) -> Option<String> {
 fn receiver(node: Node, bytes: &[u8]) -> String {
     match node.kind() {
         "this" => "this".to_string(),
-        "identifier" | "namespace_identifier" | "type_identifier" => {
-            text(node, bytes).to_string()
-        }
+        "identifier" | "namespace_identifier" | "type_identifier" => text(node, bytes).to_string(),
         "pointer_expression" | "parenthesized_expression" => node
             .named_child(0)
             .map(|inner| receiver(inner, bytes))

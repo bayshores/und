@@ -143,7 +143,13 @@ impl Rect {
     }
 }
 
-fn cubic_point(p0: (f64, f64), p1: (f64, f64), p2: (f64, f64), p3: (f64, f64), t: f64) -> (f64, f64) {
+fn cubic_point(
+    p0: (f64, f64),
+    p1: (f64, f64),
+    p2: (f64, f64),
+    p3: (f64, f64),
+    t: f64,
+) -> (f64, f64) {
     let u = 1.0 - t;
     let uu = u * u;
     let tt = t * t;
@@ -369,7 +375,8 @@ impl GraphIndex {
             }
             let pill_rect = Rect {
                 x: (chosen.0 - pill_w / 2.0).clamp(6.0, (width - pill_w - 6.0).max(6.0)),
-                y: (chosen.1 - pill_h / 2.0).clamp(HEADER - 4.0, (height - pill_h - 6.0).max(HEADER - 4.0)),
+                y: (chosen.1 - pill_h / 2.0)
+                    .clamp(HEADER - 4.0, (height - pill_h - 6.0).max(HEADER - 4.0)),
                 w: pill_w,
                 h: pill_h,
             };

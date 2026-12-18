@@ -625,7 +625,9 @@ pub(crate) fn place_ground_name(
         let nearer_other = ground_hulls
             .iter()
             .filter(|(idx, _)| *idx != g)
-            .any(|(_, h)| (label_mid.x - h.center.x).hypot(label_mid.y - h.center.y) + 8.0 < own_dist);
+            .any(|(_, h)| {
+                (label_mid.x - h.center.x).hypot(label_mid.y - h.center.y) + 8.0 < own_dist
+            });
         let neighbor_penalty = if nearer_other { 260.0 } else { 0.0 };
         let dist = 0.65 * own_dist + 0.35 * pref_dist + bias + neighbor_penalty;
         if best.is_none_or(|(b, _)| dist < b) {
@@ -638,9 +640,10 @@ pub(crate) fn place_ground_name(
     //    or below the bottom action buttons).
     let clamped_pref = point(
         preferred.x.clamp(EDGE, (room.0 - EDGE - width).max(EDGE)),
-        preferred
-            .y
-            .clamp(top_limit, (bottom_limit - GROUND_NAME_HEIGHT).max(top_limit)),
+        preferred.y.clamp(
+            top_limit,
+            (bottom_limit - GROUND_NAME_HEIGHT).max(top_limit),
+        ),
     );
     consider(clamped_pref, 4.0);
 

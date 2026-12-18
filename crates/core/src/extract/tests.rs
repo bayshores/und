@@ -2000,7 +2000,11 @@ ALTER TABLE orders ADD COLUMN total INT;
 "#;
     let facts = extract(Grammar::Sql, sql_src).unwrap();
     assert_eq!(facts.doc.as_deref(), Some("Core commerce schema."));
-    let defs: Vec<(&str, DefKind)> = facts.defs.iter().map(|d| (d.name.as_str(), d.kind)).collect();
+    let defs: Vec<(&str, DefKind)> = facts
+        .defs
+        .iter()
+        .map(|d| (d.name.as_str(), d.kind))
+        .collect();
     assert_eq!(
         defs,
         [

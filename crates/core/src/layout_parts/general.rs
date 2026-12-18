@@ -294,7 +294,8 @@ fn build_clustered_scene(
                     )
                 });
                 let remaining_slabs = max_slabs.saturating_sub(kept_files.len() + 1);
-                let reserve_for_rest = remaining_slabs.min(ranked.len().saturating_sub(kept_files.len() + 1));
+                let reserve_for_rest =
+                    remaining_slabs.min(ranked.len().saturating_sub(kept_files.len() + 1));
                 let budget = max_blocks_per_ground
                     .saturating_sub(kept_blocks_total)
                     .saturating_sub(reserve_for_rest)
@@ -545,10 +546,21 @@ fn partition_general_banks(
                 total += fwd + rev;
             }
         }
-        let kind_score: i32 = s.iter().map(|&g| sender_kind_score(groups[g].kind)).sum::<i32>()
-            - a.iter().map(|&g| sender_kind_score(groups[g].kind)).sum::<i32>();
+        let kind_score: i32 = s
+            .iter()
+            .map(|&g| sender_kind_score(groups[g].kind))
+            .sum::<i32>()
+            - a.iter()
+                .map(|&g| sender_kind_score(groups[g].kind))
+                .sum::<i32>();
         let prefer_pyramid = s.len() <= a.len();
-        let key = (directed, total, kind_score, prefer_pyramid, Reverse(s.clone()));
+        let key = (
+            directed,
+            total,
+            kind_score,
+            prefer_pyramid,
+            Reverse(s.clone()),
+        );
         if best.as_ref().is_none_or(|(best_key, _, _)| key > *best_key) {
             best = Some((key, s, a));
         }
@@ -617,7 +629,10 @@ fn order_general_banks(
                     }
                 }
             }
-            if best.as_ref().is_none_or(|(best_cost, _, _)| cost < *best_cost) {
+            if best
+                .as_ref()
+                .is_none_or(|(best_cost, _, _)| cost < *best_cost)
+            {
                 best = Some((cost, sp.clone(), ap.clone()));
             }
         }
@@ -706,7 +721,9 @@ fn select_clustered_bridges(
             }
             ans_files.insert(cand.to_file);
             per_sender_target.insert((cand.from_group, cand.to_node));
-            *per_pair.entry((cand.from_group, cand.to_group)).or_default() += 1;
+            *per_pair
+                .entry((cand.from_group, cand.to_group))
+                .or_default() += 1;
             *per_target.entry(cand.to_node).or_default() += 1;
             used[idx] = true;
             chosen.push(GeneralBridge {

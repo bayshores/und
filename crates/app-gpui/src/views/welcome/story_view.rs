@@ -511,8 +511,7 @@ impl ShellWindow {
         };
         let (stop, is_last_step) = {
             let state = story.read(cx);
-            let is_last =
-                state.total_steps() == 0 || state.current_step + 1 >= state.total_steps();
+            let is_last = state.total_steps() == 0 || state.current_step + 1 >= state.total_steps();
             (state.current_stop().clone(), is_last)
         };
         let sheet = sheet.clone();

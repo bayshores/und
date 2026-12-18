@@ -513,7 +513,10 @@ fn the_estimate_counts_the_real_texts_within_a_margin_of_a_rough_count() {
         let before = estimate(&index, &store, &project.root, 1_000).unwrap();
         assert!(before.assumed);
         assert!(before.features >= 1 && before.features <= 5);
-        assert!(before.calls <= 3, "batched estimate should stay <= 3 calls: {before:?}");
+        assert!(
+            before.calls <= 3,
+            "batched estimate should stay <= 3 calls: {before:?}"
+        );
         assert_eq!(before.task_a, project.task_a().input_tokens);
 
         apply_features(&mut store, &answer(answer_file), "Claude Code").unwrap();

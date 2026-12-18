@@ -347,9 +347,7 @@ fn general_ways(
                 .map(StopOn::Block)
                 .unwrap_or(StopOn::Slab(bridge.from_slab));
             let to_on = StopOn::Block(bridge.to_block);
-            let from_starts = bridge
-                .from_block
-                .is_some_and(|at| scene.block(at).starts);
+            let from_starts = bridge.from_block.is_some_and(|at| scene.block(at).starts);
 
             let from_said = if from_name == to_name {
                 format!("{from_part} connects to {to_part} through {from_name}")
@@ -8095,10 +8093,7 @@ mod feature_screens {
     #[test]
     fn hybrid_repo_with_desktop_app_and_cli_uses_general_archipelago_not_commands() {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
-        let db = std::env::temp_dir().join(format!(
-            "und-hybrid-crates-{}.db",
-            std::process::id()
-        ));
+        let db = std::env::temp_dir().join(format!("und-hybrid-crates-{}.db", std::process::id()));
         und_core::scan(&und_core::ScanOptions {
             root: root.clone(),
             db_path: Some(db.clone()),
@@ -8118,7 +8113,10 @@ mod feature_screens {
             picture.commands.is_none(),
             "CLI commands view must not hijack hybrid repo `und` with a GPUI desktop app"
         );
-        assert!(picture.general, "hybrid repo `und` uses the general 2D archipelago");
+        assert!(
+            picture.general,
+            "hybrid repo `und` uses the general 2D archipelago"
+        );
         assert!(
             picture
                 .scene
@@ -8201,7 +8199,10 @@ mod feature_screens {
             for (src_pkg, dst_pkg) in [
                 ("packages/web/src/web", "packages/core/src/core"),
                 ("packages/plugin/src/plugin", "packages/core/src/core"),
-                ("packages/scripts/src/scripts", "packages/settings/src/settings"),
+                (
+                    "packages/scripts/src/scripts",
+                    "packages/settings/src/settings",
+                ),
             ] {
                 edges.push(Edge {
                     src: format!("{src_pkg}_{i}.ts"),
@@ -8300,10 +8301,13 @@ mod feature_screens {
                             FontWeight::BOLD,
                             false,
                         );
-                        Some((*g, Bounds {
-                            origin: *at,
-                            size: size(w, *line_height),
-                        }))
+                        Some((
+                            *g,
+                            Bounds {
+                                origin: *at,
+                                size: size(w, *line_height),
+                            },
+                        ))
                     }
                     _ => None,
                 })
