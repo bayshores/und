@@ -2552,7 +2552,7 @@ fn multi_notebook_consolidates_per_file_with_zero_label_overlaps_across_orbit_an
     .unwrap();
     let store = Store::open(&db).unwrap();
     let index = GraphIndex::new(store.load_graph().unwrap());
-    let picture = PartsPicture::from_store(&index, &store, "Group036_FA26", &dir)
+    let picture = PartsPicture::from_store(&index, &store, "sample-notebooks", &dir)
         .expect("notebook project produces a 3D PartsPicture");
 
     // Attach 36 mixed charts & tables spread across ALL notebook section blocks
@@ -2709,7 +2709,7 @@ fn multi_notebook_consolidates_per_file_with_zero_label_overlaps_across_orbit_an
     // Story Beat 1 on generic course template README uses the real notebook topic + lead notebook file.
     let overview = index.overview();
     let story = crate::canvas::overview::StoryState::from_project_with_story(
-        "Group036_FA26",
+        "sample-notebooks",
         &index,
         &overview,
         None,
@@ -2815,7 +2815,7 @@ fn orbit_zoom_and_callout_stay_clear_of_blocks_bridges_and_labels() {
     .unwrap();
     let store = Store::open(&db).unwrap();
     let index = GraphIndex::new(store.load_graph().unwrap());
-    let picture = PartsPicture::from_store(&index, &store, "Group036_FA26", &dir)
+    let picture = PartsPicture::from_store(&index, &store, "sample-notebooks", &dir)
         .expect("notebook project produces a 3D PartsPicture");
 
     let plot_img = test_screen_image([118, 178, 245]);
