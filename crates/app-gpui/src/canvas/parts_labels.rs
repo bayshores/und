@@ -11,7 +11,7 @@ use crate::canvas::parts_frame::{
     GROUND_NAME_HEIGHT, LINE_TOP, MIN_NAME_SHRINK, TAG_BLOCK_CLEAR, TAG_GAP, TAG_HEIGHT,
     TAG_NAME_GAP, TAG_RISE, TAG_SIZE,
 };
-use crate::canvas::parts_geom::{box_outline, overlaps, BoundedHull};
+use crate::canvas::parts_geom::{box_outline, hull_of, overlaps, BoundedHull};
 use crate::canvas::parts_looks as looks;
 
 /// Where a file name of `width` goes beside its slab, whose bottom corners on
@@ -42,18 +42,18 @@ pub(crate) fn file_name_place_if(
 ) -> Option<Pt> {
     let place = |corner: Pt| point(corner.x - width / 2.0, corner.y + 14.0 - 9.0);
     let free = |at: Pt| {
-        let r = Bounds {
-            origin: point(at.x, at.y + 3.0),
-            size: size(width, 12.0),
-        };
         let full = Bounds {
             origin: at,
             size: size(width, 18.0),
         };
+        let padded = Bounds {
+            origin: point(at.x - 2.0, at.y - 1.0),
+            size: size(width + 4.0, 20.0),
+        };
         at.x >= sides.0
             && at.x + width <= sides.1
-            && !blocks.iter().any(|h| h.meets_rect(&r))
-            && !bridges.iter().any(|h| h.meets_rect(&r))
+            && !blocks.iter().any(|h| h.meets_rect(&padded))
+            && !bridges.iter().any(|h| h.meets_rect(&padded))
             && extra_free(&full)
     };
     let mut order = *corners;
@@ -160,14 +160,58 @@ fn gap_share(scene: &PartsScene, bridge: Box3) -> f32 {
     }
 }
 
-/// The places along a bridge to try for its tag, nearest the gap between the
-/// grounds first.
-fn tag_shares(scene: &PartsScene, bridge: Box3) -> Vec<f32> {
-    let gap = gap_share(scene, bridge);
-    let mut shares: Vec<f32> = (2..=38).map(|k| k as f32 / 40.0).collect();
-    shares.sort_by(|a, b| (a - gap).abs().total_cmp(&(b - gap).abs()));
-    shares.insert(0, gap);
-    shares
+/// The places along a bridge to try for its tag: `(gap_shares, fallback_shares)`.
+/// `gap_shares` stays strictly in the open stretch between grounds (starting at
+/// the gap midpoint, then staggered fractions like 0.35/0.65/0.25/0.75 across
+/// the gap), while `fallback_shares` holds the remaining positions along the
+/// bridge if the open gap is full.
+fn tag_shares_split(scene: &PartsScene, bridge: Box3) -> (Vec<f32>, Vec<f32>) {
+    let on_no_ground = |share: f32| {
+        let (x, _, z) = bridge_point(bridge, share);
+        !scene.grounds.iter().any(|ground| {
+            let a = ground.area;
+            x >= a.x && x <= a.x + a.width && z >= a.z && z <= a.z + a.depth
+        })
+    };
+    let free: Vec<f32> = (0..=40)
+        .map(|k| k as f32 / 40.0)
+        .filter(|&share| on_no_ground(share))
+        .collect();
+    let gap = match (free.first(), free.last()) {
+        (Some(first), Some(last)) => (first + last) / 2.0,
+        _ => 0.5,
+    };
+    let mut gap_shares: Vec<f32> = Vec::new();
+    let push_unique = |list: &mut Vec<f32>, s: f32| {
+        if !list.iter().any(|&x| (x - s).abs() < 1e-3) {
+            list.push(s);
+        }
+    };
+    if let (Some(&lo), Some(&hi)) = (free.first(), free.last()) {
+        let span = hi - lo;
+        for frac in [0.5_f32, 0.35, 0.65, 0.25, 0.75, 0.15, 0.85] {
+            let s = (lo + span * frac).clamp(0.05, 0.95);
+            if on_no_ground(s) {
+                push_unique(&mut gap_shares, s);
+            }
+        }
+        let mut rest_gap: Vec<f32> = (2..=38)
+            .map(|k| k as f32 / 40.0)
+            .filter(|&s| on_no_ground(s))
+            .collect();
+        rest_gap.sort_by(|a, b| (a - gap).abs().total_cmp(&(b - gap).abs()));
+        for s in rest_gap {
+            push_unique(&mut gap_shares, s);
+        }
+    } else {
+        push_unique(&mut gap_shares, gap);
+    }
+    let mut fallback_shares: Vec<f32> = (2..=38)
+        .map(|k| k as f32 / 40.0)
+        .filter(|&s| !gap_shares.iter().any(|&g| (g - s).abs() < 1e-3))
+        .collect();
+    fallback_shares.sort_by(|a, b| (a - gap).abs().total_cmp(&(b - gap).abs()));
+    (gap_shares, fallback_shares)
 }
 
 /// Full text of a bridge tag, then progressively shorter forms ending in `…`
@@ -237,13 +281,25 @@ pub(crate) fn place_tags(
     measure: &dyn Measure,
 ) -> Vec<Option<TagPlace>> {
     let island = features::by_feature(scene) && !looks::shows_part_names(scene);
+    let tag_gap = TAG_GAP.max(8.0);
+    let name_gap = TAG_NAME_GAP.max(6.0);
+    let block_clear = TAG_BLOCK_CLEAR.max(4.0);
     let mut placed: Vec<Option<TagPlace>> = vec![None; scene.bridges.len()];
     let mut kept: Vec<Bounds<f32>> = Vec::new();
+    let mut seen_full_tags: Vec<&str> = Vec::new();
+    let mut seen_rendered_texts: Vec<String> = Vec::new();
     for &b in order {
         let bridge = &scene.bridges[b];
         let is_lit = lit(b);
+        let full_tag = words.tags[b].as_str();
+        // Never draw two identical bridge pills for parallel bridges carrying
+        // the same symbol/route at rest; hovered/selected/followed bridges are
+        // ordered first so the active bridge always wins its label.
+        if !is_lit && seen_full_tags.contains(&full_tag) {
+            continue;
+        }
         let lift = lift_of(b);
-        let shares = tag_shares(scene, bridge.area);
+        let (gap_shares, fallback_shares) = tag_shares_split(scene, bridge.area);
         let texts = if is_lit {
             vec![words.tags[b].clone()]
         } else {
@@ -265,28 +321,30 @@ pub(crate) fn place_tags(
                 .is_none_or(|(lo, hi)| mine.origin.x >= lo && mine.origin.x + mine.size.width <= hi)
         };
         let free_of_tags =
-            |mine: &Bounds<f32>| !kept.iter().any(|other| overlaps(mine, other, TAG_GAP));
-        let free_of_names = |mine: &Bounds<f32>| {
-            !avoid
-                .iter()
-                .any(|other| overlaps(mine, other, TAG_NAME_GAP))
-        };
+            |mine: &Bounds<f32>| !kept.iter().any(|other| overlaps(mine, other, tag_gap));
+        let free_of_names =
+            |mine: &Bounds<f32>| !avoid.iter().any(|other| overlaps(mine, other, name_gap));
         let off_blocks = |mine: &Bounds<f32>| {
             let padded = Bounds {
-                origin: point(
-                    mine.origin.x - TAG_BLOCK_CLEAR,
-                    mine.origin.y - TAG_BLOCK_CLEAR,
-                ),
+                origin: point(mine.origin.x - block_clear, mine.origin.y - block_clear),
                 size: size(
-                    mine.size.width + 2.0 * TAG_BLOCK_CLEAR,
-                    mine.size.height + 2.0 * TAG_BLOCK_CLEAR,
+                    mine.size.width + 2.0 * block_clear,
+                    mine.size.height + 2.0 * block_clear,
                 ),
             };
             !block_hulls.iter().any(|hull| hull.meets_rect(&padded))
         };
+        let (ax, ay, az) = bridge_point(bridge.area, 0.2);
+        let (bx, by_z, bz) = bridge_point(bridge.area, 0.8);
+        let p0 = view.at(ax, ay, az);
+        let p1 = view.at(bx, by_z, bz);
+        let (bdx, bdy) = (p1.x - p0.x, p1.y - p0.y);
+        let blen = bdx.hypot(bdy).max(1.0);
+        let (perp_x, perp_y) = (-bdy / blen, bdx / blen);
         let offsets_for = |width: f32| -> Vec<Pt> {
+            let row = TAG_HEIGHT + tag_gap;
             if island {
-                let (row, side) = (TAG_HEIGHT + TAG_GAP, width / 2.0 + 8.0);
+                let side = width / 2.0 + 8.0;
                 vec![
                     point(0.0, 0.0),
                     point(0.0, -row),
@@ -299,71 +357,79 @@ pub(crate) fn place_tags(
                     point(side, row),
                 ]
             } else {
-                // Keep each tag centered on its own bridge; try slightly above
-                // or below the usual TAG_RISE so long function names stay full
-                // length in the open gap instead of prematurely truncating.
+                // Keep each tag near its own bridge; stagger vertically and
+                // perpendicular to the bridge span when parallel bridges sit
+                // close together in screen space.
                 vec![
                     point(0.0, 0.0),
-                    point(0.0, -10.0),
-                    point(0.0, 8.0),
-                    point(0.0, -20.0),
-                    point(0.0, 16.0),
+                    point(0.0, -12.0),
+                    point(0.0, 12.0),
+                    point(perp_x * row, perp_y * row),
+                    point(-perp_x * row, -perp_y * row),
+                    point(0.0, -row),
+                    point(0.0, row),
+                    point(0.0, -1.5 * row),
+                    point(0.0, 1.5 * row),
                 ]
             }
         };
-        let mut chosen: Option<TagPlace> = None;
-        // First pass: free of tags, free of names, and off all blocks.
-        for text in &texts {
-            let width = measure.width(text, TAG_SIZE, FontWeight::NORMAL, true) + 18.0;
-            let offsets = offsets_for(width);
-            'search: for by in &offsets {
-                for &share in &shares {
-                    let mine = bounds_for(width, share, *by);
-                    if inside(&mine)
-                        && free_of_tags(&mine)
-                        && free_of_names(&mine)
-                        && off_blocks(&mine)
-                    {
-                        chosen = Some(TagPlace {
-                            bounds: mine,
-                            text: text.clone(),
-                        });
-                        break 'search;
+        let try_shares = |share_list: &[f32], require_off_blocks: bool| -> Option<TagPlace> {
+            for text in &texts {
+                // Avoid two distinct bridges shortening to the exact same
+                // ambiguous ellipsis text (e.g. two `plot_le…` pills).
+                if !is_lit && seen_rendered_texts.iter().any(|prev| prev == text) {
+                    continue;
+                }
+                let width = measure.width(text, TAG_SIZE, FontWeight::NORMAL, true) + 18.0;
+                let offsets = offsets_for(width);
+                for by in &offsets {
+                    for &share in share_list {
+                        let mine = bounds_for(width, share, *by);
+                        if inside(&mine)
+                            && free_of_tags(&mine)
+                            && free_of_names(&mine)
+                            && (!require_off_blocks || off_blocks(&mine))
+                        {
+                            return Some(TagPlace {
+                                bounds: mine,
+                                text: text.clone(),
+                            });
+                        }
                     }
                 }
             }
-            if chosen.is_some() {
-                break;
-            }
+            None
+        };
+        // First pass: open gap between grounds, strictly off tags, names, and blocks.
+        let mut chosen = try_shares(&gap_shares, true);
+        // Second pass: remaining bridge span, still strictly off tags, names, and blocks.
+        if chosen.is_none() && !fallback_shares.is_empty() {
+            chosen = try_shares(&fallback_shares, true);
         }
         // On islands a bridge can be too short to sit completely off its
         // own island's blocks; allow a spot off all tags and names.
         if chosen.is_none() && island {
-            for text in &texts {
-                let width = measure.width(text, TAG_SIZE, FontWeight::NORMAL, true) + 18.0;
-                let offsets = offsets_for(width);
-                'island_search: for by in &offsets {
-                    for &share in &shares {
-                        let mine = bounds_for(width, share, *by);
-                        if inside(&mine) && free_of_tags(&mine) && free_of_names(&mine) {
-                            chosen = Some(TagPlace {
-                                bounds: mine,
-                                text: text.clone(),
-                            });
-                            break 'island_search;
-                        }
-                    }
-                }
-                if chosen.is_some() {
-                    break;
-                }
+            chosen = try_shares(&gap_shares, false);
+            if chosen.is_none() && !fallback_shares.is_empty() {
+                chosen = try_shares(&fallback_shares, false);
             }
         }
         // A hovered, chosen or followed bridge always shows its full tag,
-        // picking the spot on it that covers the least.
+        // searching staggered span positions and perpendicular offsets to
+        // stay off other tags, names, and blocks whenever possible.
         if chosen.is_none() && is_lit {
             let text = &words.tags[b];
             let width = measure.width(text, TAG_SIZE, FontWeight::NORMAL, true) + 18.0;
+            let row = TAG_HEIGHT + tag_gap;
+            let mut lit_offsets = offsets_for(width);
+            lit_offsets.extend([
+                point(0.0, -2.0 * row),
+                point(0.0, 2.0 * row),
+                point(perp_x * 2.0 * row, perp_y * 2.0 * row),
+                point(-perp_x * 2.0 * row, -perp_y * 2.0 * row),
+                point(0.0, -2.6 * row),
+                point(0.0, 2.6 * row),
+            ]);
             let overlap_area = |mine: &Bounds<f32>, list: &[Bounds<f32>]| -> f32 {
                 list.iter()
                     .map(|other| {
@@ -378,19 +444,34 @@ pub(crate) fn place_tags(
                     .sum()
             };
             let score = |mine: &Bounds<f32>| -> (u8, f32) {
-                let tier = if free_of_names(mine) && off_blocks(mine) {
+                let tier = if inside(mine)
+                    && free_of_tags(mine)
+                    && free_of_names(mine)
+                    && off_blocks(mine)
+                {
                     0
-                } else if free_of_names(mine) {
+                } else if free_of_tags(mine) && free_of_names(mine) && off_blocks(mine) {
                     1
-                } else {
+                } else if inside(mine) && free_of_tags(mine) && free_of_names(mine) {
                     2
+                } else if free_of_tags(mine) && free_of_names(mine) {
+                    3
+                } else if free_of_tags(mine) {
+                    4
+                } else {
+                    5
                 };
-                let area = overlap_area(mine, avoid) + overlap_area(mine, &kept);
+                let area = overlap_area(mine, &kept) * 4.0 + overlap_area(mine, avoid);
                 (tier, area)
             };
-            let best = shares
+            let best = lit_offsets
                 .iter()
-                .map(|&share| bounds_for(width, share, point(0.0, 0.0)))
+                .flat_map(|&by| {
+                    gap_shares
+                        .iter()
+                        .chain(fallback_shares.iter())
+                        .map(move |&share| bounds_for(width, share, by))
+                })
                 .min_by(|a, b| {
                     let (ta, aa) = score(a);
                     let (tb, ab) = score(b);
@@ -406,6 +487,8 @@ pub(crate) fn place_tags(
         }
         if let Some(place) = chosen {
             kept.push(place.bounds);
+            seen_full_tags.push(full_tag);
+            seen_rendered_texts.push(place.text.clone());
             placed[b] = Some(place);
         }
     }
@@ -498,8 +581,8 @@ pub(crate) fn place_ground_name(
     headline_exclusion: Option<Bounds<f32>>,
 ) -> Option<Pt> {
     let preferred = ground_name_at(scene, view, g)?;
-    let pad = 5.0_f32;
-    let ground_gap = 10.0_f32;
+    let pad = 8.0_f32;
+    let ground_gap = 12.0_f32;
     let top_limit = if headline_exclusion.is_some() {
         EDGE
     } else {
@@ -535,6 +618,15 @@ pub(crate) fn place_ground_name(
             .map(|bridge| BoundedHull::of(box_outline(view, &bridge.area)))
             .collect()
     };
+    let bridge_corridor: Option<BoundedHull> = if bridge_hulls.is_empty() {
+        None
+    } else {
+        let pts: Vec<Pt> = bridge_hulls
+            .iter()
+            .flat_map(|h| h.hull.iter().copied())
+            .collect();
+        Some(BoundedHull::of(hull_of(pts)))
+    };
     // Approximate callout corridors of the "it starts here" note (up-left of
     // the starting block) and the "each bridge ..." note (up-right of the last
     // bridge) so relocated ground labels never collide with either note at any
@@ -565,28 +657,6 @@ pub(crate) fn place_ground_name(
             });
         }
     }
-    let hits_blocks_or_grounds = |r: &Bounds<f32>| -> bool {
-        let padded = Bounds {
-            origin: point(r.origin.x - pad, r.origin.y - pad),
-            size: size(r.size.width + 2.0 * pad, r.size.height + 2.0 * pad),
-        };
-        let ground_padded = Bounds {
-            origin: point(r.origin.x - 8.0, r.origin.y - 8.0),
-            size: size(r.size.width + 16.0, r.size.height + 16.0),
-        };
-        let bridge_padded = Bounds {
-            origin: point(r.origin.x - 14.0, r.origin.y - 16.0),
-            size: size(r.size.width + 28.0, r.size.height + 32.0),
-        };
-        block_hulls.iter().any(|h| h.meets_rect(&padded))
-            || ground_hulls
-                .iter()
-                .any(|(_, h)| h.meets_rect(&ground_padded))
-            || bridge_hulls.iter().any(|h| h.meets_rect(&bridge_padded))
-            || other_grounds.iter().any(|o| overlaps(r, o, ground_gap))
-            || note_boxes.iter().any(|nb| overlaps(r, nb, 10.0))
-            || headline_exclusion.is_some_and(|hl| overlaps(r, &hl, 8.0))
-    };
 
     let area = if features::by_feature(scene) {
         features::names_side(scene, g)?
@@ -608,6 +678,81 @@ pub(crate) fn place_ground_name(
     if g_max_x < 0.0 || g_min_x > room.0 || g_max_y < 0.0 || g_min_y > room.1 {
         return None;
     }
+    let center = point(
+        corners.iter().map(|p| p.x).sum::<f32>() * 0.25,
+        corners.iter().map(|p| p.y).sum::<f32>() * 0.25,
+    );
+    // Convex hull of ground `g` combined with each other ground captures the
+    // exact inter-ground bridge channel at every 3D orbit angle and tilt.
+    let pair_hulls: Vec<BoundedHull> = ground_hulls
+        .iter()
+        .filter(|(idx, _)| *idx != g)
+        .map(|(_, other)| {
+            let mut pts = Vec::with_capacity(corners.len() + other.hull.len());
+            pts.extend_from_slice(&corners);
+            pts.extend_from_slice(&other.hull);
+            BoundedHull::of(hull_of(pts))
+        })
+        .collect();
+    // Outward unit direction from the overall scene center through ground `g`,
+    // so ground labels strongly prefer the clean outer edge away from other
+    // grounds and away from the center bridge channel.
+    let outward_dir: Option<(f32, f32)> = if ground_hulls.len() >= 2 {
+        let inv = 1.0 / ground_hulls.len() as f32;
+        let scene_cx = ground_hulls.iter().map(|(_, h)| h.center.x).sum::<f32>() * inv;
+        let scene_cy = ground_hulls.iter().map(|(_, h)| h.center.y).sum::<f32>() * inv;
+        let dx = center.x - scene_cx;
+        let dy = center.y - scene_cy;
+        let len = dx.hypot(dy);
+        (len > 1.0).then_some((dx / len, dy / len))
+    } else {
+        None
+    };
+
+    let hits_blocks_or_grounds = |r: &Bounds<f32>| -> bool {
+        let padded = Bounds {
+            origin: point(r.origin.x - pad, r.origin.y - pad),
+            size: size(r.size.width + 2.0 * pad, r.size.height + 2.0 * pad),
+        };
+        let ground_padded = Bounds {
+            origin: point(r.origin.x - 10.0, r.origin.y - 10.0),
+            size: size(r.size.width + 20.0, r.size.height + 20.0),
+        };
+        // Extra vertical headroom above bridges keeps ground labels out of
+        // the airspace where bridge tags float (TAG_RISE = 26px).
+        let bridge_padded = Bounds {
+            origin: point(r.origin.x - 16.0, r.origin.y - 14.0),
+            size: size(r.size.width + 32.0, r.size.height + 50.0),
+        };
+        block_hulls.iter().any(|h| h.meets_rect(&padded))
+            || ground_hulls
+                .iter()
+                .any(|(_, h)| h.meets_rect(&ground_padded))
+            || bridge_hulls.iter().any(|h| h.meets_rect(&bridge_padded))
+            || other_grounds.iter().any(|o| overlaps(r, o, ground_gap))
+            || note_boxes.iter().any(|nb| overlaps(r, nb, 10.0))
+            || headline_exclusion.is_some_and(|hl| overlaps(r, &hl, 8.0))
+    };
+    let in_inter_ground_channel = |r: &Bounds<f32>| -> bool {
+        let ch_pad = Bounds {
+            origin: point(r.origin.x - 8.0, r.origin.y - 8.0),
+            size: size(r.size.width + 16.0, r.size.height + 16.0),
+        };
+        if pair_hulls.iter().any(|h| h.meets_rect(&ch_pad)) {
+            return true;
+        }
+        if let Some(corridor) = &bridge_corridor {
+            let corr_pad = Bounds {
+                origin: point(r.origin.x - 16.0, r.origin.y - 14.0),
+                size: size(r.size.width + 32.0, r.size.height + 50.0),
+            };
+            if corridor.meets_rect(&corr_pad) {
+                return true;
+            }
+        }
+        false
+    };
+
     let rect_dist_to_ground = |at: Pt| -> f32 {
         let rx0 = at.x;
         let rx1 = at.x + width;
@@ -629,26 +774,39 @@ pub(crate) fn place_ground_name(
         };
         dx.hypot(dy)
     };
-    let center = point(
-        corners.iter().map(|p| p.x).sum::<f32>() * 0.25,
-        corners.iter().map(|p| p.y).sum::<f32>() * 0.25,
-    );
     let label_belongs_to_own_ground = |at: Pt| -> bool {
         let label_mid = point(at.x + width * 0.5, at.y + GROUND_NAME_HEIGHT * 0.5);
+        let own_dist = (label_mid.x - center.x).hypot(label_mid.y - center.y);
         !ground_hulls
             .iter()
             .filter(|(idx, _)| *idx != g)
-            .any(|(_, h)| h.length_inside(label_mid, center) > 2.0)
+            .any(|(_, h)| {
+                h.length_inside(label_mid, center) > 2.0
+                    || (label_mid.x - h.center.x).hypot(label_mid.y - h.center.y) <= own_dist + 12.0
+            })
+    };
+    let on_outer_side = |at: Pt| -> bool {
+        let Some((ox, oy)) = outward_dir else {
+            return true;
+        };
+        let label_mid = point(at.x + width * 0.5, at.y + GROUND_NAME_HEIGHT * 0.5);
+        let dx = label_mid.x - center.x;
+        let dy = label_mid.y - center.y;
+        let len = dx.hypot(dy).max(1.0);
+        (dx / len) * ox + (dy / len) * oy >= -0.05
     };
 
-    // Keep the default anchor when it clears blocks, plates, bridges, other
-    // ground labels, callout notes, the headline, and the bottom button row,
-    // and visually belongs to ground `g` without crossing another ground
-    // (while still allowing user-zoomed labels to pan off left/right edges).
+    // Keep the default anchor when it sits on the clean outer side (not
+    // squeezed inside the inter-ground bridge channel or drifted nearer to
+    // another ground) and clears all blocks, plates, bridges, notes, and
+    // vertical UI chrome (while still allowing user-zoomed labels to pan
+    // naturally off the left/right edges).
     let pref_rect = rect_at(preferred);
     if in_vertical_safe_room(&pref_rect)
         && !hits_blocks_or_grounds(&pref_rect)
+        && !in_inter_ground_channel(&pref_rect)
         && label_belongs_to_own_ground(preferred)
+        && on_outer_side(preferred)
     {
         return Some(preferred);
     }
@@ -657,6 +815,7 @@ pub(crate) fn place_ground_name(
         let r = rect_at(at);
         in_safe_room(&r)
             && !hits_blocks_or_grounds(&r)
+            && !in_inter_ground_channel(&r)
             && label_belongs_to_own_ground(at)
             && rect_dist_to_ground(at) <= 135.0
     };
@@ -669,6 +828,7 @@ pub(crate) fn place_ground_name(
         let label_mid = point(at.x + width * 0.5, at.y + GROUND_NAME_HEIGHT * 0.5);
         let own_dist = (label_mid.x - center.x).hypot(label_mid.y - center.y);
         let pref_dist = (at.x - preferred.x).hypot(at.y - preferred.y);
+        let edge_dist = rect_dist_to_ground(at);
         let nearer_other = ground_hulls
             .iter()
             .filter(|(idx, _)| *idx != g)
@@ -676,7 +836,21 @@ pub(crate) fn place_ground_name(
                 (label_mid.x - h.center.x).hypot(label_mid.y - h.center.y) + 8.0 < own_dist
             });
         let neighbor_penalty = if nearer_other { 260.0 } else { 0.0 };
-        let dist = 0.65 * own_dist + 0.35 * pref_dist + bias + neighbor_penalty;
+        let outward_penalty = if let Some((ox, oy)) = outward_dir {
+            let cdx = label_mid.x - center.x;
+            let cdy = label_mid.y - center.y;
+            let clen = cdx.hypot(cdy).max(1.0);
+            let dot = (cdx / clen) * ox + (cdy / clen) * oy;
+            (1.0 - dot) * 75.0
+        } else {
+            0.0
+        };
+        let dist = 1.0 * edge_dist
+            + 0.30 * own_dist
+            + 0.15 * pref_dist
+            + outward_penalty
+            + bias
+            + neighbor_penalty;
         if best.is_none_or(|(b, _)| dist < b) {
             best = Some((dist, at));
         }
@@ -708,7 +882,8 @@ pub(crate) fn place_ground_name(
         consider(point(preferred.x, preferred.y + step), 12.0);
     }
 
-    // 2. Push outward from every perimeter edge and corner of ground `g`.
+    // 2. Push outward from every perimeter edge and corner of ground `g`,
+    //    strongly preferring outer edges facing away from the scene center.
     for i in 0..4 {
         let p0 = corners[i];
         let p1 = corners[(i + 1) % 4];
@@ -722,10 +897,13 @@ pub(crate) fn place_ground_name(
             nx = -nx;
             ny = -ny;
         }
-        let edge_bias = if mid.y >= center.y { 0.0 } else { 20.0 };
-        for frac in [0.25_f32, 0.5, 0.75] {
+        let outward_edge_bonus = outward_dir
+            .map(|(ox, oy)| if nx * ox + ny * oy > 0.2 { -18.0 } else { 14.0 })
+            .unwrap_or(0.0);
+        let edge_bias = (if mid.y >= center.y { 0.0 } else { 14.0 }) + outward_edge_bonus;
+        for frac in [0.15_f32, 0.32, 0.5, 0.68, 0.85] {
             let base = point(p0.x + ex * frac, p0.y + ey * frac);
-            for dist in [18.0_f32, 34.0, 54.0, 78.0, 106.0, 140.0, 180.0] {
+            for dist in [14.0_f32, 24.0, 38.0, 56.0, 78.0, 104.0, 130.0] {
                 let px = base.x + nx * dist;
                 let py = base.y + ny * dist;
                 let ax = if nx < -0.25 {
@@ -750,7 +928,7 @@ pub(crate) fn place_ground_name(
         let cy = p0.y - center.y;
         let clen = cx.hypot(cy).max(1.0);
         let (cnx, cny) = (cx / clen, cy / clen);
-        for dist in [22.0_f32, 42.0, 68.0, 98.0, 134.0, 174.0] {
+        for dist in [18.0_f32, 34.0, 54.0, 78.0, 106.0, 134.0] {
             let px = p0.x + cnx * dist;
             let py = p0.y + cny * dist;
             let ax = if cnx < -0.2 {
@@ -768,33 +946,10 @@ pub(crate) fn place_ground_name(
         }
     }
 
-    if let Some((_, at)) = best {
-        return Some(at);
-    }
-
-    // Last-resort fallback: stay strictly inside the safe canvas bounds (never
-    // colliding with the bottom-left buttons or top headline) and step clear
-    // of earlier ground labels — but never float detached >135px from the ground.
-    let mut fallback = clamped_pref;
-    for _ in 0..8 {
-        let r = rect_at(fallback);
-        let Some(hit) = other_grounds.iter().find(|o| overlaps(&r, o, ground_gap)) else {
-            break;
-        };
-        let up = hit.origin.y - ground_gap - GROUND_NAME_HEIGHT;
-        let down = hit.origin.y + hit.size.height + ground_gap;
-        if up >= top_limit {
-            fallback.y = up;
-        } else if down + GROUND_NAME_HEIGHT <= bottom_limit {
-            fallback.y = down;
-        } else {
-            break;
-        }
-    }
-    if rect_dist_to_ground(fallback) > 135.0 {
-        return None;
-    }
-    Some(fallback)
+    // If deeply zoomed/cropped so every perimeter spot hits a 3D block hull,
+    // falls inside the bridge channel, or leaves the viewport, hide cleanly
+    // rather than slapping the ground name on top of a 3D block.
+    best.map(|(_, at)| at)
 }
 
 /// Separates projected feature labels vertically in screen space so orbited
@@ -897,5 +1052,426 @@ pub(crate) fn deoverlap_feature_names(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::canvas::parts_frame::{FrameView, FIRST_CAMERA, TAG_GAP, TAG_NAME_GAP};
+    use crate::canvas::parts_geom::{box_outline, hull_of, overlaps, scene_bounded_hulls};
+    use crate::canvas::stack::StackCamera;
+    use und_core::layout_parts::{
+        BlockRef, BlockRole, BlockSize, Box3, GroundSide, PartsBlock, PartsBridge, PartsGround,
+        PartsScene, PartsSlab, SlabRef,
+    };
+    use und_core::parts::PartKind;
+    use und_core::requests::CodePlace;
+
+    struct MonoMeasure;
+    impl Measure for MonoMeasure {
+        fn width(&self, text: &str, size: f32, _weight: FontWeight, _mono: bool) -> f32 {
+            text.chars().count() as f32 * size * 0.62
+        }
+    }
+
+    fn make_block(node: usize, x: f32, z: f32, height: f32, starts: bool) -> PartsBlock {
+        PartsBlock {
+            node,
+            role: BlockRole::Used,
+            lines: 40,
+            size: BlockSize::Medium,
+            starts,
+            requests: 1,
+            marks: Vec::new(),
+            area: Box3 {
+                x,
+                y: 4.0,
+                z,
+                width: 180.0,
+                height,
+                depth: 180.0,
+            },
+        }
+    }
+
+    fn make_bridge(x: f32, path: &str, block_idx: usize) -> PartsBridge {
+        PartsBridge {
+            method: None,
+            path: path.into(),
+            from: CodePlace {
+                part: 0,
+                file: 0,
+                function: Some(block_idx + 1),
+                line: 1,
+            },
+            to: CodePlace {
+                part: 1,
+                file: 10,
+                function: Some(block_idx + 11),
+                line: 1,
+            },
+            from_slab: SlabRef { ground: 0, slab: 0 },
+            from_block: Some(BlockRef {
+                ground: 0,
+                slab: 0,
+                block: block_idx,
+            }),
+            to_block: BlockRef {
+                ground: 1,
+                slab: 0,
+                block: block_idx,
+            },
+            area: Box3 {
+                x,
+                y: 5.0,
+                z: 256.0,
+                width: 12.0,
+                height: 4.0,
+                depth: 198.0,
+            },
+        }
+    }
+
+    fn two_ground_channel_scene() -> (PartsScene, PartsWords) {
+        let scene = PartsScene {
+            grounds: vec![
+                PartsGround {
+                    part: 0,
+                    kind: PartKind::Notebook,
+                    name: "notebook".into(),
+                    side: GroundSide::Sends,
+                    slabs: vec![PartsSlab {
+                        file: 0,
+                        row: 0,
+                        blocks: vec![
+                            make_block(1, 40.0, 460.0, 60.0, true),
+                            make_block(2, 340.0, 460.0, 75.0, false),
+                            make_block(3, 620.0, 460.0, 55.0, false),
+                        ],
+                        left_out_functions: 0,
+                        drawn: true,
+                        side: GroundSide::Sends,
+                        area: Box3 {
+                            x: 20.0,
+                            y: 0.0,
+                            z: 450.0,
+                            width: 800.0,
+                            height: 4.0,
+                            depth: 210.0,
+                        },
+                    }],
+                    quiet_files: 0,
+                    left_out_functions: 0,
+                    feature: None,
+                    area: Box3 {
+                        x: 0.0,
+                        y: -14.0,
+                        z: 430.0,
+                        width: 844.0,
+                        height: 14.0,
+                        depth: 290.0,
+                    },
+                },
+                PartsGround {
+                    part: 1,
+                    kind: PartKind::Code,
+                    name: "code".into(),
+                    side: GroundSide::Answers,
+                    slabs: vec![PartsSlab {
+                        file: 10,
+                        row: 0,
+                        blocks: vec![
+                            make_block(11, 100.0, 40.0, 65.0, false),
+                            make_block(12, 390.0, 40.0, 70.0, false),
+                            make_block(13, 680.0, 40.0, 60.0, false),
+                        ],
+                        left_out_functions: 0,
+                        drawn: true,
+                        side: GroundSide::Answers,
+                        area: Box3 {
+                            x: 88.0,
+                            y: 0.0,
+                            z: 30.0,
+                            width: 820.0,
+                            height: 4.0,
+                            depth: 210.0,
+                        },
+                    }],
+                    quiet_files: 0,
+                    left_out_functions: 0,
+                    feature: None,
+                    area: Box3 {
+                        x: 68.0,
+                        y: -14.0,
+                        z: 0.0,
+                        width: 894.0,
+                        height: 14.0,
+                        depth: 290.0,
+                    },
+                },
+            ],
+            bridges: vec![
+                make_bridge(118.0, "lebron_vs_other_stars", 0),
+                make_bridge(408.0, "plot_lebron_vs_baseline", 1),
+                make_bridge(424.0, "plot_lebron_vs_baseline", 1),
+                make_bridge(714.0, "plot_lebron_vs_stars", 2),
+            ],
+            left_out_bridges: 0,
+            other_requests: 0,
+            left_out_features: 0,
+        };
+        let words = PartsWords {
+            project: "sample".into(),
+            grounds: vec!["notebook".into(), "code".into()],
+            kinds: vec![PartKind::Notebook, PartKind::Code],
+            files: vec![vec!["analysis.ipynb".into()], vec!["eda_plots.py".into()]],
+            file_ids: vec![vec!["analysis.ipynb".into()], vec!["eda_plots.py".into()]],
+            blocks: vec![
+                vec![vec!["cell_1".into(), "cell_2".into(), "cell_3".into()]],
+                vec![vec![
+                    "plot_q3".into(),
+                    "plot_q4".into(),
+                    "find_moves".into(),
+                ]],
+            ],
+            tags: vec![
+                "lebron_vs_other_stars".into(),
+                "plot_lebron_vs_baseline".into(),
+                "plot_lebron_vs_baseline".into(),
+                "plot_lebron_vs_stars".into(),
+            ],
+            start: None,
+            warning: None,
+        };
+        (scene, words)
+    }
+
+    #[test]
+    fn ground_label_avoids_bridge_channel_and_hides_when_deeply_zoomed() {
+        let (scene, words) = two_ground_channel_scene();
+        let room = (1280.0_f32, 760.0_f32);
+        for tilt in [20.0_f32, 35.264, 52.0] {
+            for step in 0..24 {
+                let cam = StackCamera {
+                    turn: FIRST_CAMERA.turn + step as f32 * 15.0,
+                    tilt,
+                    ..FIRST_CAMERA
+                };
+                let view = FrameView::framed_in(&scene, cam, room, false, None, None).unwrap();
+                let (block_hulls, bridge_hulls) = scene_bounded_hulls(&scene, &view);
+                let g0_hull = box_outline(&view, &scene.grounds[0].area);
+                let g1_hull = box_outline(&view, &scene.grounds[1].area);
+                let mut pair_pts = g0_hull.clone();
+                pair_pts.extend_from_slice(&g1_hull);
+                let pair_hull = BoundedHull::of(hull_of(pair_pts));
+                let mut placed_rects = Vec::new();
+                for (g, name) in words.grounds.iter().enumerate() {
+                    let w = MonoMeasure.width(name, 18.0, FontWeight::BOLD, false);
+                    let pos = place_ground_name(
+                        &scene,
+                        &view,
+                        g,
+                        w,
+                        &block_hulls,
+                        &placed_rects,
+                        room,
+                        95.0,
+                        None,
+                    )
+                    .expect("zoom=1.0 orbit keeps ground label visible on outer perimeter");
+                    let rect = Bounds {
+                        origin: pos,
+                        size: size(w, GROUND_NAME_HEIGHT),
+                    };
+                    assert!(
+                        !block_hulls.iter().any(|h| h.meets_rect(&rect)),
+                        "tilt={tilt} turn={}: ground `{name}` overlapped a 3D block",
+                        cam.turn
+                    );
+                    assert!(
+                        !bridge_hulls.iter().any(|h| h.meets_rect(&rect)),
+                        "tilt={tilt} turn={}: ground `{name}` overlapped a bridge",
+                        cam.turn
+                    );
+                    assert!(
+                        !pair_hull.meets_rect(&rect),
+                        "tilt={tilt} turn={}: ground `{name}` squeezed into inter-ground channel",
+                        cam.turn
+                    );
+                    for prev in &placed_rects {
+                        assert!(!overlaps(&rect, prev, 0.0));
+                    }
+                    placed_rects.push(rect);
+                }
+            }
+        }
+
+        // Deeply zoomed into a ground whose 3D blocks surround the viewport:
+        // must never fall back onto a 3D block (returns None if no clear outer spot exists).
+        let zoom_cam = StackCamera {
+            turn: 225.0,
+            zoom: 3.4,
+            pan_x: -160.0,
+            pan_y: -80.0,
+            ..FIRST_CAMERA
+        };
+        let view =
+            FrameView::framed_in(&scene, zoom_cam, (1050.0, 620.0), false, None, None).unwrap();
+        let (block_hulls, _) = scene_bounded_hulls(&scene, &view);
+        for (g, name) in words.grounds.iter().enumerate() {
+            let w = MonoMeasure.width(name, 18.0, FontWeight::BOLD, false);
+            if let Some(pos) = place_ground_name(
+                &scene,
+                &view,
+                g,
+                w,
+                &block_hulls,
+                &[],
+                (1050.0, 620.0),
+                95.0,
+                None,
+            ) {
+                let rect = Bounds {
+                    origin: pos,
+                    size: size(w, GROUND_NAME_HEIGHT),
+                };
+                assert!(
+                    !block_hulls.iter().any(|h| h.meets_rect(&rect)),
+                    "deeply zoomed ground `{name}` must never land on a 3D block"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bridge_tags_deduplicate_parallel_pills_and_keep_strict_separation() {
+        let (scene, words) = two_ground_channel_scene();
+        let room = (1280.0_f32, 760.0_f32);
+        let order: Vec<usize> = (0..scene.bridges.len()).collect();
+        for step in 0..12 {
+            let cam = StackCamera {
+                turn: FIRST_CAMERA.turn + step as f32 * 30.0,
+                ..FIRST_CAMERA
+            };
+            let view = FrameView::framed_in(&scene, cam, room, false, None, None).unwrap();
+            let (block_hulls, _) = scene_bounded_hulls(&scene, &view);
+            let avoid = rest_block_names(&scene, &view, &words, &MonoMeasure);
+            let placed = place_tags(
+                &scene,
+                &view,
+                &words,
+                &avoid,
+                Some((24.0, room.0 - 24.0)),
+                &order,
+                |_| false,
+                |_| 0.0,
+                &block_hulls,
+                &MonoMeasure,
+            );
+            let shown: Vec<(usize, &TagPlace)> = placed
+                .iter()
+                .enumerate()
+                .filter_map(|(b, p)| p.as_ref().map(|tp| (b, tp)))
+                .collect();
+            let mut texts = std::collections::HashSet::new();
+            for (i, (b1, tp1)) in shown.iter().enumerate() {
+                assert!(
+                    texts.insert(tp1.text.clone()),
+                    "turn={}: duplicate bridge tag text `{}` on bridge {b1}",
+                    cam.turn,
+                    tp1.text
+                );
+                for (b2, tp2) in &shown[i + 1..] {
+                    assert!(
+                        !overlaps(&tp1.bounds, &tp2.bounds, TAG_GAP),
+                        "turn={}: bridge {b1} and {b2} tags overlap/crowd",
+                        cam.turn
+                    );
+                }
+                for name_rect in &avoid {
+                    assert!(
+                        !overlaps(&tp1.bounds, name_rect, TAG_NAME_GAP),
+                        "turn={}: bridge {b1} tag covers a block name",
+                        cam.turn
+                    );
+                }
+                assert!(
+                    !block_hulls.iter().any(|h| h.meets_rect(&tp1.bounds)),
+                    "turn={}: bridge {b1} tag covers a 3D block hull",
+                    cam.turn
+                );
+            }
+            // Bridges 1 and 2 carry the identical route `plot_lebron_vs_baseline`:
+            // at most one of them shows a pill at rest.
+            assert!(
+                !(placed[1].is_some() && placed[2].is_some()),
+                "turn={}: parallel duplicate bridges must not both draw pills",
+                cam.turn
+            );
+        }
+
+        // Selecting the second duplicate bridge (index 2) orders it first,
+        // shows its full name, and suppresses bridge 1 so text is never duplicated.
+        let view = FrameView::framed_in(&scene, FIRST_CAMERA, room, false, None, None).unwrap();
+        let (block_hulls, _) = scene_bounded_hulls(&scene, &view);
+        let avoid = rest_block_names(&scene, &view, &words, &MonoMeasure);
+        let sel_order = vec![2, 0, 1, 3];
+        let placed = place_tags(
+            &scene,
+            &view,
+            &words,
+            &avoid,
+            Some((24.0, room.0 - 24.0)),
+            &sel_order,
+            |b| b == 2,
+            |b| if b == 2 { 4.0 } else { 0.0 },
+            &block_hulls,
+            &MonoMeasure,
+        );
+        assert_eq!(
+            placed[2].as_ref().map(|p| p.text.as_str()),
+            Some("plot_lebron_vs_baseline")
+        );
+        assert!(
+            placed[1].is_none(),
+            "non-lit duplicate bridge 1 should be suppressed while bridge 2 is lit"
+        );
+    }
+
+    #[test]
+    fn file_name_place_checks_full_18px_box_against_3d_block_hulls() {
+        let corners = [
+            point(200.0, 200.0),
+            point(240.0, 190.0),
+            point(280.0, 200.0),
+            point(240.0, 210.0),
+        ];
+        let width = 100.0;
+        // Default spot for corner 0 is origin (150.0, 205.0), full box y in [205..223].
+        // Put a block hull touching only the top 2px of that full box (y in [190..207]) —
+        // the old shrunken 12px check (`at.y + 3.0 = 208.0`) missed this completely!
+        let grazing_block = BoundedHull::of(vec![
+            point(140.0, 190.0),
+            point(260.0, 190.0),
+            point(260.0, 207.0),
+            point(140.0, 207.0),
+        ]);
+        let placed = file_name_place(
+            &corners,
+            width,
+            std::slice::from_ref(&grazing_block),
+            &[],
+            (24.0, 800.0),
+        )
+        .expect("finds another clear corner");
+        let full = Bounds {
+            origin: placed,
+            size: size(width, 18.0),
+        };
+        assert!(
+            !grazing_block.meets_rect(&full),
+            "full 18px file label box must stay clear of 3D block hull"
+        );
     }
 }

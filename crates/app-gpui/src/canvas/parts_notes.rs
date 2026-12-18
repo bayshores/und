@@ -9,7 +9,7 @@ use crate::canvas::draw::shape::{ring_contains, Pt};
 use crate::canvas::parts_features as features;
 use crate::canvas::parts_frame::{
     FrameView, Measure, NoteKind, PartsWords, EDGE, FILE_NAME_SIZE, NOTE_HEIGHT, NOTE_PAD,
-    NOTE_WIDTH, WARNING_WIDTH,
+    NOTE_WIDTH, PART_NAME_CLEAR, WARNING_WIDTH,
 };
 use crate::canvas::parts_geom::{
     box_outline, covered_area, hull_of, in_hull, length_inside, length_inside_with_center,
@@ -32,6 +32,14 @@ pub(crate) const NOTES_APART: f32 = 60.0;
 pub(crate) const CHANGED_NOTES: usize = 3;
 /// How far a block's leader to the tray keeps from a name it passes.
 pub(crate) const LEADER_CLEAR: f32 = 6.0;
+/// Minimum clearance between a strict hint note (`NoteKind::Bridge`) and any
+/// rendered ground, file, block, feature, bridge-tag, sign, or flag label.
+pub(crate) const BRIDGE_NOTE_LABEL_CLEAR: f32 = 6.0;
+/// Minimum clearance between a strict hint note and any 3D block or bridge hull.
+pub(crate) const BRIDGE_NOTE_HULL_CLEAR: f32 = 4.0;
+/// Maximum leader length for a strict hint note so it stays visually anchored
+/// near its bridge instead of teleporting across the viewport.
+pub(crate) const BRIDGE_NOTE_MAX_LEADER: f32 = 380.0;
 
 /// A shape of the picture on screen that a note's sentence should not cover: a
 /// block or a bridge with its tag (`hard`), or a ground.
@@ -333,7 +341,9 @@ pub(crate) fn busy_shapes(
         };
         busy.push(Busy::from_rect(padded, true, 400.0, true));
     }
-    if features::by_feature(scene) {
+    // Collect visible file names for ALL views (both exact Map and feature
+    // views) so callout notes and leaders never hug or cover file labels.
+    {
         let mut names = Vec::new();
         for (g, ground) in scene.grounds.iter().enumerate() {
             for (s, slab) in ground.slabs.iter().enumerate() {
@@ -354,8 +364,8 @@ pub(crate) fn busy_shapes(
                     file_name_place(&corners, width, block_hulls, bridge_hulls, sides)
                 {
                     names.push(Bounds {
-                        origin,
-                        size: size(width, 18.0),
+                        origin: point(origin.x - 4.0, origin.y - 4.0),
+                        size: size(width + 8.0, 18.0 + 8.0),
                     });
                 }
             }
@@ -700,4 +710,292 @@ pub(crate) fn place_note(
         clamp(&mut at);
     }
     at
+}
+
+/// Complete rendered obstacle set for strict collision-free placement of
+/// optional hint notes (such as `NoteKind::Bridge`).
+pub(crate) struct StrictNoteObstacles<'a> {
+    /// Hard chrome, screens (cards, badges, stands, pins, screen callouts),
+    /// privacy note, and already-placed notes; cleared by `NOTE_PAD`.
+    pub hard_rects: &'a [Bounds<f32>],
+    /// Rendered ground, file, block, feature, tag, sign, flag, and badge
+    /// labels; cleared by `BRIDGE_NOTE_LABEL_CLEAR`.
+    pub label_rects: &'a [Bounds<f32>],
+    /// Rendered ground names (for soft `PART_NAME_CLEAR` preference).
+    pub ground_rects: &'a [Bounds<f32>],
+    /// Projected 3D block and bridge hulls; cleared by `BRIDGE_NOTE_HULL_CLEAR`.
+    pub hard_hulls: &'a [BoundedHull],
+    /// Rendered screen leader line segments; avoided by the note box and
+    /// penalized if crossed by the note leader.
+    pub screen_lines: &'a [(Pt, Pt)],
+    /// Full `Busy` list (blocks, bridges, tags, labels, screens, grounds)
+    /// used for leader-line crossing penalties and ground preference.
+    pub busy: &'a [Busy],
+    /// Bounding box of the 3D block cluster for clean sky-perimeter probing.
+    pub cluster: Option<Bounds<f32>>,
+}
+
+/// Returns `true` iff placing a strict hint note at `(text_at, on_left)` stays
+/// strictly inside the viewport, within `BRIDGE_NOTE_MAX_LEADER` of `anchor`,
+/// and has zero overlap with every hard obstacle, rendered label, 3D block or
+/// bridge hull, and screen leader line.
+pub(crate) fn strict_note_spot_is_clear(
+    anchor: Pt,
+    text_at: Pt,
+    on_left: bool,
+    laid: (f32, f32),
+    room: (f32, f32),
+    obs: &StrictNoteObstacles<'_>,
+) -> bool {
+    let (width, height) = laid;
+    if anchor.x < 0.0 || anchor.x > room.0 || anchor.y < 0.0 || anchor.y > room.1 {
+        return false;
+    }
+    if (text_at.x - anchor.x).hypot(text_at.y - anchor.y) > BRIDGE_NOTE_MAX_LEADER {
+        return false;
+    }
+    let origin = note_origin(text_at, on_left, width);
+    if origin.x < EDGE
+        || origin.y < EDGE
+        || origin.x + width > room.0 - EDGE
+        || origin.y + height > room.1 - EDGE
+    {
+        return false;
+    }
+    let mine = Bounds {
+        origin,
+        size: size(width, height),
+    };
+    if obs
+        .hard_rects
+        .iter()
+        .any(|other| overlaps(&mine, other, NOTE_PAD))
+    {
+        return false;
+    }
+    if obs
+        .label_rects
+        .iter()
+        .any(|other| overlaps(&mine, other, BRIDGE_NOTE_LABEL_CLEAR))
+    {
+        return false;
+    }
+    let hull_padded = Bounds {
+        origin: point(
+            origin.x - BRIDGE_NOTE_HULL_CLEAR,
+            origin.y - BRIDGE_NOTE_HULL_CLEAR,
+        ),
+        size: size(
+            width + 2.0 * BRIDGE_NOTE_HULL_CLEAR,
+            height + 2.0 * BRIDGE_NOTE_HULL_CLEAR,
+        ),
+    };
+    if obs.hard_hulls.iter().any(|h| h.meets_rect(&hull_padded)) {
+        return false;
+    }
+    if obs
+        .screen_lines
+        .iter()
+        .any(|&(a, b)| line_meets_box(a, b, &mine, 4.0))
+    {
+        return false;
+    }
+    true
+}
+
+/// Finds a strictly collision-free sky spot near `anchor` for an optional hint
+/// note (`NoteKind::Bridge`). Returns `None` when no truly clear spot exists
+/// so the caller omits the note cleanly instead of colliding with visuals,
+/// labels, or 3D blocks.
+pub(crate) fn choose_strict_note_place(
+    anchor: Pt,
+    lines: &[(Pt, Pt)],
+    preferred: (bool, Pt),
+    laid: (f32, f32),
+    room: (f32, f32),
+    obs: &StrictNoteObstacles<'_>,
+    history: (Option<Pt>, f32, Option<bool>),
+) -> Option<(Pt, bool)> {
+    if anchor.x < 0.0 || anchor.x > room.0 || anchor.y < 0.0 || anchor.y > room.1 {
+        return None;
+    }
+    let (width, height) = laid;
+    let (preferred_left, offset) = preferred;
+    let (was, stay, prev_on_left) = history;
+    let wanted = point(anchor.x + offset.x, anchor.y + offset.y);
+
+    let shape_contains_anchor: Vec<bool> = obs
+        .busy
+        .iter()
+        .map(|entry| {
+            let b = &entry.shape.bounds;
+            anchor.x >= b.origin.x
+                && anchor.x <= b.origin.x + b.size.width
+                && anchor.y >= b.origin.y
+                && anchor.y <= b.origin.y + b.size.height
+                && ring_contains(&entry.shape.hull, anchor)
+        })
+        .collect();
+
+    let score = |text_at: Pt, on_left: bool, best_cost: f32| -> Option<f32> {
+        if !strict_note_spot_is_clear(anchor, text_at, on_left, laid, room, obs) {
+            return None;
+        }
+        let origin = note_origin(text_at, on_left, width);
+        let mine = Bounds {
+            origin,
+            size: size(width, height),
+        };
+        let mut cost = 0.6 * (text_at.x - wanted.x).hypot(text_at.y - wanted.y);
+        if let Some(was) = was {
+            cost += stay * (text_at.x - was.x).hypot(text_at.y - was.y);
+        }
+        if prev_on_left.is_some_and(|prev| prev != on_left) {
+            cost += 90.0;
+        }
+        // Prefer generous breathing room from ground names when available.
+        let part_clear = PART_NAME_CLEAR - NOTE_PAD;
+        if obs
+            .ground_rects
+            .iter()
+            .any(|g| overlaps(&mine, g, part_clear))
+        {
+            cost += 250.0;
+        }
+        if cost >= best_cost {
+            return None;
+        }
+        for &(a, b) in lines {
+            if segments_cross(anchor, text_at, a, b) {
+                cost += LINE_CROSSING;
+            }
+        }
+        for &(a, b) in obs.screen_lines {
+            if segments_cross(anchor, text_at, a, b) {
+                cost += 250.0;
+            }
+        }
+        if cost >= best_cost {
+            return None;
+        }
+        let padded = Bounds {
+            origin: point(origin.x - NOTE_PAD, origin.y - NOTE_PAD),
+            size: size(width + 2.0 * NOTE_PAD, height + 2.0 * NOTE_PAD),
+        };
+        let sx0 = anchor.x.min(text_at.x);
+        let sx1 = anchor.x.max(text_at.x);
+        let sy0 = anchor.y.min(text_at.y);
+        let sy1 = anchor.y.max(text_at.y);
+        for (si, entry) in obs.busy.iter().enumerate() {
+            let sb = &entry.shape.bounds;
+            if !entry.hard && overlaps(&padded, sb, 0.0) {
+                cost += covered_area(&entry.shape.hull, &padded) * 0.15;
+            }
+            if entry.hard && entry.shape.hull.len() >= 3 && !shape_contains_anchor[si] {
+                let bx0 = sb.origin.x;
+                let bx1 = bx0 + sb.size.width;
+                let by0 = sb.origin.y;
+                let by1 = by0 + sb.size.height;
+                if sx1 >= bx0 && sx0 <= bx1 && sy1 >= by0 && sy0 <= by1 {
+                    let len = length_inside_with_center(
+                        &entry.shape.hull,
+                        entry.shape.center,
+                        anchor,
+                        text_at,
+                    );
+                    cost += entry.line_cost * len;
+                }
+            }
+            if cost >= best_cost {
+                return None;
+            }
+        }
+        Some(cost)
+    };
+
+    let mut best: Option<(f32, Pt, bool)> = None;
+    let consider = |best: &mut Option<(f32, Pt, bool)>, text_at: Pt, on_left: bool| {
+        let limit = best.map_or(f32::INFINITY, |(least, _, _)| least);
+        if let Some(cost) = score(text_at, on_left, limit) {
+            if best.is_none_or(|(least, _, _)| cost < least) {
+                *best = Some((cost, text_at, on_left));
+            }
+        }
+    };
+
+    consider(&mut best, wanted, preferred_left);
+    for radius in [90.0_f32, 120.0, 155.0, 195.0, 240.0, 290.0, 345.0] {
+        for step in 0..24 {
+            let angle = step as f32 / 24.0 * std::f32::consts::TAU;
+            let (dx, dy) = (radius * angle.cos(), radius * 0.8 * angle.sin());
+            let pt = point(anchor.x + dx, anchor.y + dy);
+            let natural_left = dx < 0.0;
+            consider(&mut best, pt, natural_left);
+            // Near the vertical axis (directly above/below the bridge), both
+            // text sides can reach open sky cleanly.
+            if dx.abs() < radius * 0.55 {
+                consider(&mut best, pt, !natural_left);
+            }
+        }
+    }
+    if let Some(c) = obs.cluster {
+        let gap = 24.0;
+        let left_edge = c.origin.x - gap;
+        let right_edge = c.origin.x + c.size.width + gap;
+        let top_edge = c.origin.y - gap - height / 2.0;
+        let bottom_edge = c.origin.y + c.size.height + gap + height / 2.0;
+        for &dy in &[0.0_f32, -48.0, 48.0, -96.0, 96.0, -144.0, 144.0] {
+            consider(&mut best, point(left_edge, anchor.y + dy), true);
+            consider(&mut best, point(right_edge, anchor.y + dy), false);
+        }
+        for &dx in &[0.0_f32, -80.0, 80.0, -160.0, 160.0] {
+            let tx = anchor.x + dx;
+            consider(&mut best, point(tx, top_edge), false);
+            consider(&mut best, point(tx, top_edge), true);
+            consider(&mut best, point(tx, bottom_edge), false);
+            consider(&mut best, point(tx, bottom_edge), true);
+        }
+    }
+    // If radial + cluster probes missed a clean pocket (e.g. a narrow sky band
+    // on a compact window), scan the bounded neighborhood around `anchor` on a
+    // regular grid while keeping every strict clearance invariant intact.
+    if best.is_none() {
+        let min_x = EDGE;
+        let max_x = (room.0 - EDGE - width).max(min_x);
+        let min_y = EDGE;
+        let max_y = (room.1 - EDGE - height).max(min_y);
+        let mut y = min_y;
+        while y <= max_y {
+            let ty = y + NOTE_HEIGHT / 2.0;
+            if (ty - anchor.y).abs() <= BRIDGE_NOTE_MAX_LEADER {
+                let mut x = min_x;
+                while x <= max_x {
+                    // Right-aligned text (`on_left = true`): line ends at right edge + TEXT_GAP.
+                    let tx_left = x + width + TEXT_GAP;
+                    if (tx_left - anchor.x).hypot(ty - anchor.y) <= BRIDGE_NOTE_MAX_LEADER {
+                        consider(&mut best, point(tx_left, ty), true);
+                    }
+                    // Left-aligned text (`on_left = false`): line ends at left edge - TEXT_GAP.
+                    let tx_right = x - TEXT_GAP;
+                    if (tx_right - anchor.x).hypot(ty - anchor.y) <= BRIDGE_NOTE_MAX_LEADER {
+                        consider(&mut best, point(tx_right, ty), false);
+                    }
+                    x += 14.0;
+                }
+            }
+            y += 10.0;
+        }
+    }
+    if let Some((_, at, on_left)) = best {
+        for kx in -5..=5 {
+            for ky in -2..=2 {
+                consider(
+                    &mut best,
+                    point(at.x + kx as f32 * 12.0, at.y + ky as f32 * 12.0),
+                    on_left,
+                );
+            }
+        }
+    }
+    best.map(|(_, text_at, on_left)| (text_at, on_left))
 }

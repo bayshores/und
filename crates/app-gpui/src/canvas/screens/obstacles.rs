@@ -9,7 +9,7 @@ use und_core::layout_parts::{BlockRef, PartsScene};
 use crate::canvas::draw::note::TEXT_GAP;
 use crate::canvas::draw::shape::Pt;
 use crate::canvas::parts_frame::{
-    note_dot, op_bounds, overlaps, DrawOp, FrameView, Measure, Thing,
+    bounds_of, box_outline, note_dot, op_bounds, overlaps, DrawOp, FrameView, Measure, Thing,
 };
 use crate::canvas::parts_geom::{rect_length_inside, scene_bounded_hulls, BoundedHull};
 use crate::canvas::parts_looks as looks;
@@ -56,50 +56,33 @@ pub(super) fn collect_hard_exclusions(
     hard_exclusions
 }
 
-/// Collects screen-space bounds of rendered major scene labels (`GroundName`,
-/// `FileName`, `FeatureName`, and bridge `Tag`s) so orbiting expanded cards
-/// never cover readable labels without jumping around tiny roof block names.
-pub(super) fn collect_major_label_exclusions(
-    ops: &[DrawOp],
-    measure: &dyn Measure,
-) -> Vec<Bounds<f32>> {
-    let mut labels = Vec::new();
-    for op in ops {
-        if matches!(
-            op.what(),
-            Thing::GroundName(_) | Thing::FileName(_) | Thing::FeatureName(_) | Thing::Tag(_)
-        ) {
-            if let Some(b) = op_bounds(op, measure) {
-                labels.push(inflated(&b, 4.0));
-            }
-        }
-    }
-    labels
-}
-
 /// Collects screen-space bounds of every rendered ground, file, block,
 /// feature, bridge-tag, and callout-note label so neither expanded visual cards
 /// nor compact visual pins ever cover text at rest or during 3D orbit.
 pub(super) fn collect_label_exclusions(ops: &[DrawOp], measure: &dyn Measure) -> Vec<Bounds<f32>> {
     let mut labels = Vec::new();
     for op in ops {
-        let is_label = matches!(
-            op.what(),
+        let is_label = match op.what() {
+            Thing::Note(_) => matches!(
+                op,
+                DrawOp::Text { .. } | DrawOp::StyledLine { .. } | DrawOp::Rect { .. }
+            ),
             Thing::GroundName(_)
-                | Thing::FileName(_)
-                | Thing::BlockName(_)
-                | Thing::FeatureName(_)
-                | Thing::Tag(_)
-                | Thing::Sign(_)
-                | Thing::Note(_)
-                | Thing::Stub(_)
-                | Thing::Flag(_)
-                | Thing::WalkWarningPill
-                | Thing::WalkExplain
-        );
+            | Thing::FileName(_)
+            | Thing::BlockName(_)
+            | Thing::FeatureName(_)
+            | Thing::Tag(_)
+            | Thing::Sign(_)
+            | Thing::NoteBacking(_)
+            | Thing::Stub(_)
+            | Thing::Flag(_)
+            | Thing::WalkWarningPill
+            | Thing::WalkExplain => true,
+            _ => false,
+        };
         if is_label {
             if let Some(b) = op_bounds(op, measure) {
-                labels.push(inflated(&b, 4.0));
+                labels.push(inflated(&b, NAME_PAD));
             }
         }
     }
@@ -108,15 +91,13 @@ pub(super) fn collect_label_exclusions(ops: &[DrawOp], measure: &dyn Measure) ->
 
 pub(super) fn compute_limits(
     room: (f32, f32),
-    line_bounds: Bounds<f32>,
     row_bounds: Bounds<f32>,
     story_exclusion: Option<Bounds<f32>>,
 ) -> ViewportLimits {
-    let top = if line_bounds.size.height > 0.0 {
-        (line_bounds.origin.y + line_bounds.size.height + 12.0).max(SCREEN_EDGE)
-    } else {
-        SCREEN_EDGE
-    };
+    // `line_bounds` and `headline_exclusion` are enforced per-rect in
+    // `hard_exclusions`, so the top-right sky beside a top-left headline stays
+    // usable for cards and callouts instead of carving a full-width dead band.
+    let top = SCREEN_EDGE;
     let story_bottom = story_exclusion.map(|r| r.origin.y - 8.0);
     let mut bottom = (row_bounds.origin.y - 10.0).min(room.1 - SCREEN_EDGE);
     if let Some(sb) = story_bottom {
@@ -225,17 +206,22 @@ impl HullSlice<'_> {
     }
 }
 
-/// Settled-mode obstacle data (hulls, label/UI forbidden rects, and the spatial
-/// acceleration index). Constructed ONLY when `!orbiting` so 60fps orbit drag
-/// pays zero hull, `op_bounds`, or prefix-sum allocation cost.
-pub(super) struct SettledObstacles<'a> {
+/// Scene-wide obstacle data (block, bridge, and ground hulls, label/UI
+/// forbidden rects, projected scene bounds/center, and the spatial acceleration
+/// index). Reuses precomputed `block_hulls` / `bridge_hulls` from `parts_frame`
+/// so both settled frames and 60fps orbit drag stay fast and 100% obstacle-aware.
+pub(super) struct SceneObstacles<'a> {
     pub block_hulls: HullSlice<'a>,
     pub bridge_hulls: HullSlice<'a>,
+    pub ground_hulls: Vec<BoundedHull>,
+    pub orbit_repel_labels: Vec<Bounds<f32>>,
+    pub scene_bounds: Bounds<f32>,
+    pub scene_center: Pt,
     pub forbidden_rects: Vec<Bounds<f32>>,
     pub index: ScreenObstacleIndex,
 }
 
-impl<'a> SettledObstacles<'a> {
+impl<'a> SceneObstacles<'a> {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn build(
         scene: &PartsScene,
@@ -246,6 +232,7 @@ impl<'a> SettledObstacles<'a> {
         local_bounds: Option<&Bounds<f32>>,
         pre_block_hulls: Option<&'a [BoundedHull]>,
         pre_bridge_hulls: Option<&'a [BoundedHull]>,
+        label_pad: f32,
         measure: &dyn Measure,
     ) -> Self {
         let (block_hulls, bridge_hulls) = match (pre_block_hulls, pre_bridge_hulls) {
@@ -259,31 +246,93 @@ impl<'a> SettledObstacles<'a> {
             }
         };
 
+        let ground_hulls: Vec<BoundedHull> = scene
+            .grounds
+            .iter()
+            .map(|g| BoundedHull::of(box_outline(view, &g.area)))
+            .collect();
+
+        // Compute projected union AABB of all 3D geometry and a C∞-smooth
+        // projected 3D midpoint of the grounds for continuous orbit guiding.
+        let mut lo_x = f32::MAX;
+        let mut lo_y = f32::MAX;
+        let mut hi_x = f32::MIN;
+        let mut hi_y = f32::MIN;
+        for h in block_hulls
+            .as_slice()
+            .iter()
+            .chain(bridge_hulls.as_slice().iter())
+            .chain(ground_hulls.iter())
+        {
+            if h.hull.len() >= 3 {
+                lo_x = lo_x.min(h.bounds.origin.x);
+                lo_y = lo_y.min(h.bounds.origin.y);
+                hi_x = hi_x.max(h.bounds.origin.x + h.bounds.size.width);
+                hi_y = hi_y.max(h.bounds.origin.y + h.bounds.size.height);
+            }
+        }
+        let scene_bounds = if lo_x < hi_x && lo_y < hi_y {
+            Bounds {
+                origin: point(lo_x, lo_y),
+                size: size(hi_x - lo_x, hi_y - lo_y),
+            }
+        } else {
+            bounds_of(&[point(0.0, 0.0), point(room.0, room.1)])
+        };
+
+        let scene_center = if !scene.grounds.is_empty() {
+            let (mut gx0, mut gy0, mut gz0) = (f32::MAX, f32::MAX, f32::MAX);
+            let (mut gx1, mut gy1, mut gz1) = (f32::MIN, f32::MIN, f32::MIN);
+            for g in &scene.grounds {
+                let a = g.area;
+                gx0 = gx0.min(a.x);
+                gy0 = gy0.min(a.y);
+                gz0 = gz0.min(a.z);
+                gx1 = gx1.max(a.x + a.width);
+                gy1 = gy1.max(a.y + a.height);
+                gz1 = gz1.max(a.z + a.depth);
+            }
+            view.at((gx0 + gx1) * 0.5, (gy0 + gy1) * 0.5, (gz0 + gz1) * 0.5)
+        } else {
+            point(
+                scene_bounds.origin.x + scene_bounds.size.width * 0.5,
+                scene_bounds.origin.y + scene_bounds.size.height * 0.5,
+            )
+        };
+
         let mut forbidden_rects = hard_exclusions.to_vec();
         if let Some(lb) = local_bounds {
             forbidden_rects.push(inflated(lb, 10.0));
         }
+        let mut orbit_repel_labels = Vec::new();
         for op in ops {
-            let keep = matches!(
-                op.what(),
+            let keep = match op.what() {
+                Thing::Note(_) => matches!(
+                    op,
+                    DrawOp::Text { .. } | DrawOp::StyledLine { .. } | DrawOp::Rect { .. }
+                ),
                 Thing::BlockName(_)
-                    | Thing::FileName(_)
-                    | Thing::GroundName(_)
-                    | Thing::FeatureName(_)
-                    | Thing::Tag(_)
-                    | Thing::Sign(_)
-                    | Thing::Note(_)
-                    | Thing::Mark
-                    | Thing::LeftOut
-                    | Thing::Gone
-                    | Thing::Stub(_)
-                    | Thing::Flag(_)
-                    | Thing::WalkWarningPill
-                    | Thing::WalkExplain
-            );
+                | Thing::FileName(_)
+                | Thing::GroundName(_)
+                | Thing::FeatureName(_)
+                | Thing::Tag(_)
+                | Thing::Sign(_)
+                | Thing::NoteBacking(_)
+                | Thing::Mark
+                | Thing::LeftOut
+                | Thing::Gone
+                | Thing::Stub(_)
+                | Thing::Flag(_)
+                | Thing::WalkWarningPill
+                | Thing::WalkExplain => true,
+                _ => false,
+            };
             if keep {
                 if let Some(b) = op_bounds(op, measure) {
-                    forbidden_rects.push(inflated(&b, NAME_PAD));
+                    if matches!(op.what(), Thing::GroundName(_) | Thing::FileName(_)) {
+                        orbit_repel_labels.push(b);
+                    }
+                    forbidden_rects.push(inflated(&b, label_pad));
                 }
             }
         }
@@ -297,6 +346,10 @@ impl<'a> SettledObstacles<'a> {
         Self {
             block_hulls,
             bridge_hulls,
+            ground_hulls,
+            orbit_repel_labels,
+            scene_bounds,
+            scene_center,
             forbidden_rects,
             index,
         }
@@ -316,6 +369,149 @@ impl<'a> SettledObstacles<'a> {
             self.bridge_hulls.as_slice(),
             &self.forbidden_rects,
         )
+    }
+
+    /// Exact Euclidean penetration depth (in pixels) of `stand` into convex
+    /// polygon `hull` via Separating Axis Theorem (0.0 outside, strictly
+    /// C⁰-continuous across diagonal edges).
+    fn rect_hull_penetration(stand: &Bounds<f32>, hull: &[Pt], hull_bounds: &Bounds<f32>) -> f32 {
+        if hull.len() < 3 {
+            return 0.0;
+        }
+        let rx0 = stand.origin.x;
+        let rx1 = rx0 + stand.size.width;
+        let ry0 = stand.origin.y;
+        let ry1 = ry0 + stand.size.height;
+        let ox0 = hull_bounds.origin.x;
+        let ox1 = ox0 + hull_bounds.size.width;
+        let oy0 = hull_bounds.origin.y;
+        let oy1 = oy0 + hull_bounds.size.height;
+        let pen_x = (rx1.min(ox1) - rx0.max(ox0)).max(0.0);
+        let pen_y = (ry1.min(oy1) - ry0.max(oy0)).max(0.0);
+        if pen_x <= 0.01 || pen_y <= 0.01 {
+            return 0.0;
+        }
+        let mut min_pen = pen_x.min(pen_y);
+        let n = hull.len();
+        for k in 0..n {
+            let p = hull[k];
+            let q = hull[(k + 1) % n];
+            let ax = q.y - p.y;
+            let ay = p.x - q.x;
+            let len = ax.hypot(ay);
+            if len < 1e-4 {
+                continue;
+            }
+            let (nx, ny) = (ax / len, ay / len);
+            let (a0, a1) = {
+                let (x0, x1) = if nx >= 0.0 {
+                    (rx0 * nx, rx1 * nx)
+                } else {
+                    (rx1 * nx, rx0 * nx)
+                };
+                let (y0, y1) = if ny >= 0.0 {
+                    (ry0 * ny, ry1 * ny)
+                } else {
+                    (ry1 * ny, ry0 * ny)
+                };
+                (x0 + y0, x1 + y1)
+            };
+            let mut b0 = f32::MAX;
+            let mut b1 = f32::MIN;
+            for pt in hull {
+                let v = pt.x * nx + pt.y * ny;
+                if v < b0 {
+                    b0 = v;
+                }
+                if v > b1 {
+                    b1 = v;
+                }
+            }
+            let overlap = a1.min(b1) - a0.max(b0);
+            if overlap <= 0.01 {
+                return 0.0;
+            }
+            if overlap < min_pen {
+                min_pen = overlap;
+            }
+        }
+        min_pen
+    }
+
+    /// Smooth non-negative penalty proportional to how deeply `stand` (plus a
+    /// soft outer label cushion) overlaps any projected 3D ground slab (0.0
+    /// outside, rising continuously with exact Euclidean penetration depth at
+    /// slope > 1.0 so orbiting cards smoothly glide outside ground rims and
+    /// their outer ground labels without any step-function jump).
+    #[inline]
+    pub(super) fn ground_overlap_penalty(&self, stand: &Bounds<f32>) -> f32 {
+        // Cushion (~112px horizontal, ~38px vertical) matches outer ground-label
+        // dimensions so orbiting cards glide cleanly outside the ground-label
+        // ring, plus a smooth 28px proximity cushion around GroundName/FileName
+        // labels so cards proactively steer clear before an orbiting label hits.
+        let cushioned = Bounds {
+            origin: point(stand.origin.x - 112.0, stand.origin.y - 38.0),
+            size: size(stand.size.width + 224.0, stand.size.height + 76.0),
+        };
+        let mut depth = 0.0_f32;
+        for g in &self.ground_hulls {
+            depth += Self::rect_hull_penetration(&cushioned, &g.hull, &g.bounds);
+        }
+        let mut label_pen = 0.0_f32;
+        let rx0 = stand.origin.x - 28.0;
+        let rx1 = stand.origin.x + stand.size.width + 28.0;
+        let ry0 = stand.origin.y - 28.0;
+        let ry1 = stand.origin.y + stand.size.height + 28.0;
+        let card_cx = stand.origin.x + stand.size.width * 0.5;
+        let on_right = card_cx >= self.scene_center.x;
+        for lbl in &self.orbit_repel_labels {
+            let ox = (rx1.min(lbl.origin.x + lbl.size.width) - rx0.max(lbl.origin.x)).max(0.0);
+            let oy = (ry1.min(lbl.origin.y + lbl.size.height) - ry0.max(lbl.origin.y)).max(0.0);
+            if ox > 0.0 && oy > 0.0 {
+                // Steer outward away from `scene_center.x` into open outer sky
+                // instead of inward into the rotating scene peak.
+                let outward = if on_right {
+                    (lbl.origin.x + lbl.size.width + 28.0 - stand.origin.x).max(0.0)
+                } else {
+                    (stand.origin.x + stand.size.width - (lbl.origin.x - 28.0)).max(0.0)
+                };
+                let v_share = (oy / 28.0).clamp(0.0, 1.0);
+                label_pen += ox.min(oy) + outward * v_share * 0.85;
+            }
+        }
+        depth * 2.2 + label_pen * 3.0
+    }
+
+    /// True when `stand` clears every block hull (with padding), bridge hull,
+    /// label/UI forbidden rect, AND every 3D ground slab hull (clean outer sky).
+    #[inline]
+    pub(super) fn is_outer_sky(&self, stand: &Bounds<f32>, padded_stand: &Bounds<f32>) -> bool {
+        self.is_clear(stand, padded_stand) && !self.ground_hulls.iter().any(|g| g.meets_rect(stand))
+    }
+
+    /// True when a compact pin clears all block hulls (when `check_blocks`) and
+    /// all bridge hulls with a small breathing margin.
+    #[inline]
+    pub(super) fn pin_clears_hulls(&self, pin: &Bounds<f32>, check_blocks: bool) -> bool {
+        let padded = inflated(pin, 2.0);
+        if self
+            .bridge_hulls
+            .as_slice()
+            .iter()
+            .any(|h| h.meets_rect(&padded))
+        {
+            return false;
+        }
+        if check_blocks
+            && self
+                .block_hulls
+                .as_slice()
+                .iter()
+                .any(|h| h.meets_rect(&padded))
+        {
+            return false;
+        }
+        true
     }
 
     #[inline]
@@ -674,17 +870,17 @@ pub(super) fn search_frame_place(
     let px = preferred.0.clamp(x_range.0, max_x);
     let py = preferred.1.clamp(y_range.0, max_y);
     consider(px, py);
-    for dy in [0.0_f32, -14.0, 14.0, -28.0, 28.0, -42.0] {
+    for dy in [0.0_f32, -10.0, 10.0, -22.0, 22.0, -36.0, 36.0] {
         let y = (py + dy).clamp(y_range.0, max_y);
-        for dx in [0.0_f32, -20.0, 20.0, -40.0, 40.0, -60.0, 60.0] {
+        for dx in [0.0_f32, -12.0, 12.0, -24.0, 24.0, -40.0, 40.0, -60.0, 60.0] {
             consider((px + dx).clamp(x_range.0, max_x), y);
         }
     }
 
     // Scan from the bottom of y_range upward (closest above block first) across
     // x_range so we never miss an available sky pocket.
-    let step_x = 20.0;
-    let step_y = 14.0;
+    let step_x = 12.0;
+    let step_y = 10.0;
     let mut y = max_y;
     loop {
         let mut x = x_range.0;
@@ -702,6 +898,77 @@ pub(super) fn search_frame_place(
     }
 
     best.map(|(_, b)| b)
+}
+
+/// Finds a strictly adjacent, collision-free place for a visual card's caption
+/// callout right beside `frame` (within `max_dist` pixels, never teleporting
+/// across the viewport or slicing across 3D blocks or other stands).
+pub(super) fn find_adjacent_callout_place(
+    frame: Bounds<f32>,
+    callout_size: (f32, f32),
+    max_dist: f32,
+    is_clear: &impl Fn(Bounds<f32>) -> bool,
+    crossed_blocks_len: &impl Fn(Pt, Pt) -> f32,
+    taken_stands: &[Bounds<f32>],
+) -> Option<(Bounds<f32>, bool)> {
+    let (cw, ch) = callout_size;
+    let frame_mid_y = frame.origin.y + frame.size.height / 2.0;
+
+    let mut best: Option<(f32, Bounds<f32>, bool)> = None;
+    let consider = |best: &mut Option<(f32, Bounds<f32>, bool)>, x: f32, y: f32, on_left: bool| {
+        let from = if on_left {
+            point(frame.origin.x, frame_mid_y)
+        } else {
+            point(frame.origin.x + frame.size.width, frame_mid_y)
+        };
+        let to = if on_left {
+            point(x + cw + TEXT_GAP, y + NOTE_HEIGHT / 2.0)
+        } else {
+            point(x - TEXT_GAP, y + NOTE_HEIGHT / 2.0)
+        };
+        let dist = (to.x - from.x).hypot(to.y - from.y);
+        if dist > max_dist {
+            return;
+        }
+        if best.is_some_and(|(best_cost, _, _)| dist >= best_cost) {
+            return;
+        }
+        let bounds = Bounds {
+            origin: point(x, y),
+            size: size(cw, ch),
+        };
+        if !is_clear(bounds) {
+            return;
+        }
+        let crossed_blocks = crossed_blocks_len(from, to);
+        if crossed_blocks > 24.0 {
+            return;
+        }
+        let crossed_screens: f32 = taken_stands
+            .iter()
+            .filter(|s| !overlaps(s, &frame, 0.0))
+            .map(|s| rect_length_inside(s, from, to))
+            .sum();
+        if crossed_screens > 0.5 {
+            return;
+        }
+        let cost = dist + crossed_blocks * 4.0;
+        if best.is_none_or(|(best_cost, _, _)| cost < best_cost) {
+            *best = Some((cost, bounds, on_left));
+        }
+    };
+
+    for gap in [18.0_f32, 28.0, 42.0, 60.0, 82.0, 108.0, 134.0] {
+        for dy in [
+            0.0_f32, -16.0, 16.0, -32.0, 32.0, -48.0, 48.0, -64.0, 64.0, -84.0, 84.0, -104.0, 104.0,
+        ] {
+            let y = frame.origin.y + dy;
+            consider(&mut best, frame.origin.x + frame.size.width + gap, y, false);
+            consider(&mut best, frame.origin.x - gap - cw, y, true);
+        }
+    }
+
+    best.map(|(_, bounds, on_left)| (bounds, on_left))
 }
 
 /// Finds a clear place for a screenshot's callout beside its frame.

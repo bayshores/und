@@ -49,19 +49,20 @@ pub(crate) use crate::canvas::parts_geom::{
 };
 #[cfg(test)]
 pub(crate) use crate::canvas::parts_geom::{length_inside, rect_meets_outline};
-#[cfg(test)]
-use crate::canvas::parts_labels::tag_candidates;
 use crate::canvas::parts_labels::{
-    bridge_point, deoverlap_feature_names, file_name_place, file_name_place_if, ground_name_at,
-    place_ground_name, place_tags, rest_block_names, tag_places_at_rest_with, TagPlace,
+    bridge_point, deoverlap_feature_names, file_name_place_if, ground_name_at, place_ground_name,
+    place_tags, rest_block_names, tag_places_at_rest_with, TagPlace,
 };
+#[cfg(test)]
+use crate::canvas::parts_labels::{file_name_place, tag_candidates};
 use crate::canvas::parts_looks as looks;
 #[cfg(test)]
 use crate::canvas::parts_notes::leader_end;
 use crate::canvas::parts_notes::{
-    busy_shapes, choose_note_place, ground_dot, keep_inside, leader_end_avoiding, line_is_free,
-    line_meets_box, note_offset, note_origin, rect_hull, Busy, CHANGED_NOTES, LEADER_CLEAR,
-    NOTES_APART, NOTE_ROOM_GAP,
+    busy_shapes, choose_note_place, choose_strict_note_place, ground_dot, keep_inside,
+    leader_end_avoiding, line_is_free, line_meets_box, note_offset, note_origin, rect_hull,
+    strict_note_spot_is_clear, Busy, StrictNoteObstacles, CHANGED_NOTES, LEADER_CLEAR, NOTES_APART,
+    NOTE_ROOM_GAP,
 };
 use crate::canvas::parts_tray;
 use crate::canvas::stack::StackCamera;
@@ -106,6 +107,9 @@ const PICTURE_SIDE: f32 = 48.0;
 const NAME_ROOM_SIDE: f32 = 24.0;
 /// The room left at each end of a block's name on its top face.
 const NAME_END_ROOM: f32 = 6.0;
+/// Maximum camera zoom at which the introductory bridge hint note
+/// ("each bridge links code across parts") is still shown.
+const BRIDGE_NOTE_MAX_ZOOM: f32 = 1.25;
 /// A note keeps this far from the edges and from other text.
 pub(crate) const EDGE: f32 = 16.0;
 pub(crate) const NOTE_PAD: f32 = 8.0;
@@ -4355,6 +4359,53 @@ fn build_frame_inner(input: &FrameInput, measure: &dyn Measure) -> Frame {
         Some(v) => scene_bounded_hulls(scene, v),
         None => (Vec::new(), Vec::new()),
     };
+    let mut placed_ground_names: Vec<Option<Pt>> = Vec::with_capacity(words.grounds.len());
+    let mut ground_name_rects: Vec<Bounds<f32>> = Vec::with_capacity(words.grounds.len());
+    if let Some(v) = &view {
+        for (g, name) in words.grounds.iter().enumerate() {
+            let width = measure.width(name, GROUND_NAME_SIZE, FontWeight::BOLD, false);
+            let placed = place_ground_name(
+                scene,
+                v,
+                g,
+                width,
+                &block_hulls,
+                &ground_name_rects,
+                room,
+                effective_bottom_pad,
+                tab_headline_exclusion,
+            );
+            if let Some(at) = placed {
+                ground_name_rects.push(Bounds {
+                    origin: at,
+                    size: size(width, GROUND_NAME_HEIGHT),
+                });
+            }
+            placed_ground_names.push(placed);
+        }
+    }
+    let block_cluster: Option<Bounds<f32>> = view.as_ref().and_then(|v| {
+        scene
+            .grounds
+            .iter()
+            .flat_map(|ground| &ground.slabs)
+            .flat_map(|slab| &slab.blocks)
+            .flat_map(|block| block.area.corners())
+            .map(|(x, y, z)| v.at(x, y, z))
+            .fold(None, |acc: Option<(Pt, Pt)>, p| {
+                Some(match acc {
+                    Some((lo, hi)) => (
+                        point(lo.x.min(p.x), lo.y.min(p.y)),
+                        point(hi.x.max(p.x), hi.y.max(p.y)),
+                    ),
+                    None => (p, p),
+                })
+            })
+            .map(|(lo, hi)| Bounds {
+                origin: lo,
+                size: size(hi.x - lo.x, hi.y - lo.y),
+            })
+    });
     let rest_names: Vec<Bounds<f32>> = match &view {
         Some(v) if !scene.bridges.is_empty() || features::by_feature(scene) => {
             rest_block_names(scene, v, words, measure)
@@ -4367,7 +4418,7 @@ fn build_frame_inner(input: &FrameInput, measure: &dyn Measure) -> Frame {
             v,
             words,
             &rest_names,
-            &[],
+            &ground_name_rects,
             Some(name_sides),
             &block_hulls,
             measure,
@@ -4382,13 +4433,17 @@ fn build_frame_inner(input: &FrameInput, measure: &dyn Measure) -> Frame {
         anchor: Pt,
         pieces: Vec<Piece>,
         laid: Laid,
+        max_width: f32,
         on_left: bool,
         text_at: Pt,
         goal: Pt,
         /// More dots, each with its own line to the same sentence.
         more: Vec<Pt>,
+        /// Hit-group range `(first, last)` for word underlines and cleanup.
+        group_range: (usize, usize),
     }
     let mut plans: Vec<NotePlan> = Vec::new();
+    let mut feature_name_rects: Vec<Bounds<f32>> = Vec::new();
     // They wait while the view glides back from a walked feature's
     // stops, so that no sentence lies over a block on the way.
     let gliding_back = mode.walk_view.is_some();
@@ -4402,6 +4457,9 @@ fn build_frame_inner(input: &FrameInput, measure: &dyn Measure) -> Frame {
         has_tab_focus,
     ) {
         let mut taken = vec![line_bounds, row_bounds];
+        if let Some(hl) = tab_headline_exclusion {
+            taken.push(hl);
+        }
         // The paragraph's whole column: a note above or below it would
         // read as part of it.
         if let Some((_, laid, origin)) = &said {
@@ -4415,20 +4473,19 @@ fn build_frame_inner(input: &FrameInput, measure: &dyn Measure) -> Frame {
         // On its own line, twice as far: the eye runs along a line.
         let clear = PART_NAME_CLEAR - NOTE_PAD;
         let along = 2.0 * PART_NAME_CLEAR - NOTE_PAD;
-        for (g, name) in words.grounds.iter().enumerate() {
-            if let Some(at) = ground_name_at(scene, view, g) {
-                let width = measure.width(name, GROUND_NAME_SIZE, FontWeight::BOLD, false);
-                taken.push(Bounds {
-                    origin: point(at.x - along, at.y - clear),
-                    size: size(width + 2.0 * along, 26.0 + 2.0 * clear),
-                });
-            }
+        for rect in &ground_name_rects {
+            taken.push(Bounds {
+                origin: point(rect.origin.x - along, rect.origin.y - clear),
+                size: size(
+                    rect.size.width + 2.0 * along,
+                    rect.size.height + 2.0 * clear,
+                ),
+            });
         }
         // Nor near the names beside the building, for the same reason.
         // On strips/islands, warning notes also avoid feature names via
         // `feature_name_rects` below without over-constraining board B6's
         // Changed/Unchanged notes.
-        let mut feature_name_rects: Vec<Bounds<f32>> = Vec::new();
         if let Some(said) = explained.and_then(|ex| ex.words) {
             let mut probe = Vec::new();
             for (_, area) in looks::feature_name_ops(
@@ -4544,6 +4601,11 @@ fn build_frame_inner(input: &FrameInput, measure: &dyn Measure) -> Frame {
                         all.retain(|k| *k != NoteKind::Start);
                     }
                 }
+                // Hide the intro bridge hint during active orbit drag or when
+                // zoomed in so it never crowds code blocks or visuals.
+                if mode.orbiting || input.camera.zoom > BRIDGE_NOTE_MAX_ZOOM {
+                    all.retain(|k| *k != NoteKind::Bridge);
+                }
                 all
             }
         };
@@ -4571,14 +4633,8 @@ fn build_frame_inner(input: &FrameInput, measure: &dyn Measure) -> Frame {
         let mut drawn_lines: Vec<(Pt, Pt)> = Vec::new();
         // The names a note's line keeps off: the features' and the parts'.
         let mut name_rects: Vec<Vec<Pt>> = names.iter().map(rect_hull).collect();
-        for (g, name) in words.grounds.iter().enumerate() {
-            if let Some(at) = ground_name_at(scene, view, g) {
-                let width = measure.width(name, GROUND_NAME_SIZE, FontWeight::BOLD, false);
-                name_rects.push(rect_hull(&Bounds {
-                    origin: at,
-                    size: size(width, 26.0),
-                }));
-            }
+        for rect in &ground_name_rects {
+            name_rects.push(rect_hull(rect));
         }
         // On board B6 the notes and their lines keep off the feature names
         // as off a block.
@@ -4593,29 +4649,6 @@ fn build_frame_inner(input: &FrameInput, measure: &dyn Measure) -> Frame {
             .into_iter()
             .map(on_ground)
             .collect();
-        // Projected bounding hull of all blocks in the scene, used so warning
-        // notes strongly prefer sitting outside the cluster rather than over
-        // function labels.
-        let block_cluster: Option<Bounds<f32>> = scene
-            .grounds
-            .iter()
-            .flat_map(|ground| &ground.slabs)
-            .flat_map(|slab| &slab.blocks)
-            .flat_map(|block| block.area.corners())
-            .map(|(x, y, z)| view.at(x, y, z))
-            .fold(None, |acc: Option<(Pt, Pt)>, p| {
-                Some(match acc {
-                    Some((lo, hi)) => (
-                        point(lo.x.min(p.x), lo.y.min(p.y)),
-                        point(hi.x.max(p.x), hi.y.max(p.y)),
-                    ),
-                    None => (p, p),
-                })
-            })
-            .map(|(lo, hi)| Bounds {
-                origin: lo,
-                size: size(hi.x - lo.x, hi.y - lo.y),
-            });
         for kind in kinds {
             let anchor = match kind {
                 NoteKind::Start => words.start.as_ref().map(|spot| on_block(spot.block)),
@@ -4811,19 +4844,20 @@ fn build_frame_inner(input: &FrameInput, measure: &dyn Measure) -> Frame {
                 anchor,
                 pieces,
                 laid,
+                max_width: width,
                 on_left,
                 text_at,
                 goal,
                 more,
+                group_range: (0, 0),
             });
         }
     }
-    let mut note_groups: Vec<(usize, usize)> = Vec::new();
-    for plan in &plans {
+    for plan in &mut plans {
         let origin = note_origin(plan.text_at, plan.on_left, plan.laid.width);
         let first = group;
         word_hits(&mut hits, &plan.laid, &plan.pieces, origin, &mut group);
-        note_groups.push((first, group));
+        plan.group_range = (first, group);
     }
 
     // What the pointer is on: a key, a word, then a block or a bridge.
@@ -5631,7 +5665,7 @@ fn build_frame_inner(input: &FrameInput, measure: &dyn Measure) -> Frame {
         if cand.priority == 0
             || !kept_block_rects
                 .iter()
-                .any(|other| overlaps(&cand.bounds, other, -1.0))
+                .any(|other| overlaps(&cand.bounds, other, 2.0))
         {
             keep_label[idx] = true;
             kept_block_rects.push(cand.bounds);
@@ -5652,38 +5686,24 @@ fn build_frame_inner(input: &FrameInput, measure: &dyn Measure) -> Frame {
         .filter(|op| matches!(op.what(), Thing::BlockName(_)))
         .filter_map(|op| op_bounds(op, measure))
         .collect();
-    // The notes' sentences, placed already, keep their room too.
-    for plan in &plans {
+    // Non-intro notes keep their room; the optional bridge intro hint is
+    // validated after labels, tags, and screens so it never crowds real files.
+    for plan in plans.iter().filter(|p| p.kind != NoteKind::Bridge) {
         let (w, h) = plan.laid.size();
         name_room.push(Bounds {
             origin: note_origin(plan.text_at, plan.on_left, plan.laid.width),
             size: size(w, h),
         });
     }
-    let mut placed_ground_names: Vec<Option<Pt>> = Vec::with_capacity(words.grounds.len());
-    let mut ground_name_rects: Vec<Bounds<f32>> = Vec::with_capacity(words.grounds.len());
-    for (g, name) in words.grounds.iter().enumerate() {
-        let width = measure.width(name, GROUND_NAME_SIZE, FontWeight::BOLD, false);
-        let placed = place_ground_name(
-            scene,
-            &view,
-            g,
-            width,
-            &block_hulls,
-            &ground_name_rects,
-            room,
-            effective_bottom_pad,
-            tab_headline_exclusion,
-        );
-        if let Some(at) = placed {
-            let rect = Bounds {
-                origin: at,
-                size: size(width, GROUND_NAME_HEIGHT),
-            };
-            ground_name_rects.push(rect);
-            name_room.push(rect);
-        }
-        placed_ground_names.push(placed);
+    name_room.extend(ground_name_rects.iter().copied());
+    if line_bounds.size.width > 0.0 && line_bounds.size.height > 0.0 {
+        name_room.push(line_bounds);
+    }
+    if row_bounds.size.width > 0.0 && row_bounds.size.height > 0.0 {
+        name_room.push(row_bounds);
+    }
+    if let Some(hl) = tab_headline_exclusion {
+        name_room.push(hl);
     }
     let mut file_names: Vec<Bounds<f32>> = Vec::new();
     for (g, ground) in scene.grounds.iter().enumerate() {
@@ -5708,22 +5728,27 @@ fn build_frame_inner(input: &FrameInput, measure: &dyn Measure) -> Frame {
             ];
             let name = &words.files[g][s];
             let width = measure.width(name, FILE_NAME_SIZE, FontWeight::NORMAL, true);
-            let Some(place) =
-                file_name_place(&corners, width, &block_hulls, &bridge_hulls, name_sides)
-            else {
+            let Some(place) = file_name_place_if(
+                &corners,
+                width,
+                &block_hulls,
+                &bridge_hulls,
+                name_sides,
+                |cand| {
+                    cand.origin.y >= EDGE
+                        && cand.origin.y + cand.size.height <= room.1 - EDGE
+                        && !name_room
+                            .iter()
+                            .chain(file_names.iter())
+                            .any(|other| overlaps(cand, other, 2.0))
+                },
+            ) else {
                 continue;
             };
             let bounds = Bounds {
                 origin: place,
                 size: size(width, 18.0),
             };
-            if name_room
-                .iter()
-                .chain(file_names.iter())
-                .any(|other| overlaps(&bounds, other, 0.0))
-            {
-                continue;
-            }
             file_names.push(bounds);
             ops.push(DrawOp::Text {
                 text: name.clone(),
@@ -6029,12 +6054,21 @@ fn build_frame_inner(input: &FrameInput, measure: &dyn Measure) -> Frame {
         })
         .filter_map(|op| op_bounds(op, measure))
         .collect();
-    for plan in &plans {
+    for plan in plans.iter().filter(|p| p.kind != NoteKind::Bridge) {
         let (w, h) = plan.laid.size();
         names_here.push(Bounds {
             origin: note_origin(plan.text_at, plan.on_left, plan.laid.width),
             size: size(w, h),
         });
+    }
+    if line_bounds.size.width > 0.0 && line_bounds.size.height > 0.0 {
+        names_here.push(line_bounds);
+    }
+    if row_bounds.size.width > 0.0 && row_bounds.size.height > 0.0 {
+        names_here.push(row_bounds);
+    }
+    if let Some(hl) = tab_headline_exclusion {
+        names_here.push(hl);
     }
     if let Some(following) = &following {
         for number in 0..following.way.stops.len() {
@@ -6372,21 +6406,483 @@ fn build_frame_inner(input: &FrameInput, measure: &dyn Measure) -> Frame {
         }
     }
 
-    // The notes.
-    let pointed_group = pointed_hit
-        .filter(|hit| matches!(hit.target, Target::Word(_)))
-        .map(|hit| hit.group);
-    let mut notes = Vec::new();
     let lifted_bridge = scene
         .bridges
         .len()
         .checked_sub(1)
         .filter(|&last| lit_bridge(last));
+
+    // Visual anchors standing on thin posts above their blocks (Map, Story,
+    // Walkthroughs, Quiz, CLI, and Notebooks). Placed before callout notes so
+    // optional intro notes (`NoteKind::Bridge`) and other notes strictly avoid
+    // every rendered screen card, badge, caption, pin, and privacy note.
+    let mut screen_goals: Vec<(i64, Pt)> = Vec::new();
+    if !active_screens.is_empty() {
+        let hovered_block = match pointed.or(mode.selected).or(coded) {
+            Some(Target::Block(at)) => Some(at),
+            _ => None,
+        };
+        let screen_row_bounds = if let Some(tray) = &tray {
+            Bounds {
+                origin: point(0.0, tray.drawn.origin.y.min(row_bounds.origin.y)),
+                size: size(
+                    room.0,
+                    (room.1 - tray.drawn.origin.y).max(row_bounds.size.height),
+                ),
+            }
+        } else if has_tab_focus {
+            // In Story/Quiz/Changes, the bottom panel is a separate flex
+            // sibling outside this canvas, so do not carve a second bottom bar
+            // out of `room`.
+            Bounds {
+                origin: point(0.0, (room.1 - 8.0).max(0.0)),
+                size: size(room.0, 8.0),
+            }
+        } else {
+            row_bounds
+        };
+        let screen_out = crate::canvas::screens::emit_screens(
+            &mut ops,
+            &mut hits,
+            &crate::canvas::screens::ScreenEmit {
+                scene,
+                view: &view,
+                colors,
+                room,
+                line_bounds,
+                row_bounds: screen_row_bounds,
+                t,
+                reduce_motion: rm,
+                pointer,
+                pointed,
+                selected: selected_screen,
+                hovered_block,
+                items: mode.items,
+                orbiting: mode.orbiting,
+                story_exclusion: None,
+                headline_exclusion: tab_headline_exclusion,
+                screen_anchors: mode.screen_anchors,
+                emphasized_ids: (!emphasized_screen_ids.is_empty())
+                    .then_some(emphasized_screen_ids.as_slice()),
+                suppress_callouts: has_tab_focus || following.is_some(),
+                suppress_local_note: has_tab_focus || following.is_some(),
+                active: &active_screens,
+                block_hulls: Some(&block_hulls),
+                bridge_hulls: Some(&bridge_hulls),
+            },
+            measure,
+        );
+        if let Some(screen_hit) = screen_out.hovered {
+            pointed = Some(screen_hit);
+        }
+        screen_goals = screen_out.goals;
+    }
+
+    // The notes: post-screen validation ensures every callout (especially the
+    // optional `NoteKind::Bridge` intro hint) avoids every rendered screen
+    // card, badge, screen caption, compact pin, ground/file/block/bridge label,
+    // and 3D block hull, omitting `NoteKind::Bridge` when no truly clear sky
+    // spot exists near its bridge.
+    let mut pointed_group = pointed_hit
+        .filter(|hit| matches!(hit.target, Target::Word(_)))
+        .map(|hit| hit.group);
+    let mut notes = Vec::new();
     for plan in &mut plans {
         if plan.kind == NoteKind::Bridge && lifted_bridge.is_some() {
             plan.anchor.y -= BRIDGE_LIFT_PX;
         }
     }
+    if !plans.is_empty() {
+        let mut screen_rects: Vec<Bounds<f32>> = Vec::new();
+        let mut screen_box_rects: std::collections::HashMap<i64, Vec<Bounds<f32>>> =
+            std::collections::HashMap::new();
+        let mut screen_text_ops: Vec<(i64, Bounds<f32>)> = Vec::new();
+        let mut screen_lines: Vec<(Pt, Pt)> = Vec::new();
+        let mut local_rects: Vec<Bounds<f32>> = Vec::new();
+        let mut rendered_label_rects: Vec<Bounds<f32>> = Vec::new();
+        for op in &ops {
+            match op.what() {
+                Thing::Screen(id) => match op {
+                    DrawOp::Line { from, to, .. } => screen_lines.push((*from, *to)),
+                    DrawOp::Ellipse { center, rx, ry, .. } => screen_rects.push(Bounds {
+                        origin: point(center.x - rx, center.y - ry),
+                        size: size(2.0 * rx, 2.0 * ry),
+                    }),
+                    DrawOp::Rect { bounds, .. } | DrawOp::Image { bounds, .. } => {
+                        screen_rects.push(*bounds);
+                        screen_box_rects.entry(id).or_default().push(*bounds);
+                    }
+                    DrawOp::Text { .. } | DrawOp::StyledLine { .. } => {
+                        if let Some(b) = op_bounds(op, measure) {
+                            screen_rects.push(b);
+                            screen_text_ops.push((id, b));
+                        }
+                    }
+                    _ => {
+                        if let Some(b) = op_bounds(op, measure) {
+                            screen_rects.push(b);
+                        }
+                    }
+                },
+                Thing::ScreensLocal => {
+                    if let Some(b) = op_bounds(op, measure) {
+                        local_rects.push(b);
+                    }
+                }
+                Thing::BlockName(_)
+                | Thing::FileName(_)
+                | Thing::GroundName(_)
+                | Thing::FeatureName(_)
+                | Thing::Tag(_)
+                | Thing::Sign(_)
+                | Thing::Flag(_)
+                | Thing::Stub(_)
+                | Thing::QuizBadge(_)
+                | Thing::WalkWarningPill
+                | Thing::WalkExplain
+                | Thing::Mark
+                | Thing::LeftOut
+                | Thing::Gone
+                    if !matches!(op, DrawOp::Line { .. }) =>
+                {
+                    if let Some(b) = op_bounds(op, measure) {
+                        rendered_label_rects.push(b);
+                    }
+                }
+                _ => {}
+            }
+        }
+        // Union all callout text words belonging to each screen (text ops
+        // outside that screen's card/badge/pin boxes) into a single paragraph
+        // bounding box so right-aligned multi-line screen callouts cannot have
+        // a callout note tucked into their empty lower-left corner.
+        let mut callout_paragraphs: std::collections::HashMap<i64, Bounds<f32>> =
+            std::collections::HashMap::new();
+        for (id, b) in screen_text_ops {
+            let center = point(
+                b.origin.x + b.size.width * 0.5,
+                b.origin.y + b.size.height * 0.5,
+            );
+            let inside_box = screen_box_rects
+                .get(&id)
+                .is_some_and(|boxes| boxes.iter().any(|box_r| contains(box_r, center)));
+            if inside_box {
+                continue;
+            }
+            callout_paragraphs
+                .entry(id)
+                .and_modify(|acc| {
+                    let x0 = acc.origin.x.min(b.origin.x);
+                    let y0 = acc.origin.y.min(b.origin.y);
+                    let x1 = (acc.origin.x + acc.size.width).max(b.origin.x + b.size.width);
+                    let y1 = (acc.origin.y + acc.size.height).max(b.origin.y + b.size.height);
+                    *acc = Bounds {
+                        origin: point(x0, y0),
+                        size: size(x1 - x0, y1 - y0),
+                    };
+                })
+                .or_insert(b);
+        }
+        screen_rects.extend(callout_paragraphs.into_values());
+        let mut post_hard_hulls: Vec<BoundedHull> =
+            Vec::with_capacity(block_hulls.len() + bridge_hulls.len());
+        post_hard_hulls.extend(block_hulls.iter().cloned());
+        post_hard_hulls.extend(bridge_hulls.iter().cloned());
+
+        let mut post_busy: Vec<Busy> = Vec::with_capacity(
+            rendered_label_rects.len()
+                + screen_rects.len()
+                + local_rects.len()
+                + post_hard_hulls.len()
+                + scene.grounds.len(),
+        );
+        for &r in &rendered_label_rects {
+            let padded = Bounds {
+                origin: point(r.origin.x - 4.0, r.origin.y - 4.0),
+                size: size(r.size.width + 8.0, r.size.height + 8.0),
+            };
+            post_busy.push(Busy::from_rect(padded, true, 400.0, true));
+        }
+        for &r in &screen_rects {
+            let padded = Bounds {
+                origin: point(r.origin.x - 4.0, r.origin.y - 4.0),
+                size: size(r.size.width + 8.0, r.size.height + 8.0),
+            };
+            post_busy.push(Busy::from_rect(padded, true, 600.0, true));
+        }
+        for &r in &local_rects {
+            let padded = Bounds {
+                origin: point(r.origin.x - 4.0, r.origin.y - 4.0),
+                size: size(r.size.width + 8.0, r.size.height + 8.0),
+            };
+            post_busy.push(Busy::from_rect(padded, true, 400.0, true));
+        }
+        for h in &post_hard_hulls {
+            post_busy.push(Busy::new(h.clone(), true, 12.0, true));
+        }
+        let grounds_hard = features::by_feature(scene);
+        for ground in &scene.grounds {
+            let bh = BoundedHull::of(box_outline(&view, &ground.area));
+            post_busy.push(Busy::new(bh, grounds_hard, 12.0, false));
+        }
+
+        let mut post_hard_base: Vec<Bounds<f32>> = vec![line_bounds, row_bounds];
+        if let Some(hl) = tab_headline_exclusion {
+            post_hard_base.push(hl);
+        }
+        if let Some((_, laid, origin)) = &said {
+            post_hard_base.push(Bounds {
+                origin: point(origin.x - SAID_GAP / 2.0, 0.0),
+                size: size(laid.size().0 + SAID_GAP / 2.0, room.1),
+            });
+        }
+        if let Some(tray) = &tray {
+            post_hard_base.push(tray.drawn);
+        }
+        post_hard_base.extend(screen_rects.iter().copied());
+        post_hard_base.extend(local_rects.iter().copied());
+
+        let mut final_plans: Vec<NotePlan> = Vec::with_capacity(plans.len());
+        let mut final_note_rects: Vec<Bounds<f32>> = Vec::with_capacity(plans.len());
+        let mut final_lines: Vec<(Pt, Pt)> = Vec::new();
+        let clear_part = PART_NAME_CLEAR - NOTE_PAD;
+        let along_part = 2.0 * PART_NAME_CLEAR - NOTE_PAD;
+
+        for mut plan in plans {
+            let (old_first, old_last) = plan.group_range;
+            if plan.kind == NoteKind::Bridge {
+                let mut hard_rects =
+                    Vec::with_capacity(post_hard_base.len() + final_note_rects.len());
+                hard_rects.extend_from_slice(&post_hard_base);
+                hard_rects.extend_from_slice(&final_note_rects);
+                let obs = StrictNoteObstacles {
+                    hard_rects: &hard_rects,
+                    label_rects: &rendered_label_rects,
+                    ground_rects: &ground_name_rects,
+                    hard_hulls: &post_hard_hulls,
+                    screen_lines: &screen_lines,
+                    busy: &post_busy,
+                    cluster: block_cluster,
+                };
+                let laid_size = plan.laid.size();
+                let current_ok = strict_note_spot_is_clear(
+                    plan.anchor,
+                    plan.text_at,
+                    plan.on_left,
+                    laid_size,
+                    room,
+                    &obs,
+                );
+                let goal_ok = strict_note_spot_is_clear(
+                    plan.anchor,
+                    plan.goal,
+                    plan.on_left,
+                    laid_size,
+                    room,
+                    &obs,
+                );
+                let mut changed = false;
+                if !current_ok || !goal_ok {
+                    if goal_ok {
+                        plan.text_at = plan.goal;
+                        changed = true;
+                    } else {
+                        let (preferred_left, offset, _) = note_offset(plan.kind);
+                        let was = follow[plan.kind.index()];
+                        let prev_on_left = mode.note_sides[plan.kind.index()];
+                        let stay = if mode.edit.is_some_and(|e| e.block.is_some()) {
+                            3.0
+                        } else {
+                            0.3
+                        };
+                        let found = choose_strict_note_place(
+                            plan.anchor,
+                            &final_lines,
+                            (preferred_left, offset),
+                            laid_size,
+                            room,
+                            &obs,
+                            (was, stay, prev_on_left),
+                        )
+                        .map(|(g, l)| (g, l, None))
+                        .or_else(|| {
+                            // On narrow windows or tighter sky pockets, try wrapping
+                            // the hint note slightly narrower while keeping strict
+                            // zero-overlap guarantees.
+                            for narrow_w in [260.0_f32, 200.0] {
+                                if plan.laid.width <= narrow_w + 10.0 {
+                                    continue;
+                                }
+                                let narrow_laid = lay_out_note(&plan.pieces, narrow_w, measure);
+                                if let Some((g, l)) = choose_strict_note_place(
+                                    plan.anchor,
+                                    &final_lines,
+                                    (preferred_left, offset),
+                                    narrow_laid.size(),
+                                    room,
+                                    &obs,
+                                    (was, stay, prev_on_left),
+                                ) {
+                                    return Some((g, l, Some(narrow_laid)));
+                                }
+                            }
+                            None
+                        });
+                        if let Some((new_goal, new_on_left, narrow_laid)) = found {
+                            if let Some(mut laid) = narrow_laid {
+                                if new_on_left {
+                                    laid.align_right();
+                                }
+                                plan.laid = laid;
+                                plan.on_left = new_on_left;
+                            } else if new_on_left != plan.on_left {
+                                plan.laid = lay_out_note(&plan.pieces, plan.max_width, measure);
+                                if new_on_left {
+                                    plan.laid.align_right();
+                                }
+                                plan.on_left = new_on_left;
+                            }
+                            plan.goal = new_goal;
+                            plan.text_at = new_goal;
+                            changed = true;
+                        } else {
+                            hits.retain(|h| !(h.group > old_first && h.group <= old_last));
+                            if pointed_group.is_some_and(|g| g > old_first && g <= old_last) {
+                                pointed_group = None;
+                            }
+                            continue;
+                        }
+                    }
+                }
+                if changed {
+                    hits.retain(|h| !(h.group > old_first && h.group <= old_last));
+                    let origin = note_origin(plan.text_at, plan.on_left, plan.laid.width);
+                    let new_first = group;
+                    word_hits(&mut hits, &plan.laid, &plan.pieces, origin, &mut group);
+                    plan.group_range = (new_first, group);
+                    if pointed_group.is_some_and(|g| g > old_first && g <= old_last) {
+                        pointed_group = pointer.and_then(|at| {
+                            hits.iter()
+                                .find(|h| {
+                                    h.group > new_first
+                                        && h.group <= group
+                                        && matches!(h.target, Target::Word(_))
+                                        && contains(&h.area, at)
+                                })
+                                .map(|h| h.group)
+                        });
+                    }
+                }
+            } else {
+                let (w, h) = plan.laid.size();
+                let mine = Bounds {
+                    origin: note_origin(plan.text_at, plan.on_left, plan.laid.width),
+                    size: size(w, h),
+                };
+                let hits_post_obstacle = screen_rects
+                    .iter()
+                    .chain(local_rects.iter())
+                    .chain(final_note_rects.iter())
+                    .any(|other| overlaps(&mine, other, NOTE_PAD))
+                    || screen_lines
+                        .iter()
+                        .any(|&(a, b)| line_meets_box(a, b, &mine, 4.0));
+                if hits_post_obstacle {
+                    let mut post_taken = Vec::with_capacity(
+                        post_hard_base.len()
+                            + final_note_rects.len()
+                            + ground_name_rects.len()
+                            + feature_name_rects.len(),
+                    );
+                    post_taken.extend_from_slice(&post_hard_base);
+                    post_taken.extend_from_slice(&final_note_rects);
+                    for rect in &ground_name_rects {
+                        post_taken.push(Bounds {
+                            origin: point(rect.origin.x - along_part, rect.origin.y - clear_part),
+                            size: size(
+                                rect.size.width + 2.0 * along_part,
+                                rect.size.height + 2.0 * clear_part,
+                            ),
+                        });
+                    }
+                    let is_warning_note =
+                        matches!(plan.kind, NoteKind::Warning | NoteKind::Said(_));
+                    if is_warning_note {
+                        post_taken.extend_from_slice(&feature_name_rects);
+                    }
+                    let (preferred_left, offset, _) = note_offset(plan.kind);
+                    let was = follow[plan.kind.index()];
+                    let prev_on_left = mode.note_sides[plan.kind.index()];
+                    let (new_goal, new_on_left) = choose_note_place(
+                        (plan.anchor, &plan.more),
+                        &final_lines,
+                        (preferred_left, offset),
+                        (w, h),
+                        room,
+                        &post_taken,
+                        &post_busy,
+                        is_warning_note.then_some(block_cluster).flatten(),
+                        (
+                            was,
+                            if mode.edit.is_some_and(|e| e.block.is_some()) {
+                                3.0
+                            } else if mode.orbiting {
+                                2.2
+                            } else {
+                                0.3
+                            },
+                            prev_on_left,
+                            mode.orbiting,
+                        ),
+                        matches!(plan.kind, NoteKind::Changed(_) | NoteKind::Unchanged),
+                    );
+                    if new_on_left != plan.on_left {
+                        plan.laid = lay_out_note(&plan.pieces, plan.max_width, measure);
+                        if new_on_left {
+                            plan.laid.align_right();
+                        }
+                        plan.on_left = new_on_left;
+                    }
+                    plan.goal = new_goal;
+                    plan.text_at = new_goal;
+                    hits.retain(|h| !(h.group > old_first && h.group <= old_last));
+                    let origin = note_origin(plan.text_at, plan.on_left, plan.laid.width);
+                    let new_first = group;
+                    word_hits(&mut hits, &plan.laid, &plan.pieces, origin, &mut group);
+                    plan.group_range = (new_first, group);
+                    if pointed_group.is_some_and(|g| g > old_first && g <= old_last) {
+                        pointed_group = pointer.and_then(|at| {
+                            hits.iter()
+                                .find(|h| {
+                                    h.group > new_first
+                                        && h.group <= group
+                                        && matches!(h.target, Target::Word(_))
+                                        && contains(&h.area, at)
+                                })
+                                .map(|h| h.group)
+                        });
+                    }
+                }
+            }
+            let (w, h) = plan.laid.size();
+            let apart = if matches!(plan.kind, NoteKind::Changed(_) | NoteKind::Unchanged) {
+                NOTES_APART
+            } else {
+                0.0
+            };
+            let origin = note_origin(plan.text_at, plan.on_left, plan.laid.width);
+            final_note_rects.push(Bounds {
+                origin: point(origin.x - apart, origin.y),
+                size: size(w + 2.0 * apart, h),
+            });
+            for &from in std::iter::once(&plan.anchor).chain(&plan.more) {
+                final_lines.push((from, plan.text_at));
+            }
+            final_plans.push(plan);
+        }
+        plans = final_plans;
+    }
+
     for (number, plan) in plans.iter().enumerate() {
         let arrival = note_arrival(t - NOTE_STAGGER * number as f32, rm);
         let what = Thing::Note(plan.kind);
@@ -6451,7 +6947,7 @@ fn build_frame_inner(input: &FrameInput, measure: &dyn Measure) -> Frame {
             |_| (words_alpha.opacity, words_alpha.rise_px),
             what,
         );
-        let (first, last) = note_groups[number];
+        let (first, last) = plan.group_range;
         let in_note = pointed_group.filter(|g| *g > first && *g <= last);
         let note_word_lit = in_note
             .and_then(|g| hits.iter().find(|hit| hit.group == g))
@@ -6484,70 +6980,6 @@ fn build_frame_inner(input: &FrameInput, measure: &dyn Measure) -> Frame {
             },
             on_left: plan.on_left,
         });
-    }
-
-    // Visual anchors standing on thin posts above their blocks (Map, Story,
-    // Walkthroughs, Quiz, CLI, and Notebooks).
-    let mut screen_goals: Vec<(i64, Pt)> = Vec::new();
-    if !active_screens.is_empty() {
-        let hovered_block = match pointed.or(mode.selected).or(coded) {
-            Some(Target::Block(at)) => Some(at),
-            _ => None,
-        };
-        let screen_row_bounds = if let Some(tray) = &tray {
-            Bounds {
-                origin: point(0.0, tray.drawn.origin.y.min(row_bounds.origin.y)),
-                size: size(
-                    room.0,
-                    (room.1 - tray.drawn.origin.y).max(row_bounds.size.height),
-                ),
-            }
-        } else if has_tab_focus {
-            // In Story/Quiz/Changes, the bottom panel is a separate flex
-            // sibling outside this canvas, so do not carve a second bottom bar
-            // out of `room`.
-            Bounds {
-                origin: point(0.0, (room.1 - 8.0).max(0.0)),
-                size: size(room.0, 8.0),
-            }
-        } else {
-            row_bounds
-        };
-        let screen_out = crate::canvas::screens::emit_screens(
-            &mut ops,
-            &mut hits,
-            &crate::canvas::screens::ScreenEmit {
-                scene,
-                view: &view,
-                colors,
-                room,
-                line_bounds,
-                row_bounds: screen_row_bounds,
-                t,
-                reduce_motion: rm,
-                pointer,
-                pointed,
-                selected: selected_screen,
-                hovered_block,
-                items: mode.items,
-                orbiting: mode.orbiting,
-                story_exclusion: None,
-                headline_exclusion: tab_headline_exclusion,
-                screen_anchors: mode.screen_anchors,
-                emphasized_ids: (!emphasized_screen_ids.is_empty())
-                    .then_some(emphasized_screen_ids.as_slice()),
-                suppress_callouts: has_tab_focus || following.is_some(),
-                suppress_local_note: has_tab_focus || following.is_some(),
-                active: &active_screens,
-                block_hulls: Some(&block_hulls),
-                bridge_hulls: Some(&bridge_hulls),
-            },
-            measure,
-        );
-        if let Some(screen_hit) = screen_out.hovered {
-            pointed = Some(screen_hit);
-        }
-        screen_goals = screen_out.goals;
     }
 
     // Point-at-code callout while adding a screenshot (#285).
@@ -13906,6 +14338,284 @@ def delete_item():
             pinned_indices,
             vec![0],
             "only visible block/slab choices should receive 3D map pins (never Ground fallbacks)"
+        );
+    }
+
+    #[test]
+    fn bridge_note_hides_during_orbit_drag_and_zoom() {
+        let picture = picture();
+        let colors = colors();
+        let room = (1424.0, 838.0);
+        let has_bridge_note = |frame: &Frame| {
+            frame.notes.iter().any(|n| n.kind == NoteKind::Bridge)
+                || frame
+                    .ops
+                    .iter()
+                    .any(|op| op.what() == Thing::Note(NoteKind::Bridge))
+        };
+
+        // At rest (zoom 1.0, not orbiting): bridge hint note appears cleanly.
+        let rest = build_frame(
+            &FrameInput {
+                scene: &picture.scene,
+                words: &picture.words,
+                camera: FIRST_CAMERA,
+                colors: &colors,
+                size: room,
+                t: 30.0,
+                reduce_motion: true,
+                pointer: None,
+                press: None,
+                follow: [None; 3],
+                mode: PartsMode::default(),
+            },
+            &CharMeasure,
+        );
+        assert!(has_bridge_note(&rest), "bridge hint should show at rest");
+
+        // During active orbit drag: bridge hint note must hide cleanly.
+        let orbiting = build_frame(
+            &FrameInput {
+                scene: &picture.scene,
+                words: &picture.words,
+                camera: StackCamera {
+                    turn: 90.0,
+                    ..FIRST_CAMERA
+                },
+                colors: &colors,
+                size: room,
+                t: 30.0,
+                reduce_motion: true,
+                pointer: None,
+                press: None,
+                follow: [None; 3],
+                mode: PartsMode {
+                    orbiting: true,
+                    ..PartsMode::default()
+                },
+            },
+            &CharMeasure,
+        );
+        assert!(
+            !has_bridge_note(&orbiting),
+            "bridge hint must be hidden while orbiting"
+        );
+
+        // When zoomed in past 1.25x: bridge hint note must hide cleanly.
+        for zoom in [1.3_f32, 2.0, 2.4] {
+            let zoomed = build_frame(
+                &FrameInput {
+                    scene: &picture.scene,
+                    words: &picture.words,
+                    camera: StackCamera {
+                        zoom,
+                        ..FIRST_CAMERA
+                    },
+                    colors: &colors,
+                    size: room,
+                    t: 30.0,
+                    reduce_motion: true,
+                    pointer: None,
+                    press: None,
+                    follow: [None; 3],
+                    mode: PartsMode::default(),
+                },
+                &CharMeasure,
+            );
+            assert!(
+                !has_bridge_note(&zoomed),
+                "bridge hint must be hidden at zoom={zoom}"
+            );
+        }
+    }
+
+    #[test]
+    fn bridge_note_strictly_avoids_screens_labels_and_hulls_across_orbit_angles() {
+        use crate::canvas::screens::{LoadedScreen, ScreenImage};
+        use und_core::screens::{ArtifactKind, Source};
+
+        let picture = picture();
+        let colors = colors();
+        let room = (1424.0, 838.0);
+        let img = ScreenImage::from_rgba(160, 100, vec![220u8; 160 * 100 * 4])
+            .expect("synthetic rgba image");
+        let screens: Vec<LoadedScreen> = picture
+            .scene
+            .grounds
+            .iter()
+            .enumerate()
+            .flat_map(|(g, ground)| {
+                ground.slabs.iter().enumerate().flat_map(move |(s, slab)| {
+                    slab.blocks
+                        .iter()
+                        .enumerate()
+                        .map(move |(b, block)| (g, s, b, block.node))
+                })
+            })
+            .take(3)
+            .enumerate()
+            .map(|(idx, (g, s, b, node))| LoadedScreen {
+                id: (idx + 1) as i64,
+                node,
+                fallback_node: Some(node),
+                target_id: format!("target-{idx}"),
+                file: format!("src/file_{idx}.py"),
+                start_line: Some(1),
+                end_line: Some(10),
+                function_name: picture.words.blocks[g][s][b].clone(),
+                place: format!("src/file_{idx}.py:1"),
+                kind: ArtifactKind::Plot,
+                source: Source::Person,
+                caption: Some(format!("fitted line chart {idx}")),
+                cell_ref: None,
+                label: None,
+                out_of_date: false,
+                image: Some(img.clone()),
+                table: None,
+            })
+            .collect();
+
+        for step in 0..12 {
+            let turn = step as f32 * 30.0;
+            let frame = build_frame(
+                &FrameInput {
+                    scene: &picture.scene,
+                    words: &picture.words,
+                    camera: StackCamera {
+                        turn,
+                        ..FIRST_CAMERA
+                    },
+                    colors: &colors,
+                    size: room,
+                    t: 30.0,
+                    reduce_motion: true,
+                    pointer: None,
+                    press: None,
+                    follow: [None; 3],
+                    mode: PartsMode {
+                        screens: &screens,
+                        ..PartsMode::default()
+                    },
+                },
+                &CharMeasure,
+            );
+            let Some(note) = frame.notes.iter().find(|n| n.kind == NoteKind::Bridge) else {
+                continue;
+            };
+            let view = frame.view.expect("frame has view");
+            let (block_hulls, bridge_hulls) = scene_bounded_hulls(&picture.scene, &view);
+            for hull in block_hulls.iter().chain(bridge_hulls.iter()) {
+                assert!(
+                    !hull.meets_rect(&note.bounds),
+                    "turn {turn}: NoteKind::Bridge {:?} overlaps 3D hull",
+                    note.bounds
+                );
+            }
+            for op in &frame.ops {
+                match op.what() {
+                    Thing::Screen(_)
+                    | Thing::ScreensLocal
+                    | Thing::GroundName(_)
+                    | Thing::FileName(_)
+                    | Thing::BlockName(_)
+                    | Thing::Tag(_)
+                        if !matches!(op, DrawOp::Line { .. }) =>
+                    {
+                        if let Some(b) = op_bounds(op, &CharMeasure) {
+                            assert!(
+                                !overlaps(&note.bounds, &b, 0.0),
+                                "turn {turn}: NoteKind::Bridge {:?} overlaps {:?} at {b:?}",
+                                note.bounds,
+                                op.what()
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            // Also verify NoteKind::Bridge clears the full unioned paragraph
+            // box of every multi-line screen caption callout.
+            let mut box_map: std::collections::HashMap<i64, Vec<Bounds<f32>>> =
+                std::collections::HashMap::new();
+            for op in &frame.ops {
+                if let Thing::Screen(id) = op.what() {
+                    if let DrawOp::Rect { bounds, .. } | DrawOp::Image { bounds, .. } = op {
+                        box_map.entry(id).or_default().push(*bounds);
+                    }
+                }
+            }
+            let mut callout_boxes: std::collections::HashMap<i64, Bounds<f32>> =
+                std::collections::HashMap::new();
+            for op in &frame.ops {
+                if let Thing::Screen(id) = op.what() {
+                    if matches!(op, DrawOp::Text { .. } | DrawOp::StyledLine { .. }) {
+                        if let Some(b) = op_bounds(op, &CharMeasure) {
+                            let c = point(
+                                b.origin.x + b.size.width * 0.5,
+                                b.origin.y + b.size.height * 0.5,
+                            );
+                            if !box_map
+                                .get(&id)
+                                .is_some_and(|v| v.iter().any(|r| contains(r, c)))
+                            {
+                                callout_boxes
+                                    .entry(id)
+                                    .and_modify(|acc| {
+                                        let x0 = acc.origin.x.min(b.origin.x);
+                                        let y0 = acc.origin.y.min(b.origin.y);
+                                        let x1 = (acc.origin.x + acc.size.width)
+                                            .max(b.origin.x + b.size.width);
+                                        let y1 = (acc.origin.y + acc.size.height)
+                                            .max(b.origin.y + b.size.height);
+                                        *acc = Bounds {
+                                            origin: point(x0, y0),
+                                            size: size(x1 - x0, y1 - y0),
+                                        };
+                                    })
+                                    .or_insert(b);
+                            }
+                        }
+                    }
+                }
+            }
+            for (id, para) in callout_boxes {
+                assert!(
+                    !overlaps(&note.bounds, &para, 0.0),
+                    "turn {turn}: NoteKind::Bridge {:?} overlaps callout#{id} paragraph {para:?}",
+                    note.bounds
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn choose_strict_note_place_returns_none_when_no_clear_sky_exists() {
+        let room = (600.0, 400.0);
+        let full_blocker = Bounds {
+            origin: point(0.0, 0.0),
+            size: size(room.0, room.1),
+        };
+        let obs = StrictNoteObstacles {
+            hard_rects: &[full_blocker],
+            label_rects: &[],
+            ground_rects: &[],
+            hard_hulls: &[],
+            screen_lines: &[],
+            busy: &[],
+            cluster: None,
+        };
+        let placed = choose_strict_note_place(
+            point(300.0, 200.0),
+            &[],
+            (false, point(105.0, -93.0)),
+            (220.0, 46.0),
+            room,
+            &obs,
+            (None, 0.3, None),
+        );
+        assert!(
+            placed.is_none(),
+            "strict placement must omit the note when no collision-free spot exists"
         );
     }
 }

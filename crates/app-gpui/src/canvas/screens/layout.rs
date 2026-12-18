@@ -10,23 +10,22 @@ use und_core::screens::ArtifactKind;
 
 use crate::canvas::draw::shape::Pt;
 use crate::canvas::parts_frame::{
-    bounds_of, box_outline, lay_out, overlaps, BoundedHull, DrawOp, Laid, Measure, Piece, Target,
+    bounds_of, box_outline, lay_out, overlaps, DrawOp, Laid, Measure, Piece, Target,
 };
 use crate::canvas::parts_looks as looks;
 
 use super::model::LoadedScreen;
 use super::obstacles::{
-    block_anchor, collect_hard_exclusions, collect_label_exclusions,
-    collect_major_label_exclusions, compute_limits, find_callout_place, frame_edge_toward,
-    inflated, point_in_bounds, rect_inside, search_frame_place, search_local_offsets, stand_bounds,
-    SettledObstacles, ViewportLimits,
+    block_anchor, collect_hard_exclusions, collect_label_exclusions, compute_limits,
+    find_adjacent_callout_place, frame_edge_toward, inflated, point_in_bounds, rect_inside,
+    search_frame_place, search_local_offsets, stand_bounds, SceneObstacles, ViewportLimits,
 };
 use super::render::ScreenEmit;
 use super::{
     BLOCK_PAD, CALLOUT_MAX_W, FOOT_H, FOOT_RY, FRAME_BEZEL, LOCAL_MARGIN, LOCAL_NOTE,
-    MAX_EXPANDED_CARDS, MAX_IMAGE_H, MAX_IMAGE_W, MIN_IMAGE_H, MIN_IMAGE_W, NOTE_HEIGHT, NOTE_SIZE,
-    OUT_OF_DATE_NOTE, PIN_FONT_SIZE, PIN_GAP, PIN_HEIGHT, PIN_MAX_W, PIN_MIN_W, PIN_POST_H,
-    PLACE_SIZE, POST_HEIGHT, SCREEN_EDGE, SCREEN_GAP, TABLE_CARD_H, TABLE_CARD_W,
+    MAX_EXPANDED_CARDS, MAX_IMAGE_H, MAX_IMAGE_W, MIN_IMAGE_H, MIN_IMAGE_W, NAME_PAD, NOTE_HEIGHT,
+    NOTE_SIZE, OUT_OF_DATE_NOTE, PIN_FONT_SIZE, PIN_GAP, PIN_HEIGHT, PIN_MAX_W, PIN_MIN_W,
+    PIN_POST_H, PLACE_SIZE, POST_HEIGHT, SCREEN_EDGE, SCREEN_GAP, TABLE_CARD_H, TABLE_CARD_W,
     VISUALS_LOCAL_NOTE,
 };
 
@@ -35,15 +34,22 @@ const COMPACT_ROOM_H: f32 = 680.0;
 const COMPACT_SCALE: f32 = 0.82;
 
 const BUILDING_OFFSET_X: f32 = 150.0;
-const DENSE_LOCAL_PAD_X: f32 = 220.0;
-const DENSE_LOCAL_PAD_UP: f32 = 160.0;
-const DENSE_LOCAL_PAD_DOWN: f32 = 80.0;
 const PREV_ORIGIN_ORBIT_WEIGHT: f32 = 0.35;
 const PREV_ORIGIN_SETTLED_WEIGHT: f32 = 0.15;
 const CENTER_X_WEIGHT: f32 = 0.25;
 const CROSSED_BLOCK_WEIGHT: f32 = 1.5;
 const CALLOUT_REVEAL_MIN: f32 = 0.85;
 const CALLOUT_GAP: f32 = 10.0;
+/// Maximum distance (in pixels) from an expanded card's edge to its caption
+/// callout text so callouts stay visibly tethered to their card and never
+/// teleport across the canvas.
+const MAX_CALLOUT_DIST: f32 = 156.0;
+/// Outer margin around the projected 3D scene bounds when guiding expanded
+/// cards smoothly around the clean sky perimeter.
+const OUTER_SKY_PAD: f32 = 14.0;
+/// Minimum screen inset for a block anchor to be considered on-screen for
+/// expanded card placement.
+const ANCHOR_VISIBLE_MARGIN: f32 = 8.0;
 const PIN_TEXT_PAD_LEFT: f32 = 18.0;
 const PIN_TEXT_PAD_RIGHT: f32 = 8.0;
 
@@ -56,16 +62,12 @@ const MAX_COMPACT_PINS: usize = 6;
 /// stay honestly tethered to their block instead of floating in empty sky.
 const MAX_PIN_TETHER_DIST: f32 = 148.0;
 
-const ORBIT_DY: &[f32] = &[
-    0.0, -16.0, 16.0, -32.0, 32.0, -56.0, 56.0, -88.0, 88.0, -124.0,
+const PIN_DY: &[f32] = &[
+    0.0, -18.0, 18.0, -36.0, 36.0, -56.0, 56.0, -78.0, 78.0, -104.0, 104.0, -130.0, 130.0,
 ];
-const ORBIT_DX: &[f32] = &[
-    0.0, -24.0, 24.0, -52.0, 52.0, -88.0, 88.0, -132.0, 132.0, -184.0, 184.0,
+const PIN_DX: &[f32] = &[
+    0.0, -24.0, 24.0, -52.0, 52.0, -84.0, 84.0, -116.0, 116.0, -144.0, 144.0,
 ];
-const DENSE_FALLBACK_DY: &[f32] = &[0.0, -20.0, 20.0, -44.0, 44.0, -76.0, 76.0, -112.0];
-const DENSE_FALLBACK_DX: &[f32] = &[0.0, -28.0, 28.0, -64.0, 64.0, -108.0, 108.0, -160.0, 160.0];
-const PIN_DY: &[f32] = &[0.0, -26.0, -52.0, 26.0, -78.0, 52.0, -104.0, 78.0, -130.0];
-const PIN_DX: &[f32] = &[0.0, -32.0, 32.0, -68.0, 68.0, -104.0, 104.0];
 
 /// Geometry offsets for multi-output stacked cards (1..=2 back layers + top badge).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -501,6 +503,66 @@ fn plan_visual_hierarchy(
     (true, expand_plan)
 }
 
+/// Computes a C¹-continuous preferred card origin `(x, y)` gliding along the
+/// clean outer sky perimeter outside the projected 3D scene bounds while
+/// staying closely aligned with `anchor.x` so cards never yank away from their
+/// block or jump across narrow headline/scene gaps.
+#[allow(clippy::too_many_arguments)]
+fn outer_sky_guide(
+    anchor: Pt,
+    prev_origin: Option<Pt>,
+    scene_bounds: Bounds<f32>,
+    scene_center: Pt,
+    fw: f32,
+    stand_h: f32,
+    pad_top: f32,
+    headline_exclusion: Option<Bounds<f32>>,
+    x_bounds: (f32, f32),
+    y_bounds: (f32, f32),
+) -> (f32, f32) {
+    let half_w = (scene_bounds.size.width * 0.5).max(120.0);
+    let u = ((anchor.x - scene_center.x) / half_w).clamp(-1.0, 1.0);
+    let side_raw = ((u.abs() - 0.55) / 0.45).clamp(0.0, 1.0);
+    let mut t_side = side_raw * side_raw * (3.0 - 2.0 * side_raw);
+
+    // As a rotating 3D diamond peak rises toward the top edge of the viewport,
+    // smoothly steer outward into the open left/right sky flank BEFORE the top
+    // channel pinches shut (using a wide 180px ramp so guide_x never whips).
+    let top_clearance = scene_bounds.origin.y - stand_h - OUTER_SKY_PAD - y_bounds.0;
+    let pinch_raw = ((72.0 - top_clearance) / 190.0).clamp(0.0, 1.0);
+    let top_pinch = pinch_raw * pinch_raw * (3.0 - 2.0 * pinch_raw);
+    t_side = t_side.max(top_pinch * 0.85);
+
+    // Stay centered over `anchor.x`, gently drifting outward toward the left or
+    // right sky rail as `anchor` nears the flanks or the top peak narrows.
+    let anchor_x = (anchor.x - fw * 0.5).clamp(x_bounds.0, x_bounds.1);
+    let go_left = if top_pinch > 0.25 {
+        prev_origin.map_or(u < 0.0, |p| p.x + fw * 0.5 < scene_center.x)
+    } else {
+        u < 0.0
+    };
+    let flank_x = if go_left {
+        (scene_bounds.origin.x - fw - OUTER_SKY_PAD).clamp(x_bounds.0, x_bounds.1)
+    } else {
+        (scene_bounds.origin.x + scene_bounds.size.width + OUTER_SKY_PAD)
+            .clamp(x_bounds.0, x_bounds.1)
+    };
+    let guide_x = (anchor_x + t_side * (flank_x - anchor_x)).clamp(x_bounds.0, x_bounds.1);
+
+    let mut y_top_rail =
+        (scene_bounds.origin.y - stand_h - OUTER_SKY_PAD).clamp(y_bounds.0, y_bounds.1);
+    if let Some(hl) = headline_exclusion {
+        let hl_right = hl.origin.x + hl.size.width + 10.0;
+        let hl_y = (hl.origin.y + hl.size.height + 10.0 + pad_top).clamp(y_bounds.0, y_bounds.1);
+        let hl_raw = ((hl_right + 160.0 - guide_x) / 180.0).clamp(0.0, 1.0);
+        let hl_blend = hl_raw * hl_raw * (3.0 - 2.0 * hl_raw);
+        let smooth_hl_y = y_top_rail + hl_blend * (hl_y - y_top_rail);
+        y_top_rail = y_top_rail.max(smooth_hl_y);
+    }
+    let guide_y = y_top_rail.clamp(y_bounds.0, y_bounds.1);
+    (guide_x, guide_y)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn place_expanded_cards<'a>(
     groups: &[StackGroup<'a>],
@@ -509,13 +571,14 @@ fn place_expanded_cards<'a>(
     input: &ScreenEmit<'a>,
     limits: ViewportLimits,
     hard_exclusions: &[Bounds<f32>],
-    label_exclusions: &[Bounds<f32>],
-    settled: &mut Option<SettledObstacles<'_>>,
+    obs: &mut SceneObstacles<'_>,
 ) -> (Vec<PlacedScreen<'a>>, Vec<usize>, Vec<Bounds<f32>>) {
     let building = looks::is_building(input.scene);
     let mut placed_expanded: Vec<PlacedScreen<'a>> = Vec::with_capacity(expand_plan.len());
     let mut expanded_group_set: Vec<usize> = Vec::with_capacity(expand_plan.len());
     let mut taken_stands: Vec<Bounds<f32>> = Vec::new();
+    let deep_zoom = obs.scene_bounds.size.width > input.room.0 * 1.45
+        || obs.scene_bounds.size.height > input.room.1 * 1.45;
 
     let hard_clear = |stand: &Bounds<f32>, taken: &[Bounds<f32>]| -> bool {
         rect_inside(stand, limits.min_x, limits.top, limits.max_x, limits.bottom)
@@ -524,12 +587,19 @@ fn place_expanded_cards<'a>(
                 .any(|excl| overlaps(stand, excl, 0.0))
             && !taken.iter().any(|other| overlaps(stand, other, SCREEN_GAP))
     };
-    let hard_and_label_clear = |stand: &Bounds<f32>, taken: &[Bounds<f32>]| -> bool {
-        hard_clear(stand, taken) && !label_exclusions.iter().any(|lbl| overlaps(stand, lbl, 0.0))
-    };
 
     for (rank, &(group_idx, reveal, interactive)) in expand_plan.iter().enumerate() {
         let group = &groups[group_idx];
+        // Cleanly hide expanded cards whose 3D block anchor has left the visible
+        // viewport (e.g. deep zoom or aggressive pan).
+        if group.anchor.x < ANCHOR_VISIBLE_MARGIN
+            || group.anchor.x > input.room.0 - ANCHOR_VISIBLE_MARGIN
+            || group.anchor.y < ANCHOR_VISIBLE_MARGIN
+            || group.anchor.y > input.room.1 - ANCHOR_VISIBLE_MARGIN
+        {
+            continue;
+        }
+
         let screen = group.members[group.lead_idx];
         let stack_len = group.members.len();
         let stack = StackMetrics::for_len(stack_len);
@@ -542,130 +612,172 @@ fn place_expanded_cards<'a>(
         let y_min = limits.top + stack.pad_top;
         let y_max = (limits.bottom - stand_h).max(y_min);
         let x_max = (limits.max_x - total_w).max(limits.min_x);
+        if x_max < limits.min_x || y_max < y_min {
+            continue;
+        }
+
         let prev_origin = input
             .screen_anchors
             .iter()
             .find(|(id, _)| *id == screen.id)
             .map(|(_, p)| *p);
 
+        let x_span = (limits.min_x, limits.max_x - stack.pad_right);
+
+        let hovering_pin = interactive && input.selected != Some(screen.id);
+        let top_headline = input.headline_exclusion.or_else(|| {
+            (input.line_bounds.size.width > 0.0 && input.line_bounds.size.height > 0.0)
+                .then_some(input.line_bounds)
+        });
+
         // Preferred resting anchor directly above the block's 3D post.
-        let pref_center_x = if !input.orbiting && !interactive && building {
+        let pref_center_x = if !input.orbiting && !hovering_pin && building {
             block_cx + BUILDING_OFFSET_X
         } else if !dense && !input.orbiting {
             block_cx - fw * 0.05
-        } else if interactive {
+        } else if hovering_pin {
             // Center over the pin so hovering the pin keeps pointer inside card.
             group.pin_pref.origin.x + group.pin_pref.size.width * 0.5
         } else {
             block_cx
         };
         let anchored_x = (pref_center_x - fw * 0.5).clamp(limits.min_x, x_max);
-        let anchored_y = if interactive {
+        let anchored_y = if hovering_pin {
             (group.pin_pref.origin.y + group.pin_pref.size.height - fh).clamp(y_min, y_max)
         } else {
             (block_top - stand_h - 10.0).clamp(y_min, y_max)
         };
 
+        let is_clear_tier = |frame: Bounds<f32>, strict_above: bool, outer_sky: bool| -> bool {
+            let stand = stack.stand_bounds(frame);
+            if !hard_clear(&stand, &taken_stands) {
+                return false;
+            }
+            if strict_above && frame.origin.y + frame.size.height > block_top - 4.0 {
+                return false;
+            }
+            if obs.definitely_blocked(&stand) {
+                return false;
+            }
+            let padded = inflated(&stand, BLOCK_PAD);
+            if outer_sky {
+                obs.is_outer_sky(&stand, &padded)
+            } else {
+                obs.is_clear(&stand, &padded)
+            }
+        };
+
         let placed_frame: Option<Bounds<f32>> = if input.orbiting {
-            // Smooth 3D-anchored drag placement: stay locked to the projected
-            // 3D block above its post with continuous clamping, avoiding every
-            // rendered ground/file/block label so cards never cover text while
-            // orbiting.
-            let candidate = Bounds {
-                origin: point(anchored_x, anchored_y),
-                size: size(fw, fh),
-            };
-            let orbit_cost = |cx: f32, cy: f32| {
-                let base = (cx - anchored_x).hypot(cy - anchored_y);
+            // Smooth outer-sky perimeter glide during 3D orbit drag:
+            // strictly clears every 3D block, bridge, bridge tag, label, and
+            // UI exclusion, strongly preferring pure outer sky outside ground
+            // slabs (+48px penalty for grazing a ground apron so narrow
+            // headline pinches glide smoothly instead of teleporting), and
+            // hides cleanly when zoomed in with zero open sky.
+            let (guide_x, guide_y) = outer_sky_guide(
+                group.anchor,
+                prev_origin,
+                obs.scene_bounds,
+                obs.scene_center,
+                fw,
+                stand_h,
+                stack.pad_top,
+                top_headline,
+                (limits.min_x, x_max),
+                (y_min, y_max),
+            );
+            let orbit_lb = |x: f32, y: f32| -> f32 {
+                let base = (x - guide_x).hypot(y - guide_y);
                 if let Some(prev) = prev_origin {
-                    base + (cx - prev.x).hypot(cy - prev.y) * PREV_ORIGIN_ORBIT_WEIGHT
+                    base + (x - prev.x).hypot(y - prev.y) * PREV_ORIGIN_ORBIT_WEIGHT
                 } else {
                     base
                 }
             };
-            if hard_and_label_clear(&stack.stand_bounds(candidate), &taken_stands) {
-                Some(candidate)
-            } else {
-                // Only use tight vertical/nearby offsets to clear labels during
-                // orbit drag so cards glide smoothly instead of teleporting
-                // across the viewport, while still separating cleanly from
-                // other expanded stands.
-                let mut stand_extra = Vec::with_capacity(taken_stands.len() * 3);
-                for excl in &taken_stands {
-                    stand_extra.push((excl.origin.x - total_w - SCREEN_GAP, anchored_y));
-                    stand_extra.push((excl.origin.x + excl.size.width + SCREEN_GAP, anchored_y));
-                    stand_extra.push((anchored_x, excl.origin.y - stand_h - SCREEN_GAP));
-                }
-                const ORBIT_LABEL_DX: &[f32] = &[0.0, -16.0, 16.0];
-                const ORBIT_LABEL_DY: &[f32] = &[0.0, -16.0, -32.0, -48.0, 16.0];
-                let within_step = |cand: Bounds<f32>| -> bool {
-                    prev_origin.is_none_or(|prev| {
-                        (cand.origin.x - prev.x).hypot(cand.origin.y - prev.y) <= 52.0
-                    })
+            let orbit_score = |frame: Bounds<f32>, lb: f32| -> f32 {
+                let stand = stack.stand_bounds(frame);
+                lb + obs.ground_overlap_penalty(&stand)
+            };
+            const MAX_ORBIT_STEP: f32 = 56.0;
+            let upper_y_max = (obs.scene_center.y - stand_h - 48.0).clamp(y_min, y_max);
+            let local_step = prev_origin.and_then(|prev| {
+                let lx0 = (prev.x - MAX_ORBIT_STEP).max(limits.min_x);
+                let lx1 = (prev.x + fw + MAX_ORBIT_STEP).min(limits.max_x - stack.pad_right);
+                let ly0 = (prev.y - MAX_ORBIT_STEP).max(y_min);
+                let ly1_upper = (prev.y + MAX_ORBIT_STEP).min(upper_y_max);
+                let ly1_full = (prev.y + MAX_ORBIT_STEP).min(y_max);
+                let try_local = |ly1: f32| {
+                    if ly1 < ly0 {
+                        return None;
+                    }
+                    search_frame_place(
+                        fw,
+                        fh,
+                        (lx0, lx1),
+                        (ly0, ly1),
+                        (
+                            guide_x.clamp(lx0, (lx1 - fw).max(lx0)),
+                            guide_y.clamp(ly0, ly1),
+                        ),
+                        orbit_lb,
+                        |f| {
+                            (f.origin.x - prev.x).hypot(f.origin.y - prev.y) <= MAX_ORBIT_STEP + 0.5
+                                && is_clear_tier(f, false, false)
+                        },
+                        orbit_score,
+                    )
                 };
-                search_local_offsets(
-                    (anchored_x, anchored_y),
-                    (fw, fh),
+                try_local(ly1_upper).or_else(|| try_local(ly1_full))
+            });
+            local_step.or_else(|| {
+                search_frame_place(
+                    fw,
+                    fh,
+                    x_span,
+                    (y_min, y_max),
+                    (guide_x, guide_y),
+                    orbit_lb,
+                    |f| is_clear_tier(f, false, false),
+                    orbit_score,
+                )
+            })
+        } else {
+            // Settled placement: prefer clean outer sky directly above the block
+            // first (preserving Board B7, Notebook-DS, and 00:00 rest look), then
+            // cleanly place along the outer sky perimeter (never dropping onto
+            // 3D blocks, bridges, bridge tags, or labels!).
+            let (guide_x, guide_y) = if interactive {
+                (anchored_x, anchored_y)
+            } else {
+                outer_sky_guide(
+                    group.anchor,
+                    prev_origin,
+                    obs.scene_bounds,
+                    obs.scene_center,
+                    fw,
+                    stand_h,
+                    stack.pad_top,
+                    input.headline_exclusion,
                     (limits.min_x, x_max),
                     (y_min, y_max),
-                    ORBIT_LABEL_DX,
-                    ORBIT_LABEL_DY,
-                    &[],
-                    false,
-                    |cand| {
-                        within_step(cand)
-                            && hard_and_label_clear(&stack.stand_bounds(cand), &taken_stands)
-                    },
-                    orbit_cost,
                 )
-                .or_else(|| {
-                    if hard_clear(&stack.stand_bounds(candidate), &taken_stands) {
-                        Some(candidate)
-                    } else {
-                        search_local_offsets(
-                            (anchored_x, anchored_y),
-                            (fw, fh),
-                            (limits.min_x, x_max),
-                            (y_min, y_max),
-                            ORBIT_DX,
-                            ORBIT_DY,
-                            &stand_extra,
-                            false,
-                            |cand| hard_clear(&stack.stand_bounds(cand), &taken_stands),
-                            orbit_cost,
-                        )
-                    }
-                })
-            }
-        } else {
-            // Settled placement: prefer clean block-free sky directly above the
-            // block in a local neighborhood first so cards stay anchored near
-            // their 3D blocks and never create cross-screen spiderweb lines.
-            let obs = settled
-                .as_ref()
-                .expect("settled obstacles are built when !orbiting");
-            let is_clear = |frame: Bounds<f32>, strict_above: bool| -> bool {
-                let stand = stack.stand_bounds(frame);
-                if !hard_clear(&stand, &taken_stands) {
-                    return false;
-                }
-                if strict_above && frame.origin.y + frame.size.height > block_top - 4.0 {
-                    return false;
-                }
-                if obs.definitely_blocked(&stand) {
-                    return false;
-                }
-                obs.is_clear(&stand, &inflated(&stand, BLOCK_PAD))
             };
-
             let pref_x = pref_center_x;
             let pref_y = anchored_y;
             let pref_cy = pref_y + fh * 0.5;
-            let score_lower_bound = |x: f32, y: f32| -> f32 {
+            let above_lb = |x: f32, y: f32| -> f32 {
                 let cx = x + fw * 0.5;
                 let cy = y + fh * 0.5;
                 let base =
                     (cx - pref_x).hypot(cy - pref_cy) + (cx - block_cx).abs() * CENTER_X_WEIGHT;
+                if let Some(prev) = prev_origin {
+                    base + (x - prev.x).hypot(y - prev.y) * PREV_ORIGIN_SETTLED_WEIGHT
+                } else {
+                    base
+                }
+            };
+            let perimeter_lb = |x: f32, y: f32| -> f32 {
+                let base = (x - guide_x).hypot(y - guide_y);
                 if let Some(prev) = prev_origin {
                     base + (x - prev.x).hypot(y - prev.y) * PREV_ORIGIN_SETTLED_WEIGHT
                 } else {
@@ -680,105 +792,105 @@ fn place_expanded_cards<'a>(
             let pass1_max_y = (block_top - 4.0 - fh).min(y_max);
             let block_cy = group.block_rect.origin.y + group.block_rect.size.height / 2.0;
             let pass2_max_y = (block_cy - fh / 2.0).min(y_max);
-            let search_sky =
-                |x_span: (f32, f32), y_span: (f32, f32), pref: (f32, f32), strict: bool| {
+            let pref_origin_x = pref_x - fw / 2.0;
+
+            if hovering_pin {
+                // Hovered/selected pin expansion: prefer right over its pin in
+                // block/bridge/label-free sky, expanding outward to full sky if
+                // needed so hovering any pin always reveals cleanly.
+                search_frame_place(
+                    fw,
+                    fh,
+                    x_span,
+                    (y_min, y_max),
+                    (anchored_x, anchored_y),
+                    above_lb,
+                    |f| is_clear_tier(f, false, true),
+                    score,
+                )
+                .or_else(|| {
                     search_frame_place(
                         fw,
                         fh,
                         x_span,
-                        y_span,
-                        pref,
-                        score_lower_bound,
-                        |f| is_clear(f, strict),
+                        (y_min, y_max),
+                        (anchored_x, anchored_y),
+                        above_lb,
+                        |f| is_clear_tier(f, false, false),
                         score,
                     )
-                };
-
-            if dense {
-                // Keep the expanded card tightly anchored near its 3D post rather
-                // than teleporting across the viewport.
-                let local_x = (
-                    (anchored_x - DENSE_LOCAL_PAD_X).max(limits.min_x),
-                    (anchored_x + fw + DENSE_LOCAL_PAD_X).min(limits.max_x - stack.pad_right),
-                );
-                let local_min_y = (anchored_y - DENSE_LOCAL_PAD_UP).max(y_min);
-                let local_max_y = (anchored_y + DENSE_LOCAL_PAD_DOWN).min(y_max);
-
-                search_sky(
-                    local_x,
-                    (local_min_y, pass1_max_y.min(local_max_y)),
-                    (anchored_x, anchored_y),
-                    true,
-                )
-                .or_else(|| {
-                    search_sky(
-                        local_x,
-                        (local_min_y, local_max_y),
-                        (anchored_x, anchored_y),
-                        false,
-                    )
-                })
-                .or_else(|| {
-                    let cand = Bounds {
-                        origin: point(anchored_x, anchored_y),
-                        size: size(fw, fh),
-                    };
-                    if hard_and_label_clear(&stack.stand_bounds(cand), &taken_stands) {
-                        return Some(cand);
-                    }
-                    search_local_offsets(
-                        (anchored_x, anchored_y),
-                        (fw, fh),
-                        (limits.min_x, x_max),
-                        (y_min, y_max),
-                        DENSE_FALLBACK_DX,
-                        DENSE_FALLBACK_DY,
-                        &[],
-                        false,
-                        |c| hard_and_label_clear(&stack.stand_bounds(c), &taken_stands),
-                        |cx, cy| (cx - anchored_x).hypot(cy - anchored_y),
-                    )
-                    .or_else(|| {
-                        if hard_clear(&stack.stand_bounds(cand), &taken_stands) {
-                            return Some(cand);
-                        }
-                        search_local_offsets(
-                            (anchored_x, anchored_y),
-                            (fw, fh),
-                            (limits.min_x, x_max),
-                            (y_min, y_max),
-                            DENSE_FALLBACK_DX,
-                            DENSE_FALLBACK_DY,
-                            &[],
-                            false,
-                            |c| hard_clear(&stack.stand_bounds(c), &taken_stands),
-                            |cx, cy| (cx - anchored_x).hypot(cy - anchored_y),
-                        )
-                    })
                 })
             } else {
-                // 1-2 visual scenes: full clean sky search preserving Board B7
-                // and Notebook-DS zero-overlap guarantees.
-                let x_span = (limits.min_x, limits.max_x - stack.pad_right);
-                let pref_origin_x = pref_x - fw / 2.0;
-                search_sky(x_span, (y_min, pass1_max_y), (pref_origin_x, pref_y), true)
-                    .or_else(|| {
-                        let y_lo = if pass1_max_y >= y_min {
-                            (pass1_max_y + 1.0).max(y_min)
-                        } else {
-                            y_min
-                        };
-                        search_sky(x_span, (y_lo, pass2_max_y), (pref_origin_x, y_lo), false)
-                    })
-                    .or_else(|| {
-                        let prev_max = pass1_max_y.max(pass2_max_y);
-                        let y_lo = if prev_max >= y_min {
-                            (prev_max + 1.0).max(y_min)
-                        } else {
-                            y_min
-                        };
-                        search_sky(x_span, (y_lo, y_max), (pref_origin_x, y_lo), false)
-                    })
+                // 1. Clean outer sky above the block (keeps 00:00 rest & all 4
+                //    Board B7 looks perched cleanly above their blocks).
+                search_frame_place(
+                    fw,
+                    fh,
+                    x_span,
+                    (y_min, pass1_max_y),
+                    (pref_origin_x, pref_y),
+                    above_lb,
+                    |f| is_clear_tier(f, true, true),
+                    score,
+                )
+                // 2. Clean outer sky anywhere along the outer sky perimeter
+                //    (left, right, top-left, top-right margins).
+                .or_else(|| {
+                    search_frame_place(
+                        fw,
+                        fh,
+                        x_span,
+                        (y_min, y_max),
+                        (guide_x, guide_y),
+                        perimeter_lb,
+                        |f| is_clear_tier(f, false, true),
+                        score,
+                    )
+                })
+                // 3. Block/bridge/label-free sky above block (for tall strips or
+                //    building scenes whose ground slab extends beneath the post).
+                .or_else(|| {
+                    search_frame_place(
+                        fw,
+                        fh,
+                        x_span,
+                        (y_min, pass1_max_y),
+                        (pref_origin_x, pref_y),
+                        above_lb,
+                        |f| is_clear_tier(f, true, false),
+                        score,
+                    )
+                })
+                // 4. Block/bridge/label-free sky anywhere in viewport.
+                .or_else(|| {
+                    let y_lo = if pass1_max_y >= y_min {
+                        (pass1_max_y + 1.0).max(y_min)
+                    } else {
+                        y_min
+                    };
+                    search_frame_place(
+                        fw,
+                        fh,
+                        x_span,
+                        (y_lo, pass2_max_y),
+                        (pref_origin_x, y_lo),
+                        above_lb,
+                        |f| is_clear_tier(f, false, false),
+                        score,
+                    )
+                })
+                .or_else(|| {
+                    search_frame_place(
+                        fw,
+                        fh,
+                        x_span,
+                        (y_min, y_max),
+                        (guide_x, guide_y),
+                        perimeter_lb,
+                        |f| is_clear_tier(f, false, false),
+                        score,
+                    )
+                })
             }
         };
 
@@ -786,8 +898,18 @@ fn place_expanded_cards<'a>(
             continue;
         };
 
-        // Use spring-damped resting origin from PartsMemo when available and
-        // still clear of every hard exclusion, rendered label, and placed stand.
+        // When zoomed in deeply so the 3D scene overflows the viewport, hide an
+        // expanded card if the only available sky pocket is far from its block.
+        if deep_zoom && !interactive {
+            let edge = frame_edge_toward(goal_frame, group.anchor);
+            if (edge.x - group.anchor.x).hypot(edge.y - group.anchor.y) > 360.0 {
+                continue;
+            }
+        }
+
+        // Use spring-damped resting origin from PartsMemo ONLY when it also
+        // clears every 3D block hull, bridge hull, hard exclusion, label, and
+        // placed stand so damped transitions never drift across 3D geometry.
         let frame = if let Some(prev) = prev_origin.filter(|_| !input.reduce_motion) {
             let candidate = Bounds {
                 origin: point(
@@ -796,7 +918,7 @@ fn place_expanded_cards<'a>(
                 ),
                 size: goal_frame.size,
             };
-            if hard_and_label_clear(&stack.stand_bounds(candidate), &taken_stands) {
+            if is_clear_tier(candidate, false, false) {
                 candidate
             } else {
                 goal_frame
@@ -806,9 +928,7 @@ fn place_expanded_cards<'a>(
         };
 
         let taken = stack.stand_bounds(frame);
-        if let Some(obs) = settled.as_mut() {
-            obs.add_blocked_rect(&inflated(&taken, SCREEN_GAP));
-        }
+        obs.add_blocked_rect(&inflated(&taken, SCREEN_GAP));
         taken_stands.push(taken);
         expanded_group_set.push(group_idx);
         placed_expanded.push(PlacedScreen {
@@ -838,8 +958,9 @@ fn place_compact_pins<'a>(
     limits: ViewportLimits,
     hard_exclusions: &[Bounds<f32>],
     label_exclusions: &[Bounds<f32>],
-    block_hulls: Option<&[BoundedHull]>,
+    obs: &SceneObstacles<'_>,
     taken_stands: &[Bounds<f32>],
+    room: (f32, f32),
 ) -> (Vec<PlacedPin<'a>>, Vec<Bounds<f32>>) {
     let mut placed_pins: Vec<PlacedPin<'a>> = Vec::new();
     let mut taken_pins: Vec<Bounds<f32>> = Vec::new();
@@ -859,16 +980,7 @@ fn place_compact_pins<'a>(
             && !taken_pins.iter().any(|p| overlaps(r, p, PIN_GAP))
     };
     let pin_clear_all = |r: &Bounds<f32>, anchor: Pt, taken_pins: &[Bounds<f32>]| -> bool {
-        if !pin_clear_labels(r, anchor, taken_pins) {
-            return false;
-        }
-        if let Some(hulls) = block_hulls {
-            let padded = inflated(r, 2.0);
-            if hulls.iter().any(|h| h.meets_rect(&padded)) {
-                return false;
-            }
-        }
-        true
+        pin_clear_labels(r, anchor, taken_pins) && obs.pin_clears_hulls(r, true)
     };
 
     for (group_idx, group) in groups.iter().enumerate() {
@@ -877,6 +989,13 @@ fn place_compact_pins<'a>(
         }
         if placed_pins.len() >= MAX_COMPACT_PINS {
             break;
+        }
+        if group.anchor.x < ANCHOR_VISIBLE_MARGIN
+            || group.anchor.x > room.0 - ANCHOR_VISIBLE_MARGIN
+            || group.anchor.y < ANCHOR_VISIBLE_MARGIN
+            || group.anchor.y > room.1 - ANCHOR_VISIBLE_MARGIN
+        {
+            continue;
         }
         let screen = group.members[group.lead_idx];
         let pw = group.pin_w;
@@ -893,6 +1012,10 @@ fn place_compact_pins<'a>(
             ),
             size: size(pw, ph),
         };
+        // Strictly prefer spots clearing EVERY block hull, bridge hull, label,
+        // expanded stand, and other pin. Only allow a non-block-free spot if
+        // the scene has many densely packed stacks (> 4) so dense 8-stack test
+        // scenes can still surface pins without covering any label or bridge.
         let found = if pin_clear_all(&pref_rect, group.anchor, &taken_pins) {
             Some(pref_rect)
         } else {
@@ -909,22 +1032,24 @@ fn place_compact_pins<'a>(
                 |cx, cy| (cx - pref_x).hypot(cy - pref_y),
             )
             .or_else(|| {
-                if pin_clear_labels(&pref_rect, group.anchor, &taken_pins) {
-                    Some(pref_rect)
-                } else {
-                    search_local_offsets(
-                        (pref_x, pref_y),
-                        (pw, ph),
-                        (limits.min_x, pin_max_x),
-                        (limits.top, pin_max_y),
-                        PIN_DX,
-                        PIN_DY,
-                        &[],
-                        false,
-                        |cand| pin_clear_labels(&cand, group.anchor, &taken_pins),
-                        |cx, cy| (cx - pref_x).hypot(cy - pref_y),
-                    )
+                if groups.len() <= 4 {
+                    return None;
                 }
+                search_local_offsets(
+                    (pref_x, pref_y),
+                    (pw, ph),
+                    (limits.min_x, pin_max_x),
+                    (limits.top, pin_max_y),
+                    PIN_DX,
+                    PIN_DY,
+                    &[],
+                    false,
+                    |cand| {
+                        pin_clear_labels(&cand, group.anchor, &taken_pins)
+                            && obs.pin_clears_hulls(&cand, false)
+                    },
+                    |cx, cy| (cx - pref_x).hypot(cy - pref_y),
+                )
             })
         };
 
@@ -950,7 +1075,7 @@ fn place_callouts(
     placed_expanded: &[PlacedScreen<'_>],
     input: &ScreenEmit<'_>,
     limits: ViewportLimits,
-    settled: Option<&SettledObstacles<'_>>,
+    obs: &SceneObstacles<'_>,
     taken_stands: &[Bounds<f32>],
     taken_pins: &[Bounds<f32>],
     measure: &dyn Measure,
@@ -959,11 +1084,20 @@ fn place_callouts(
     let mut placed_callouts: Vec<Option<PlacedCallout>> = Vec::with_capacity(placed_expanded.len());
 
     for item in placed_expanded {
-        if input.suppress_callouts || input.orbiting || item.reveal < CALLOUT_REVEAL_MIN {
+        if input.suppress_callouts
+            || input.orbiting
+            || item.reveal < CALLOUT_REVEAL_MIN
+            || !rect_inside(
+                &item.frame,
+                limits.min_x - 1.0,
+                limits.top - 1.0,
+                limits.max_x + 1.0,
+                limits.bottom + 1.0,
+            )
+        {
             placed_callouts.push(None);
             continue;
         }
-        let obs = settled.expect("settled obstacles are built when !orbiting");
         let side = looks::block_side(input.scene, item.at);
         let fn_color = input.colors.part_color(side);
         let mut pieces = if let Some(cap) = item
@@ -997,9 +1131,6 @@ fn place_callouts(
             pieces
                 .push(Piece::plain(OUT_OF_DATE_NOTE, input.colors.warning, NOTE_SIZE).on_new_row());
         }
-        let mut laid = lay_out(&pieces, CALLOUT_MAX_W, NOTE_HEIGHT, measure);
-        let (cw, ch) = laid.size();
-
         let callout_clear = |r: Bounds<f32>| -> bool {
             if !rect_inside(&r, limits.min_x, limits.top, limits.max_x, limits.bottom) {
                 return false;
@@ -1019,15 +1150,38 @@ fn place_callouts(
             obs.is_clear(&r, &inflated(&r, BLOCK_PAD))
         };
 
-        let found = find_callout_place(
-            item.frame,
-            (cw, ch),
-            (limits.min_x, limits.top, limits.max_x, limits.bottom),
-            &callout_clear,
-            &|from, to| obs.crossed_blocks_length(from, to),
-            taken_stands,
-        );
-        if let Some((bounds, on_left)) = found {
+        // Try default callout width first; if the card sits near a viewport
+        // edge (leaving a narrower clean margin right beside it), also try a
+        // slightly tighter wrap width so the callout stays tucked next to the
+        // card instead of disappearing or detaching across the canvas.
+        let right_margin =
+            (limits.max_x - (item.frame.origin.x + item.frame.size.width + 20.0)).max(0.0);
+        let left_margin = (item.frame.origin.x - limits.min_x - 20.0).max(0.0);
+        let narrow_margin = right_margin.min(left_margin);
+        let alt_w = narrow_margin.clamp(140.0, CALLOUT_MAX_W);
+        let try_widths: &[f32] = if narrow_margin >= 130.0 && alt_w < CALLOUT_MAX_W - 12.0 {
+            &[CALLOUT_MAX_W, alt_w]
+        } else {
+            &[CALLOUT_MAX_W]
+        };
+
+        let mut chosen: Option<(Laid, Bounds<f32>, bool)> = None;
+        for &max_w in try_widths {
+            let laid = lay_out(&pieces, max_w, NOTE_HEIGHT, measure);
+            let (cw, ch) = laid.size();
+            if let Some((bounds, on_left)) = find_adjacent_callout_place(
+                item.frame,
+                (cw, ch),
+                MAX_CALLOUT_DIST,
+                &callout_clear,
+                &|from, to| obs.crossed_blocks_length(from, to),
+                taken_stands,
+            ) {
+                chosen = Some((laid, bounds, on_left));
+                break;
+            }
+        }
+        if let Some((mut laid, bounds, on_left)) = chosen {
             if on_left {
                 laid.align_right();
             }
@@ -1082,34 +1236,22 @@ pub(super) fn compute_visual_layout<'a>(
         measure,
     );
     let label_exclusions = collect_label_exclusions(ops, measure);
-    let major_label_exclusions = collect_major_label_exclusions(ops, measure);
-    let limits = compute_limits(
+    let limits = compute_limits(input.room, input.row_bounds, input.story_exclusion);
+    let mut obs = SceneObstacles::build(
+        input.scene,
+        input.view,
         input.room,
-        input.line_bounds,
-        input.row_bounds,
-        input.story_exclusion,
+        ops,
+        &hard_exclusions,
+        (!input.suppress_local_note).then_some(&local_bounds),
+        input.block_hulls,
+        input.bridge_hulls,
+        if input.orbiting { 2.0 } else { NAME_PAD },
+        measure,
     );
-    let mut settled = (!input.orbiting).then(|| {
-        SettledObstacles::build(
-            input.scene,
-            input.view,
-            input.room,
-            ops,
-            &hard_exclusions,
-            (!input.suppress_local_note).then_some(&local_bounds),
-            input.block_hulls,
-            input.bridge_hulls,
-            measure,
-        )
-    });
 
     let groups = group_visual_stacks(input, limits, measure);
     let (dense, expand_plan) = plan_visual_hierarchy(&groups, input);
-    let expanded_label_exclusions = if input.orbiting {
-        major_label_exclusions.as_slice()
-    } else {
-        label_exclusions.as_slice()
-    };
     let (placed_expanded, expanded_group_set, taken_stands) = place_expanded_cards(
         &groups,
         dense,
@@ -1117,8 +1259,7 @@ pub(super) fn compute_visual_layout<'a>(
         input,
         limits,
         &hard_exclusions,
-        expanded_label_exclusions,
-        &mut settled,
+        &mut obs,
     );
     let (placed_pins, taken_pins) = place_compact_pins(
         &groups,
@@ -1128,8 +1269,9 @@ pub(super) fn compute_visual_layout<'a>(
         limits,
         &hard_exclusions,
         &label_exclusions,
-        input.block_hulls,
+        &obs,
         &taken_stands,
+        input.room,
     );
     let placed_callouts = if placed_expanded.is_empty() && placed_pins.is_empty() {
         Vec::new()
@@ -1138,7 +1280,7 @@ pub(super) fn compute_visual_layout<'a>(
             &placed_expanded,
             input,
             limits,
-            settled.as_ref(),
+            &obs,
             &taken_stands,
             &taken_pins,
             measure,
